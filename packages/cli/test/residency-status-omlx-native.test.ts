@@ -24,9 +24,22 @@ function lineIndex(rows: string[], prefix: string): number {
 }
 
 describe("llamactl residency status oMLX native lines (#284)", () => {
-  test("ON1: native, process-fallback, and unknown modes render exactly between Store and Leases", () => {
+  test("ON1: native, process-fallback, and unknown modes render directly after Lifecycle and before Idle evict", () => {
     const out = render({
       ...BASE_STATUS,
+      lifecycle: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [{ model: "omlx-a", state: "Ready", group: null, version: 3 }],
+        exclusiveViolations: [],
+      },
+      idleEviction: {
+        status: "available",
+        scope: "serving-process",
+        advisory: true,
+        idleEvictSeconds: 60,
+        workloads: [],
+      },
       omlxNative: {
         scope: "serving-process",
         workloads: [
@@ -72,7 +85,18 @@ describe("llamactl residency status oMLX native lines (#284)", () => {
       "  omlx-c  10.0.0.2:9000  unknown (NotServingNode)",
       "  omlx-d  10.0.0.3:9000  unknown (Unauthorized, HTTP 401)",
     ]);
-    expect(nativeIndex).toBeGreaterThan(lineIndex(rows, "Store:"));
+    const lifecycleIndex = lineIndex(rows, "Lifecycle:");
+    expect(lifecycleIndex).toBeGreaterThan(lineIndex(rows, "Store:"));
+    expect(rows.slice(lifecycleIndex, nativeIndex)).toEqual([
+      "Lifecycle:  1 workload(s) (scope: serving-process)",
+      "  omlx-a  Ready  group -  version 3",
+      "Exclusive:  no violations",
+    ]);
+    const idleIndex = lineIndex(rows, "Idle evict:");
+    expect(idleIndex).toBe(nativeIndex + 5);
+    expect(rows[idleIndex]).toBe(
+      "Idle evict: window 60s, 0 ready workload(s) (advisory; scope: serving-process)",
+    );
     expect(nativeIndex).toBeLessThan(lineIndex(rows, "Leases:"));
   });
 
