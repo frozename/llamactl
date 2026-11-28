@@ -106,6 +106,20 @@ describe("dispatch client cache retention", () => {
     expect(calls.length).toBe(3);
   });
 
+  test("evicts the superseded client when the TLS server name rotates", () => {
+    const calls: ClusterNode[] = [];
+    const factory = spyFactory(calls);
+
+    const c1 = getDispatchClient(target("a", { token: T1, sni: "agent-a.local" }), factory);
+    const c2 = getDispatchClient(target("a", { token: T1, sni: "agent-a2.local" }), factory);
+    const c3 = getDispatchClient(target("a", { token: T1, sni: "agent-a.local" }), factory);
+
+    expect(c2).not.toBe(c1);
+    expect(c3).not.toBe(c1);
+    expect(calls.length).toBe(3);
+    expect(calls.at(-1)?.tlsServerName).toBe("agent-a.local");
+  });
+
   test("bounds retained client cardinality per node", () => {
     const calls: ClusterNode[] = [];
     const factory = spyFactory(calls);
@@ -118,6 +132,7 @@ describe("dispatch client cache retention", () => {
       const tok = `${String(i).padStart(8, "0")}-tok`;
       getDispatchClient(target("a", { token: tok }), factory);
     }
+    expect((sizeFn as () => number)()).toBe(1);
     getDispatchClient(target("b", { token: T1 }), factory);
 
     expect(calls.length).toBe(26);
