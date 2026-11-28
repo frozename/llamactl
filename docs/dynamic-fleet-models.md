@@ -104,8 +104,11 @@ Changing availability:
 - Custom rows come from `LOCAL_AI_CUSTOM_CATALOG_FILE` (default
   `curated-models.tsv` under the runtime dir). `listCatalog`
   concatenates them after the builtins; it does not merge them into
-  builtin rows. There are no override semantics — a custom row with a
-  builtin's id is a second row, not a replacement.
+  builtin rows. `catalog list` shows a custom row with a builtin's id or
+  rel as a second row, not a replacement, but the proxy and the routing
+  stage read the last row per rel, and a catalog-id pin the last row
+  carrying that id (see [What declared availability does at the
+  proxy](#what-declared-availability-does-at-the-proxy)).
 
 ### Adding custom candidate rows
 
@@ -190,6 +193,58 @@ those with `llamactl catalog list --json`, and the effective stage with
 `Usage: llamactl catalog status <rel> [--json]` and exits 1. `catalog status`
 has no node dispatch: it always reads the local catalog and the local
 `$LLAMA_CPP_MODELS`.
+
+### What declared availability does at the proxy
+
+Catalog metadata. The legacy proxy reads catalog `availability` in
+`declaredUnavailableModels` (`packages/core/src/openaiProxy.ts`). Worker RPC
+reports live deployment availability through a separate protocol field.
+`catalog list` prints the catalog metadata through `formatCatalogRow`
+(`packages/core/src/catalog.ts`).
+`llamactl pull`, `llamactl apply`, `llamactl enable`, server start, keep-alive,
+eval and bench all treat a declared-unavailable rel like any other row. Once a
+route serves the rel, the proxy stops refusing it.
+
+Ingress. When `LLAMACTL_UNIFIED_PROXY` is unset or `0` (the default), every
+agent inference request goes through `proxyOpenAI`
+(`packages/remote/src/proxy/create-proxy.ts`). That is the path described here.
+
+The 503 refusal. A JSON-body request whose `model` matches no serving route is
+checked against the declared-unavailable rows first. A match is an exact pin by
+rel or by catalog id. The proxy then answers `503` with `error.code` and
+`error.type` `model_unavailable`, `param: "model"`, `reason` set to the catalog
+reason, and the message `model '<model>' is declared unavailable: <reason>`.
+There is no `Retry-After`: the condition clears only when the catalog or the
+artifact changes. This is the `model-unavailable` rejection in
+`packages/core/src/routing/capabilities.ts` (#280 D-2). It comes before the
+declared-not-loaded refusal, the `model_not_routed` 404 and the default-endpoint
+fallthrough, so with no routes at all a pin of such a row is refused instead of
+going to the default endpoint.
+
+Exemptions. A model equal to `LLAMA_CPP_SERVER_ALIAS` or `LLAMA_CPP_DEFAULT_MODEL`
+(`defaultTargetModelIds`) is exempt, and so is a catalog id whose rel is one of
+those. A rel with a live route is also exempt, because a live route wins.
+
+Override rules. The catalog is read builtin rows first, then custom rows, and the
+last row for a rel wins. A later row that declares the rel `available`, or
+carries no `availability`, clears an earlier unavailable declaration.
+`catalogQualificationStages` (`packages/core/src/workloadRuntime.ts`) applies the
+same rule to the routing stage. A catalog-id pin resolves through the last row
+carrying that id, so a custom row that reuses a builtin's id under another rel
+redirects that id to the custom rel. `listCatalog` still lists every row.
+`catalog add` refuses an existing rel with `Catalog already contains <rel>`
+(`packages/core/src/catalogWriter.ts`), so such a row has to be hand-written in
+the custom catalog file. The next request or `/v1/models` call sees the edit.
+
+`/v1/models`. Plain `/v1/models` returns only `object` and `data`.
+`/v1/models?include=declared` adds the `declared` and `unavailable` arrays
+(`projectModelsResponseBody`). A repeated or comma-separated `include` works
+(`handleOpenAIRoute`, `packages/remote/src/server/serve.ts`). Each `unavailable`
+entry carries `id` (the rel), `object: "model"`, `created: 0`, `owned_by:
+"llamactl-catalog"`, `catalogId`, `status: "unavailable"`, `reason` and
+`routable: false`. Entries are sorted by rel, and a rel with a live route or a
+default-target id is left out. For the stage on these entries, see
+[Qualification and promotion](#qualification-and-promotion).
 
 ## Residency states and exclusion
 
