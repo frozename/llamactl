@@ -95,7 +95,9 @@ import { listModelHosts, loadModelHostByName, saveModelHost } from "../workload/
  * Label marking ModelHosts that share exclusive memory on a node (#557 S5):
  * membership is the trimmed label, else the catalog `residencyGroup` of the
  * first hosted rel (#517); a label always wins, and an uncatalogued,
- * unlabelled host has no group.
+ * unlabelled host has no group. At most one host per group may hold the
+ * group's memory at a time, so startModelHost refuses a same-group start
+ * while a peer is Running, Starting, or unverifiable (Unknown).
  */
 export const RESIDENCY_GROUP_LABEL = "llamactl.io/residency-group";
 

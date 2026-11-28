@@ -630,3 +630,63 @@ test("PG2: a blank residency-group label is no group when the catalog has none",
     rmSync(root, { recursive: true, force: true });
   }
 }, 60_000);
+
+test("PG3: a blank catalog residencyGroup leaves unlabelled hosts outside any group", async () => {
+  const arms = armTemplates();
+  const root = newRoot();
+  try {
+    const ctx = await setupRoot(root, arms);
+
+    // Both hosts resolve the same blank catalog value: unnormalized, they
+    // would share group "   " and the second start would be refused.
+    const resultA = await startHost(ctx, arms.a, ctx.portA, {
+      residencyGroup: null,
+      catalogGroupOf: () => "   ",
+    });
+    expect(resultA.ok).toBe(true);
+    recordPid(resultA);
+
+    const resultB = await startHost(ctx, arms.b, ctx.portB, {
+      residencyGroup: null,
+      catalogGroupOf: () => "   ",
+    });
+    recordPid(resultB);
+
+    expect(resultB.ok).toBe(true);
+    expect(residencyConflict(resultB)).toBeUndefined();
+  } finally {
+    await stopBoth(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("CG5: a padded catalog residencyGroup is trimmed before conflict comparison", async () => {
+  const arms = armTemplates();
+  const root = newRoot();
+  try {
+    const ctx = await setupRoot(root, arms);
+
+    const resultA = await startHost(ctx, arms.a, ctx.portA);
+    expect(resultA.ok).toBe(true);
+    recordPid(resultA);
+
+    const resultB = await startHost(ctx, arms.b, ctx.portB, {
+      residencyGroup: null,
+      catalogGroupOf: () => ` ${GROUP} `,
+    });
+    recordPid(resultB);
+
+    expect(resultB.ok).toBe(false);
+    expect(resultB.pid).toBeNull();
+    expect(resultB.error).toContain(NAME_A);
+    expect(residencyConflict(resultB)).toEqual({
+      group: GROUP,
+      host: NAME_A,
+      state: "Running",
+    });
+    expect(existsSync(modelHostPath(NAME_B, ctx.workloadsDir))).toBe(false);
+  } finally {
+    await stopBoth(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
