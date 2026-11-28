@@ -432,4 +432,35 @@ describe("buildResidencyStatus ranking cooldown and tiers (#519)", () => {
       reason: "StoreAbsent",
     });
   });
+
+  test("RC9: a future-dated recorded switch clamps the cooldownCharged instant", () => {
+    // Kills: an unclamped future recorded switch yielding a cooldown charge
+    // beyond nowMs plus the cooldown window.
+    const FUTURE_SWITCH = { "profile-switch:n": NOW_MS + 30_000 };
+    const readoutFn = rankingReadoutExport();
+    expect(typeof readoutFn).toBe("function");
+    if (readoutFn === undefined) return;
+
+    const { signals } = rankingMod.residencyRankingInputs({
+      residency: SWITCH_ONLY_RESIDENCY,
+      store: { ...FULL_STORE, lastSucceededAtMs: FUTURE_SWITCH },
+      nodeId: NODE,
+      nodeName: NODE,
+      now: () => NOW_MS,
+    });
+    const readout = readoutFn({
+      residency: SWITCH_ONLY_RESIDENCY,
+      lifecycle: FULL_LIFECYCLE,
+      nodeName: NODE,
+      lastSucceededAtMs: FUTURE_SWITCH,
+      nowMs: NOW_MS,
+    });
+    expect(readout).not.toBeNull();
+    if (readout === null) return;
+    expect(readout.cooldownCharged).toEqual(
+      ["c", "d", "e", "f"].map((model) => ({ model, untilMs: NOW_MS + 60_000 })),
+    );
+    expectCooldownParity(signals, readout);
+    expect(signals.cooldownUntil?.(rankingAd("c"))).toBe(NOW_MS + 60_000);
+  });
 });
