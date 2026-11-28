@@ -46,6 +46,7 @@ interface SwitchCooldownInput {
   store: ResidencyStoreSnapshot;
   nodeId: string;
   nodeName?: string;
+  now?: () => number;
 }
 
 interface SwitchCooldownInputsResult {
@@ -353,6 +354,26 @@ describe("#518 switch cooldown in unified ranking", () => {
     expect(typeof cooldown).toBe("function");
     if (cooldown === undefined) return;
     expect(cooldown(wiringAd("w1", 0))).toBe(NOW - 100_000);
+  });
+
+  test("a future-dated recorded switch clamps cooldownUntil to now plus the window", () => {
+    // Kills: an unclamped future recorded switch yielding a cooldown instant
+    // beyond now plus the cooldown window.
+    const residencyRankingInputs = rankingInputsFn();
+    expect(typeof residencyRankingInputs).toBe("function");
+    if (residencyRankingInputs === undefined) return;
+    const { signals } = residencyRankingInputs({
+      residency: { switchCooldownSeconds: 300 },
+      store: storeWithSwitch({ "profile-switch:n1": NOW + 50_000 }),
+      nodeId: "local",
+      nodeName: "n1",
+      now: () => NOW,
+    });
+    const cooldown = signals.cooldownUntil;
+    expect(typeof cooldown).toBe("function");
+    if (cooldown === undefined) return;
+    expect(cooldown(wiringAd("w1", 0))).toBe(NOW + 300_000);
+    expect(cooldown(wiringAd("w2", 1))).toBeUndefined();
   });
 
   test("unknown or absent cooldown inputs emit no cooldownUntil signal", () => {

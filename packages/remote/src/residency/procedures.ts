@@ -865,10 +865,12 @@ function switchGateRows(
 }
 
 // The cooldown triple for one switch-gates report. `lastSwitchAtMs` is the last
-// succeeded `profile-switch:<node>` operation (a missing or non-finite record is
-// null); `cooldownUntilMs` is that plus the window only when both a window and a
-// switch exist; `cooldownActive` matches the planner's checkCooldown,
-// `nowMs - lastSwitchAtMs < switchCooldownSeconds * 1000`.
+// succeeded `profile-switch:<node>` operation, reported raw (a missing or
+// non-finite record is null); `cooldownUntilMs` is that record clamped to
+// `nowMs` plus the window, so a future-dated record never reports an instant
+// beyond `nowMs` plus the window; `cooldownActive` matches the planner's
+// checkCooldown on the same clamped record,
+// `nowMs - Math.min(lastSwitchAtMs, nowMs) < switchCooldownSeconds * 1000`.
 function switchCooldownFields(
   store: ResidencyStoreSnapshot,
   node: string,
@@ -877,10 +879,11 @@ function switchCooldownFields(
 ): { lastSwitchAtMs: number | null; cooldownUntilMs: number | null; cooldownActive: boolean } {
   const lastSwitchAtMs = recordedSwitchAtMs(store, true, profileSwitchOperationKey(node)) ?? null;
   const cooldownMs = switchCooldownSeconds * 1000;
-  const cooldownUntilMs =
-    cooldownMs > 0 && lastSwitchAtMs !== null ? lastSwitchAtMs + cooldownMs : null;
-  const cooldownActive =
-    lastSwitchAtMs !== null && cooldownMs > 0 && nowMs - lastSwitchAtMs < cooldownMs;
+  // Clamped to nowMs like the evict gate and the plan's loadedAtMs: a
+  // future-dated record must not extend the window past now plus the window.
+  const since = lastSwitchAtMs === null ? null : Math.min(lastSwitchAtMs, nowMs);
+  const cooldownUntilMs = cooldownMs > 0 && since !== null ? since + cooldownMs : null;
+  const cooldownActive = since !== null && cooldownMs > 0 && nowMs - since < cooldownMs;
   return { lastSwitchAtMs, cooldownUntilMs, cooldownActive };
 }
 
@@ -1411,6 +1414,16 @@ function recordedSwitchAtMs(
   return recorded !== undefined && Number.isFinite(recorded) ? recorded : undefined;
 }
 
+// A future-dated switch record is clamped to nowMs the same way the ready-since
+// rows' loadedAtMs is, so the planner's checkCooldown never yields a retryAfterMs
+// above switchCooldownSeconds * 1000. null and undefined stay unknown.
+function clampSwitchAtMs(
+  value: number | null | undefined,
+  nowMs: number,
+): number | null | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? Math.min(value, nowMs) : value;
+}
+
 // The time each model's residency_states row entered `ready`, read from the
 // unscoped snapshot. Defined only when the store applies to this node, reads
 // cleanly and carries lifecycle rows; a model maps only when its row is `ready`
@@ -1494,7 +1507,10 @@ export function buildResidencyPlan(input: {
       : null;
 
   const recorded = recordedSwitchAtMs(input.store, applies, profileSwitchOperationKey(input.node));
-  const lastSwitchAtMs = input.lastSwitchAtMs !== undefined ? input.lastSwitchAtMs : recorded;
+  const lastSwitchAtMs = clampSwitchAtMs(
+    input.lastSwitchAtMs !== undefined ? input.lastSwitchAtMs : recorded,
+    input.nowMs,
+  );
 
   const resolvedPolicy = resolveResidencyPolicy({
     ...(input.residency?.minResidencySeconds !== undefined
