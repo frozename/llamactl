@@ -217,7 +217,7 @@ spec:
 );
 
 test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
-  "managed boot refuses an oversized explicit budget and unknown local pressure or swap",
+  "managed boot refuses oversized budgets and unsafe or unknown local capacity",
   async () => {
     const dir = mkdtempSync(join(tmpdir(), "llamactl-managed-capacity-boot-"));
     const workloadsDir = join(dir, "workloads");
@@ -253,6 +253,7 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
       },
       { budget: 24, sample: { ...capacityFixture, pressure: null }, refusal: "PressureUnknown" },
       { budget: 24, sample: { ...capacityFixture, swapUsedBytes: null }, refusal: "SwapUnknown" },
+      { budget: 24, sample: { ...capacityFixture, swapUsedBytes: 1 }, refusal: "SwapUsed" },
     ];
     try {
       for (const { budget, sample, refusal } of cases) {

@@ -16,7 +16,7 @@ import type { RunningAgent } from "../../src/server/serve.js";
 import { envForTemp, makeTempRuntime } from "../../../core/test/helpers.js";
 import { currentWorkerRpcHost } from "../../src/inference/procedures.js";
 import { enterManagedOperatorAction } from "../../src/residency/managed-operator-control.js";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "../../src/safe-fs.js";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "../../src/safe-fs.js";
 import { hashToken } from "../../src/server/auth.js";
 import { startModelHost, stopModelHost } from "../../src/server/modelhost.js";
 import { startManagedAgentServer } from "../../src/server/start-managed-agent.js";
@@ -297,6 +297,7 @@ async function verifyNativeParkCycle(
   headers: Record<string, string>,
   base: string,
   pid: number,
+  setSwapUsedBytes: (bytes: number) => void,
 ): Promise<void> {
   const requestTransition = (action: "park" | "resume"): Promise<Response> =>
     fetch(`${agent.url}/trpc/modelHostNativeResidency`, {
@@ -351,8 +352,22 @@ async function verifyNativeParkCycle(
   const parked = await fetch(status, { headers, signal: AbortSignal.timeout(4000) });
   expect(await parked.json()).toMatchObject({ result: { data: { pid, probeParked: true } } });
   expect(await transition("park")).toMatchObject({ kind: "parked", chargedGiB: 8 });
+  const loadWitness = join(base, "load-witness");
+  rmSync(loadWitness);
+  setSwapUsedBytes(3 * 1024 ** 3);
+  try {
+    expect(await transition("resume")).toEqual({
+      kind: "refused",
+      reason: "ManagedReservationUnavailable",
+    });
+    expect(existsSync(loadWitness)).toBe(false);
+    await expectNativeInventory(agent, headers, "discovered");
+    expect(await transition("park")).toMatchObject({ kind: "parked", chargedGiB: 8 });
+  } finally {
+    setSwapUsedBytes(0);
+  }
   expect(await transition("resume")).toMatchObject({ kind: "loaded" });
-  expect(readFileSync(join(base, "load-witness"), "utf8")).toBe(String(pid));
+  expect(readFileSync(loadWitness, "utf8")).toBe(String(pid));
   expect(await transition("resume")).toMatchObject({ kind: "already-loaded" });
   const ready = await fetch(`${agent.url}/v1/models`, { headers });
   expect(await ready.json()).toMatchObject({ data: [expect.objectContaining({ id: model })] });
@@ -409,9 +424,10 @@ async function verifyNativeMaintenance(
   base: string,
   pid: number,
   stopRace: boolean,
+  setSwapUsedBytes: (bytes: number) => void,
   restart: (current: RunningAgent) => Promise<RunningAgent>,
 ): Promise<void> {
-  await verifyNativeParkCycle(agent, headers, base, pid);
+  await verifyNativeParkCycle(agent, headers, base, pid, setSwapUsedBytes);
   const owner = stopRace ? agent : await restart(agent);
   await verifyNativeProcessRecovery(owner, headers, pid, stopRace ? base : undefined);
 }
@@ -560,6 +576,7 @@ test.each([
     let running: RunningAgent | undefined;
     let bootWitness: string | undefined;
     let restoreScope: (() => void) | undefined;
+    let swapUsedBytes = 0;
     try {
       const binary = makeEngine(temp.devStorage, changeArtifact);
       const directory = join(temp.modelsDir, model);
@@ -631,7 +648,7 @@ test.each([
               availableBytes: availableFixtureGiB(lowHeadroomAfterLoad, loadWitness) * 1024 ** 3,
               scope: { kind: "host-physical" },
               pressure: "normal",
-              swapUsedBytes: 0,
+              swapUsedBytes,
             }),
             onCapacityAudit: () => undefined,
           },
@@ -691,6 +708,9 @@ test.each([
           managedBase,
           state.pid,
           stopRace,
+          (bytes) => {
+            swapUsedBytes = bytes;
+          },
           async (agent) => {
             await agent.stop();
             running = await startAgent();

@@ -597,6 +597,8 @@ The owner issues a short-lived, single-use receipt scoped to the gateway, reques
 
 The hermetic llama.cpp adapter keeps a durable residual charge only after verifying the parked process and endpoint. Its wake reserves full capacity before dispatch and reopens leases only after verified readiness. The hermetic oMLX adapter commits the charge for the exact model generation before reopening leases. Both native integrations require an approved serving adapter before production activation. Upstream llama.cpp's idle timer can wake on inference and does not establish the explicit guarded sleep/wake contract. [Upstream sleep behavior](https://github.com/ggml-org/llama.cpp/blob/8e23278c7c36f4429fb237467d50e2935a91e655/tools/server/README.md#sleeping-on-idle)
 
+The managed oMLX owner requires zero occupied swap at bootstrap and rechecks that requirement before resuming a parked model. A refusal at the initial reservation check keeps the model parked and its reservation held. A refusal after reservation keeps the claim charged and marks its state uncertain. Check occupied swap as well as swap I/O before scheduling the native test. An approved `maxSwapUsedGiB` in the isolated process probe applies only to that probe.
+
 **Rollback.** Fence and drain requests under the current build. Reconcile each native claim and verify the exact model generation and released capacity before returning to the qualified whole-process path. Preserve the artifact/cache identity and verify serving readiness under the prior profile. Use the Stage 1 hold for any unresolved outcome.
 
 ## Qualification evidence
