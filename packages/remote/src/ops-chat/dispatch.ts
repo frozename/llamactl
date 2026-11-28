@@ -174,6 +174,11 @@ export const OPS_CHAT_TOOLS = [
   },
   { name: RESIDENCY_CALIBRATION_KEY_TOOL, tier: "read", surfaces: OPS_CHAT_AND_MCP_SURFACES },
   {
+    name: "llamactl.residency.cancelOperation",
+    tier: "mutation-destructive",
+    surfaces: OPS_CHAT_AND_MCP_SURFACES,
+  },
+  {
     name: RESIDENCY_CONTROL_TOOL,
     tier: "mutation-destructive",
     surfaces: OPS_CHAT_AND_MCP_SURFACES,
@@ -643,6 +648,19 @@ async function executeMutationDestructiveTool(
   switch (name) {
     case RESIDENCY_APPLY_PROFILE_TOOL:
       return await runResidencyApplyProfile(caller, args, dryRun);
+    case "llamactl.residency.cancelOperation": {
+      // #284 (DF-11): the cancel is process-local — it reaches only profile
+      // switches running in the process that hosts this router caller. The dry
+      // run previews the intent and never reaches the procedure, so no abort
+      // is delivered and no operation store is opened.
+      const operationId = requireString(args, "operationId");
+      return await dryRunOr(
+        dryRun,
+        { dryRun: true, wouldCancel: { operationId } },
+        async (): Promise<unknown> =>
+          await caller.residencyCancelOperation({ operationId, confirm: true }),
+      );
+    }
     case RESIDENCY_CONTROL_TOOL:
       return await runResidencyControl(caller, args, dryRun);
     case "llamactl.catalog.promoteDelete": {
@@ -846,6 +864,15 @@ function residencyToolRefusal(
 ): { code: string; message: string } | null {
   const record = asRecord(result);
   if (record?.["ok"] !== false) return null;
+  if (name === "llamactl.residency.cancelOperation") {
+    const outcome = record["outcome"];
+    const detail = record["detail"];
+    if (typeof outcome !== "string" || typeof detail !== "string") return null;
+    return {
+      code: "cancel_refused",
+      message: `residencyCancelOperation ${outcome}: ${detail}`,
+    };
+  }
   if (name === RESIDENCY_APPLY_PROFILE_TOOL) {
     const reason = asRecord(record["refusal"])?.["reason"] ?? asRecord(record["busy"])?.["reason"];
     const code = typeof reason === "string" ? reason : "ProfileSwitchFailed";
