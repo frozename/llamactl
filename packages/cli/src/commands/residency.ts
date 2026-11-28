@@ -5,7 +5,8 @@
 // memory budget, node-local residency store, lifecycle rows, lease/drain state,
 // bound sessions, the advisory idle-eviction window and the read-only ranking
 // read-out (resident set and drain charges as the unified proxy's ranker sees
-// them); it never wakes a model and never mutates. plan is the read-only
+// them) plus, per oMLX host, the serving process's native/process-fallback/
+// unknown mode; it never wakes a model and never mutates. plan is the read-only
 // dry-run profile switch: it routes one residencyPlan.query and renders budget
 // source, victims, replacements, protected workloads or a refusal reason; a
 // refusal is a successful dry-run answer and exits 0, never starting, stopping,
@@ -190,6 +191,7 @@ export function renderResidencyStatus(s: ResidencyRenderInput, nowMs: number = D
     }
   }
   pushLifecycleLines(lines, s.lifecycle);
+  pushOmlxNativeLines(lines, s.omlxNative);
   pushIdleEvictionLines(lines, s.idleEviction, nowMs);
   pushSwitchGateLines(lines, s.switchGates, nowMs);
   pushRankingLines(lines, s.ranking, nowMs);
@@ -243,6 +245,27 @@ function pushLifecycleLines(lines: string[], lifecycle: ResidencyRenderInput["li
   }
   for (const v of lifecycle.exclusiveViolations) {
     lines.push(`Exclusive:  violation in ${v.group}: ${v.members.join(", ")}`);
+  }
+}
+
+// #284: the serving process's per-oMLX-host capability read-out. A host on the
+// native contract needs no explanation; a process-fallback or unknown host
+// carries the reason and/or the HTTP status that decided its mode.
+function pushOmlxNativeLines(lines: string[], native: ResidencyRenderInput["omlxNative"]): void {
+  if (native === undefined || native.workloads.length === 0) {
+    return;
+  }
+  lines.push(
+    `Native:     ${String(native.workloads.length)} oMLX host(s) (scope: ${native.scope})`,
+  );
+  for (const w of native.workloads) {
+    const parts: string[] = [];
+    if (w.mode !== "native") {
+      if (w.reason !== null) parts.push(w.reason);
+      if (w.httpStatus !== null) parts.push(`HTTP ${String(w.httpStatus)}`);
+    }
+    const suffix = parts.length === 0 ? "" : ` (${parts.join(", ")})`;
+    lines.push(`  ${w.workload}  ${w.endpoint}  ${w.mode}${suffix}`);
   }
 }
 

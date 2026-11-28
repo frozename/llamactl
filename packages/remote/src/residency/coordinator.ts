@@ -4,9 +4,11 @@
  * state into a `ProfileSwitchRequest`, keyed on the opt-in
  * `llamactl.io/residency-profiles` annotation: annotated workloads
  * declare the profiles they serve, unannotated ones are pinned
- * `protected` so a profile switch can never evict them. The module
- * has no live caller yet; executing the switch, fencing, suppression
- * and crash recovery are deferred.
+ * `protected` so a profile switch can never evict them. Group
+ * membership is the residency-group label, falling back (#517) to the
+ * catalog residencyGroup of the ModelRun's resolved target rel or the
+ * ModelHost's first hosted rel. Executing the switch, fencing,
+ * suppression and crash recovery live outside this module.
  */
 import type {
   PlannerWorkload,
@@ -14,6 +16,7 @@ import type {
   ProfileSwitchRequest,
 } from "@llamactl/core/residency/planner";
 
+import { catalog, target as targetMod } from "@llamactl/core";
 import {
   RESIDENCY_GROUPS,
   type ResidencyGroupDeclaration,
@@ -33,7 +36,8 @@ export const RESIDENCY_GROUP_LABEL = "llamactl.io/residency-group";
 // The single normalizer for the residency-group label: the planner
 // (buildWorkload) and the lifecycle decorator's groupOf (apply-profile) both
 // read membership through it, so a whitespace-padded label names the same
-// group on both sides. A missing or blank label is no group.
+// group on both sides. A missing or blank label is no group, which hands
+// membership to the catalog fallback (#517).
 export function residencyGroupLabelOf(
   labels: Readonly<Record<string, string>> | undefined,
 ): string | undefined {
@@ -47,6 +51,27 @@ export type ProfileWorkloadSource =
   | { kind: "ModelRun"; manifest: ModelRun }
   | { kind: "ModelHost"; manifest: ModelHostManifest };
 
+// Catalog membership for a workload whose manifest carries no group label
+// (#517): the residencyGroup of a ModelRun's resolved target rel, or of a
+// ModelHost's first hosted model, read from the builtin rows plus the custom
+// TSV; callers and tests inject catalogGroupOf to resolve it differently. Any
+// lookup failure is no group, the same
+// contract as router.ts catalogTargetGroup (#843), directResidencyGroup (#990)
+// and the #1009 apply-profile groupOf, so planning never aborts on the catalog
+// and the planner agrees with the executor on membership.
+export function catalogResidencyGroupOf(src: ProfileWorkloadSource): string | undefined {
+  try {
+    if (src.kind === "ModelHost") {
+      const rel = src.manifest.spec.hostedModels[0]?.rel;
+      return rel === undefined ? undefined : catalog.findByRel(rel)?.residencyGroup;
+    }
+    const rel = targetMod.resolveTarget(src.manifest.spec.target.value);
+    return rel === null ? undefined : catalog.findByRel(rel)?.residencyGroup;
+  } catch {
+    return undefined;
+  }
+}
+
 export type BuildProfileSwitchRequestInput = {
   node: string;
   to: string;
@@ -59,6 +84,9 @@ export type BuildProfileSwitchRequestInput = {
   // Memory is keyed by workload name alone: the id is the only stable
   // handle shared across ModelRun and ModelHost sources.
   memoryGiBOf: (name: string) => number;
+  // Residency-group resolver for unlabelled workloads (#517); defaults to
+  // catalogResidencyGroupOf, tests inject their own.
+  catalogGroupOf?: (src: ProfileWorkloadSource) => string | undefined;
   groups?: readonly ResidencyGroupDeclaration[];
   policy?: ProfileSwitchPolicy;
   requiredServices?: string[];
@@ -104,6 +132,17 @@ function nameOf(src: ProfileWorkloadSource): string {
   return src.manifest.metadata.name;
 }
 
+function catalogGroupFor(
+  src: ProfileWorkloadSource,
+  input: BuildProfileSwitchRequestInput,
+): string | undefined {
+  try {
+    return (input.catalogGroupOf ?? catalogResidencyGroupOf)(src);
+  } catch {
+    return undefined;
+  }
+}
+
 function buildWorkload(
   src: ProfileWorkloadSource,
   state: Exclude<ObservedWorkloadState, "unknown">,
@@ -111,7 +150,9 @@ function buildWorkload(
 ): PlannerWorkload {
   const annotations = src.manifest.metadata.annotations;
   const profiles = parseProfiles(annotations?.[RESIDENCY_PROFILES_ANNOTATION]);
-  const groupLabel = residencyGroupLabelOf(src.manifest.metadata.labels);
+  // The label always wins, even one naming an undeclared group: the planner
+  // still refuses that as InvalidRequest, unchanged by the #517 fallback.
+  const group = residencyGroupLabelOf(src.manifest.metadata.labels) ?? catalogGroupFor(src, input);
   const protectedAnnotated = annotations?.[RESIDENCY_PROTECTED_ANNOTATION] === "true";
   const protectedWorkload = profiles.length === 0 ? true : protectedAnnotated;
   return {
@@ -119,7 +160,7 @@ function buildWorkload(
     profiles,
     state: mapState(state),
     expectedMemoryGiB: input.memoryGiBOf(nameOf(src)),
-    ...(groupLabel === undefined ? {} : { group: groupLabel }),
+    ...(group === undefined ? {} : { group }),
     ...(protectedWorkload ? { protected: true } : {}),
     ...(src.manifest.spec.enabled ? {} : { disabled: true }),
   };

@@ -44,6 +44,19 @@ describe("DF-12 qualification and rollback runbook (#285)", () => {
     ]);
   });
 
+  test("queue and transition evidence is attributable to a preregistered window", () => {
+    const qualification = flat(sectionBody(sectionRe("qualification evidence")) ?? "");
+    expectPins(qualification, "capture attribution", [
+      "a distinct capture ID for each window",
+      "queue stage, group, priority and expected outcomes for each window",
+      "Finish the first scrape before submitting requests",
+      "begin the final scrape after the workload cutoff",
+      "same exporter and counter generation",
+      "Bind each switch operation ID to its capture ID",
+      "accepted, serving-ready and settled timestamps",
+    ]);
+  });
+
   test("the evidence template has empty comparison windows and no activation approval", () => {
     const example = sectionBody(sectionRe("evidence manifest example")) ?? "";
     const json = /```json\n([\s\S]*?)\n```/.exec(example)?.[1];
