@@ -13,7 +13,9 @@
  * is never claimed over — it reports busy without touching authority (see
  * `runWet` for the cross-process window that remains). The wet run also passes
  * `operation.lifecycle` (the operation store plus a `groupOf` that reads the
- * `llamactl.io/residency-group` manifest label) into the executor, so each stop
+ * `llamactl.io/residency-group` manifest label, falling back to the catalog
+ * `residencyGroup` of the resolved target rel or the first hosted rel) into the
+ * executor, so each stop
  * and start drives its `residency_states` row, a corroborated exclusive-group
  * occupant refuses the start, and a stale same-group occupant is reconciled only
  * when it is a `ready` row that `args.isProvenDown` proves down.
@@ -28,7 +30,7 @@
 import type { ResidencyLeases } from "@llamactl/core/residency/leases";
 import type { OkPlan } from "@llamactl/core/residency/planner";
 
-import { server as serverMod } from "@llamactl/core";
+import { catalog, server as serverMod, target as targetMod } from "@llamactl/core";
 import { randomUUID } from "node:crypto";
 
 import type { ResidencyPlan } from "./procedures.js";
@@ -437,13 +439,32 @@ function defaultApplyProfileLog(line: string): void {
   process.stderr.write(line);
 }
 
-// The exclusive residency group a workload belongs to, read from its manifest's
-// `llamactl.io/residency-group` label. A missing manifest or an empty label is
-// no group; the decorator then reconciles nothing and never passes group on a
-// hop.
+// The exclusive residency group a workload belongs to: the manifest's
+// `llamactl.io/residency-group` label takes priority; when there is no label,
+// a ModelRun (kind !== "ModelHost") takes the catalog `residencyGroup` of
+// `targetMod.resolveTarget(manifest.spec.target.value)`, and a ModelHost takes
+// the catalog `residencyGroup` of `manifest.spec.hostedModels[0]?.rel`. A null
+// resolve, an uncatalogued rel, a missing manifest or any throw returns
+// undefined, so a switch never aborts on the lookup.
 function residencyGroupOf(workloadsDir: string, workload: string): string | undefined {
   try {
-    return residencyGroupLabelOf(loadWorkloadByNameAny(workload, workloadsDir).metadata.labels);
+    const manifest = loadWorkloadByNameAny(workload, workloadsDir);
+    const label = residencyGroupLabelOf(manifest.metadata.labels);
+    if (label !== undefined) {
+      return label;
+    }
+    if (manifest.kind === "ModelHost") {
+      const rel = manifest.spec.hostedModels[0]?.rel;
+      if (rel === undefined) {
+        return undefined;
+      }
+      return catalog.findByRel(rel)?.residencyGroup;
+    }
+    const resolved = targetMod.resolveTarget(manifest.spec.target.value);
+    if (resolved === null) {
+      return undefined;
+    }
+    return catalog.findByRel(resolved)?.residencyGroup;
   } catch {
     return undefined;
   }
