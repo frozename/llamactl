@@ -290,28 +290,79 @@ function parseTolerance(raw: string | undefined): number {
   return value;
 }
 
+// Every perf-diff flag takes a value, so any token that is not one of these
+// is a typo or a stray argument rather than something to skip over.
+const PERF_DIFF_VALUED_FLAGS = new Set([
+  "--base",
+  "--candidate",
+  "--db",
+  "--model",
+  "--format",
+  "--tolerance",
+]);
+
+function readPerfDiffFlag(
+  argv: string[],
+  index: number,
+): { name: string; value: string; next: number } {
+  const tok = argv[index] ?? "";
+  if (!tok.startsWith("--")) {
+    throw new Error(`unexpected argument '${tok}'`);
+  }
+  const eq = tok.indexOf("=");
+  const name = eq === -1 ? tok : tok.slice(0, eq);
+  if (!PERF_DIFF_VALUED_FLAGS.has(name)) {
+    throw new Error(`unknown flag '${tok}'`);
+  }
+  // An inline value may legitimately start with "--"; only the separate-token
+  // form reads a leading "--" as "the value was never given".
+  if (eq === -1) {
+    const value = argv[index + 1];
+    if (value === undefined || value === "" || value.startsWith("--")) {
+      throw new Error(`missing value for ${name}`);
+    }
+    return { name, value, next: index + 2 };
+  }
+  const inline = tok.slice(eq + 1);
+  if (inline === "") {
+    throw new Error(`missing value for ${name}`);
+  }
+  return { name, value: inline, next: index + 1 };
+}
+
+function parsePerfDiffFlags(argv: string[]): Map<string, string> {
+  const flags = new Map<string, string>();
+  let i = 0;
+  while (i < argv.length) {
+    const { name, value, next } = readPerfDiffFlag(argv, i);
+    if (flags.has(name)) {
+      throw new Error(`${name} given more than once`);
+    }
+    flags.set(name, value);
+    i = next;
+  }
+  return flags;
+}
+
 function parsePerfDiffArgs(argv: string[], env: NodeJS.ProcessEnv): PerfDiffArgs {
-  const readArg = (flag: string): string | undefined => {
-    const index = argv.indexOf(flag);
-    return index >= 0 ? argv[index + 1] : undefined;
-  };
-  const base = readArg("--base");
-  const candidate = readArg("--candidate");
+  const flags = parsePerfDiffFlags(argv);
+  const base = flags.get("--base");
+  const candidate = flags.get("--candidate");
   if (base === undefined || candidate === undefined) {
     throw new Error("--base and --candidate are required");
   }
-  const formatRaw = readArg("--format") ?? "md";
+  const formatRaw = flags.get("--format") ?? "md";
   if (formatRaw !== "md" && formatRaw !== "json") {
     throw new Error("--format must be md or json");
   }
-  const model = readArg("--model");
+  const model = flags.get("--model");
   return {
-    db: readArg("--db") ?? defaultPerfDbPath(env),
+    db: flags.get("--db") ?? defaultPerfDbPath(env),
     base,
     candidate,
     ...(model !== undefined ? { model } : {}),
     format: formatRaw,
-    tolerance: parseTolerance(readArg("--tolerance")),
+    tolerance: parseTolerance(flags.get("--tolerance")),
   };
 }
 

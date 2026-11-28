@@ -1595,6 +1595,15 @@ arms or engines. The Markdown output starts with `baseline: <run_id>
 (`renderPerfDiffMd`), and `--format json` prints `baseline`, `candidate`,
 `diffs` and `provenance` (`renderPerfDiffJson`).
 
+Flags are given as `--flag value` or `--flag=value`. An unknown flag exits 1
+with `perf-diff: unknown flag '<arg>'`, a bare argument exits 1 with
+`perf-diff: unexpected argument '<arg>'`, and a flag with no value, an empty
+value, or another `--` flag where its value should be exits 1 with
+`perf-diff: missing value for <flag>`. A flag given twice exits 1 with
+`perf-diff: <flag> given more than once`. So a mistyped `--tolerance` can no
+longer silently fall back to 0, and a valueless `--db` no longer reads the
+default store.
+
 Rows are matched on suite and metric name (`diffPerfRuns`,
 `packages/eval/src/perf/diff.ts`). Each metric's direction comes from
 `PERF_METRIC_HIGHER_IS_BETTER`: higher is better for `prefill_4k_tps`,
