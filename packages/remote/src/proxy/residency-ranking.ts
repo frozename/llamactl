@@ -227,18 +227,22 @@ function switchCooldownUntilMs(input: {
   cooldownMs: number;
   nodeName: string | undefined;
   lastSucceededAtMs: Readonly<Record<string, number>> | undefined;
+  nowMs: number;
 }): number | undefined {
   const nodeName = input.nodeName?.trim() ?? "";
   if (input.cooldownMs <= 0 || nodeName === "") return undefined;
   const recorded = input.lastSucceededAtMs?.[profileSwitchStoreKey(nodeName)];
   if (recorded === undefined || !Number.isFinite(recorded)) return undefined;
-  return recorded + input.cooldownMs;
+  // Clamped to nowMs like the evict gate: a future-dated record must not push
+  // the expiry past now plus the window. A past record keeps its own instant.
+  return Math.min(recorded, input.nowMs) + input.cooldownMs;
 }
 
 function switchCooldownSignal(input: {
   cooldownMs: number;
   nodeName: string | undefined;
   lastSucceededAtMs: Readonly<Record<string, number>> | undefined;
+  nowMs: number;
   nodeId: string;
   ready: ReadonlySet<string>;
 }): routingRanking.RankingSignals["cooldownUntil"] {
@@ -396,7 +400,9 @@ function inFlightLoadSignal(input: {
  * absolute expiry instant for this node's last succeeded profile
  * switch; it charges only local ads outside the ready set — peers and
  * ready rows are never charged, and a missing recorded switch charges
- * nothing.
+ * nothing. The recorded switch is clamped to the `now` of the snapshot being
+ * built, so a future-dated record never reports an instant beyond now plus the
+ * window while a past record keeps its own absolute instant.
  *
  * The hold signal (minResidencySeconds nonzero, a clean store) reports
  * the absolute expiry instant for local candidates without a `ready`
@@ -455,6 +461,7 @@ export function residencyRankingInputs(input: {
     cooldownMs: resolved.switchCooldownSeconds * 1000,
     nodeName: input.nodeName,
     lastSucceededAtMs: store?.lastSucceededAtMs,
+    nowMs: now(),
     nodeId: input.nodeId,
     ready,
   });
@@ -511,6 +518,7 @@ function readoutCooldownCharged(input: {
     cooldownMs: input.switchCooldownMs,
     nodeName: input.nodeName,
     lastSucceededAtMs: input.lastSucceededAtMs,
+    nowMs: input.nowMs,
   });
   const holdUntil = minResidencyHoldSignal({
     lifecycle: input.lifecycle,
