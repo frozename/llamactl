@@ -30,7 +30,9 @@
  * - only a candidate with a lifecycle row tagged with the group is
  *   charged; a candidate with no lifecycle row is never charged;
  * - the latest-ready occupant sets the hold (max `updatedAtMs` per
- *   model within the group);
+ *   model within the group; a non-finite `updatedAtMs` is ignored);
+ * - the ready instant is clamped to now, so a future-dated ready row
+ *   holds only until now plus the window;
  * - an expired hold still reports its past instant (not clamped to now);
  * - when `minResidencySeconds` is 0, the hold is absent and the switch
  *   cooldown value stands alone;
@@ -264,7 +266,7 @@ function latestReadyByGroup(
   const readyByGroup = new Map<string, Map<string, number>>();
   for (const row of lifecycle) {
     const group = row.state === "ready" ? exclusiveGroup(row.group) : undefined;
-    if (group === undefined) continue;
+    if (group === undefined || !Number.isFinite(row.updatedAtMs)) continue;
     const byModel = readyByGroup.get(group) ?? new Map<string, number>();
     byModel.set(row.model, Math.max(byModel.get(row.model) ?? row.updatedAtMs, row.updatedAtMs));
     readyByGroup.set(group, byModel);
@@ -288,6 +290,7 @@ function minResidencyHoldSignal(input: {
   nodeId: string;
   ready: ReadonlySet<string>;
   minMs: number;
+  nowMs: number;
 }): Map<string, number> | undefined {
   if (input.minMs <= 0) return undefined;
   const readyByGroup = latestReadyByGroup(input.lifecycle);
@@ -299,7 +302,12 @@ function minResidencyHoldSignal(input: {
     if (input.ready.has(deploymentId)) continue;
     const readyAtMs = latestOtherReadyAtMs(readyByGroup.get(group), row.model);
     if (readyAtMs === undefined) continue;
-    const until = maxDefined(holdUntil.get(deploymentId), readyAtMs + input.minMs);
+    // Clamped to nowMs like the switch cooldown: a future-dated ready row must
+    // not push the hold past now plus the window. A past instant keeps its own value.
+    const until = maxDefined(
+      holdUntil.get(deploymentId),
+      Math.min(readyAtMs, input.nowMs) + input.minMs,
+    );
     if (until !== undefined) holdUntil.set(deploymentId, until);
   }
   return holdUntil.size === 0 ? undefined : holdUntil;
@@ -408,11 +416,14 @@ function inFlightLoadSignal(input: {
  * the absolute expiry instant for local candidates without a `ready`
  * lifecycle row whose exclusive residency group is held by another
  * member in `ready` — the latest-ready occupant (max `updatedAtMs` per
- * model) sets the hold; peers are never charged, an absent or errored
- * store charges nothing, and a candidate with no lifecycle row is never
- * charged. When both hold and switch cooldown exist, the later instant
- * is used; when `minResidencySeconds` is 0, the hold is absent and the
- * switch cooldown value stands alone.
+ * model, non-finite rows ignored) sets the hold; peers are never charged,
+ * an absent or errored store charges nothing, and a candidate with no
+ * lifecycle row is never charged. The ready instant is clamped to the
+ * `now` of the snapshot being built, so a future-dated ready row never
+ * reports an instant beyond now plus the window while a past instant keeps
+ * its own absolute value. When both hold and switch cooldown exist, the
+ * later instant is used; when `minResidencySeconds` is 0, the hold is
+ * absent and the switch cooldown value stands alone.
  *
  * The operational signal (Part of #518) reports the node-local lifecycle
  * state of a local candidate's workload: `draining`/`unloading` rows map
@@ -472,6 +483,7 @@ export function residencyRankingInputs(input: {
       nodeId: input.nodeId,
       ready,
       minMs: resolved.minResidencySeconds * 1000,
+      nowMs: now(),
     }),
     nodeId: input.nodeId,
   });
@@ -525,6 +537,7 @@ function readoutCooldownCharged(input: {
     nodeId: READOUT_NODE_ID,
     ready: input.ready,
     minMs: input.minResidencyMs,
+    nowMs: input.nowMs,
   });
   const charges: { model: string; untilMs: number }[] = [];
   const seen = new Set<string>();
