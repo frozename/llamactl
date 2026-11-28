@@ -346,7 +346,12 @@ states in, decisions out. `planProfileSwitch`
 plan` and `apply-profile`. Since #726, `applyResidencyProfile` passes
 `operation.lifecycle`, so `profile-transition.ts` wraps the executor deps
 in `withResidencyLifecycle`
-(`packages/remote/src/residency/lifecycle-steps.ts`). Each hop is a
+(`packages/remote/src/residency/lifecycle-steps.ts`). A profile-switch
+replacement takes its group from the manifest's `llamactl.io/residency-group`
+label; when there is no label, it takes the catalog `residencyGroup` of the
+ModelRun's resolved target rel or the ModelHost's hosted rel
+(`residencyGroupOf` in apply-profile.ts), and the label always wins. Each hop
+is a
 `RESIDENCY_TRANSITIONS` edge: a victim walks `ready` → `draining` →
 `unloading` → `downloaded`|`failed`; a replacement walks → `loading` →
 `warming` → `ready`|`failed`; an observed same-group occupant refuses
