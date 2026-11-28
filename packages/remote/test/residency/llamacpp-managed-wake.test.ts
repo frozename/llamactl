@@ -49,6 +49,7 @@ type WakeFixtureState = {
 
 type WakeFixture = {
   driver(managed?: ManagedLlamacppWakeProof | null): LlamacppWakeDriver;
+  controller: ReturnType<typeof createLlamacppSleepController>;
   calls: string[];
   state: WakeFixtureState;
   proof: ManagedLlamacppWakeProof;
@@ -189,6 +190,7 @@ function fixture(): WakeFixture {
     });
   return {
     driver,
+    controller,
     calls,
     state,
     proof,
@@ -218,6 +220,23 @@ test("wake commits the durable charge after qualified ready and restore, then re
   expect(await f.driver().wake()).toEqual({ kind: "woke", slots: "restore", tokensRestored: 6 });
   expect(f.calls).toEqual(["begin", "/wake", "/props", "/slots/2", "commit"]);
   expect(f.state.uncertain).toBe(0);
+  expect(f.authority.snapshot()).toMatchObject([{ state: "resident", allocationGiB: 8 }]);
+  expect(f.leases.snapshot(WORKLOAD).phase).toBe("open");
+});
+
+test("managed wake skips slot restore when the latest sleep supplied no cache proof", async () => {
+  using f = fixture();
+  const member = "fixture-member";
+  expect(f.controller.requestWake(member, { cacheIdentity: "fixture-slots" })).toMatchObject({
+    kind: "wake",
+    slots: "restore",
+  });
+  f.controller.wakeSettled(member, "ready");
+  expect(f.controller.requestSleep(member).kind).toBe("sleep");
+  f.controller.sleepSettled(member, "slept");
+
+  expect(await f.driver().wake()).toEqual({ kind: "woke", slots: "discard" });
+  expect(f.calls).toEqual(["begin", "/wake", "/props", "commit"]);
   expect(f.authority.snapshot()).toMatchObject([{ state: "resident", allocationGiB: 8 }]);
   expect(f.leases.snapshot(WORKLOAD).phase).toBe("open");
 });

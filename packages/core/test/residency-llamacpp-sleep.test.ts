@@ -566,6 +566,82 @@ test("#283 W12: wake restores slots only when the cache identity matches the sle
   expect(cold.slots).toBe("discard");
 });
 
+test("#283: a cacheless sleep discards slots from the previous sleep", async () => {
+  const controller = ctl(await load(), 40);
+  registerMember(controller, "a", "ready");
+  expect(controller.requestSleep("a").kind).toBe("sleep");
+  controller.sleepSettled("a", "slept", "k1");
+  controller.observe("a", "sleeping");
+  expect(controller.requestWake("a", { cacheIdentity: "k1" })).toMatchObject({
+    kind: "wake",
+    slots: "restore",
+  });
+  controller.wakeSettled("a", "ready");
+
+  expect(controller.requestSleep("a").kind).toBe("sleep");
+  controller.sleepSettled("a", "slept");
+  expect(controller.requestWake("a", { cacheIdentity: "k1" })).toMatchObject({
+    kind: "wake",
+    slots: "discard",
+  });
+});
+
+test("#283: rediscovering sleep after a failed wake does not reuse its slot proof", async () => {
+  const controller = ctl(await load(), 40);
+  registerMember(controller, "a", "ready");
+  expect(controller.requestSleep("a").kind).toBe("sleep");
+  controller.sleepSettled("a", "slept", "k1");
+  expect(controller.requestWake("a", { cacheIdentity: "k1" })).toMatchObject({
+    kind: "wake",
+    slots: "restore",
+  });
+  controller.wakeSettled("a", "readiness-failed");
+  controller.observe("a", "sleeping");
+
+  expect(controller.requestWake("a", { cacheIdentity: "k1" })).toMatchObject({
+    kind: "wake",
+    slots: "discard",
+  });
+});
+
+test("#283: an observed stop invalidates the prior sleep's slot proof", async () => {
+  const controller = ctl(await load(), 40);
+  registerMember(controller, "a", "ready");
+  expect(controller.requestSleep("a").kind).toBe("sleep");
+  controller.sleepSettled("a", "slept", "k1");
+  controller.observe("a", "stopped");
+  controller.observe("a", "sleeping");
+
+  expect(controller.requestWake("a", { cacheIdentity: "k1" })).toMatchObject({
+    kind: "wake",
+    slots: "discard",
+  });
+});
+
+test("#283: joining an awake sibling consumes the previous slot proof", async () => {
+  const controller = ctl(await load(), 40);
+  const member = {
+    runtimeKey: "shared",
+    specDigest: "dm",
+    allocationGiB: 24,
+    capability: GUARDED,
+  };
+  controller.register({ ...member, id: "a" }, "ready");
+  controller.register({ ...member, id: "b" }, "stopped");
+  expect(controller.requestSleep("a").kind).toBe("sleep");
+  controller.sleepSettled("a", "slept", "k1");
+  controller.observe("b", "ready");
+
+  expect(controller.requestWake("a", { cacheIdentity: "k1" })).toEqual({ kind: "already-awake" });
+  controller.observe("a", "sleeping");
+  controller.observe("b", "stopped");
+
+  expect(controller.requestWake("a", { cacheIdentity: "k1" })).toMatchObject({
+    kind: "wake",
+    slots: "discard",
+  });
+});
+
 // ── DF-10 (#283) overlapping sleep/wake guards ──────────────────────────────
 
 test("#283 W13: requestWake on sleep-pending refuses with SleepInFlight", async () => {

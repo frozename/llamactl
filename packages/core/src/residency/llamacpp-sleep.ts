@@ -73,6 +73,7 @@ interface ControllerMember {
   capability: SleepCapability;
   state: ControllerState;
   reservation: Reservation;
+  // A slot proof belongs to one confirmed sleep, even if the next sleep uses the same key.
   cacheIdentity?: string;
 }
 
@@ -552,6 +553,7 @@ class LlamacppSleepControllerImpl implements LlamacppSleepController {
     const controllerState = stateToControllerState(state);
     member.state = controllerState;
     member.reservation = getReservation(controllerState);
+    if (controllerState !== "sleeping") delete member.cacheIdentity;
   }
 
   snapshot(): {
@@ -634,6 +636,7 @@ class LlamacppSleepControllerImpl implements LlamacppSleepController {
           opts?.cacheIdentity && member.cacheIdentity === opts.cacheIdentity
             ? "restore"
             : "discard";
+        delete member.cacheIdentity;
         return {
           kind: "wake",
           chargedGiB: member.allocationGiB,
@@ -662,6 +665,7 @@ class LlamacppSleepControllerImpl implements LlamacppSleepController {
     if (joinDeltaOverBudget(this.members, member, this.budgetGiB)) {
       return { kind: "refuse", reason: "BudgetExceeded" };
     }
+    delete member.cacheIdentity;
     if (join === "join-pending") {
       member.state = "waking";
       member.reservation = "pending";
