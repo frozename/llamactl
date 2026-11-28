@@ -246,12 +246,15 @@ describe("renderSystemdKillModeGuard", () => {
   test("passes when the unit is not loaded", () => {
     expect(typeof templates.renderSystemdKillModeGuard).toBe("function");
     const result = runKillModeGuard({
-      fakeShow: ["LoadState=not-found", "ActiveState=inactive", "MainPID=0", "ControlGroup="].join(
-        "\n",
-      ),
+      fakeShow: [
+        "LoadState=not-found",
+        "ActiveState=inactive",
+        "MainPID=0",
+        `ControlGroup=${CONTROL_GROUP}`,
+      ].join("\n"),
       fakeShowCode: "0",
-      controlGroup: "",
-      procs: null,
+      controlGroup: CONTROL_GROUP,
+      procs: "5151\n",
     });
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain("GUARD_PASSED");
@@ -263,7 +266,7 @@ describe("renderSystemdKillModeGuard", () => {
       fakeShow: LOADED_SHOW,
       fakeShowCode: "1",
       controlGroup: CONTROL_GROUP,
-      procs: "4242\n",
+      procs: "4242\n5151\n",
     });
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain("GUARD_PASSED");
@@ -281,5 +284,23 @@ describe("renderSystemdKillModeGuard", () => {
     });
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain("GUARD_PASSED");
+  });
+
+  test("rejects a single quote or a newline in unitName", () => {
+    for (const unitName of [
+      "llamactl'agent.service",
+      "llamactl\nagent.service",
+      "llamactl\ragent.service",
+    ]) {
+      expect(() => templates.renderSystemdKillModeGuard({ unitName })).toThrow(/unitName/);
+    }
+  });
+
+  test("rejects a single quote or a newline in cgroupRoot", () => {
+    for (const cgroupRoot of ["/sys/fs/'cgroup", "/sys/fs/cgroup\n", "/sys/fs/cgroup\r"]) {
+      expect(() =>
+        templates.renderSystemdKillModeGuard({ unitName: UNIT_NAME, cgroupRoot }),
+      ).toThrow(/cgroupRoot/);
+    }
   });
 });
