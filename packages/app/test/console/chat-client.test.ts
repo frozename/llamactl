@@ -504,6 +504,25 @@ describe("chat client progress and rate (#335)", () => {
     expect(last?.rate).toBeUndefined();
   });
 
+  test("reports no stream rate for a text window just under 100 ms", async () => {
+    stubPerformance(1000, 1099);
+    const snapshots = await runReducerStream([
+      textFrame("a"),
+      jsonFrame({ choices: [{ delta: { content: "b" } }], usage: { completion_tokens: 11 } }),
+    ]);
+    expect(snapshots.at(-1)?.outputTokens).toBe(11);
+    expect(snapshots.at(-1)?.rate).toBeUndefined();
+  });
+
+  test("derives a stream rate for a text window of exactly 100 ms", async () => {
+    stubPerformance(1000, 1100);
+    const snapshots = await runReducerStream([
+      textFrame("a"),
+      jsonFrame({ choices: [{ delta: { content: "b" } }], usage: { completion_tokens: 11 } }),
+    ]);
+    expect(snapshots.at(-1)?.rate).toEqual({ source: "stream", value: 100 });
+  });
+
   test("reports no rate below two output tokens", async () => {
     stubPerformance(1000, 1500);
     const snapshots = await runReducerStream([
