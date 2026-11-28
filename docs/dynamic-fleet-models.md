@@ -1231,6 +1231,16 @@ The 16 `PERF_METRIC_NAMES` (`packages/eval/src/perf/metrics.ts`) are
 perf metrics, not promotion metrics, so it does not fill the table above. The
 promotion cells stay `unavailable` until promotion evidence is committed.
 
+A stream that carries an engine error fails the step that sent it. When
+a `/v1/completions` or `/v1/chat/completions` stream delivers a `data:`
+chunk with a non-null `error` field, or a llama.cpp `error:` line, the
+perf client (`readEventStream`, `packages/eval/src/perf/client.ts`)
+stops reading the stream and throws `<path> stream error: <message>`.
+Every metric of that step records `<metric> failed: <path> stream error:
+<message>`, so one failed stream in a c2 or c4 burst makes that level
+`unavailable` instead of recording the throughput of the streams that
+survived.
+
 `spec_acceptance` is accepted draft tokens divided by drafted tokens, read by
 `normaliseAcceptance` (`packages/eval/src/perf/normalise.ts`) from
 `llama.cpp` `timings.draft_n`/`draft_n_accepted`, then `usage.draft_tokens`/
