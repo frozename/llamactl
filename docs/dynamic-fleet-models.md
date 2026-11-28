@@ -81,8 +81,8 @@ See [tsv-schemas.md](tsv-schemas.md) for the column-9 wire format.
 
 ### The z13-large-gpu builtin rows
 
-Eight builtin catalog rows declare `residencyGroup: z13-large-gpu`.
-All eight are qualification stage `experimental`. Declared
+Nine builtin catalog rows declare `residencyGroup: z13-large-gpu`.
+All nine are qualification stage `experimental`. Declared
 availability and reason, copied verbatim from
 `packages/core/src/catalog.ts`:
 
@@ -96,6 +96,7 @@ availability and reason, copied verbatim from
 | `mimo26-flash-mopd-a4x`              | unavailable               | `artifact-not-downloaded; runtime-unverified`                               |
 | `mimo26-flash-mopd-bpw30`            | unavailable               | `exceeds-node-budget`                                                       |
 | `glm53-flash-aj-iq2xxs`              | availability not declared | —                                                                           |
+| `glm53-flash-ud-iq2xxs`              | availability not declared | —                                                                           |
 
 Changing availability:
 
@@ -1372,8 +1373,8 @@ Notes:
 
 - Catalog row `glm53-flash-a4e3s` is `artifact-not-downloaded`; the
   catalog `glm53-flash-aj-iq2xxs` row backs the Gufo arm.
-- `llamacpp-glm53-hip-b12206` has no catalog row yet
-  (`TODO(#557)`).
+- Catalog row `glm53-flash-ud-iq2xxs` backs `llamacpp-glm53-hip-b12206` and
+  `llamacpp-glm53-g-h1-t03-z13` by rel.
 - No z13 measurement is committed in this repo, mirroring the
   `MetricValue` `{ value: null, status: "unavailable", reason }`
   convention in `packages/eval/src/matrix/types.ts`. Template headers
