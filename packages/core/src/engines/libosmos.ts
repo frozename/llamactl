@@ -9,7 +9,9 @@
 // osmos-api binds IPv4 via inet_pton, and llamactl's state validator and
 // bind gate accept no other IPv4 loopback. Asset flags (--picks, --dspark)
 // must name existing paths inside the models dir (or absolute paths), and a
-// flag token is never taken as a flag value.
+// flag token is never taken as a flag value. A declared readiness may only add
+// conditions to the built-in GET /health 200 {"status":"ok"} gate, never
+// replace it with an earlier or weaker signal.
 
 import { basename, isAbsolute, join, normalize, resolve, sep } from "node:path";
 
@@ -237,6 +239,30 @@ function parseAndValidate(extraArgs: readonly string[]): ParseOutcome {
   return error === null ? outcome : { ok: false, message: error };
 }
 
+// #557: osmos-api's /health {"status":"ok"} is the only endpoint that means
+// "weights loaded and serving". A declared readiness may add conditions to it
+// (extra expectJson keys), but a probe on /v1/models, on another status, or
+// without the status-ok condition answers too early and must be refused.
+function readinessError(readiness: ModelHostReadiness | undefined): string | null {
+  if (readiness === undefined) return null;
+  const status = readiness.expectStatus ?? 200;
+  const addsOnly =
+    readiness.path === "/health" && status === 200 && readiness.expectJson?.["status"] === "ok";
+  return addsOnly
+    ? null
+    : 'libosmos readiness may only add to the built-in GET /health 200 {"status":"ok"} gate, not replace it';
+}
+
+function validateArgsAndReadiness(
+  spec: ModelHostSpecForEngine,
+): { ok: true } | { ok: false; error: string } {
+  const parsed = parseAndValidate(spec.extraArgs);
+  if (!parsed.ok) return { ok: false, error: parsed.message };
+  const readinessErr = readinessError(spec.readiness);
+  if (readinessErr !== null) return { ok: false, error: readinessErr };
+  return { ok: true };
+}
+
 function resolveAssetPath(modelsDir: string, value: string, flag: string): string {
   const root = resolve(modelsDir);
   const absolute = isAbsolute(value);
@@ -390,9 +416,7 @@ export const libosmosEngine: EngineAdapter = {
     if (pack === "" || Buffer.byteLength(pack, "utf8") > PACK_MAX_BYTES) {
       return { ok: false, error: "libosmos model pack must be 1-63 bytes" };
     }
-    const parsed = parseAndValidate(spec.extraArgs);
-    if (!parsed.ok) return { ok: false, error: parsed.message };
-    return { ok: true };
+    return validateArgsAndReadiness(spec);
   },
 
   prepareLaunch(spec, env) {

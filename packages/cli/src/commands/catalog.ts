@@ -9,6 +9,7 @@ import {
   profile as profileMod,
   quant,
   target as targetMod,
+  workloadRuntime,
 } from "@llamactl/core";
 
 import {
@@ -160,7 +161,12 @@ Subcommands:
       already exists.
 
   promotions
-      Print the active preset-override rows.
+      Print the active preset-override rows. A row whose rel's routing
+      stage (catalog stage with qualification pin/applied overrides,
+      #518) is experimental ends with 'qualification=experimental'
+      (resolvePreset skips it and falls through to the next layer); a
+      degraded one ends with 'qualification=degraded' (still served,
+      demoted). Local node only.
 `;
 
 interface StatusReport {
@@ -523,9 +529,11 @@ async function runPromotions(args: string[]): Promise<number> {
     return 0;
   }
   let rows: ReturnType<typeof presets.readPresetOverrides>;
+  let stages: ReadonlyMap<string, string> | undefined;
   if (isLocalDispatch()) {
     const resolved = envMod.resolveEnv();
     rows = presets.readPresetOverrides(resolved.LOCAL_AI_PRESET_OVERRIDES_FILE);
+    stages = workloadRuntime.catalogQualificationStages(resolved);
   } else {
     try {
       rows = await getNodeClient().promotions.query();
@@ -535,12 +543,17 @@ async function runPromotions(args: string[]): Promise<number> {
       );
       return 1;
     }
+    // The stage map is node-local, so a remote node's rows are not
+    // annotated with this node's stages. Part of #518.
   }
   if (rows.length === 0) {
     process.stdout.write("No preset promotions recorded\n");
     return 1;
   }
-  process.stdout.write(`${presets.formatPromotionsList(rows)}\n`);
+  const line = stages
+    ? presets.formatPromotionsList(rows, stages)
+    : presets.formatPromotionsList(rows);
+  process.stdout.write(`${line}\n`);
   return 0;
 }
 

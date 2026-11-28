@@ -5,7 +5,8 @@
 // memory budget, node-local residency store, lifecycle rows, lease/drain state,
 // bound sessions, the advisory idle-eviction window and the read-only ranking
 // read-out (resident set and drain charges as the unified proxy's ranker sees
-// them); it never wakes a model and never mutates. plan is the read-only
+// them) plus, per oMLX host, the serving process's native/process-fallback/
+// unknown mode; it never wakes a model and never mutates. plan is the read-only
 // dry-run profile switch: it routes one residencyPlan.query and renders budget
 // source, victims, replacements, protected workloads or a refusal reason; a
 // refusal is a successful dry-run answer and exits 0, never starting, stopping,
@@ -184,6 +185,7 @@ export function renderResidencyStatus(s: ResidencyRenderInput, nowMs: number = D
     }
   }
   pushLifecycleLines(lines, s.lifecycle);
+  pushOmlxNativeLines(lines, s.omlxNative);
   pushIdleEvictionLines(lines, s.idleEviction, nowMs);
   pushSwitchGateLines(lines, s.switchGates, nowMs);
   pushRankingLines(lines, s.ranking, nowMs);
@@ -217,6 +219,27 @@ function pushLifecycleLines(lines: string[], lifecycle: ResidencyRenderInput["li
   }
   for (const v of lifecycle.exclusiveViolations) {
     lines.push(`Exclusive:  violation in ${v.group}: ${v.members.join(", ")}`);
+  }
+}
+
+// #284: the serving process's per-oMLX-host capability read-out. A host on the
+// native contract needs no explanation; a process-fallback or unknown host
+// carries the reason and/or the HTTP status that decided its mode.
+function pushOmlxNativeLines(lines: string[], native: ResidencyRenderInput["omlxNative"]): void {
+  if (native === undefined || native.workloads.length === 0) {
+    return;
+  }
+  lines.push(
+    `Native:     ${String(native.workloads.length)} oMLX host(s) (scope: ${native.scope})`,
+  );
+  for (const w of native.workloads) {
+    const parts: string[] = [];
+    if (w.mode !== "native") {
+      if (w.reason !== null) parts.push(w.reason);
+      if (w.httpStatus !== null) parts.push(`HTTP ${String(w.httpStatus)}`);
+    }
+    const suffix = parts.length === 0 ? "" : ` (${parts.join(", ")})`;
+    lines.push(`  ${w.workload}  ${w.endpoint}  ${w.mode}${suffix}`);
   }
 }
 
@@ -543,6 +566,38 @@ function joinPlanList(items: readonly string[]): string {
   return items.length === 0 ? "none" : items.join(", ");
 }
 
+function renderPlanInFlightLines(plan: ResidencyPlanView): string[] {
+  const id = plan.inFlightOperationId;
+  if (typeof id === "string" && id !== "") {
+    return [renderResidencyPlanLabel("InFlight:", id)];
+  }
+  return [];
+}
+
+function formatPlanStep(step: ResidencyPlanView["steps"][number], index: number): string {
+  let line = `  ${String(index + 1)}. ${step.kind}`;
+  if (Array.isArray(step.workloads) && step.workloads.length > 0) {
+    line += ` ${step.workloads.join(", ")}`;
+  }
+  if (typeof step.freedGiB === "number" && Number.isFinite(step.freedGiB)) {
+    line += ` (frees ${step.freedGiB.toFixed(1)} GiB)`;
+  }
+  if (typeof step.reservationGiB === "number" && Number.isFinite(step.reservationGiB)) {
+    line += ` (reserves ${step.reservationGiB.toFixed(1)} GiB)`;
+  }
+  if (typeof step.profile === "string" && step.profile !== "") {
+    line += ` -> ${step.profile}`;
+  }
+  return line;
+}
+
+function renderPlanStepLines(steps: ResidencyPlanView["steps"]): string[] {
+  if (!Array.isArray(steps) || steps.length === 0) {
+    return [];
+  }
+  return ["Steps:", ...steps.map((step, i) => formatPlanStep(step, i))];
+}
+
 export function renderResidencyPlan(
   req: { node: string; to: string; from: string | null },
   plan: ResidencyPlanView,
@@ -561,6 +616,7 @@ export function renderResidencyPlan(
       ),
     );
   }
+  lines.push(...renderPlanInFlightLines(plan));
   if (plan.ok) {
     lines.push(renderResidencyPlanLabel("Result:", plan.noop ? "ok (noop)" : "ok"));
     lines.push(renderResidencyPlanLabel("Victims:", joinPlanList(plan.victims)));
@@ -571,6 +627,7 @@ export function renderResidencyPlan(
     lines.push(renderResidencyPlanLabel("Before:", `${plan.beforeGiB.toFixed(1)} GiB`));
     lines.push(renderResidencyPlanLabel("After:", `${plan.afterGiB.toFixed(1)} GiB`));
     lines.push(renderResidencyPlanLabel("Peak:", `${plan.peakGiB.toFixed(1)} GiB`));
+    lines.push(...renderPlanStepLines(plan.steps));
     if (plan.storeAppliesToNode === false) {
       lines.push(
         renderResidencyPlanLabel(
