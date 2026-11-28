@@ -11,6 +11,7 @@ import {
   defaultControllerStart,
   ENV_FILE,
   fakeDeps,
+  fakeExec,
   makeWorld,
   UNIT_CGROUP,
   type World,
@@ -48,6 +49,24 @@ function withHeavyLock(w: World): World {
 }
 
 const procsPath = (unit: string): string => `/sys/fs/cgroup${UNIT_CGROUP}/${unit}/cgroup.procs`;
+
+const ENGINES_SCOPE =
+  "0::/user.slice/user-1000.slice/user@1000.service/llamactl-engines.slice/llamactl-engine-seat.scope\n";
+
+/** An exec whose `systemctl show <unit>` fails once `broken.on` is set. */
+function flakyShow(
+  w: World,
+  unit: string,
+  broken: { on: boolean },
+): NonNullable<UpdateDeps["exec"]> {
+  const real = fakeExec(w);
+  return (argv, opts) => {
+    if (broken.on && argv[0] === "systemctl" && argv.includes("show") && argv.includes(unit)) {
+      return Promise.resolve({ code: 1, stdout: "", stderr: "Failed to connect to bus" });
+    }
+    return real(argv, opts);
+  };
+}
 
 describe("KillMode re-checks during update", () => {
   test("agent restart re-checks the cgroup under KillMode=mixed", async () => {
@@ -121,5 +140,83 @@ describe("KillMode re-checks during update", () => {
 
     expect(code).toBe(0);
     expect(w.events).toContain(`restart ${AGENT_UNIT}`);
+  });
+
+  test("an unreadable agent cgroup with the seat outside the unit still restarts", async () => {
+    const w = makeWorld();
+    const agent = w.units.get(AGENT_UNIT);
+    if (agent !== undefined) agent.killMode = "mixed";
+    w.onControllerStart = (x): void => {
+      defaultControllerStart(x);
+      x.files.delete(procsPath(AGENT_UNIT));
+      x.files.set("/proc/2039339/cgroup", ENGINES_SCOPE);
+    };
+
+    const { code, report } = await run(w, ["--apply"]);
+
+    expect(report.steps.find((s) => s.step === "restart-agent")?.ok).toBe(true);
+    expect(w.events).toContain(`restart ${AGENT_UNIT}`);
+    expect(code).toBe(0);
+  });
+
+  test("KillMode=process ignores a seat in the unit cgroup when cgroup.procs is unreadable", async () => {
+    const w = makeWorld();
+    w.files.delete(procsPath(CONTROLLER_UNIT));
+    w.files.delete(procsPath(AGENT_UNIT));
+    w.onControllerStart = (x): void => {
+      defaultControllerStart(x);
+      x.files.delete(procsPath(CONTROLLER_UNIT));
+      x.files.delete(procsPath(AGENT_UNIT));
+      x.files.set("/proc/2039339/cgroup", `0::${UNIT_CGROUP}/${AGENT_UNIT}\n`);
+    };
+
+    const { code, report } = await run(w, ["--apply"]);
+
+    expect(report.refusals).toEqual([]);
+    expect(report.steps.find((s) => s.step === "stop-controller")?.ok).toBe(true);
+    expect(report.steps.find((s) => s.step === "restart-agent")?.ok).toBe(true);
+    expect(w.events).toContain(`stop ${CONTROLLER_UNIT}`);
+    expect(w.events).toContain(`restart ${AGENT_UNIT}`);
+    expect(code).toBe(0);
+  });
+
+  test("a failed systemctl show at restart time refuses the agent restart", async () => {
+    const w = makeWorld();
+    const broken = { on: false };
+    w.onControllerStart = (x): void => {
+      defaultControllerStart(x);
+      broken.on = true;
+    };
+
+    const { code, report } = await run(w, ["--apply"], {
+      exec: flakyShow(w, AGENT_UNIT, broken),
+    });
+
+    expect(w.events).not.toContain(`restart ${AGENT_UNIT}`);
+    const step = report.steps.find((s) => s.step === "restart-agent");
+    expect(step?.ok).toBe(false);
+    expect(step?.detail ?? "").toContain(`refusing to restart ${AGENT_UNIT}`);
+    expect(step?.detail ?? "").toContain("loaded at preflight");
+    expect(code).not.toBe(0);
+  });
+
+  test("a failed systemctl show after the lock wait refuses the controller stop", async () => {
+    const w = withHeavyLock(makeWorld());
+    const broken = { on: false };
+
+    const { report } = await run(w, ["--apply"], {
+      exec: flakyShow(w, CONTROLLER_UNIT, broken),
+      acquireLock: () => {
+        broken.on = true;
+        return Promise.resolve({ release: () => undefined });
+      },
+    });
+
+    expect(w.events).not.toContain(`stop ${CONTROLLER_UNIT}`);
+    const step = report.steps.find((s) => s.step === "stop-controller");
+    expect(step?.ok).toBe(false);
+    expect(step?.detail ?? "").toContain(`refusing to stop ${CONTROLLER_UNIT}`);
+    expect(step?.detail ?? "").toContain("loaded at preflight");
+    expect(w.units.get(CONTROLLER_UNIT)?.active).toBe(true);
   });
 });

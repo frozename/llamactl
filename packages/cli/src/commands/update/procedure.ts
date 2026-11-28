@@ -327,11 +327,17 @@ function releaseLock(ctx: DeployContext): StepOutcome {
  * The KillMode/cgroup guard re-read from fresh unit state. A model engine can
  * join a unit's cgroup after the preflight (while the heavy-job lock is waited
  * on, say), so the preflight answer is not trusted at stop time. Only systemd
- * units have a KillMode, and an unloaded unit has nothing to stop anyway.
+ * units have a KillMode. A unit that was loaded at preflight but now reads as
+ * unloaded or without a KillMode (a transient `systemctl show` failure, say)
+ * fails closed: the guard cannot be evaluated, so the stop is refused. A unit
+ * that was not loaded at preflight has nothing to stop and is left alone.
  */
 async function killModeRecheck(ctx: DeployContext, unit: ServiceInfo): Promise<string | null> {
   if (ctx.manager.kind !== "systemd") return null;
   const fresh = await ctx.manager.describe(unit.role, unit.name, unit.explicit);
+  if (unit.loaded && (!fresh.loaded || fresh.killMode === null)) {
+    return `could not re-read ${unit.name} from systemd (it was loaded at preflight), so its KillMode/cgroup guard cannot be checked`;
+  }
   if (!fresh.loaded) return null;
   return unitKillModeProblems(fresh, ctx.snapshot, ctx.deps.readFile)[0] ?? null;
 }
