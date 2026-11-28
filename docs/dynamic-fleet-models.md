@@ -759,6 +759,107 @@ unstaged rel is refused. The freeze, pin and applied rows come from the
 shared overrides file. `applyQualification` is called without a writer, so
 `autoApply: true` still reports `proposed` and nothing is written.
 
+### Policy and evidence files
+
+`llamactl qualification propose` and `llamactl qualification apply` both
+take `--policy <file>` and `--evidence <file>`. The policy file is
+validated by `PromotionPolicySchema`, the evidence file by
+`parsePromotionEvidence` against `PromotionEvidenceSchema` (both
+`packages/core/src/qualification/promotion.ts`). Both are read and
+validated before any decision runs, and every failure — an unreadable
+file, malformed JSON, a schema refusal — comes back as one line on
+stderr under `qualification <verb>:`, never as a stack trace
+(`parseProposeFile`, `packages/cli/src/commands/qualification.ts`).
+
+The policy top level is strict: `thresholds` is required, `autoApply` is
+an optional boolean defaulting to false, and `demotion` is optional (its
+floors are the table under Demotion above). Anything else — an
+`autoapply` typo, a missing `thresholds` — is refused with
+`invalid policy file '<path>': <issues>`.
+
+`thresholds` is keyed by the target rung, so `candidate`, `validated` or
+`production`, and each value is a full `PromotionThresholdsSchema` set:
+all nine keys are required there and unknown keys are refused.
+`proposePromotion` reads the set for the rung that `nextStage` gives the
+declared stage (`packages/core/src/qualification/stages.ts`), so an
+`experimental` rel needs `thresholds.candidate`, a `candidate` rel needs
+`thresholds.validated` and a `validated` rel needs
+`thresholds.production`. A rel whose next rung has no key there prints
+`none <rel>: no-thresholds`.
+
+The `thresholds` object itself is the one part of the policy that is not
+strict. A misspelled rung key such as `Candidate`, or a key that is not
+a target at all (`experimental`, `degraded`), is dropped without an
+error: the policy parses and the same rel still reads `no-thresholds`,
+so check the rung names against the ladder.
+
+The evidence file holds `evaluatedTasks` (a required non-negative
+integer), an optional `evidenceRef`, and the eight metrics in
+`PROMOTION_METRICS` order: `firstAttemptSuccess`, `repairSuccess`,
+`toolCallCorrectness`, `structuredOutputValidity`, `regression`,
+`improvement`, `memoryStability`, `runtimeReliability`. Ratios fall in
+[0, 1] and `improvement` falls in [-1, 1], so percent-scaled numbers are
+refused, and the schema is strict, so an unknown key is refused too —
+both as `invalid evidence file '<path>': <issues>`. Every metric is
+optional in the file, but a promotion needs all eight plus
+`evaluatedTasks` >= `minEvaluatedTasks`; otherwise the decision is
+`insufficient-evidence`.
+
+`llamactl qualification evidence` prints a ready-to-use evidence file on
+stdout, but only `--baseline-run-id` supplies `regression` and
+`improvement`, so evidence built without a baseline always reads
+`insufficient-evidence`.
+
+Comparisons are strict in one direction only: a metric fails when it is
+below its `min*` threshold, or when `regression` is above
+`maxRegression`. A value exactly on a threshold passes.
+
+The two files below are a worked example — a policy that opens the
+`experimental` rung, and evidence that clears it:
+
+```json
+{
+  "thresholds": {
+    "candidate": {
+      "minEvaluatedTasks": 50,
+      "minFirstAttemptSuccess": 0.6,
+      "minRepairSuccess": 0.5,
+      "minToolCallCorrectness": 0.7,
+      "minStructuredOutputValidity": 0.9,
+      "maxRegression": 0.1,
+      "minImprovement": 0.05,
+      "minMemoryStability": 0.8,
+      "minRuntimeReliability": 0.85
+    }
+  },
+  "autoApply": false
+}
+```
+
+```json
+{
+  "evaluatedTasks": 64,
+  "evidenceRef": "matrix:<model>@<run>;baseline=<model>@<run>",
+  "firstAttemptSuccess": 0.72,
+  "repairSuccess": 0.61,
+  "toolCallCorrectness": 0.83,
+  "structuredOutputValidity": 0.97,
+  "regression": 0.04,
+  "improvement": 0.12,
+  "memoryStability": 0.91,
+  "runtimeReliability": 0.93
+}
+```
+
+On an `experimental` rel, `llamactl qualification propose <rel>
+--evidence evidence.json --policy policy.json` prints
+`proposal <rel> experimental -> candidate` and then
+`apply: proposed (nothing written; autoApply has no writer here)`,
+because `propose` never injects a writer (see Demotion). The same two
+files under `llamactl qualification apply` write the applied row only
+when `autoApply` is true; with it off that verb reports
+`apply: proposed (nothing written; policy autoApply is off)`.
+
 ## Overrides
 
 Pin/freeze/applied override rows live in `qualification-overrides.tsv`
