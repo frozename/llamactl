@@ -7,6 +7,10 @@ import { type PresetName, type PresetOverrideSource, resolvePreset } from "./pre
 import { normalizeProfile } from "./profile.js";
 import { quantFromRel } from "./quant.js";
 import { MACHINE_PROFILES } from "./types.js";
+// Same import cycle noted in presets.ts (workloadRuntime → server → target →
+// presets). catalogQualificationStages is called inside function bodies only,
+// never at import time. Part of #518.
+import { catalogQualificationStages } from "./workloadRuntime.js";
 
 /** Recommendation row shape consumed by the CLI and (eventually) the UI. */
 export interface RecommendationRow {
@@ -32,6 +36,10 @@ export interface RecommendationRow {
   hf?: string | null;
   /** Part of #518: env/file preset overrides resolvePreset skipped because their rel is experimental, in layer order (env before file). */
   skippedExperimental?: { source: "env" | "file"; rel: string }[];
+  /** Part of #518: the rel's qualification stage (catalog stage overlaid by
+   *  `applied` then `pin` rows) when that stage is experimental or degraded;
+   *  omitted otherwise. */
+  qualificationStage?: "experimental" | "degraded";
 }
 
 export interface RecommendationsForProfile {
@@ -108,6 +116,15 @@ function ctxForRelUnderProfile(rel: string, profile: MachineProfile): string {
   return table[profile];
 }
 
+/** Part of #518: the qualificationStage field is carried only when the
+ *  stage signals a quality problem; every other stage omits the key so
+ *  unaffected rows stay byte-identical. */
+function qualificationStageField(
+  stage: string | undefined,
+): Partial<Pick<RecommendationRow, "qualificationStage">> {
+  return stage === "experimental" || stage === "degraded" ? { qualificationStage: stage } : {};
+}
+
 function basename(rel: string): string {
   const last = rel.lastIndexOf("/");
   return last < 0 ? rel : rel.slice(last + 1);
@@ -124,6 +141,7 @@ export function recommendationsForProfile(
   env: NodeJS.ProcessEnv = process.env,
 ): RecommendationRow[] {
   const resolved = resolveEnv(env);
+  const stages = catalogQualificationStages(resolved);
   const rows: RecommendationRow[] = [];
 
   for (const target of TARGET_ORDER) {
@@ -147,6 +165,7 @@ export function recommendationsForProfile(
     const family = meta?.family ?? "custom";
     const klass: RecommendationRow["class"] = meta?.class ?? "custom";
     const scope = meta?.scope ?? target;
+    const stage = stages.get(rel);
 
     rows.push({
       target,
@@ -161,6 +180,7 @@ export function recommendationsForProfile(
       ...(skipped !== undefined && skipped.length > 0
         ? { skippedExperimental: skipped.map((s) => ({ ...s })) }
         : {}),
+      ...qualificationStageField(stage),
     });
   }
 

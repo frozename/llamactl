@@ -16,6 +16,7 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
   const darwinRusageSrc = readOrEmpty(join(REPO, "packages/eval/src/perf/darwin-rusage.ts"));
   const metricsSrc = readOrEmpty(join(REPO, "packages/eval/src/perf/metrics.ts"));
   const normaliseSrc = readOrEmpty(join(REPO, "packages/eval/src/perf/normalise.ts"));
+  const clientSrc = readOrEmpty(join(REPO, "packages/eval/src/perf/client.ts"));
   const provenanceSrc = readOrEmpty(join(REPO, "packages/eval/src/perf/provenance.ts"));
   const typesSrc = readOrEmpty(join(REPO, "packages/eval/src/matrix/types.ts"));
   const lifecycleSrc = readOrEmpty(join(REPO, "packages/eval/src/matrix/lifecycle.ts"));
@@ -442,6 +443,7 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
       ["packages/eval/src/perf/darwin-rusage.ts", darwinRusageSrc],
       ["packages/eval/src/perf/metrics.ts", metricsSrc],
       ["packages/eval/src/perf/normalise.ts", normaliseSrc],
+      ["packages/eval/src/perf/client.ts", clientSrc],
       ["packages/eval/src/perf/provenance.ts", provenanceSrc],
       ["packages/eval/src/matrix/types.ts", typesSrc],
       ["packages/eval/src/matrix/lifecycle.ts", lifecycleSrc],
@@ -609,6 +611,18 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
             symbol: "PERF_METRIC_NAMES",
             path: "packages/eval/src/perf/metrics.ts",
             declaration: "export const PERF_METRIC_NAMES = [",
+          },
+        ],
+      },
+      {
+        phrase:
+          "the perf client (`readEventStream`, `packages/eval/src/perf/client.ts`) stops reading the stream and throws",
+        cited: [
+          {
+            symbol: "readEventStream",
+            path: "packages/eval/src/perf/client.ts",
+            declaration: "async function readEventStream(",
+            credits: ["stream error: "],
           },
         ],
       },
