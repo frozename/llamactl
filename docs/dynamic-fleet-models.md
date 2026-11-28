@@ -346,7 +346,12 @@ states in, decisions out. `planProfileSwitch`
 plan` and `apply-profile`. Since #726, `applyResidencyProfile` passes
 `operation.lifecycle`, so `profile-transition.ts` wraps the executor deps
 in `withResidencyLifecycle`
-(`packages/remote/src/residency/lifecycle-steps.ts`). Each hop is a
+(`packages/remote/src/residency/lifecycle-steps.ts`). A profile-switch
+replacement takes its group from the manifest's `llamactl.io/residency-group`
+label; when there is no label, it takes the catalog `residencyGroup` of the
+ModelRun's resolved target rel or the ModelHost's hosted rel
+(`residencyGroupOf` in apply-profile.ts), and the label always wins. Each hop
+is a
 `RESIDENCY_TRANSITIONS` edge: a victim walks `ready` → `draining` →
 `unloading` → `downloaded`|`failed`; a replacement walks → `loading` →
 `warming` → `ready`|`failed`; an observed same-group occupant refuses
@@ -1342,7 +1347,10 @@ cannot exceed 1`, and the ratio is never clamped to 1.
 
 `--binary` gives the engine version, the engine commit and the `binary_sha256`.
 `--gguf` gives `gguf_sha256`. `hf_revision` is derived from an HF
-`snapshots/<rev>/` path unless `--hf-revision` is given. `--quant`, `--ctx`
+`snapshots/<rev>/` path unless `--hf-revision` is given. `--hf-revision` must
+be a 40-character lowercase hex commit hash, the same check
+`bench schedule add` applies; any other value is refused before the engine is
+contacted. `--quant`, `--ctx`
 and `--flags` fill their fields. Each `PROVENANCE_UNAVAILABLE_FIELDS` field
 (`packages/eval/src/matrix/types.ts`) — `engine_version`,
 `engine_commit`, `binary_sha256`, `gguf_sha256`, `hf_revision`, `quant`, `ctx` and `flags` — is either a value or null with a reason in `provenance.unavailable`.

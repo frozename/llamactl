@@ -110,23 +110,61 @@ describe("generateInstallScript", () => {
       }),
     ).toThrow(/newlines/);
   });
+
+  test("renders KillMode=mixed with the preinstall guard before download + unit write", () => {
+    const opts = {
+      token: "t",
+      centralUrl: "https://c.lan",
+      nodeName: "gpu1",
+      killMode: "mixed" as const,
+    };
+    const script = generateInstallScript(opts);
+    expect(script).toContain("KillMode=mixed");
+    expect(script).toContain("refusing KillMode=mixed");
+
+    const linuxGuardIndex = script.indexOf('if [ "$(uname -s)" = "Linux" ]');
+    const guardIndex = script.indexOf("refusing KillMode=mixed");
+    const artifactsIndex = script.indexOf("/artifacts/agent/");
+    const unitWriteIndex = script.indexOf('cat > "$UNIT_PATH"');
+    expect(linuxGuardIndex).toBeGreaterThanOrEqual(0);
+    expect(guardIndex).toBeGreaterThanOrEqual(0);
+    expect(artifactsIndex).toBeGreaterThanOrEqual(0);
+    expect(unitWriteIndex).toBeGreaterThanOrEqual(0);
+    expect(linuxGuardIndex).toBeLessThan(guardIndex);
+    expect(guardIndex).toBeLessThan(artifactsIndex);
+    expect(guardIndex).toBeLessThan(unitWriteIndex);
+  });
+
+  test("default script keeps KillMode=process without the mixed-mode guard", () => {
+    const script = generateInstallScript({
+      token: "t",
+      centralUrl: "https://c.lan",
+      nodeName: "gpu1",
+    });
+    expect(script).toContain("KillMode=process");
+    expect(script).not.toContain("refusing KillMode=mixed");
+  });
 });
 
 describe("handleInstallScript", () => {
-  async function call(
-    token: string | null,
+  async function callPath(
+    path: string,
   ): Promise<{ status: number; body: string; contentType: string }> {
-    const url =
-      token === null
-        ? "http://agent/install-agent.sh"
-        : `http://agent/install-agent.sh?token=${encodeURIComponent(token)}`;
-    const req = new Request(url, { method: "GET" });
+    const req = new Request(`http://agent${path}`, { method: "GET" });
     const res = handleInstallScript(req, { bootstrapTokensDir: tokensDir });
     return {
       status: res.status,
       body: await res.text(),
       contentType: res.headers.get("content-type") ?? "",
     };
+  }
+
+  async function call(
+    token: string | null,
+  ): Promise<{ status: number; body: string; contentType: string }> {
+    const path =
+      token === null ? "/install-agent.sh" : `/install-agent.sh?token=${encodeURIComponent(token)}`;
+    return await callPath(path);
   }
 
   test("happy path: returns a script whose token + central + node match the record", async () => {
@@ -191,5 +229,46 @@ describe("handleInstallScript", () => {
     });
     const { status } = await call(token);
     expect(status).toBe(200);
+  });
+
+  test("serves KillMode=mixed scripts through the tokenized endpoint", async () => {
+    const { token } = generateBootstrapToken({
+      nodeName: "gpu1",
+      centralUrl: "https://c.lan",
+      dir: tokensDir,
+    });
+    const { status, body } = await callPath(
+      `/install-agent.sh?token=${encodeURIComponent(token)}&killMode=mixed`,
+    );
+    expect(status).toBe(200);
+    expect(body).toContain("KillMode=mixed");
+  });
+
+  test("rejects unsupported killMode values with a shell-safe 400", async () => {
+    const { token } = generateBootstrapToken({
+      nodeName: "gpu1",
+      centralUrl: "https://c.lan",
+      dir: tokensDir,
+    });
+    const { status, body, contentType } = await callPath(
+      `/install-agent.sh?token=${encodeURIComponent(token)}&killMode=control-group`,
+    );
+    expect(status).toBe(400);
+    expect(contentType).toContain("text/x-shellscript");
+    expect(body).toContain("exit 1");
+    expect(body).not.toContain(token);
+  });
+
+  test("serves explicit KillMode=process scripts through the tokenized endpoint", async () => {
+    const { token } = generateBootstrapToken({
+      nodeName: "gpu1",
+      centralUrl: "https://c.lan",
+      dir: tokensDir,
+    });
+    const { status, body } = await callPath(
+      `/install-agent.sh?token=${encodeURIComponent(token)}&killMode=process`,
+    );
+    expect(status).toBe(200);
+    expect(body).toContain("KillMode=process");
   });
 });
