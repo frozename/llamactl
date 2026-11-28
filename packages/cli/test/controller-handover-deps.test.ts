@@ -16,6 +16,7 @@ import {
   checkLocalController,
   defaultHandoverDeps,
   describeView,
+  HANDOVER_USAGE,
   handoverKillModeProblem,
   type HandoverOptions,
   type HandoverSystem,
@@ -411,12 +412,14 @@ describe("defaultHandoverDeps queryCentral", () => {
 });
 
 describe("handoverKillModeProblem", () => {
-  test("refuses control-group and mixed, allows process and none", async () => {
+  test("refuses control-group and mixed only when the cgroup holds more than the main process or is unreadable", async () => {
     for (const [mode, procs, refused] of [
       ["control-group", [MAIN_PID, ENGINE_PID], true],
       ["mixed", [MAIN_PID, ENGINE_PID], true],
-      ["mixed", [MAIN_PID], true],
+      ["mixed", [MAIN_PID], false],
+      ["control-group", [MAIN_PID], false],
       ["control-group", null, true],
+      ["mixed", null, true],
       ["process", [MAIN_PID, ENGINE_PID], false],
       ["none", [MAIN_PID, ENGINE_PID], false],
     ] as const) {
@@ -430,6 +433,17 @@ describe("handoverKillModeProblem", () => {
       }
       expect(mutatingExecs(fake.execs)).toEqual([]);
     }
+  });
+
+  test("an unreadable cgroup under KillMode=mixed refuses and says the cgroup cannot be read", async () => {
+    const fake = fakeSystem({ killMode: "mixed", cgroupProcs: null });
+
+    const problem = await checkLocalController(workloadsDir, OPTIONS, fake.system);
+
+    expect(problem).toContain("KillMode=mixed");
+    expect(problem).toContain("cannot be read");
+    expect(problem).toContain("KillMode=process");
+    expect(mutatingExecs(fake.execs)).toEqual([]);
   });
 
   test("names the engine pids in the cgroup, as llamactl update does", async () => {
@@ -476,6 +490,18 @@ describe("stopLocalController", () => {
       `systemctl --user disable ${UNIT}`,
     ]);
     expect(fake.execs[0]?.startsWith(SHOW_ARGV)).toBe(true);
+  });
+
+  test("stops a KillMode=mixed unit whose cgroup holds only its main process", async () => {
+    const fake = fakeSystem({ killMode: "mixed", cgroupProcs: [MAIN_PID] });
+
+    const result = await stopLocalController(workloadsDir, OPTIONS, fake.system);
+
+    expect(result.ok).toBe(true);
+    expect(mutatingExecs(fake.execs)).toEqual([
+      `systemctl --user stop ${UNIT}`,
+      `systemctl --user disable ${UNIT}`,
+    ]);
   });
 
   test("launchd: boots the job out then disables it in the gui domain", async () => {
@@ -621,6 +647,28 @@ describe("runControllerHandover with the production deps", () => {
     ]);
   });
 
+  test("a KillMode=mixed unit with only its main process in the cgroup hands over and stops", async () => {
+    modelHostStore.saveModelHost(host("a"), workloadsDir);
+    const fake = fakeSystem({
+      killMode: "mixed",
+      cgroupProcs: [MAIN_PID],
+      central: adoptingCentral(),
+      engines: { a: { pid: ENGINE_PID, specHash: hashOf(host("a")) } },
+    });
+
+    const code = await runControllerHandover(
+      OPTIONS,
+      defaultHandoverDeps(workloadsDir, OPTIONS, fake.system),
+    );
+
+    expect(code).toBe(0);
+    expect(savedLabels("a")).toEqual({ [MANAGED_BY_LABEL]: "central" });
+    expect(mutatingExecs(fake.execs)).toEqual([
+      `systemctl --user stop ${UNIT}`,
+      `systemctl --user disable ${UNIT}`,
+    ]);
+  });
+
   test("a central without a live controller is never adopted: no label, no stop", async () => {
     modelHostStore.saveModelHost(host("a"), workloadsDir);
     const fake = fakeSystem({
@@ -660,5 +708,11 @@ describe("runControllerHandover with the production deps", () => {
     expect(fake.centralCalls).toEqual([]);
     expect(savedLabels("a")).toEqual({});
     expect(mutatingExecs(fake.execs)).toEqual([]);
+  });
+});
+
+describe("HANDOVER_USAGE", () => {
+  test("explains that a mixed or control-group unit is accepted when its cgroup holds only its main process", () => {
+    expect(HANDOVER_USAGE).toContain("only its main process");
   });
 });

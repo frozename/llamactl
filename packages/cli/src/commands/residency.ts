@@ -1722,7 +1722,9 @@ async function runResidencyControl(
   }
   const { json, input } = parsed;
   try {
-    const client = (deps.getNodeClientByName ?? getNodeClientByName)(input.node);
+    const client =
+      deps.getNodeClientByName?.(input.node) ??
+      getAuthenticatedAgentClientByName(input.node, getGlobals());
     const result = input.dryRun
       ? await withNodeQueryDeadline(input.node, () => client.residencyControl.mutate(input))
       : await client.residencyControl.mutate(input);

@@ -5,7 +5,15 @@ import { join } from "node:path";
 
 import type { RunningAgent } from "../../src/server/serve.js";
 
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "../../src/safe-fs.js";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "../../src/safe-fs.js";
 import { hashToken } from "../../src/server/auth.js";
 import {
   type ManagedAgentDependencies,
@@ -13,7 +21,13 @@ import {
 } from "../../src/server/start-managed-agent.js";
 import { generateSelfSignedCert } from "../../src/server/tls.js";
 import { parseNodeRun, saveNodeRun } from "../../src/workload/noderun-store.js";
-import { loadWorkloadByName, parseWorkload, saveWorkload } from "../../src/workload/store.js";
+import { reconcileOnce } from "../../src/workload/reconciler.js";
+import {
+  loadWorkloadByName,
+  parseWorkload,
+  saveWorkload,
+  workloadPath,
+} from "../../src/workload/store.js";
 
 const NODE = "registered-owner";
 const REL = "fixture.gguf";
@@ -32,7 +46,9 @@ const verifiedCapacity: ManagedAgentDependencies = {
   }),
 };
 
-async function fixtureEngine(dir: string): Promise<{ port: number; binary: string }> {
+async function fixtureEngine(
+  dir: string,
+): Promise<{ port: number; binary: string; starts: string }> {
   const held = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -41,7 +57,10 @@ async function fixtureEngine(dir: string): Promise<{ port: number; binary: strin
   const port = held.port;
   await held.stop(true);
   if (port === undefined) throw new Error("expected an ephemeral fixture engine port");
+  const starts = join(dir, "engine-starts");
   const program = `
+    import { appendFileSync } from "node:fs";
+    appendFileSync(${JSON.stringify(starts)}, "start\\n");
     const listener = Bun.serve({hostname:"127.0.0.1", port:${String(port)},
       fetch: (req) => new URL(req.url).pathname === "/v1/completions"
         ? Response.json({fixture:"managed-owner"})
@@ -55,7 +74,7 @@ async function fixtureEngine(dir: string): Promise<{ port: number; binary: strin
     `#!/bin/bash\nexec -a "$0" ${JSON.stringify(process.execPath)} -e ${JSON.stringify(program.replaceAll("\n", " "))} -- "$@"\n`,
     { mode: 0o755 },
   );
-  return { port, binary };
+  return { port, binary, starts };
 }
 
 function savePolicy(dir: string, memoryGiB: number): void {
@@ -108,6 +127,7 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
       DEV_STORAGE: dir,
       LOCAL_AI_RUNTIME_DIR: join(dir, "runtime"),
       LLAMACTL_WORKLOADS_DIR: workloadsDir,
+      LLAMACTL_CONFIG: join(dir, "kubeconfig.yaml"),
       LLAMACTL_RESIDENCY_STORE: join(dir, "operations.sqlite"),
       LLAMA_CPP_MODELS: models,
       LLAMA_CPP_HOST: "127.0.0.1",
@@ -183,14 +203,41 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
       expect(
         (await fetch(url, { tls, headers: { authorization: headers.authorization } })).status,
       ).toBe(204);
-      const inference = await fetch(`${running.url}/v1/completions`, {
+      const desiredPath = workloadPath("enabled", workloadsDir);
+      const beforeReconcile = readFileSync(desiredPath, "utf8");
+      const kick = await fetch(`${running.url}/trpc/reconcilerKick`, {
         tls,
         method: "POST",
         headers: { authorization: headers.authorization, "content-type": "application/json" },
-        body: JSON.stringify({ model: REL, prompt: [1, 2], max_tokens: 3 }),
+        body: "{}",
       });
+      expect(kick.status).toBe(412);
+      expect(await kick.json()).toMatchObject({
+        error: { message: "ManagedControllerOwnerConflict" },
+      });
+      expect(
+        await reconcileOnce({
+          workloadsDir,
+          getClient: (node) => {
+            throw new Error(`legacy reconciliation reached ${node}`);
+          },
+        }),
+      ).toEqual({ reports: [], errors: 1 });
+      expect(readFileSync(desiredPath, "utf8")).toBe(beforeReconcile);
+      expect(existsSync(engine.starts)).toBe(false);
+
+      const completionUrl = `${running.url}/v1/completions`;
+      const infer = (): Promise<Response> =>
+        fetch(completionUrl, {
+          tls,
+          method: "POST",
+          headers: { authorization: headers.authorization, "content-type": "application/json" },
+          body: JSON.stringify({ model: REL, prompt: [1, 2], max_tokens: 3 }),
+        });
+      const inference = await infer();
       expect(inference.status).toBe(200);
       expect(await inference.json()).toEqual({ fixture: "managed-owner" });
+      expect(readFileSync(engine.starts, "utf8")).toBe("start\n");
       const nowReady: unknown = await (await fetch(url, { tls, headers })).json();
       expect(nowReady).toMatchObject({
         declaredProvenance: { entries: [{ state: "ready", id: REL }] },
@@ -223,6 +270,14 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
       });
       expect(loadWorkloadByName("enabled", workloadsDir).spec.enabled).toBe(false);
       expect((await fetch(url, { tls, headers })).status).toBe(204);
+      const disabledDesired = readFileSync(desiredPath, "utf8");
+      const denied = await infer();
+      expect(denied.status).toBe(503);
+      expect(await denied.json()).toMatchObject({
+        error: { code: "model_unavailable", state: "disabled", auto_load_eligible: false },
+      });
+      expect(readFileSync(engine.starts, "utf8")).toBe("start\n");
+      expect(readFileSync(desiredPath, "utf8")).toBe(disabledDesired);
       saveWorkload(desired, workloadsDir);
       writeFileSync(modelPath + ".replacement", bytes);
       renameSync(modelPath + ".replacement", modelPath);

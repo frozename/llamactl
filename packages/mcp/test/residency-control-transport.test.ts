@@ -15,6 +15,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { mkdtempSync, rmSync } from "../src/safe-fs.js";
 import { buildMcpServer } from "../src/server.js";
@@ -156,7 +157,16 @@ test("managed residency MCP uses the selected authenticated direct and tunnel en
       certificateFingerprint: cert.fingerprint,
       tunnelPreferred: false,
     };
-    cluster.nodes.push(node, { name: "local-alias", endpoint: configSchema.LOCAL_NODE_ENDPOINT });
+    cluster.nodes.push(
+      node,
+      { name: "local-alias", endpoint: configSchema.LOCAL_NODE_ENDPOINT },
+      {
+        name: "unmounted-worker",
+        endpoint: centralUrl,
+        certificate: cert.certPem,
+        certificateFingerprint: cert.fingerprint,
+      },
+    );
     config.saveConfig(cfg);
 
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -251,6 +261,66 @@ test("managed residency MCP uses the selected authenticated direct and tunnel en
     const tunnelProfile = await client.callTool({ name: PROFILE_TOOL, arguments: profile });
     expect(resultOf(tunnelProfile)).toEqual(resultOf(directProfile));
     expect(relay.filter((path) => path === `/tunnel-relay/${NODE}`)).toHaveLength(3);
+    expect(direct).toHaveLength(4);
+
+    const unload = { ...request, action: "unload" as const, dryRun: false, confirm: true };
+    const workerRefusal = await caller.residencyControl.mutate(unload);
+    expect(resultOf(refused)).toEqual(workerRefusal);
+    const opsRefusal = await caller.operatorRunTool.mutate({
+      name: TOOL,
+      dryRun: false,
+      arguments: unload,
+    });
+    expect(opsRefusal).toMatchObject({
+      ok: false,
+      error: { code: "WorkloadProtected" },
+      result: workerRefusal,
+    });
+
+    const cliUnload = async (target: string): Promise<unknown> => {
+      const cli = Bun.spawn(
+        [
+          process.execPath,
+          fileURLToPath(import.meta.resolve("@llamactl/cli/bin")),
+          "residency",
+          "unload",
+          WORKLOAD,
+          "--cluster-config",
+          join(dir, "config.yaml"),
+          "--node",
+          target,
+          "--execute",
+          "--yes",
+          "--json",
+        ],
+        { env: { ...process.env }, stdout: "pipe", stderr: "pipe" },
+      );
+      const [exit, cliOutput, cliError] = await Promise.all([
+        cli.exited,
+        new Response(cli.stdout).text(),
+        new Response(cli.stderr).text(),
+      ]);
+      expect(exit).toBe(1);
+      expect(cliError).toBe("");
+      return JSON.parse(cliOutput) as unknown;
+    };
+    expect(await cliUnload(NODE)).toEqual(workerRefusal);
+    const wrongTarget = { ...unload, node: "local-alias" };
+    const refusedAlias = await client.callTool({ name: TOOL, arguments: wrongTarget });
+    expect(refusedAlias.isError).toBe(true);
+    expect(resultOf(refusedAlias)).toMatchObject({ ok: false, reason: "ControlTransportError" });
+    expect(await cliUnload(wrongTarget.node)).toEqual(resultOf(refusedAlias));
+
+    const unsupported = { ...unload, node: "unmounted-worker" };
+    const unsupportedControl = await getAuthenticatedAgentClientByName(
+      unsupported.node,
+    ).residencyControl.mutate(unsupported);
+    expect(unsupportedControl).toMatchObject({ ok: false, reason: "ManagedControlUnavailable" });
+    const unsupportedTool = await client.callTool({ name: TOOL, arguments: unsupported });
+    expect(unsupportedTool.isError).toBe(true);
+    expect(resultOf(unsupportedTool)).toEqual(unsupportedControl);
+    expect(await cliUnload(unsupported.node)).toEqual(unsupportedControl);
+    expect(relay.filter((path) => path === `/tunnel-relay/${NODE}`)).toHaveLength(6);
     expect(direct).toHaveLength(4);
   } finally {
     await client.close();
