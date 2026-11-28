@@ -120,9 +120,12 @@ are handed over and the still-running local controller skips them. After the
 stop the unit is disabled so it does not start again at the next boot.
 
 The hand-over refuses up front, before anything is written, when the local
-controller unit cannot be stopped without taking its engines down: a systemd
-unit with KillMode=control-group or KillMode=mixed kills every engine in its
-cgroup on stop. Set KillMode=process on the unit first.
+controller unit cannot be stopped without taking its engines down: a unit with
+KillMode=control-group or KillMode=mixed is accepted only when its cgroup holds
+only its main process, for example when engines run in their own systemd scopes
+(LLAMACTL_ENGINE_SCOPE). The hand-over refuses when other processes are in the
+cgroup or the cgroup cannot be read; set KillMode=process on the unit in that
+case.
 `;
 
 function flagValue(arg: string, prefix: string): string {
@@ -556,16 +559,20 @@ export async function waitForLockRelease(
  * Why stopping this controller unit would take the engines it spawned down, or
  * null when it is safe. The same guard 'llamactl update' applies: a KillMode
  * that kills the unit's whole cgroup (control-group, mixed) refuses, naming the
- * other processes when the cgroup is readable. A hand-over must leave the
- * engines running for the central, so it refuses even when no engine is
- * visible in the cgroup right now.
+ * other processes when the cgroup is readable. Engines run in their own systemd
+ * scopes (#806), so they live outside the unit cgroup: a mixed or control-group
+ * unit whose readable cgroup holds only its main process can be stopped safely.
+ * The guard still refuses when other processes are present or the cgroup cannot
+ * be read. lookupControllerUnit re-describes the unit inside stopLocalController
+ * right before `systemctl stop`, so an engine that appears after the up-front
+ * check is still caught.
  */
 export function handoverKillModeProblem(info: ServiceInfo): string | null {
   if (!killsChildren(info)) return null;
-  return (
-    killModeProblem(info) ??
-    `${info.name} has KillMode=${String(info.killMode)}: stopping it would kill every ModelHost engine it spawned; set KillMode=process on the unit first`
-  );
+  if (info.cgroupProcs === null) {
+    return `${info.name} has KillMode=${String(info.killMode)} and its cgroup cannot be read, so the hand-over cannot confirm that no ModelHost engine runs in it; set KillMode=process on the unit first`;
+  }
+  return killModeProblem(info);
 }
 
 interface ControllerUnit {
