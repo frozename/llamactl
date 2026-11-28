@@ -592,6 +592,38 @@ function joinPlanList(items: readonly string[]): string {
   return items.length === 0 ? "none" : items.join(", ");
 }
 
+function renderPlanInFlightLines(plan: ResidencyPlanView): string[] {
+  const id = plan.inFlightOperationId;
+  if (typeof id === "string" && id !== "") {
+    return [renderResidencyPlanLabel("InFlight:", id)];
+  }
+  return [];
+}
+
+function formatPlanStep(step: ResidencyPlanView["steps"][number], index: number): string {
+  let line = `  ${String(index + 1)}. ${step.kind}`;
+  if (Array.isArray(step.workloads) && step.workloads.length > 0) {
+    line += ` ${step.workloads.join(", ")}`;
+  }
+  if (typeof step.freedGiB === "number" && Number.isFinite(step.freedGiB)) {
+    line += ` (frees ${step.freedGiB.toFixed(1)} GiB)`;
+  }
+  if (typeof step.reservationGiB === "number" && Number.isFinite(step.reservationGiB)) {
+    line += ` (reserves ${step.reservationGiB.toFixed(1)} GiB)`;
+  }
+  if (typeof step.profile === "string" && step.profile !== "") {
+    line += ` -> ${step.profile}`;
+  }
+  return line;
+}
+
+function renderPlanStepLines(steps: ResidencyPlanView["steps"]): string[] {
+  if (!Array.isArray(steps) || steps.length === 0) {
+    return [];
+  }
+  return ["Steps:", ...steps.map((step, i) => formatPlanStep(step, i))];
+}
+
 export function renderResidencyPlan(
   req: { node: string; to: string; from: string | null },
   plan: ResidencyPlanView,
@@ -610,6 +642,7 @@ export function renderResidencyPlan(
       ),
     );
   }
+  lines.push(...renderPlanInFlightLines(plan));
   if (plan.ok) {
     lines.push(renderResidencyPlanLabel("Result:", plan.noop ? "ok (noop)" : "ok"));
     lines.push(renderResidencyPlanLabel("Victims:", joinPlanList(plan.victims)));
@@ -620,6 +653,7 @@ export function renderResidencyPlan(
     lines.push(renderResidencyPlanLabel("Before:", `${plan.beforeGiB.toFixed(1)} GiB`));
     lines.push(renderResidencyPlanLabel("After:", `${plan.afterGiB.toFixed(1)} GiB`));
     lines.push(renderResidencyPlanLabel("Peak:", `${plan.peakGiB.toFixed(1)} GiB`));
+    lines.push(...renderPlanStepLines(plan.steps));
     if (plan.storeAppliesToNode === false) {
       lines.push(
         renderResidencyPlanLabel(
