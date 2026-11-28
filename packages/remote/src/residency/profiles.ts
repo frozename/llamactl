@@ -8,7 +8,11 @@
 import type { ModelHostManifest } from "../workload/modelhost-schema.js";
 import type { ModelRun } from "../workload/schema.js";
 
-import { parseResidencyProfiles } from "./coordinator.js";
+import {
+  parseResidencyProfiles,
+  RESIDENCY_PROFILES_ANNOTATION,
+  RESIDENCY_PROTECTED_ANNOTATION,
+} from "./coordinator.js";
 
 export type ResidencyProfileMember = {
   workload: string;
@@ -74,13 +78,13 @@ export function buildResidencyProfiles(input: {
 
   for (const src of onNode) {
     const annotations = src.manifest.metadata.annotations;
-    const profiles = parseResidencyProfiles(annotations?.["llamactl.io/residency-profiles"]);
-    const protectedAnnotated = annotations?.["llamactl.io/residency-protected"] === "true";
+    const profiles = parseResidencyProfiles(annotations?.[RESIDENCY_PROFILES_ANNOTATION]);
+    const protectedAnnotated = annotations?.[RESIDENCY_PROTECTED_ANNOTATION] === "true";
 
     const member: ResidencyProfileMember = {
       workload: nameOf(src),
       kind: src.manifest.kind,
-      protected: profiles.length === 0 ? true : protectedAnnotated,
+      protected: protectedAnnotated,
       disabled: !src.manifest.spec.enabled,
     };
 

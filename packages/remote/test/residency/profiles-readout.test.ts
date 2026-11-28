@@ -180,7 +180,7 @@ describe("buildResidencyProfiles", () => {
     });
   });
 
-  test("L2: excludes off-node and gateway ModelRuns everywhere", async () => {
+  test("L2: excludes off-node workloads and gateway ModelRuns everywhere", async () => {
     const { buildResidencyProfiles } = await loadProfilesMod();
     const result = readout(buildResidencyProfiles, {
       node: NODE,
@@ -188,7 +188,10 @@ describe("buildResidencyProfiles", () => {
         runManifest("far-run", { node: "gpu2", profiles: "chat" }),
         runManifest("gateway-run", { profiles: "chat", gateway: true }),
       ],
-      modelHosts: [],
+      modelHosts: [
+        hostManifest("far-host-annotated", { node: "gpu2", profiles: "chat" }),
+        hostManifest("far-host-pinned", { node: "gpu2" }),
+      ],
     });
     expect(result).toEqual({
       node: NODE,
@@ -253,6 +256,24 @@ describe("buildResidencyProfiles", () => {
       modelHosts: [hostManifest("dup", { profiles: "chat" })],
     });
     expect(result.duplicateIds).toEqual(["dup"]);
+  });
+
+  test("L7: profiles sort by name regardless of first-seen order", async () => {
+    const { buildResidencyProfiles } = await loadProfilesMod();
+    const result = readout(buildResidencyProfiles, {
+      node: NODE,
+      modelRuns: [
+        runManifest("zeta-run", { profiles: "zeta" }),
+        runManifest("alpha-run", { profiles: "alpha" }),
+      ],
+      modelHosts: [hostManifest("mid-host", { profiles: "mid" })],
+    });
+    expect(result.profiles.map((p) => p.profile)).toEqual(["alpha", "mid", "zeta"]);
+    expect(result.profiles).toEqual([
+      { profile: "alpha", workloads: [member("alpha-run", "ModelRun")] },
+      { profile: "mid", workloads: [member("mid-host", "ModelHost")] },
+      { profile: "zeta", workloads: [member("zeta-run", "ModelRun")] },
+    ]);
   });
 });
 
