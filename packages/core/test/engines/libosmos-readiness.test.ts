@@ -112,11 +112,13 @@ describe("libosmos validateSpec readiness", () => {
     const result = adapter.validateSpec({
       ...spec,
       extraArgs: ["--max-context", "65536", "--overlay", "x"],
-      readiness: { path: "/health", expectStatus: 200, expectJson: { status: "ok" } },
+      readiness: { path: "/v1/models" },
     });
     expect(result).toEqual({
       ok: false,
       error: expect.stringContaining("not an osmos-api setting: --overlay") as string,
     });
+    if (result.ok) throw new Error("expected validation failure");
+    expect(result.error).not.toContain("readiness");
   });
 });
