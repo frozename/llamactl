@@ -1792,6 +1792,8 @@ Prefill runs after the load phase. The model context comes from the suite's
 `ctx` option (`--ctx` on `eval perf`), then the provenance `ctx`, then the
 first `/v1/models` entry's `context_length`, `max_model_len`, `meta.n_ctx` or
 `meta.n_ctx_train` (`resolveModelCtx`, `packages/eval/src/perf/runner.ts`).
+With `--launch`, the suite `ctx` is the launch flags' context size instead of
+`--ctx` (see Measured load with --launch).
 With no context, each of `prefill_4k_tps`, `prefill_16k_tps`,
 `prefill_32k_tps` and `prefill_64k_tps` is recorded `unavailable` with
 `model context unknown`. Otherwise each size builds a token-exact prompt
@@ -1828,7 +1830,13 @@ The residency group comes from the `--gguf` path relative to
 to `--model` (`launchRefusal`, `packages/cli/src/commands/eval-perf-launch.ts`).
 Provenance flags are the launch args: the `--flags` list becomes the launched
 spec's `extra_args`, and no `--flags` records an explicit empty list rather
-than the not-known reason used for an externally launched engine.
+than the not-known reason used for an externally launched engine. Provenance
+`ctx` is the last `--ctx-size N`, `--ctx-size=N` or `-c N` in those launch
+flags, the same rule the matrix runner applies (`lastCtxSize`,
+`packages/eval/src/matrix/runner.ts`), and the suite uses that value as the
+model context for prefill. Launch flags that declare none record `ctx` null
+with the reason
+`--launch flags declare no positive --ctx-size/-c; the launched llama-server picks its context size itself`.
 
 Validation refuses, in order, with
 `--launch starts llama-server through the eval matrix lifecycle and supports only --engine llamacpp (got <engine>)`,
@@ -1837,8 +1845,9 @@ Validation refuses, in order, with
 `--launch needs an explicit port in --url`,
 `--launch needs --binary <path> and --gguf <path>`,
 `--launch needs an existing --binary (not found: <path>)`,
-`--launch needs an existing --gguf (not found: <path>)`, and
-`--pid cannot be combined with --launch; the launched engine's PID is not known before the suite starts`.
+`--launch needs an existing --gguf (not found: <path>)`,
+`--pid cannot be combined with --launch; the launched engine's PID is not known before the suite starts`, and
+`--ctx cannot be combined with --launch; the launched engine's context size comes from --ctx-size/-c in --flags`.
 Giving the boolean a value refuses with `--launch takes no value`.
 
 Before launching, `preflightLaunch` (`packages/cli/src/commands/eval-perf-launch.ts`)
