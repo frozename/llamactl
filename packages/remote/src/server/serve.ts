@@ -89,6 +89,7 @@ import {
   agentBearerRequestsTotal,
   agentInfo,
   llamaServerUp,
+  metricsGeneration,
   registry as metricsRegistry,
   openaiPathBucket,
   openaiRequestDurationSeconds,
@@ -889,7 +890,11 @@ function handleMetricsRoute(
     (text) =>
       new Response(text, {
         status: 200,
-        headers: { "content-type": metricsRegistry.contentType },
+        headers: {
+          "cache-control": "no-store",
+          "content-type": metricsRegistry.contentType,
+          "x-llamactl-metrics-generation": metricsGeneration,
+        },
       }),
   );
 }
