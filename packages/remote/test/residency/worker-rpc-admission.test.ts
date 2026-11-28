@@ -636,6 +636,46 @@ describe("worker RPC admission (#281)", () => {
     }
   });
 
+  test("one HTTP stream and two worker-RPC principals share a cap of two", async () => {
+    const adm = countedAdmission(
+      createChatCompletionsAdmission({ maxExecutions: 2, maxQueued: 4 }),
+    );
+    const httpReader = await holdHttpChat(adm);
+    const { backend, runs } = controllableBackend();
+    const host = hostWith({ backend, admission: adm });
+    const other = claims({ serviceId: "svc-b" });
+
+    try {
+      expect(submitTo(host, "att-mixed-first").outcome).toBe("accepted");
+      const first = await startStreaming(host, "att-mixed-first");
+      expect(adm.snapshot()).toMatchObject({ executing: 2, queued: 0 });
+
+      expect(submitTo(host, "att-mixed-second", { claims: other }).outcome).toBe("accepted");
+      const second = streamIterator(host, "att-mixed-second", { claims: other });
+      expectAcceptedFrame(await nextFrameWithin(second, 2_000));
+      const pending = second.next();
+      await waitFor(() => adm.snapshot().queued === 1 || runs.length > 1);
+      expect(adm.snapshot()).toMatchObject({ executing: 2, queued: 1 });
+      expect(runs).toHaveLength(1);
+
+      await releaseSlot(httpReader);
+      expect(await awaitBounded(pending, 2_000, "second principal content")).toMatchObject({
+        done: false,
+        value: { frame: "event", event: { type: "content" } },
+      });
+      expect(adm.snapshot()).toMatchObject({ executing: 2, queued: 0 });
+      expect(runs).toHaveLength(2);
+
+      for (const run of runs) run.release();
+      const frames = await Promise.all([collectFrames(first), collectFrames(second)]);
+      expect(frames.map(terminalOutcomeOf)).toEqual(["completed", "completed"]);
+      expect(adm.rpcReleases()).toHaveLength(2);
+      expect(adm.snapshot()).toMatchObject({ executing: 0, queued: 0 });
+    } finally {
+      await releaseSlot(httpReader);
+    }
+  });
+
   // Kills: release at acceptance or at the first frame; release never
   // called; release called twice.
   test("(b) a free slot is held for the stream's lifetime", async () => {
