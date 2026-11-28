@@ -233,3 +233,39 @@ test("#519 PG5: past instants keep their absolute retryAfterMs values", () => {
   expect(residencyPlan.reason).toBe("MinResidency");
   expect(residencyPlan.retryAfterMs).toBe(540_000);
 });
+
+test("#519 PG6: a non-finite or missing ready instant does not stop later victims being checked", () => {
+  const cases: { label: string; chatLoadedAtMs: number | undefined }[] = [
+    { label: "NaN", chatLoadedAtMs: Number.NaN },
+    { label: "Infinity", chatLoadedAtMs: Number.POSITIVE_INFINITY },
+    { label: "undefined", chatLoadedAtMs: undefined },
+  ];
+
+  for (const { label, chatLoadedAtMs } of cases) {
+    const workloads = p2Workloads().map((wl) => {
+      if (wl.id === "chat") {
+        const { loadedAtMs: _omit, ...rest } = wl;
+        return chatLoadedAtMs === undefined ? rest : { ...rest, loadedAtMs: chatLoadedAtMs };
+      }
+      if (wl.id === "coder") return { ...wl, loadedAtMs: NOW_MS - 60_000 };
+      return wl;
+    });
+    expect(workloads.map((wl) => wl.id).indexOf("chat")).toBeLessThan(
+      workloads.map((wl) => wl.id).indexOf("coder"),
+    );
+
+    const plan = planProfileSwitch(
+      req({
+        from: "interactive",
+        policy: { minResidencySeconds: 600 },
+        workloads,
+      }),
+    );
+
+    expectRefusal(plan);
+    expect({ label, reason: plan.reason }).toEqual({ label, reason: "MinResidency" });
+    expect({ label, workloads: plan.workloads }).toEqual({ label, workloads: ["coder"] });
+    expect({ label, retryAfterMs: plan.retryAfterMs }).toEqual({ label, retryAfterMs: 540_000 });
+    expect(plan.steps).toEqual([]);
+  }
+});
