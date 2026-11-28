@@ -13,6 +13,7 @@ import {
   type RuntimeMemoryVerdict,
 } from "@llamactl/core/resources/memory";
 import { listWorkloadDirs } from "@llamactl/core/workloadRuntime";
+import { randomUUID } from "node:crypto";
 import { collectDefaultMetrics, Counter, Gauge, Histogram, Registry } from "prom-client";
 
 import type { OwnerAdmissionSnapshot } from "../residency/owner-admission.js";
@@ -30,6 +31,8 @@ import type { ProcessMemoryAttribution, ProcessMemoryReader } from "./process-me
  * are operator-chosen, regex-bounded and few.
  */
 
+// Process-start metrics round to whole seconds and can coincide across restarts.
+export const metricsGeneration = randomUUID();
 export const registry = new Registry();
 registry.setDefaultLabels({ service: "llamactl-agent" });
 collectDefaultMetrics({ register: registry });
