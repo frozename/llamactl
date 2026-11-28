@@ -1151,6 +1151,106 @@ The bulk form `llamactl pull <hf-repo> [target-dir]` runs `hf download <repo> --
 
 The `hf` binary resolves through `resolveHfBin` (`packages/core/src/pull.ts`): `LOCAL_AI_HF_BIN` wins when set, then `hf` or `huggingface-cli` on `PATH`, then the literal `hf`; the token resolves from `HF_TOKEN`, then `HUGGING_FACE_HUB_TOKEN`, then `$HF_HOME/token` (default `~/.cache/huggingface/token`).
 
+### Rolling back a promotion or a pulled candidate
+
+A promotion is one row in one file, and a rollback is one more write to
+that row. There is no history to rewind.
+
+`llamactl catalog promote <profile> <best|vision|balanced|fast> <rel-or-alias>`
+(`packages/cli/src/commands/catalog.ts`) writes the preset-override row
+and prints `Promoted <rel>`, then `profile=<profile> preset=<preset>`. The
+row is written before either line, so both lines mean the write landed.
+
+A target that ends in `.gguf` or contains `/` is kept verbatim, and
+nothing checks that it is in the catalog or on disk. Any other target
+goes through `resolveTarget`, and one that does not resolve is refused
+with `Unknown model target: <arg>`. The two other refusals are
+`Unknown profile: <profile>` and
+`Unknown preset: <preset> (expected best|vision|balanced|fast)`. Fewer
+than three arguments prints the promote usage on stderr and exits 1;
+`-h`/`--help` prints the same usage and exits 0 once three arguments are
+present. An experimental rel is refused too: `writePresetOverride`
+throws `ExperimentalPresetPromotionError` before it touches the file, and
+`catalog promote` prints `catalog promote: <refusal>` on stderr and exits 1
+(see [Qualification and promotion](#qualification-and-promotion)).
+
+With `--node` the row is written on that node through the `promote`
+procedure, and a failure prints
+`promote: remote call to '<node>' failed: <message>` and exits 1 — the
+local file is never touched.
+
+The rows live in `LOCAL_AI_PRESET_OVERRIDES_FILE`, which defaults to
+`preset-overrides.tsv` under the runtime dir (`packages/core/src/env.ts`).
+The column layout is in [tsv-schemas.md](tsv-schemas.md).
+
+`writePresetOverride` (`packages/core/src/presets.ts`) keeps one row per
+`(profile, preset)`: it removes the matching row and appends the new row
+at the end of the file. It also drops `#` comments and malformed rows,
+because it rewrites only the rows `readPresetOverrides` parsed — a file
+with hand-written comments loses them on the first promote. `updated_at`
+is local time with a numeric offset such as `+0000`, with no colon in the
+offset.
+
+There is no row history, so rolling a slot back means re-running
+`catalog promote` with the previous rel. That writes a new row with a new
+`updated_at`; it is a re-promotion, not a revert.
+
+`llamactl catalog promotions` prints the current state, one
+`profile=<profile> preset=<preset> model=<rel> updated_at=<updated_at>`
+line per row (`formatPromotionsList`). With no rows it prints
+`No preset promotions recorded` and exits 1, so an empty promotion list
+is a non-zero exit by design.
+
+The CLI has no `unpromote` verb. A row is removed by one of three levers:
+the `promoteDelete` procedure (`packages/remote/src/router.ts`), the MCP
+tool `llamactl.catalog.promoteDelete`
+(`packages/mcp/src/tools/mutations.ts`), and the Ops Chat tool of the
+same name at tier `mutation-destructive`
+(`packages/remote/src/ops-chat/dispatch.ts`).
+
+The MCP tool accepts `dryRun: true`, which previews
+`would remove (<profile>, <preset>) → <rel>`, or
+`no promotion found for (<profile>, <preset>) — no-op` when there is no
+row. A wet call returns `ok`, `removed` and the remaining `promotions`.
+Underneath, `deletePresetOverride` reports a no-op as `removed: false`
+and deletes the file when the last row goes. Another way out: pinning the
+rel `experimental` leaves the row on disk, but `resolvePreset` skips it and
+falls through to the next layer, reporting the skip on
+`skippedExperimental`. That does not help when the row's rel is also the
+builtin default, because the builtin is returned even when it is pinned
+experimental (see
+[Qualification and promotion](#qualification-and-promotion)).
+
+`llamactl uninstall <rel> [--force]` (`packages/core/src/uninstall.ts`,
+`packages/cli/src/commands/uninstall.ts`) does three things, in order:
+
+1. Removes the rel's file.
+2. Deletes the rel's first path segment, `<repo-dir>`, with `rm -rf` when
+   no `.gguf` other than an `mmproj` file sits directly in that dir. The
+   check reads one level only.
+3. Prunes bench and custom-catalog rows for the rel.
+
+The z13 rows are `scope: candidate`, so `--force` is not needed to
+uninstall them.
+
+Both surprises below come from that dir sweep reading exactly one level.
+
+A candidate rel names only shard 1. With a flat `<repo-dir>/<file>`
+layout the other shards keep the dir in place, so shards 2..N stay on
+disk and must be deleted by hand.
+
+With the nested `<repo>-<owner>/<rev8>/...` layout the top-level dir
+holds only the revision dir, which is never a `.gguf`, so uninstall deletes
+every revision and quant dir under it. Uninstalling
+`deepseek41-flash-1017-ud-iq1s` therefore also deletes the shards of
+`deepseek41-flash-1017-ud-iq1m`. Operator guidance: delete the shards of
+the nested rows by hand rather than with `uninstall`.
+
+Only `--force` also prunes the preset-override rows whose rel matches, and
+it reports `pruned promotion overrides for <rel>`. Without it those rows
+survive and still name the removed rel, so `catalog promotions` keeps
+listing a rel that is no longer on disk.
+
 ## GLM-5.3-Flash z13 eval record
 
 One row per GLM template arm; one column per promotion metric.
