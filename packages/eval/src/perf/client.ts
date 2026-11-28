@@ -73,6 +73,23 @@ function parseJsonRecord(text: string): Record<string, unknown> | null {
   }
 }
 
+function streamErrorMessage(value: unknown): string {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.length > 0) return trimmed;
+  }
+  const record = asRecord(value);
+  if (record !== null) {
+    const msg = record["message"];
+    if (typeof msg === "string") {
+      const trimmed = msg.trim();
+      if (trimmed.length > 0) return trimmed;
+    }
+  }
+  const fallback = JSON.stringify(value);
+  return fallback.length > 0 ? fallback : "engine reported an error without a message";
+}
+
 function jsonPostInit(body: Record<string, unknown>): RequestInit & { timeout?: boolean } {
   return {
     method: "POST",
@@ -136,6 +153,7 @@ interface StreamAccumulator {
   lastTimings: Record<string, unknown> | null;
   pendingData: string[];
   sawDone: boolean;
+  error: string | null;
 }
 
 function createAccumulator(): StreamAccumulator {
@@ -146,6 +164,7 @@ function createAccumulator(): StreamAccumulator {
     lastTimings: null,
     pendingData: [],
     sawDone: false,
+    error: null,
   };
 }
 
@@ -177,14 +196,30 @@ function handleSsePayload(
   }
   const chunk = parseJsonRecord(payload);
   if (chunk === null) return;
+  const errorValue = chunk["error"];
+  if (errorValue !== undefined && errorValue !== null) {
+    acc.error ??= streamErrorMessage(errorValue);
+    return;
+  }
   const usage = asRecord(chunk["usage"]);
   if (usage !== null) acc.lastUsage = usage;
   const timings = asRecord(chunk["timings"]);
   if (timings !== null) acc.lastTimings = timings;
-  if (firstDeltaText(chunk) !== null) {
+  const text = firstDeltaText(chunk);
+  if (text !== null) {
     acc.deltaCount += 1;
     acc.ttftMs ??= clock.now() - start;
   }
+}
+
+function handleDataLine(
+  acc: StreamAccumulator,
+  line: string,
+  clock: PerfEngineClock,
+  start: number,
+): void {
+  const payload = line.slice(5).trimStart();
+  acc.pendingData.push(payload);
 }
 
 function dispatchSseEvent(acc: StreamAccumulator, clock: PerfEngineClock, start: number): void {
@@ -204,8 +239,17 @@ function handleSseLine(
     dispatchSseEvent(acc, clock, start);
     return;
   }
+  // ASSUMPTION: llama.cpp emits mid-stream errors as an `error: <json>` SSE
+  // line; OpenAI-style servers use `data: {"error":...}`.
+  if (line.startsWith("error:")) {
+    const raw = line.slice(6).trim();
+    const parsed = parseJsonRecord(raw);
+    const value: unknown = parsed?.["error"] ?? parsed ?? raw;
+    acc.error ??= streamErrorMessage(value);
+    return;
+  }
   if (line.startsWith("data:")) {
-    acc.pendingData.push(line.slice(5).trimStart());
+    handleDataLine(acc, line, clock, start);
   }
 }
 
@@ -213,6 +257,7 @@ async function readEventStream(
   resp: Response,
   clock: PerfEngineClock,
   start: number,
+  path: string,
 ): Promise<PerfStreamResult> {
   const body = resp.body;
   if (body === null) {
@@ -233,16 +278,29 @@ async function readEventStream(
     }
   };
 
-  while (!acc.sawDone) {
+  while (!acc.sawDone && acc.error === null) {
     const { done, value } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     drainLines();
   }
-  buffer += decoder.decode();
-  const tail = buffer.replace(/\r$/u, "");
-  if (tail.length > 0) handleSseLine(acc, tail, clock, start);
-  dispatchSseEvent(acc, clock, start);
+  if (acc.error === null) {
+    // Leftover text (no trailing newline / no [DONE]) is always processed,
+    // matching the pre-#521 behaviour; only a captured error skips it.
+    buffer += decoder.decode();
+    const tail = buffer.replace(/\r$/u, "");
+    // An empty tail is a blank line, which handleSseLine treats as the
+    // event dispatch boundary, so no length guard is needed.
+    handleSseLine(acc, tail, clock, start);
+    dispatchSseEvent(acc, clock, start);
+  }
+  const streamError = acc.error;
+  if (streamError !== null) {
+    await reader.cancel().catch(() => {
+      // ignore cancel failures
+    });
+    throw new Error(`${path} stream error: ${streamError}`);
+  }
 
   const final: Record<string, unknown> = {};
   if (acc.lastUsage !== null) final["usage"] = acc.lastUsage;
@@ -265,7 +323,7 @@ async function httpStream(
   if (!resp.ok) {
     throw new Error(`${path} HTTP ${String(resp.status)}: ${await resp.text()}`);
   }
-  return await readEventStream(resp, ctx.clock, start);
+  return await readEventStream(resp, ctx.clock, start, path);
 }
 
 async function httpStreamCompletion(
