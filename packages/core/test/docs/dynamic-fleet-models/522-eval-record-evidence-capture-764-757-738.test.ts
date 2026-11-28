@@ -271,10 +271,15 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
     }
     const hfBody = enclosingBody(provenanceSrc, "function collectHfRevision(");
     expect(hfBody).toContain("gguf path is not under an HF snapshots/<rev>/ directory");
+    const hfRevisionRefusal = "--hf-revision must be a 40-character lowercase hex commit hash";
+    expect(enclosingBody(evalPerfSrc, "function resolveRunInput("), hfRevisionRefusal).toContain(
+      hfRevisionRefusal,
+    );
     for (const needle of [
       "`--binary` gives the engine version, the engine commit and the `binary_sha256`.",
       "`--gguf` gives `gguf_sha256`.",
       "`--quant`, `--ctx` and `--flags` fill their fields.",
+      "`--hf-revision` must be a 40-character lowercase hex commit hash, the same check `bench schedule add` applies; any other value is refused before the engine is contacted.",
       'For example, "gguf path is not under an HF snapshots/<rev>/ directory" (`collectHfRevision`, `packages/eval/src/perf/provenance.ts`).',
       "`gguf_sha256` hashes only the file passed as `--gguf`.",
     ]) {
@@ -399,6 +404,11 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
       ["export function buildBootCommandForModelSpec(", lifecycleSrc, "run the server externally"],
       ["export async function ensureModelServing(", lifecycleSrc, "run the server externally"],
       ["function resolveRunInput(", evalPerfSrc, "--pid needs a loopback --url"],
+      [
+        "function resolveRunInput(",
+        evalPerfSrc,
+        "--hf-revision must be a 40-character lowercase hex commit hash",
+      ],
       ["export async function runEvalPerf(", evalPerfSrc, "is not serving '"],
     ];
     for (const [signature, src, needle] of credited) {
