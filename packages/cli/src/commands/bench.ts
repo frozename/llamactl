@@ -29,7 +29,11 @@ Subcommands:
   compare [class] [scope]   Side-by-side view of tuned bench + vision rows for
                             every catalog entry. class and scope default to 'all'.
                             A 'vision=' continuation line is emitted under any
-                            row that has a recorded vision bench.
+                            row that has a recorded vision bench. A row whose rel is
+                            experimental or degraded (catalog stage with
+                            qualification pin/applied overrides, #518) ends with
+                            'qualification=experimental' or 'qualification=degraded',
+                            the stage /v1/models flags; the order is unchanged.
 
   preset <target> [auto|text|vision] [--json]
                             Sweep llama-bench across the three canonical
@@ -236,6 +240,16 @@ function compareTunedRows(a: { tuned: Tuned }, b: { tuned: Tuned }): number {
   return pb - pa;
 }
 
+/**
+ * Suffix for the two routing-relevant stages (#518): /v1/models excludes an
+ * experimental rel except on an exact pin and demotes a degraded one, so
+ * compare surfaces exactly those two and leaves every other stage silent.
+ */
+function qualificationSuffix(row: bench.BenchCompareRow): string {
+  const stage = row.qualificationStage;
+  return stage === "experimental" || stage === "degraded" ? ` qualification=${stage}` : "";
+}
+
 function printTunedCompareRow(row: bench.BenchCompareRow, tuned: Tuned): void {
   const label = padRight(row.label, 24);
   const cls = padRight(row.class, 11);
@@ -247,7 +261,7 @@ function printTunedCompareRow(row: bench.BenchCompareRow, tuned: Tuned): void {
   const ctx = padRight(row.ctx, 6);
   const installed = padRight(row.installed ? "yes" : "no", 3);
   process.stdout.write(
-    `${label} class=${cls} scope=${scope} gen=${gen} prompt=${prompt} tuned=${profile} mode=${mode} ctx=${ctx} installed=${installed} model=${row.rel}\n`,
+    `${label} class=${cls} scope=${scope} gen=${gen} prompt=${prompt} tuned=${profile} mode=${mode} ctx=${ctx} installed=${installed} model=${row.rel}${qualificationSuffix(row)}\n`,
   );
   if (row.vision) {
     const pad = padRight("", 24);
@@ -272,7 +286,7 @@ function printMissingBenchmarks(missing: bench.BenchCompareRow[]): void {
     const ctx = padRight(row.ctx, 6);
     const installed = padRight(row.installed ? "yes" : "no", 3);
     process.stdout.write(
-      `${label} class=${cls} scope=${scope} mode=${mode} ctx=${ctx} installed=${installed} model=${row.rel}\n`,
+      `${label} class=${cls} scope=${scope} mode=${mode} ctx=${ctx} installed=${installed} model=${row.rel}${qualificationSuffix(row)}\n`,
     );
   }
 }

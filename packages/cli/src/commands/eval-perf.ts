@@ -29,7 +29,7 @@ import { Database } from "bun:sqlite";
 
 import type { EvalPerfLaunchDeps } from "./eval-perf-launch.js";
 
-import { defaultPerfDbPath, servedModelIds } from "./bench-schedule.js";
+import { defaultPerfDbPath, HF_COMMIT_RE, servedModelIds } from "./bench-schedule.js";
 import {
   createLaunchLoadHooks,
   defaultLaunchDeps,
@@ -217,6 +217,10 @@ function resolveRunInput(values: Record<string, string>, launch = false): Resolv
   }
   const location = loopbackFor(url);
   if (location === null) return { error: `invalid --url '${url}'` };
+  const hfRevision = values["--hf-revision"];
+  if (hfRevision !== undefined && !HF_COMMIT_RE.test(hfRevision)) {
+    return { error: "--hf-revision must be a 40-character lowercase hex commit hash" };
+  }
   const ints = readPositiveInts(values, !launch);
   if (ints.error !== null) return { error: ints.error };
   if (ints.pid !== null && !location.loopback && !launch) {

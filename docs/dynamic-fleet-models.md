@@ -346,7 +346,12 @@ states in, decisions out. `planProfileSwitch`
 plan` and `apply-profile`. Since #726, `applyResidencyProfile` passes
 `operation.lifecycle`, so `profile-transition.ts` wraps the executor deps
 in `withResidencyLifecycle`
-(`packages/remote/src/residency/lifecycle-steps.ts`). Each hop is a
+(`packages/remote/src/residency/lifecycle-steps.ts`). A profile-switch
+replacement takes its group from the manifest's `llamactl.io/residency-group`
+label; when there is no label, it takes the catalog `residencyGroup` of the
+ModelRun's resolved target rel or the ModelHost's hosted rel
+(`residencyGroupOf` in apply-profile.ts), and the label always wins. Each hop
+is a
 `RESIDENCY_TRANSITIONS` edge: a victim walks `ready` → `draining` →
 `unloading` → `downloaded`|`failed`; a replacement walks → `loading` →
 `warming` → `ready`|`failed`; an observed same-group occupant refuses
@@ -754,6 +759,107 @@ unstaged rel is refused. The freeze, pin and applied rows come from the
 shared overrides file. `applyQualification` is called without a writer, so
 `autoApply: true` still reports `proposed` and nothing is written.
 
+### Policy and evidence files
+
+`llamactl qualification propose` and `llamactl qualification apply` both
+take `--policy <file>` and `--evidence <file>`. The policy file is
+validated by `PromotionPolicySchema`, the evidence file by
+`parsePromotionEvidence` against `PromotionEvidenceSchema` (both
+`packages/core/src/qualification/promotion.ts`). Both are read and
+validated before any decision runs, and every failure — an unreadable
+file, malformed JSON, a schema refusal — comes back as one line on
+stderr under `qualification <verb>:`, never as a stack trace
+(`parseProposeFile`, `packages/cli/src/commands/qualification.ts`).
+
+The policy top level is strict: `thresholds` is required, `autoApply` is
+an optional boolean defaulting to false, and `demotion` is optional (its
+floors are the table under Demotion above). Anything else — an
+`autoapply` typo, a missing `thresholds` — is refused with
+`invalid policy file '<path>': <issues>`.
+
+`thresholds` is keyed by the target rung, so `candidate`, `validated` or
+`production`, and each value is a full `PromotionThresholdsSchema` set:
+all nine keys are required there and unknown keys are refused.
+`proposePromotion` reads the set for the rung that `nextStage` gives the
+declared stage (`packages/core/src/qualification/stages.ts`), so an
+`experimental` rel needs `thresholds.candidate`, a `candidate` rel needs
+`thresholds.validated` and a `validated` rel needs
+`thresholds.production`. A rel whose next rung has no key there prints
+`none <rel>: no-thresholds`.
+
+The `thresholds` object itself is the one part of the policy that is not
+strict. A misspelled rung key such as `Candidate`, or a key that is not
+a target at all (`experimental`, `degraded`), is dropped without an
+error: the policy parses and the same rel still reads `no-thresholds`,
+so check the rung names against the ladder.
+
+The evidence file holds `evaluatedTasks` (a required non-negative
+integer), an optional `evidenceRef`, and the eight metrics in
+`PROMOTION_METRICS` order: `firstAttemptSuccess`, `repairSuccess`,
+`toolCallCorrectness`, `structuredOutputValidity`, `regression`,
+`improvement`, `memoryStability`, `runtimeReliability`. Ratios fall in
+[0, 1] and `improvement` falls in [-1, 1], so percent-scaled numbers are
+refused, and the schema is strict, so an unknown key is refused too —
+both as `invalid evidence file '<path>': <issues>`. Every metric is
+optional in the file, but a promotion needs all eight plus
+`evaluatedTasks` >= `minEvaluatedTasks`; otherwise the decision is
+`insufficient-evidence`.
+
+`llamactl qualification evidence` prints a ready-to-use evidence file on
+stdout, but only `--baseline-run-id` supplies `regression` and
+`improvement`, so evidence built without a baseline always reads
+`insufficient-evidence`.
+
+Comparisons are strict in one direction only: a metric fails when it is
+below its `min*` threshold, or when `regression` is above
+`maxRegression`. A value exactly on a threshold passes.
+
+The two files below are a worked example — a policy that opens the
+`experimental` rung, and evidence that clears it:
+
+```json
+{
+  "thresholds": {
+    "candidate": {
+      "minEvaluatedTasks": 50,
+      "minFirstAttemptSuccess": 0.6,
+      "minRepairSuccess": 0.5,
+      "minToolCallCorrectness": 0.7,
+      "minStructuredOutputValidity": 0.9,
+      "maxRegression": 0.1,
+      "minImprovement": 0.05,
+      "minMemoryStability": 0.8,
+      "minRuntimeReliability": 0.85
+    }
+  },
+  "autoApply": false
+}
+```
+
+```json
+{
+  "evaluatedTasks": 64,
+  "evidenceRef": "matrix:<model>@<run>;baseline=<model>@<run>",
+  "firstAttemptSuccess": 0.72,
+  "repairSuccess": 0.61,
+  "toolCallCorrectness": 0.83,
+  "structuredOutputValidity": 0.97,
+  "regression": 0.04,
+  "improvement": 0.12,
+  "memoryStability": 0.91,
+  "runtimeReliability": 0.93
+}
+```
+
+On an `experimental` rel, `llamactl qualification propose <rel>
+--evidence evidence.json --policy policy.json` prints
+`proposal <rel> experimental -> candidate` and then
+`apply: proposed (nothing written; autoApply has no writer here)`,
+because `propose` never injects a writer (see Demotion). The same two
+files under `llamactl qualification apply` write the applied row only
+when `autoApply` is true; with it off that verb reports
+`apply: proposed (nothing written; policy autoApply is off)`.
+
 ## Overrides
 
 Pin/freeze/applied override rows live in `qualification-overrides.tsv`
@@ -1151,6 +1257,106 @@ The bulk form `llamactl pull <hf-repo> [target-dir]` runs `hf download <repo> --
 
 The `hf` binary resolves through `resolveHfBin` (`packages/core/src/pull.ts`): `LOCAL_AI_HF_BIN` wins when set, then `hf` or `huggingface-cli` on `PATH`, then the literal `hf`; the token resolves from `HF_TOKEN`, then `HUGGING_FACE_HUB_TOKEN`, then `$HF_HOME/token` (default `~/.cache/huggingface/token`).
 
+### Rolling back a promotion or a pulled candidate
+
+A promotion is one row in one file, and a rollback is one more write to
+that row. There is no history to rewind.
+
+`llamactl catalog promote <profile> <best|vision|balanced|fast> <rel-or-alias>`
+(`packages/cli/src/commands/catalog.ts`) writes the preset-override row
+and prints `Promoted <rel>`, then `profile=<profile> preset=<preset>`. The
+row is written before either line, so both lines mean the write landed.
+
+A target that ends in `.gguf` or contains `/` is kept verbatim, and
+nothing checks that it is in the catalog or on disk. Any other target
+goes through `resolveTarget`, and one that does not resolve is refused
+with `Unknown model target: <arg>`. The two other refusals are
+`Unknown profile: <profile>` and
+`Unknown preset: <preset> (expected best|vision|balanced|fast)`. Fewer
+than three arguments prints the promote usage on stderr and exits 1;
+`-h`/`--help` prints the same usage and exits 0 once three arguments are
+present. An experimental rel is refused too: `writePresetOverride`
+throws `ExperimentalPresetPromotionError` before it touches the file, and
+`catalog promote` prints `catalog promote: <refusal>` on stderr and exits 1
+(see [Qualification and promotion](#qualification-and-promotion)).
+
+With `--node` the row is written on that node through the `promote`
+procedure, and a failure prints
+`promote: remote call to '<node>' failed: <message>` and exits 1 — the
+local file is never touched.
+
+The rows live in `LOCAL_AI_PRESET_OVERRIDES_FILE`, which defaults to
+`preset-overrides.tsv` under the runtime dir (`packages/core/src/env.ts`).
+The column layout is in [tsv-schemas.md](tsv-schemas.md).
+
+`writePresetOverride` (`packages/core/src/presets.ts`) keeps one row per
+`(profile, preset)`: it removes the matching row and appends the new row
+at the end of the file. It also drops `#` comments and malformed rows,
+because it rewrites only the rows `readPresetOverrides` parsed — a file
+with hand-written comments loses them on the first promote. `updated_at`
+is local time with a numeric offset such as `+0000`, with no colon in the
+offset.
+
+There is no row history, so rolling a slot back means re-running
+`catalog promote` with the previous rel. That writes a new row with a new
+`updated_at`; it is a re-promotion, not a revert.
+
+`llamactl catalog promotions` prints the current state, one
+`profile=<profile> preset=<preset> model=<rel> updated_at=<updated_at>`
+line per row (`formatPromotionsList`). With no rows it prints
+`No preset promotions recorded` and exits 1, so an empty promotion list
+is a non-zero exit by design.
+
+The CLI has no `unpromote` verb. A row is removed by one of three levers:
+the `promoteDelete` procedure (`packages/remote/src/router.ts`), the MCP
+tool `llamactl.catalog.promoteDelete`
+(`packages/mcp/src/tools/mutations.ts`), and the Ops Chat tool of the
+same name at tier `mutation-destructive`
+(`packages/remote/src/ops-chat/dispatch.ts`).
+
+The MCP tool accepts `dryRun: true`, which previews
+`would remove (<profile>, <preset>) → <rel>`, or
+`no promotion found for (<profile>, <preset>) — no-op` when there is no
+row. A wet call returns `ok`, `removed` and the remaining `promotions`.
+Underneath, `deletePresetOverride` reports a no-op as `removed: false`
+and deletes the file when the last row goes. Another way out: pinning the
+rel `experimental` leaves the row on disk, but `resolvePreset` skips it and
+falls through to the next layer, reporting the skip on
+`skippedExperimental`. That does not help when the row's rel is also the
+builtin default, because the builtin is returned even when it is pinned
+experimental (see
+[Qualification and promotion](#qualification-and-promotion)).
+
+`llamactl uninstall <rel> [--force]` (`packages/core/src/uninstall.ts`,
+`packages/cli/src/commands/uninstall.ts`) does three things, in order:
+
+1. Removes the rel's file.
+2. Deletes the rel's first path segment, `<repo-dir>`, with `rm -rf` when
+   no `.gguf` other than an `mmproj` file sits directly in that dir. The
+   check reads one level only.
+3. Prunes bench and custom-catalog rows for the rel.
+
+The z13 rows are `scope: candidate`, so `--force` is not needed to
+uninstall them.
+
+Both surprises below come from that dir sweep reading exactly one level.
+
+A candidate rel names only shard 1. With a flat `<repo-dir>/<file>`
+layout the other shards keep the dir in place, so shards 2..N stay on
+disk and must be deleted by hand.
+
+With the nested `<repo>-<owner>/<rev8>/...` layout the top-level dir
+holds only the revision dir, which is never a `.gguf`, so uninstall deletes
+every revision and quant dir under it. Uninstalling
+`deepseek41-flash-1017-ud-iq1s` therefore also deletes the shards of
+`deepseek41-flash-1017-ud-iq1m`. Operator guidance: delete the shards of
+the nested rows by hand rather than with `uninstall`.
+
+Only `--force` also prunes the preset-override rows whose rel matches, and
+it reports `pruned promotion overrides for <rel>`. Without it those rows
+survive and still name the removed rel, so `catalog promotions` keeps
+listing a rel that is no longer on disk.
+
 ## GLM-5.3-Flash z13 eval record
 
 One row per GLM template arm; one column per promotion metric.
@@ -1242,7 +1448,10 @@ cannot exceed 1`, and the ratio is never clamped to 1.
 
 `--binary` gives the engine version, the engine commit and the `binary_sha256`.
 `--gguf` gives `gguf_sha256`. `hf_revision` is derived from an HF
-`snapshots/<rev>/` path unless `--hf-revision` is given. `--quant`, `--ctx`
+`snapshots/<rev>/` path unless `--hf-revision` is given. `--hf-revision` must
+be a 40-character lowercase hex commit hash, the same check
+`bench schedule add` applies; any other value is refused before the engine is
+contacted. `--quant`, `--ctx`
 and `--flags` fill their fields. Each `PROVENANCE_UNAVAILABLE_FIELDS` field
 (`packages/eval/src/matrix/types.ts`) — `engine_version`,
 `engine_commit`, `binary_sha256`, `gguf_sha256`, `hf_revision`, `quant`, `ctx` and `flags` — is either a value or null with a reason in `provenance.unavailable`.

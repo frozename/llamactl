@@ -53,6 +53,9 @@ const GTT_OK: GttObservation = {
 
 const LOOPBACK_URL = "http://127.0.0.1:18080";
 const REMOTE_URL = "http://10.0.0.5:8080";
+const HF_REVISION_REFUSAL =
+  "eval perf: --hf-revision must be a 40-character lowercase hex commit hash";
+const VALID_HF_REVISION = "0123456789abcdef0123456789abcdef01234567";
 
 function perfSeams(): (seams: EvalPerfTestSeams) => void {
   const setSeams = Reflect.get(evalCmd, "__setEvalPerfTestSeams") as unknown;
@@ -505,6 +508,95 @@ test("--hf-revision is recorded verbatim in provenance (kills: dropping the hf_r
     throw new Error("expected provenance.unavailable to be a record");
   }
   expect("hf_revision" in unavailable).toBe(false);
+});
+
+for (const [label, tail, kills] of [
+  ["a branch name", ["--hf-revision", "main"], "accepting a branch name as a pinned revision"],
+  [
+    "an uppercase commit hash",
+    ["--hf-revision", VALID_HF_REVISION.toUpperCase()],
+    "case-insensitive match",
+  ],
+  [
+    "a 39-character hash",
+    [`--hf-revision=${VALID_HF_REVISION.slice(1)}`],
+    "accepting a shortened commit hash",
+  ],
+  ["a 41-character hash", ["--hf-revision", `${VALID_HF_REVISION}0`], "missing ^/$ anchors"],
+  [
+    "a hash with trailing whitespace",
+    ["--hf-revision", `${VALID_HF_REVISION} `],
+    "trimming before validation",
+  ],
+  ["an empty value", ["--hf-revision="], "accepting empty"],
+] as const) {
+  test(`--hf-revision as ${label} is refused before the engine is contacted (kills: ${kills})`, async () => {
+    const prov = provenanceFakes({});
+    const run = fakeRunPerfSuite();
+    const engineFetch = fakeEngineFetch(["m"]);
+    let engineRequests = 0;
+    const countingFetch = ((input: string | URL | Request): Promise<Response> => {
+      engineRequests += 1;
+      return engineFetch(input);
+    }) as typeof fetch;
+    perfSeams()({
+      platform: "darwin",
+      fetchImpl: countingFetch,
+      provenanceReaders: prov.readers,
+      runPerfSuite: run.runPerfSuite,
+    });
+    const dbPath = join(tmp, "perf.sqlite");
+
+    const { result, stderr } = await captureProcessStreams(() =>
+      runEval(
+        perfArgv(dbPath, ["--url", LOOPBACK_URL, "--engine", "llamacpp", "--model", "m", ...tail]),
+      ),
+    );
+
+    expect(result).toBe(1);
+    expect(stderr).toContain(HF_REVISION_REFUSAL);
+    expect(run.calls).toHaveLength(0);
+    expect(engineRequests).toBe(0);
+  });
+}
+
+test("--launch --hf-revision main is refused before launch validation (kills: placing the check after prepareRequestedLaunch, or only on the non-launch path)", async () => {
+  const prov = provenanceFakes({});
+  const run = fakeRunPerfSuite();
+  const engineFetch = fakeEngineFetch(["m"]);
+  let engineRequests = 0;
+  const countingFetch = ((input: string | URL | Request): Promise<Response> => {
+    engineRequests += 1;
+    return engineFetch(input);
+  }) as typeof fetch;
+  perfSeams()({
+    platform: "darwin",
+    fetchImpl: countingFetch,
+    provenanceReaders: prov.readers,
+    runPerfSuite: run.runPerfSuite,
+  });
+  const dbPath = join(tmp, "perf.sqlite");
+
+  const { result, stderr } = await captureProcessStreams(() =>
+    runEval(
+      perfArgv(dbPath, [
+        "--url",
+        LOOPBACK_URL,
+        "--engine",
+        "llamacpp",
+        "--model",
+        "m",
+        "--launch",
+        "--hf-revision",
+        "main",
+      ]),
+    ),
+  );
+
+  expect(result).toBe(1);
+  expect(stderr).toContain(HF_REVISION_REFUSAL);
+  expect(run.calls).toHaveLength(0);
+  expect(engineRequests).toBe(0);
 });
 
 test("non-loopback --url without --pid sets no host readers and names the remote host (kills: reading this host's GTT for a remote engine)", async () => {

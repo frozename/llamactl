@@ -673,7 +673,7 @@ function validateSlotsArg(
 
 const QUANT_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 
-const HF_COMMIT_RE = /^[0-9a-f]{40}$/;
+export const HF_COMMIT_RE = /^[0-9a-f]{40}$/;
 
 function assertDeclaredHfRevision(req: { scheduleId: string; hfRevision?: string }): void {
   if (req.hfRevision !== undefined && !HF_COMMIT_RE.test(req.hfRevision)) {
