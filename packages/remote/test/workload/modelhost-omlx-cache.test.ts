@@ -27,6 +27,7 @@ import {
   type StartModelHostOptions,
   stopModelHost,
 } from "../../src/server/modelhost.js";
+import { prepareOmlxCacheLaunch } from "../../src/server/omlx-cache-launch.js";
 import {
   modelHostPath,
   parseModelHost,
@@ -218,6 +219,64 @@ function openLogDescriptors(path: string): number {
       }
     }).length;
 }
+
+test("oMLX managed cache accepts the generated long-path Python launcher", async () => {
+  const root = makeTempRuntime();
+  using cleanup = { [Symbol.dispose]: root.cleanup };
+  const { binary, interpreter } = installFixture(
+    join(root.devStorage, "long-launcher-path".repeat(8)),
+  );
+  const bootEnv = {
+    LLAMACTL_MODELS_DIR: root.modelsDir,
+    LLAMACTL_RUNTIME_DIR: root.runtimeDir,
+    workloadName: name,
+  };
+  const spec = {
+    engine: "omlx" as const,
+    binary,
+    endpoint: { host: "127.0.0.1", port: 18482 },
+    hostedModels: [{ rel, omlx: { max_context_window: 8192 } }],
+    omlxCacheEpoch: 0,
+    timeoutSeconds: 10,
+    extraArgs: [],
+  };
+  mkdirSync(join(root.modelsDir, rel), { recursive: true });
+  writeFileSync(join(root.modelsDir, rel, "weights.safetensors"), "synthetic input");
+  await ENGINES.omlx.prepareLaunch?.(spec, bootEnv);
+  const command = ENGINES.omlx.buildBootCommand(spec, bootEnv);
+  const env = { HOME: root.devStorage, PATH: "/usr/bin:/bin" };
+  const direct = prepareOmlxCacheLaunch(command, env, rel, 0);
+  const directLauncher = readFileSync(binary, "utf8");
+  const launcher = `#!/bin/sh
+'''exec' '${interpreter}' "$0" "$@"
+' '''
+${directLauncher.slice(directLauncher.indexOf("\n") + 1)}`;
+  writeFileSync(binary, launcher);
+  expect(execFileSync(binary, ["--help"], { env, encoding: "utf8", timeout: 5000 })).toContain(
+    "--paged-ssd-cache-dir",
+  );
+
+  const managed = prepareOmlxCacheLaunch(command, env, rel, 0);
+  expect(managed.args).toContain("--paged-ssd-cache-dir");
+  expect(managed.args).not.toEqual(direct.args);
+  expect(prepareOmlxCacheLaunch(command, env, rel, 0).args).toEqual(managed.args);
+  expect(() => managed.verifyCacheInputs?.()).not.toThrow();
+
+  writeFileSync(binary, directLauncher);
+  expect(() => managed.verifyCacheInputs?.()).toThrow("oMLX cache inputs changed before spawn");
+
+  const other = installFixture(join(root.devStorage, "other-installation"));
+  for (const unsupported of [
+    launcher.replace('"$@"', ""),
+    launcher + "\n# unrelated body\n",
+    launcher.replace(interpreter, other.interpreter),
+  ]) {
+    writeFileSync(binary, unsupported);
+    expect(() => prepareOmlxCacheLaunch(command, env, rel, 0)).toThrow(
+      "oMLX cache mode requires a supported Python launcher",
+    );
+  }
+});
 
 test("the ModelHost reuses exact oMLX cache paths and rotates on every relevant input", async () => {
   const root = makeTempRuntime();

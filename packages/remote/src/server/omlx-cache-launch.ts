@@ -41,9 +41,11 @@ import {
 const MAX_FILES = 65_536;
 const MAX_DEPTH = 32;
 const CACHE_ENV = /^(?:PYTHON|LD_|DYLD_)/;
-const STOCK_LAUNCHER =
-  /^#!(\/[^\s]+)\n(?:# -\*- coding: utf-8 -\*-\n)?(?:import re\n)?import sys\nfrom omlx\.cli import main\nif __name__ == (?:'__main__'|"__main__"):\n/;
-
+const STOCK_SHEBANG = /^#!(\/[^\s]+)\n/;
+// Python installers use this trampoline when the interpreter path cannot fit a shebang.
+const STOCK_SHELL_TRAMPOLINE = /^#!\/bin\/sh\n'''exec' '(\/[^'\r\n]+)' "\$0" "\$@"\n' '''\n/;
+const STOCK_LAUNCHER_ENTRY =
+  /^(?:# -\*- coding: utf-8 -\*-\n)?(?:import re\n)?import sys\nfrom omlx\.cli import main\nif __name__ == (?:'__main__'|"__main__"):\n/;
 const STOCK_LAUNCHER_BODIES = new Set([
   "    sys.exit(main())",
   `    if sys.argv[0].endswith("-script.pyw"):
@@ -155,8 +157,12 @@ function inspectInstalledBuild(binary: string, env: NodeJS.ProcessEnv): Installe
   const launcherFile = statSync(binary);
   if (!launcherFile.isFile() || launcherFile.size > 16_384) return undefined;
   const script = readFileSync(binary, "utf8");
-  const header = STOCK_LAUNCHER.exec(script);
-  if (header === null || !STOCK_LAUNCHER_BODIES.has(script.slice(header[0].length).trimEnd())) {
+  const trampoline = STOCK_SHELL_TRAMPOLINE.exec(script);
+  const header = trampoline ?? STOCK_SHEBANG.exec(script);
+  if (header === null) return undefined;
+  const source = script.slice(header[0].length);
+  const entry = STOCK_LAUNCHER_ENTRY.exec(source);
+  if (entry === null || !STOCK_LAUNCHER_BODIES.has(source.slice(entry[0].length).trimEnd())) {
     return undefined;
   }
   const interpreter = header[1];
@@ -190,6 +196,7 @@ function inspectInstalledBuild(binary: string, env: NodeJS.ProcessEnv): Installe
 
   const venv = dirname(dirname(interpreter));
   const boundary = [binary, interpreter, join(venv, "pyvenv.cfg"), cliPath];
+  if (trampoline !== null) boundary.push("/bin/sh");
   return {
     version: probe.version,
     paths: [...boundary, probe.engine, ...probe.imports],
