@@ -151,6 +151,11 @@ export const OPS_CHAT_TOOLS = [
     tier: "mutation-dry-run-safe",
     surfaces: OPS_CHAT_AND_MCP_SURFACES,
   },
+  {
+    name: "llamactl.residency.cancelOperation",
+    tier: "mutation-destructive",
+    surfaces: OPS_CHAT_AND_MCP_SURFACES,
+  },
   { name: "llamactl.residency.evictIdle", tier: "read", surfaces: OPS_CHAT_AND_MCP_SURFACES },
   { name: "llamactl.residency.plan", tier: "read", surfaces: OPS_CHAT_AND_MCP_SURFACES },
   { name: "llamactl.residency.status", tier: "read", surfaces: OPS_CHAT_AND_MCP_SURFACES },
@@ -647,6 +652,19 @@ async function executeMutationDestructiveTool(
         async (): Promise<unknown> => await caller.projectRemove(payload),
       );
     }
+    case "llamactl.residency.cancelOperation": {
+      // #284 (DF-11): the cancel is process-local — it reaches only profile
+      // switches running in the process that hosts this router caller. The dry
+      // run previews the intent and never reaches the procedure, so no abort
+      // is delivered and no operation store is opened.
+      const operationId = requireString(args, "operationId");
+      return await dryRunOr(
+        dryRun,
+        { dryRun: true, wouldCancel: { operationId } },
+        async (): Promise<unknown> =>
+          await caller.residencyCancelOperation({ operationId, confirm: true }),
+      );
+    }
   }
 }
 
@@ -768,6 +786,29 @@ export function opsChatStopRefusal(
   return null;
 }
 
+/**
+ * #284 (DF-11): refusal detector for the residency operator cancel. The
+ * procedure answers not-found, already-terminal and not-owned-by-this-process
+ * as an `ok: false` payload rather than throwing, so dispatch turns that into a
+ * failed run carrying `cancel_refused` while keeping the payload in `result`.
+ * A dry-run preview has no `ok: false`, so it never matches.
+ */
+function residencyCancelRefusal(
+  name: OpsChatToolName,
+  result: unknown,
+): { code: string; message: string } | null {
+  if (name !== "llamactl.residency.cancelOperation") return null;
+  const record = asRecord(result);
+  if (record?.["ok"] !== false) return null;
+  const outcome = record["outcome"];
+  const detail = record["detail"];
+  if (typeof outcome !== "string" || typeof detail !== "string") return null;
+  return {
+    code: "cancel_refused",
+    message: `residencyCancelOperation ${outcome}: ${detail}`,
+  };
+}
+
 async function executeToolCall(
   caller: Caller,
   name: OpsChatToolName,
@@ -811,7 +852,9 @@ export async function dispatchOpsChatTool(
 
     const result = await executeToolCall(caller, input.name, input.arguments, input.dryRun);
 
-    const refusal = opsChatStopRefusal(input.name, input.arguments, result);
+    const refusal =
+      opsChatStopRefusal(input.name, input.arguments, result) ??
+      residencyCancelRefusal(input.name, result);
     if (refusal !== null) {
       return {
         ok: false,
