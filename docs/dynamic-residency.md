@@ -624,6 +624,8 @@ Use the following comparison units for each scenario and window. Record sample c
 | Memory                  | Peak unified memory in bytes, pressure readings with platform source, and swap-in and swap-out deltas in bytes over each window.  |
 | Engine telemetry        | Decode and prefill tokens/second, slot occupancy and deferral from the #249 collector, with counter resets identified per window. |
 
+Record the actual acquisition interval of each memory and swap sample. Use a reading completed at or before the start and a reading begun at or after the cutoff to bracket the swap counter delta. Report the elapsed measurement interval and any time outside the workload window. Use readings taken inside the window to grade peak memory and pressure. Bind samples to one capture and counter source generation. A counter reset or missing boundary leaves swap evidence unavailable. On Apple Silicon, physical bytes minus free pages is a conservative host-wide observation that includes cached memory. Record the accounting scope with the peak.
+
 Validate the Book interactive and maintenance scenarios against the consumer's existing quorum rules. Check the required role sets, the protected large-node executor, the fixed embedding identity and deferred background judging under request overlap and failure. Record consumer-visible completed tasks and the observed state of each required role. Preserve the configured models, embedding space and consumer policy.
 
 ### Isolated process preflight and smoke probe
