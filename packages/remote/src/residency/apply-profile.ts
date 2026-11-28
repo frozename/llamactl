@@ -450,7 +450,7 @@ function residencyGroupOf(workloadsDir: string, workload: string): string | unde
   try {
     const manifest = loadWorkloadByNameAny(workload, workloadsDir);
     const label = residencyGroupLabelOf(manifest.metadata.labels);
-    if (label !== undefined && label !== "") {
+    if (label !== undefined) {
       return label;
     }
     if (manifest.kind === "ModelHost") {

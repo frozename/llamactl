@@ -8,7 +8,11 @@ import { setResidencyLeaseRegistry } from "@llamactl/core/residency/leases";
  * At base apply-profile's groupOf is label-only, so PC1-PC4 fail BY
  * ASSERTION while PG1-PG3 pin the behavior that must not change.
  */
-import { RESIDENCY_GROUPS, type ResidencyState } from "@llamactl/core/residency/lifecycle";
+import {
+  RESIDENCY_GROUPS,
+  type ResidencyGroupDeclaration,
+  type ResidencyState,
+} from "@llamactl/core/residency/lifecycle";
 import {
   type OkPlan,
   type PlannerWorkload,
@@ -43,6 +47,7 @@ const NOW = 1_000_000_000;
 const GROUP_LABEL = "llamactl.io/residency-group";
 const PROFILES_ANNOTATION = "llamactl.io/residency-profiles";
 const GROUP = "z13-large-gpu";
+const OTHER_GROUP = "other-group";
 const GLM_REL = "GLM-5.3-Flash-AJ-GGUF/AJ-IQ2_XXS/GLM-5.3-Flash-AJ-IQ2_XXS-00001-of-00002.gguf";
 const UNCAT = "org/repo/run.gguf";
 
@@ -358,6 +363,38 @@ describe("applyResidencyProfile catalog residency-group fallback", () => {
       state: "ready",
       group: GROUP,
     });
+  });
+
+  test("PG4: a residency-group label wins over the catalog group of a cataloged target", async () => {
+    // Declare the label's group for this case only: an undeclared group is
+    // refused UnknownGroup, which would mask whether the label or the catalog
+    // row supplied membership.
+    const declared = RESIDENCY_GROUPS as ResidencyGroupDeclaration[];
+    declared.push({ name: OTHER_GROUP, exclusive: true });
+    try {
+      saveRun("code-b", "code", { group: OTHER_GROUP, target: GLM_REL });
+      seed("deepseek-x", "ready", GROUP);
+      const logs: string[] = [];
+
+      const result = await apply(planFor(), logs, () => false);
+
+      expect(result.ok).toBe(true);
+      expect(codeStartStep(result)?.status).toBe("ok");
+      expect(stepCalls).toContainEqual(["start", "code-b"]);
+      expect(withStore((store) => store.getResidencyState("code-b"))).toMatchObject({
+        state: "ready",
+        group: OTHER_GROUP,
+      });
+      expect(withStore((store) => store.getResidencyState("deepseek-x"))).toMatchObject({
+        state: "ready",
+        group: GROUP,
+      });
+    } finally {
+      declared.splice(
+        declared.findIndex((group) => group.name === OTHER_GROUP),
+        1,
+      );
+    }
   });
 
   test("PG3: the stop walk never picks up the victim target's catalog group", async () => {
