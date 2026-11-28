@@ -7,7 +7,10 @@ import { hashToken } from "../src/server/auth.js";
 import {
   createTunnelClient,
   createTunnelServer,
+  encodeTunnelMessage,
+  parseTunnelMessage,
   type TunnelClient,
+  type TunnelMessage,
   type TunnelReq,
   type TunnelServer,
   type TunnelSubscription,
@@ -147,6 +150,83 @@ function errorFromOutcome(outcome: NextOutcome): Error {
   return outcome.error;
 }
 
+interface RawCentral {
+  client: TunnelClient;
+  frames: TunnelMessage[];
+  sendReq: (id: string) => void;
+}
+
+/** A bare central that acks the hello, forwards raw req frames and records
+ *  every frame the client ships, so tests can count terminal frames and
+ *  reuse a req id (which TunnelServer.sendSubscribe never does). */
+async function connectRaw(
+  handleSubscription: (req: TunnelReq) => TunnelSubscription,
+): Promise<RawCentral> {
+  const frames: TunnelMessage[] = [];
+  let peer: { send: (data: string) => void } | null = null;
+  const bun = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req, srv) {
+      return srv.upgrade(req) ? undefined : new Response("404", { status: 404 });
+    },
+    websocket: {
+      message(ws, raw): void {
+        const msg = parseTunnelMessage(typeof raw === "string" ? raw : raw.toString("utf8"));
+        if (!msg) return;
+        frames.push(msg);
+        if (msg.type === "hello") {
+          peer = ws;
+          ws.send(encodeTunnelMessage({ type: "hello-ack", serverTime: new Date().toISOString() }));
+        }
+      },
+    },
+  });
+  cleanups.push(() => {
+    void bun.stop(true);
+  });
+  const client = createTunnelClient({
+    url: `ws://127.0.0.1:${String(bun.port ?? 0)}/tunnel`,
+    bearer: BEARER,
+    nodeName: NODE,
+    handleRequest: (): Promise<unknown> => Promise.resolve(null),
+    handleSubscription,
+    initialAttemptTimeoutMs: 2_000,
+    heartbeat: { intervalMs: 0 },
+  });
+  await client.start();
+  cleanups.push(() => {
+    client.stop();
+  });
+  return {
+    client,
+    frames,
+    sendReq: (id: string): void => {
+      if (!peer) throw new Error("no tunnel peer connected");
+      peer.send(
+        encodeTunnelMessage({
+          type: "req",
+          id,
+          method: "anything",
+          params: { type: "subscription", input: null },
+        }),
+      );
+    },
+  };
+}
+
+async function waitUntil(predicate: () => boolean): Promise<void> {
+  const deadline = Date.now() + 1_000;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("timed out waiting for condition");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+function streamDones(frames: TunnelMessage[], id: string): TunnelMessage[] {
+  return frames.filter((f) => f.type === "stream-done" && f.id === id);
+}
+
 describe("tunnel client: subscription retention (#367)", () => {
   test("a subscription that completes synchronously inside subscribe() is not retained (#367)", async () => {
     let cancels = 0;
@@ -265,5 +345,100 @@ describe("tunnel client: subscription retention (#367)", () => {
     expect(events).toEqual(["async-event"]);
     client.stop();
     expect(cancels).toBe(0);
+  });
+
+  test("a stale subscription's late terminal does not unregister a newer one sharing its id (#367)", async () => {
+    const cancels = [0, 0];
+    const handlers: Parameters<TunnelSubscription["subscribe"]>[0][] = [];
+    const { client, sendReq } = await connectRaw(() => ({
+      subscribe(h): { cancel: () => void } {
+        const slot = handlers.length;
+        handlers.push(h);
+        return {
+          cancel: (): void => {
+            cancels[slot] = (cancels[slot] ?? 0) + 1;
+          },
+        };
+      },
+    }));
+    sendReq("dup");
+    await waitUntil(() => handlers.length === 1);
+    sendReq("dup");
+    await waitUntil(() => handlers.length === 2);
+    // The older subscription terminates late, after the newer one has
+    // taken over the id: it must not evict the newer handle.
+    handlers[0]?.onComplete();
+    client.stop();
+    expect(cancels).toEqual([0, 1]);
+  });
+
+  test("a stale subscription's late error does not unregister a newer one sharing its id (#367)", async () => {
+    const cancels = [0, 0];
+    const handlers: Parameters<TunnelSubscription["subscribe"]>[0][] = [];
+    const { client, sendReq } = await connectRaw(() => ({
+      subscribe(h): { cancel: () => void } {
+        const slot = handlers.length;
+        handlers.push(h);
+        return {
+          cancel: (): void => {
+            cancels[slot] = (cancels[slot] ?? 0) + 1;
+          },
+        };
+      },
+    }));
+    sendReq("dup-err");
+    await waitUntil(() => handlers.length === 1);
+    sendReq("dup-err");
+    await waitUntil(() => handlers.length === 2);
+    handlers[0]?.onError(new Error("late boom"));
+    client.stop();
+    expect(cancels).toEqual([0, 1]);
+  });
+
+  test("a handler that completes twice ships exactly one stream-done (#367)", async () => {
+    const { frames, sendReq } = await connectRaw((req) => ({
+      subscribe(h): { cancel: () => void } {
+        if (req.id === "double-complete") {
+          h.onComplete();
+          h.onComplete();
+          queueMicrotask(() => {
+            h.onComplete();
+          });
+        } else {
+          setTimeout(() => {
+            h.onComplete();
+          }, 20);
+        }
+        return { cancel: (): void => undefined };
+      },
+    }));
+    sendReq("double-complete");
+    sendReq("fence");
+    await waitUntil(() => streamDones(frames, "fence").length === 1);
+    expect(streamDones(frames, "double-complete")).toHaveLength(1);
+  });
+
+  test("a handler that errors then completes ships exactly one stream-done (#367)", async () => {
+    const { frames, sendReq } = await connectRaw((req) => ({
+      subscribe(h): { cancel: () => void } {
+        if (req.id === "error-then-complete") {
+          queueMicrotask(() => {
+            h.onError(new Error("first terminal"));
+            h.onComplete();
+          });
+        } else {
+          setTimeout(() => {
+            h.onComplete();
+          }, 20);
+        }
+        return { cancel: (): void => undefined };
+      },
+    }));
+    sendReq("error-then-complete");
+    sendReq("fence");
+    await waitUntil(() => streamDones(frames, "fence").length === 1);
+    const dones = streamDones(frames, "error-then-complete");
+    expect(dones).toHaveLength(1);
+    expect(dones[0]).toMatchObject({ ok: false });
   });
 });
