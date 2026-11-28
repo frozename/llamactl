@@ -104,8 +104,11 @@ Changing availability:
 - Custom rows come from `LOCAL_AI_CUSTOM_CATALOG_FILE` (default
   `curated-models.tsv` under the runtime dir). `listCatalog`
   concatenates them after the builtins; it does not merge them into
-  builtin rows. There are no override semantics — a custom row with a
-  builtin's id is a second row, not a replacement.
+  builtin rows. `catalog list` shows a custom row with a builtin's id or
+  rel as a second row, not a replacement, but the proxy and the routing
+  stage read the last row per rel, and a catalog-id pin the last row
+  carrying that id (see [What declared availability does at the
+  proxy](#what-declared-availability-does-at-the-proxy)).
 
 ### Adding custom candidate rows
 
@@ -190,6 +193,57 @@ those with `llamactl catalog list --json`, and the effective stage with
 `Usage: llamactl catalog status <rel> [--json]` and exits 1. `catalog status`
 has no node dispatch: it always reads the local catalog and the local
 `$LLAMA_CPP_MODELS`.
+
+### What declared availability does at the proxy
+
+Sole actor. Catalog `availability` changes behaviour in one function only:
+`declaredUnavailableModels` (`packages/core/src/openaiProxy.ts`). No other
+code acts on `availability`. `catalog list` only prints it: `formatCatalogRow`
+(`packages/core/src/catalog.ts`) writes it into the TSV meta column.
+`llamactl pull`, `llamactl apply`, `llamactl enable`, server start, keep-alive,
+eval and bench all treat a declared-unavailable rel like any other row. Once a
+route serves the rel, the proxy stops refusing it.
+
+Ingress. When `LLAMACTL_UNIFIED_PROXY` is unset or `0` (the default), every
+agent inference request goes through `proxyOpenAI`
+(`packages/remote/src/proxy/create-proxy.ts`). That is the path described here.
+
+The 503 refusal. A JSON-body request whose `model` matches no serving route is
+checked against the declared-unavailable rows first. A match is an exact pin by
+rel or by catalog id. The proxy then answers `503` with `error.code` and
+`error.type` `model_unavailable`, `param: "model"`, `reason` set to the catalog
+reason, and the message `model '<model>' is declared unavailable: <reason>`.
+There is no `Retry-After`: the condition clears only when the catalog or the
+artifact changes. This is the `model-unavailable` rejection in
+`packages/core/src/routing/capabilities.ts` (#280 D-2). It comes before the
+declared-not-loaded refusal, the `model_not_routed` 404 and the default-endpoint
+fallthrough, so with no routes at all a pin of such a row is refused instead of
+going to the default endpoint.
+
+Exemptions. A model equal to `LLAMA_CPP_SERVER_ALIAS` or `LLAMA_CPP_DEFAULT_MODEL`
+(`defaultTargetModelIds`) is exempt, and so is a catalog id whose rel is one of
+those. A rel with a live route is also exempt, because a live route wins.
+
+Override rules. The catalog is read builtin rows first, then custom rows, and the
+last row for a rel wins. A later row that declares the rel `available`, or
+carries no `availability`, clears an earlier unavailable declaration.
+`catalogQualificationStages` (`packages/core/src/workloadRuntime.ts`) applies the
+same rule to the routing stage. A catalog-id pin resolves through the last row
+carrying that id, so a custom row that reuses a builtin's id under another rel
+redirects that id to the custom rel. `listCatalog` still lists every row.
+`catalog add` refuses an existing rel with `Catalog already contains <rel>`
+(`packages/core/src/catalogWriter.ts`), so such a row has to be hand-written in
+the custom catalog file. The next request or `/v1/models` call sees the edit.
+
+`/v1/models`. Plain `/v1/models` returns only `object` and `data`.
+`/v1/models?include=declared` adds the `declared` and `unavailable` arrays
+(`projectModelsResponseBody`). A repeated or comma-separated `include` works
+(`handleOpenAIRoute`, `packages/remote/src/server/serve.ts`). Each `unavailable`
+entry carries `id` (the rel), `object: "model"`, `created: 0`, `owned_by:
+"llamactl-catalog"`, `catalogId`, `status: "unavailable"`, `reason` and
+`routable: false`. Entries are sorted by rel, and a rel with a live route or a
+default-target id is left out. For the stage on these entries, see
+[Qualification and promotion](#qualification-and-promotion).
 
 ## Residency states and exclusion
 
@@ -758,6 +812,107 @@ stage, falling back to the catalog stage, then the pin stage, and an
 unstaged rel is refused. The freeze, pin and applied rows come from the
 shared overrides file. `applyQualification` is called without a writer, so
 `autoApply: true` still reports `proposed` and nothing is written.
+
+### Policy and evidence files
+
+`llamactl qualification propose` and `llamactl qualification apply` both
+take `--policy <file>` and `--evidence <file>`. The policy file is
+validated by `PromotionPolicySchema`, the evidence file by
+`parsePromotionEvidence` against `PromotionEvidenceSchema` (both
+`packages/core/src/qualification/promotion.ts`). Both are read and
+validated before any decision runs, and every failure — an unreadable
+file, malformed JSON, a schema refusal — comes back as one line on
+stderr under `qualification <verb>:`, never as a stack trace
+(`parseProposeFile`, `packages/cli/src/commands/qualification.ts`).
+
+The policy top level is strict: `thresholds` is required, `autoApply` is
+an optional boolean defaulting to false, and `demotion` is optional (its
+floors are the table under Demotion above). Anything else — an
+`autoapply` typo, a missing `thresholds` — is refused with
+`invalid policy file '<path>': <issues>`.
+
+`thresholds` is keyed by the target rung, so `candidate`, `validated` or
+`production`, and each value is a full `PromotionThresholdsSchema` set:
+all nine keys are required there and unknown keys are refused.
+`proposePromotion` reads the set for the rung that `nextStage` gives the
+declared stage (`packages/core/src/qualification/stages.ts`), so an
+`experimental` rel needs `thresholds.candidate`, a `candidate` rel needs
+`thresholds.validated` and a `validated` rel needs
+`thresholds.production`. A rel whose next rung has no key there prints
+`none <rel>: no-thresholds`.
+
+The `thresholds` object itself is the one part of the policy that is not
+strict. A misspelled rung key such as `Candidate`, or a key that is not
+a target at all (`experimental`, `degraded`), is dropped without an
+error: the policy parses and the same rel still reads `no-thresholds`,
+so check the rung names against the ladder.
+
+The evidence file holds `evaluatedTasks` (a required non-negative
+integer), an optional `evidenceRef`, and the eight metrics in
+`PROMOTION_METRICS` order: `firstAttemptSuccess`, `repairSuccess`,
+`toolCallCorrectness`, `structuredOutputValidity`, `regression`,
+`improvement`, `memoryStability`, `runtimeReliability`. Ratios fall in
+[0, 1] and `improvement` falls in [-1, 1], so percent-scaled numbers are
+refused, and the schema is strict, so an unknown key is refused too —
+both as `invalid evidence file '<path>': <issues>`. Every metric is
+optional in the file, but a promotion needs all eight plus
+`evaluatedTasks` >= `minEvaluatedTasks`; otherwise the decision is
+`insufficient-evidence`.
+
+`llamactl qualification evidence` prints a ready-to-use evidence file on
+stdout, but only `--baseline-run-id` supplies `regression` and
+`improvement`, so evidence built without a baseline always reads
+`insufficient-evidence`.
+
+Comparisons are strict in one direction only: a metric fails when it is
+below its `min*` threshold, or when `regression` is above
+`maxRegression`. A value exactly on a threshold passes.
+
+The two files below are a worked example — a policy that opens the
+`experimental` rung, and evidence that clears it:
+
+```json
+{
+  "thresholds": {
+    "candidate": {
+      "minEvaluatedTasks": 50,
+      "minFirstAttemptSuccess": 0.6,
+      "minRepairSuccess": 0.5,
+      "minToolCallCorrectness": 0.7,
+      "minStructuredOutputValidity": 0.9,
+      "maxRegression": 0.1,
+      "minImprovement": 0.05,
+      "minMemoryStability": 0.8,
+      "minRuntimeReliability": 0.85
+    }
+  },
+  "autoApply": false
+}
+```
+
+```json
+{
+  "evaluatedTasks": 64,
+  "evidenceRef": "matrix:<model>@<run>;baseline=<model>@<run>",
+  "firstAttemptSuccess": 0.72,
+  "repairSuccess": 0.61,
+  "toolCallCorrectness": 0.83,
+  "structuredOutputValidity": 0.97,
+  "regression": 0.04,
+  "improvement": 0.12,
+  "memoryStability": 0.91,
+  "runtimeReliability": 0.93
+}
+```
+
+On an `experimental` rel, `llamactl qualification propose <rel>
+--evidence evidence.json --policy policy.json` prints
+`proposal <rel> experimental -> candidate` and then
+`apply: proposed (nothing written; autoApply has no writer here)`,
+because `propose` never injects a writer (see Demotion). The same two
+files under `llamactl qualification apply` write the applied row only
+when `autoApply` is true; with it off that verb reports
+`apply: proposed (nothing written; policy autoApply is off)`.
 
 ## Overrides
 
@@ -1336,6 +1491,16 @@ The 16 `PERF_METRIC_NAMES` (`packages/eval/src/perf/metrics.ts`) are
 perf metrics, not promotion metrics, so it does not fill the table above. The
 promotion cells stay `unavailable` until promotion evidence is committed.
 
+A stream that carries an engine error fails the step that sent it. When
+a `/v1/completions` or `/v1/chat/completions` stream delivers a `data:`
+chunk with a non-null `error` field, or a llama.cpp `error:` line, the
+perf client (`readEventStream`, `packages/eval/src/perf/client.ts`)
+stops reading the stream and throws `<path> stream error: <message>`.
+Every metric of that step records `<metric> failed: <path> stream error:
+<message>`, so one failed stream in a c2 or c4 burst makes that level
+`unavailable` instead of recording the throughput of the streams that
+survived.
+
 `spec_acceptance` is accepted draft tokens divided by drafted tokens, read by
 `normaliseAcceptance` (`packages/eval/src/perf/normalise.ts`) from
 `llama.cpp` `timings.draft_n`/`draft_n_accepted`, then `usage.draft_tokens`/
@@ -1594,6 +1759,15 @@ arms or engines. The Markdown output starts with `baseline: <run_id>
 (<model>, <engine>)` and `candidate: <run_id> (<model>, <engine>)` lines
 (`renderPerfDiffMd`), and `--format json` prints `baseline`, `candidate`,
 `diffs` and `provenance` (`renderPerfDiffJson`).
+
+Flags are given as `--flag value` or `--flag=value`. An unknown flag exits 1
+with `perf-diff: unknown flag '<arg>'`, a bare argument exits 1 with
+`perf-diff: unexpected argument '<arg>'`, and a flag with no value, an empty
+value, or another `--` flag where its value should be exits 1 with
+`perf-diff: missing value for <flag>`. A flag given twice exits 1 with
+`perf-diff: <flag> given more than once`. So a mistyped `--tolerance` can no
+longer silently fall back to 0, and a valueless `--db` no longer reads the
+default store.
 
 Rows are matched on suite and metric name (`diffPerfRuns`,
 `packages/eval/src/perf/diff.ts`). Each metric's direction comes from
