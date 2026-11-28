@@ -687,11 +687,12 @@ files and directories, and materialize symlinked snapshots in a separate
 staging directory. Buffered verification can warm the filesystem cache and
 reduce the free pages available at the launch fence. On macOS, a private plan
 can set `"verificationReadMode": "darwin-uncached"` to verify every file using
-`F_NOCACHE`. The probe uses `/usr/bin/python3` to set the flag on an inherited
-descriptor, then reads and hashes the file in the probe process. Check that
-the interpreter is installed and exposes `fcntl.F_NOCACHE` before the
-maintenance window. A failed uncached read blocks launch. The probe keeps the same digest and generation checks,
-then samples capacity again. The report records the completed verification
+`F_NOCACHE`. The probe resolves `python3` from the operator's `PATH` to set
+the flag on an inherited descriptor, then hashes the file in the probe
+process. Use a trusted `PATH` and confirm that its interpreter exposes
+`fcntl.F_NOCACHE` before the window. Preflight blocks if the interpreter is
+missing. A failed uncached read blocks launch. The probe performs the same
+digest and generation checks, then samples capacity again. The report records the completed verification
 mode and duration in `assetVerification`. The first request sample measures a
 fresh process. Measure cache-hit behavior separately.
 

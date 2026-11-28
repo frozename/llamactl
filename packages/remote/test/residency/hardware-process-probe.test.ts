@@ -212,6 +212,30 @@ test("uncached verification is opt-in and fails closed outside Darwin", async ()
 });
 
 test.skipIf(process.platform !== "darwin")(
+  "uncached preflight refuses when python3 is unavailable on PATH",
+  async () => {
+    const input = { ...plan("good", "kapitsa"), verificationReadMode: "darwin-uncached" as const };
+    const root = dirname(input.binary);
+    const privatePlan = join(root, "plan.json");
+    writeFileSync(privatePlan, JSON.stringify(input), { mode: 0o600 });
+    const probe = join(import.meta.dir, "../../src/residency/hardware-process-probe.ts");
+    const child = Bun.spawn([process.execPath, probe, "--preflight", privatePlan], {
+      env: { ...process.env, PATH: root },
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const [status, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+    expect(status).toBe(2);
+    const report: unknown = JSON.parse(stdout);
+    expect(report).toMatchObject({
+      status: "BLOCKED",
+      launched: false,
+      reason: "UncachedAssetReadUnavailable",
+    });
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
   "uncached verification pins a directory's contents before rechecking headroom",
   async () => {
     const input = { ...plan("good", "kapitsa"), verificationReadMode: "darwin-uncached" as const };

@@ -178,7 +178,11 @@ function fileSha256(path: string, signal: AbortSignal): Promise<string> {
   return streamSha256(createReadStream(path, { signal }));
 }
 
-async function uncachedFileSha256(path: string, signal: AbortSignal): Promise<string> {
+async function uncachedFileSha256(
+  python: string,
+  path: string,
+  signal: AbortSignal,
+): Promise<string> {
   signaled(signal);
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -186,7 +190,7 @@ async function uncachedFileSha256(path: string, signal: AbortSignal): Promise<st
     // Darwin stores F_NOCACHE on the shared open file description. The child
     // sets the flag using the variadic system ABI and exits before the probe reads.
     const result = spawnSync(
-      "/usr/bin/python3",
+      python,
       [
         "-I",
         "-S",
@@ -203,6 +207,13 @@ async function uncachedFileSha256(path: string, signal: AbortSignal): Promise<st
   } finally {
     await file.close();
   }
+}
+
+function selectAssetReader(mode: Plan["verificationReadMode"]): typeof fileSha256 | undefined {
+  if (mode === "buffered") return fileSha256;
+  const python = process.platform === "darwin" ? Bun.which("python3") : null;
+  if (python === null) return undefined;
+  return (path, signal) => uncachedFileSha256(python, path, signal);
 }
 
 async function assetSha256(
@@ -262,13 +273,12 @@ interface PinnedInputs {
 async function pinAssets(
   plan: Plan,
   report: Evidence,
+  readFile: typeof fileSha256,
   signal?: AbortSignal,
 ): Promise<PinnedInputs> {
   const deadline = AbortSignal.timeout(600_000);
   const boundedSignal = signal === undefined ? deadline : AbortSignal.any([signal, deadline]);
   const started = performance.now();
-  const readFile =
-    plan.verificationReadMode === "darwin-uncached" ? uncachedFileSha256 : fileSha256;
   const binary = entries(plan.binary);
   if (binary.length !== 1 || !binary[0]?.file) fail("InvalidBinary");
   if ((await assetSha256(binary, readFile, boundedSignal)) !== plan.binarySha256)
@@ -1019,8 +1029,8 @@ export async function runHardwareProcessProbe(
   if (!parsed.success) return block(evidence(), "InvalidPlan");
   const plan = parsed.data;
   const report = plannedEvidence(plan);
-  if (plan.verificationReadMode === "darwin-uncached" && process.platform !== "darwin")
-    return block(report, "UncachedAssetReadUnavailable");
+  const readFile = selectAssetReader(plan.verificationReadMode);
+  if (readFile === undefined) return block(report, "UncachedAssetReadUnavailable");
   const readCapacity = opts.readCapacity ?? readLocalManagedCapacity;
   const refused = capacityCheck(readCapacity, report, plan.requiredHeadroomGiB);
   if (refused !== undefined) return block(report, refused);
@@ -1035,7 +1045,7 @@ export async function runHardwareProcessProbe(
   try {
     saveRecovery(lockDir);
     signaled(opts.signal);
-    const pinned = await pinAssets(plan, report, opts.signal);
+    const pinned = await pinAssets(plan, report, readFile, opts.signal);
     return await executeProbe(
       plan,
       report,
