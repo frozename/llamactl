@@ -99,6 +99,23 @@ describe("llamactl bench show/history qualification (#518)", () => {
     expect(r.stdout).toContain("qualification=<stage>");
   });
 
+  test("R7: bench help pins the qualification wording per section", () => {
+    const r = runCli(["bench", "show", "--help"], temp.env);
+    expect(r.code).toBe(0);
+    const section = (start: string, end: string): string => {
+      const from = r.stdout.indexOf(start);
+      expect(from).toBeGreaterThanOrEqual(0);
+      const to = r.stdout.indexOf(end, from + start.length);
+      expect(to).toBeGreaterThan(from);
+      return r.stdout.slice(from, to).replaceAll(/\s+/g, " ");
+    };
+    const show = section("  show <target>", "  history [target]");
+    const history = section("  history [target]", "  compare [class]");
+    expect(show).toContain("'qualification=<stage>' line follows launch_args.");
+    expect(history).toContain("'| qualification=<stage>'.");
+    expect(show).not.toContain("'| qualification=<stage>'");
+  });
+
   test("G1: an unstaged bench show row stays byte-identical", () => {
     seedCurrentProfile();
     const r = runCli(["bench", "show", "31b"], temp.env);
