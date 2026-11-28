@@ -1247,7 +1247,10 @@ cannot exceed 1`, and the ratio is never clamped to 1.
 
 `--binary` gives the engine version, the engine commit and the `binary_sha256`.
 `--gguf` gives `gguf_sha256`. `hf_revision` is derived from an HF
-`snapshots/<rev>/` path unless `--hf-revision` is given. `--quant`, `--ctx`
+`snapshots/<rev>/` path unless `--hf-revision` is given. `--hf-revision` must
+be a 40-character lowercase hex commit hash, the same check
+`bench schedule add` applies; any other value is refused before the engine is
+contacted. `--quant`, `--ctx`
 and `--flags` fill their fields. Each `PROVENANCE_UNAVAILABLE_FIELDS` field
 (`packages/eval/src/matrix/types.ts`) — `engine_version`,
 `engine_commit`, `binary_sha256`, `gguf_sha256`, `hf_revision`, `quant`, `ctx` and `flags` — is either a value or null with a reason in `provenance.unavailable`.
