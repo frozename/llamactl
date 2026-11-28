@@ -126,9 +126,9 @@ export function startSessionsIngest(opts: SessionsIngestOpts): () => void {
       timer = null;
     }
     unsubscribe();
-    // An in-flight flush's own tail delivers the remainder; flushing now would
-    // hand the sink the same records twice.
-    if (!inflight) void flush();
+    // flush() returns early while a flush is in flight; that flush's stopped
+    // tail then delivers the remainder exactly once.
+    void flush();
   };
 }
 

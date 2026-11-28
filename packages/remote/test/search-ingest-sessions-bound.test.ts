@@ -178,14 +178,60 @@ describe("sessions ingest bound (#367)", () => {
     }
   });
 
+  test("a small record queued before an oversized one is still delivered", async () => {
+    const publisher = createPublisher();
+    const control = createControllableSink();
+    const stop = startBoundedSessionsIngest({
+      sink: control.sink,
+      flushMs: 1,
+      maxQueuedBytes: 128,
+    });
+    try {
+      publisher.publish("sb7-S", "s".repeat(8));
+      publisher.publish("sb7-L", "l".repeat(200));
+      await wait();
+      expect(control.calls.flat().map((record) => record.id)).toEqual(["sb7-S::start"]);
+    } finally {
+      stop();
+      publisher.closeAll();
+    }
+  });
+
+  test("the byte budget resets on each flush, so totals above the cap all deliver", async () => {
+    const publisher = createPublisher();
+    const control = createControllableSink();
+    const stop = startBoundedSessionsIngest({
+      sink: control.sink,
+      flushMs: 1,
+      maxQueuedBytes: 128,
+    });
+    try {
+      const expected: string[] = [];
+      for (let i = 0; i < 6; i++) {
+        publisher.publish(`sb8-r${String(i)}`, "r".repeat(40));
+        expected.push(`sb8-r${String(i)}::start`);
+        await wait();
+      }
+      expect(control.calls.length).toBe(6);
+      expect(control.calls.flat().map((record) => record.id)).toEqual(expected);
+    } finally {
+      stop();
+      publisher.closeAll();
+    }
+  });
+
   test("stop during a stalled flush delivers what was queued once, after the flush settles", async () => {
     const publisher = createPublisher();
     const control = createControllableSink();
-    const stop = startBoundedSessionsIngest({ sink: control.sink, flushMs: 1 });
+    // A flushMs far longer than the waits below means only the stopped tail
+    // of the settling flush can deliver sb5-B in time; a re-armed timer cannot.
+    const flushMs = 100;
+    const stop = startBoundedSessionsIngest({ sink: control.sink, flushMs });
     try {
       control.stalled = true;
       publisher.publish("sb5-A", "alpha");
-      await wait();
+      await wait(flushMs + 25);
+      expect(control.calls.length).toBe(1);
       publisher.publish("sb5-B", "bravo");
       stop();
       expect(control.calls.length).toBe(1);
@@ -194,7 +240,7 @@ describe("sessions ingest bound (#367)", () => {
       await wait();
       expect(control.calls.length).toBe(2);
       expect(ids(control.calls[1] ?? [])).toEqual(["sb5-B::start"]);
-      await wait();
+      await wait(flushMs + 25);
       expect(control.calls.length).toBe(2);
       publisher.publish("sb5-C", "charlie");
       await wait();
