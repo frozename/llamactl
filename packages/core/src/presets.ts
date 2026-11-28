@@ -285,12 +285,27 @@ export function deletePresetOverride(
  * Human-facing list of the current promotions. Matches the
  * `llama-curated-promotions` output line format
  * (`profile=... preset=... model=... updated_at=...`).
+ *
+ * Part of #518: when a routing-stage map is supplied, a row whose rel's
+ * stage is `experimental` ends with ` qualification=experimental`,
+ * because `resolvePreset` skips such a row (`skippedExperimental`) and
+ * the promotion is inert. A `degraded` row ends with
+ * ` qualification=degraded`: it is still served, but demoted. Every
+ * other stage, an unmapped rel and a call without the map stay
+ * byte-identical to the unflagged format. The suffix is a signal for
+ * the operator only; it never changes resolution.
  */
-export function formatPromotionsList(overrides: readonly PresetOverride[]): string {
+export function formatPromotionsList(
+  overrides: readonly PresetOverride[],
+  stages?: ReadonlyMap<string, string>,
+): string {
   return overrides
-    .map(
-      (row) =>
-        `profile=${row.profile} preset=${row.preset} model=${row.rel} updated_at=${row.updated_at}`,
-    )
+    .map((row) => {
+      const base = `profile=${row.profile} preset=${row.preset} model=${row.rel} updated_at=${row.updated_at}`;
+      const stage = stages?.get(row.rel);
+      return stage === "experimental" || stage === "degraded"
+        ? `${base} qualification=${stage}`
+        : base;
+    })
     .join("\n");
 }
