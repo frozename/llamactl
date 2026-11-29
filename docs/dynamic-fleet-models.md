@@ -81,8 +81,8 @@ See [tsv-schemas.md](tsv-schemas.md) for the column-9 wire format.
 
 ### The z13-large-gpu builtin rows
 
-Eight builtin catalog rows declare `residencyGroup: z13-large-gpu`.
-All eight are qualification stage `experimental`. Declared
+Nine builtin catalog rows declare `residencyGroup: z13-large-gpu`.
+All nine are qualification stage `experimental`. Declared
 availability and reason, copied verbatim from
 `packages/core/src/catalog.ts`:
 
@@ -96,6 +96,7 @@ availability and reason, copied verbatim from
 | `mimo26-flash-mopd-a4x`              | unavailable               | `artifact-not-downloaded; runtime-unverified`                               |
 | `mimo26-flash-mopd-bpw30`            | unavailable               | `exceeds-node-budget`                                                       |
 | `glm53-flash-aj-iq2xxs`              | availability not declared | —                                                                           |
+| `glm53-flash-ud-iq2xxs`              | availability not declared | —                                                                           |
 
 Changing availability:
 
@@ -104,8 +105,11 @@ Changing availability:
 - Custom rows come from `LOCAL_AI_CUSTOM_CATALOG_FILE` (default
   `curated-models.tsv` under the runtime dir). `listCatalog`
   concatenates them after the builtins; it does not merge them into
-  builtin rows. There are no override semantics — a custom row with a
-  builtin's id is a second row, not a replacement.
+  builtin rows. `catalog list` shows a custom row with a builtin's id or
+  rel as a second row, not a replacement, but the proxy and the routing
+  stage read the last row per rel, and a catalog-id pin the last row
+  carrying that id (see [What declared availability does at the
+  proxy](#what-declared-availability-does-at-the-proxy)).
 
 ### Adding custom candidate rows
 
@@ -190,6 +194,57 @@ those with `llamactl catalog list --json`, and the effective stage with
 `Usage: llamactl catalog status <rel> [--json]` and exits 1. `catalog status`
 has no node dispatch: it always reads the local catalog and the local
 `$LLAMA_CPP_MODELS`.
+
+### What declared availability does at the proxy
+
+Sole actor. Catalog `availability` changes behaviour in one function only:
+`declaredUnavailableModels` (`packages/core/src/openaiProxy.ts`). No other
+code acts on `availability`. `catalog list` only prints it: `formatCatalogRow`
+(`packages/core/src/catalog.ts`) writes it into the TSV meta column.
+`llamactl pull`, `llamactl apply`, `llamactl enable`, server start, keep-alive,
+eval and bench all treat a declared-unavailable rel like any other row. Once a
+route serves the rel, the proxy stops refusing it.
+
+Ingress. When `LLAMACTL_UNIFIED_PROXY` is unset or `0` (the default), every
+agent inference request goes through `proxyOpenAI`
+(`packages/remote/src/proxy/create-proxy.ts`). That is the path described here.
+
+The 503 refusal. A JSON-body request whose `model` matches no serving route is
+checked against the declared-unavailable rows first. A match is an exact pin by
+rel or by catalog id. The proxy then answers `503` with `error.code` and
+`error.type` `model_unavailable`, `param: "model"`, `reason` set to the catalog
+reason, and the message `model '<model>' is declared unavailable: <reason>`.
+There is no `Retry-After`: the condition clears only when the catalog or the
+artifact changes. This is the `model-unavailable` rejection in
+`packages/core/src/routing/capabilities.ts` (#280 D-2). It comes before the
+declared-not-loaded refusal, the `model_not_routed` 404 and the default-endpoint
+fallthrough, so with no routes at all a pin of such a row is refused instead of
+going to the default endpoint.
+
+Exemptions. A model equal to `LLAMA_CPP_SERVER_ALIAS` or `LLAMA_CPP_DEFAULT_MODEL`
+(`defaultTargetModelIds`) is exempt, and so is a catalog id whose rel is one of
+those. A rel with a live route is also exempt, because a live route wins.
+
+Override rules. The catalog is read builtin rows first, then custom rows, and the
+last row for a rel wins. A later row that declares the rel `available`, or
+carries no `availability`, clears an earlier unavailable declaration.
+`catalogQualificationStages` (`packages/core/src/workloadRuntime.ts`) applies the
+same rule to the routing stage. A catalog-id pin resolves through the last row
+carrying that id, so a custom row that reuses a builtin's id under another rel
+redirects that id to the custom rel. `listCatalog` still lists every row.
+`catalog add` refuses an existing rel with `Catalog already contains <rel>`
+(`packages/core/src/catalogWriter.ts`), so such a row has to be hand-written in
+the custom catalog file. The next request or `/v1/models` call sees the edit.
+
+`/v1/models`. Plain `/v1/models` returns only `object` and `data`.
+`/v1/models?include=declared` adds the `declared` and `unavailable` arrays
+(`projectModelsResponseBody`). A repeated or comma-separated `include` works
+(`handleOpenAIRoute`, `packages/remote/src/server/serve.ts`). Each `unavailable`
+entry carries `id` (the rel), `object: "model"`, `created: 0`, `owned_by:
+"llamactl-catalog"`, `catalogId`, `status: "unavailable"`, `reason` and
+`routable: false`. Entries are sorted by rel, and a rel with a live route or a
+default-target id is left out. For the stage on these entries, see
+[Qualification and promotion](#qualification-and-promotion).
 
 ## Residency states and exclusion
 
@@ -629,6 +684,8 @@ the MCP `llamactl.catalog.promote` tool returns `ok: false` (a dry run reports
 `resolvePreset` skips an env or file preset override whose rel is experimental, read through `catalogQualificationStages` (so pins count), and falls through to the next layer. Each skip is reported on `skippedExperimental` in layer order. This covers a row written before the rel was pinned experimental, and every `resolveTarget` caller (server start, keepAlive, bench, workload apply) and `recommendationsForProfile`. When the builtin itself is pinned experimental (a pin row set after the rel was promoted), no lower layer exists to fall back to, so the builtin default is returned even when it is pinned experimental.
 
 `recommendationsForProfile` copies `skippedExperimental` onto each recommendation row when it is non-empty. `llamactl recommendations`, local or `--node`, appends `skipped-experimental=<source>:<rel>` entries, comma-separated in layer order, after any `promoted=` note, and the row then shows the layer that actually won. The qwen and qwen27 rows never carry the field.
+
+`recommendationsForProfile` sets `qualificationStage` on a recommendation row when the effective stage of the row's resolved rel is `experimental` or `degraded`. The stage comes from `catalogQualificationStages` (`packages/core/src/workloadRuntime.ts`): the catalog stage overlaid by `applied`, then `pin` rows. This applies to every row, including the `qwen` and `qwen27` rows. Any other stage, or a rel with no stage, omits the key, so those rows are unchanged. The field is a signal only: preset resolution and promotion are unchanged, so a degraded promoted rel is still served, and a skipped experimental override does not flag the builtin row that replaced it. `llamactl recommendations` appends ` qualification=<stage>` after the `promoted=` and `skipped-experimental=` notes (`formatRow`, `packages/cli/src/commands/recommendations.ts`), and its `--help` text describes the suffix. With `--node`, the target agent's `recommendations` procedure (`packages/remote/src/router.ts`) builds the rows, so the stage reflects that node's catalog and qualification overrides file.
 
 `llamactl qualification evidence --db <matrix.db> --model <name> --map <file.json> [--run-id <id>] [--baseline-run-id <id> [--baseline-model <name>]]`
 builds promotion evidence from eval matrix cells plus an optional baseline
@@ -1372,8 +1429,8 @@ Notes:
 
 - Catalog row `glm53-flash-a4e3s` is `artifact-not-downloaded`; the
   catalog `glm53-flash-aj-iq2xxs` row backs the Gufo arm.
-- `llamacpp-glm53-hip-b12206` has no catalog row yet
-  (`TODO(#557)`).
+- Catalog row `glm53-flash-ud-iq2xxs` backs `llamacpp-glm53-hip-b12206` and
+  `llamacpp-glm53-g-h1-t03-z13` by rel.
 - No z13 measurement is committed in this repo, mirroring the
   `MetricValue` `{ value: null, status: "unavailable", reason }`
   convention in `packages/eval/src/matrix/types.ts`. Template headers
@@ -1706,6 +1763,15 @@ arms or engines. The Markdown output starts with `baseline: <run_id>
 (`renderPerfDiffMd`), and `--format json` prints `baseline`, `candidate`,
 `diffs` and `provenance` (`renderPerfDiffJson`).
 
+Flags are given as `--flag value` or `--flag=value`. An unknown flag exits 1
+with `perf-diff: unknown flag '<arg>'`, a bare argument exits 1 with
+`perf-diff: unexpected argument '<arg>'`, and a flag with no value, an empty
+value, or another `--` flag where its value should be exits 1 with
+`perf-diff: missing value for <flag>`. A flag given twice exits 1 with
+`perf-diff: <flag> given more than once`. So a mistyped `--tolerance` can no
+longer silently fall back to 0, and a valueless `--db` no longer reads the
+default store.
+
 Rows are matched on suite and metric name (`diffPerfRuns`,
 `packages/eval/src/perf/diff.ts`). Each metric's direction comes from
 `PERF_METRIC_HIGHER_IS_BETTER`: higher is better for `prefill_4k_tps`,
@@ -1792,6 +1858,8 @@ Prefill runs after the load phase. The model context comes from the suite's
 `ctx` option (`--ctx` on `eval perf`), then the provenance `ctx`, then the
 first `/v1/models` entry's `context_length`, `max_model_len`, `meta.n_ctx` or
 `meta.n_ctx_train` (`resolveModelCtx`, `packages/eval/src/perf/runner.ts`).
+With `--launch`, the suite `ctx` is the launch flags' context size instead of
+`--ctx` (see Measured load with --launch).
 With no context, each of `prefill_4k_tps`, `prefill_16k_tps`,
 `prefill_32k_tps` and `prefill_64k_tps` is recorded `unavailable` with
 `model context unknown`. Otherwise each size builds a token-exact prompt
@@ -1828,7 +1896,13 @@ The residency group comes from the `--gguf` path relative to
 to `--model` (`launchRefusal`, `packages/cli/src/commands/eval-perf-launch.ts`).
 Provenance flags are the launch args: the `--flags` list becomes the launched
 spec's `extra_args`, and no `--flags` records an explicit empty list rather
-than the not-known reason used for an externally launched engine.
+than the not-known reason used for an externally launched engine. Provenance
+`ctx` is the last `--ctx-size N`, `--ctx-size=N` or `-c N` in those launch
+flags, the same rule the matrix runner applies (`lastCtxSize`,
+`packages/eval/src/matrix/runner.ts`), and the suite uses that value as the
+model context for prefill. Launch flags that declare none record `ctx` null
+with the reason
+`--launch flags declare no positive --ctx-size/-c; the launched llama-server picks its context size itself`.
 
 Validation refuses, in order, with
 `--launch starts llama-server through the eval matrix lifecycle and supports only --engine llamacpp (got <engine>)`,
@@ -1837,8 +1911,9 @@ Validation refuses, in order, with
 `--launch needs an explicit port in --url`,
 `--launch needs --binary <path> and --gguf <path>`,
 `--launch needs an existing --binary (not found: <path>)`,
-`--launch needs an existing --gguf (not found: <path>)`, and
-`--pid cannot be combined with --launch; the launched engine's PID is not known before the suite starts`.
+`--launch needs an existing --gguf (not found: <path>)`,
+`--pid cannot be combined with --launch; the launched engine's PID is not known before the suite starts`, and
+`--ctx cannot be combined with --launch; the launched engine's context size comes from --ctx-size/-c in --flags`.
 Giving the boolean a value refuses with `--launch takes no value`.
 
 Before launching, `preflightLaunch` (`packages/cli/src/commands/eval-perf-launch.ts`)
