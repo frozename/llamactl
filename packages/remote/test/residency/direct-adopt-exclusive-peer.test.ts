@@ -203,6 +203,47 @@ describe("direct residency start adoption exclusive peers", () => {
     expect(counted.calls()).toBe(0);
   });
 
+  test("AX5: the reported peer is the first corroborated occupant by model", async () => {
+    seed(
+      [
+        { model: "b-peer", target: "ready", group: GROUP },
+        { model: "a-peer", target: "loading", group: GROUP },
+        { model: "run-a", target: "ready", group: GROUP },
+      ],
+      NONEX,
+    );
+    const seededVersion = readState("run-a")?.version ?? 0;
+    const lines: string[] = [];
+    const counted = countingDep({ ok: true });
+    // The store lists by model already; reverse it so only the adopt-path sort
+    // can put a-peer first, as exclusiveGroupLaunchRefusal does.
+    const reversedListing = (path: string): ReturnType<typeof openResidencyOperationStore> => {
+      const store = openResidencyOperationStore({ path });
+      const list = store.listResidencyStates.bind(store);
+      return Object.assign(store, {
+        listResidencyStates: (): ResidencyStateRecord[] => list().reverse(),
+      });
+    };
+
+    const outcome = await runDirectResidencyStart(
+      "run-a",
+      counted.dep,
+      lifecycleOpts(lines, {
+        isRunning: (model) => model === "run-a",
+        openStore: reversedListing,
+      }),
+    );
+
+    expect(outcome.ran).toBe(false);
+    if (!outcome.ran) {
+      expect(outcome.detail).toBe(
+        "residency lifecycle refused run-a start: ExclusiveGroupOccupied: exclusive group z13-large-gpu is held by a-peer in state loading",
+      );
+    }
+    expect(counted.calls()).toBe(0);
+    expect(readState("run-a")?.version).toBe(seededVersion);
+  });
+
   test("AX4: group drift re-records instead of adopting", async () => {
     seed([{ model: "run-a", target: "ready" }]);
     const seededVersion = readState("run-a")?.version ?? 0;
