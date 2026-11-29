@@ -189,14 +189,22 @@ describe("#522 residency pending #276 refresh", () => {
       "gate ignores only the named row",
     ).toContain("row.model !== opts.ignoreModel");
 
+    const sharedGate = flat(enclosingBody(launchGate, "export function launchGateRefusal("));
+    expect(sharedGate, "shared gate delegates to the exclusive-group gate").toContain(
+      "return exclusiveGroupLaunchRefusal({",
+    );
+    expect(sharedGate, "shared gate resolves the models root").toContain(
+      "env.resolveEnv().LLAMA_CPP_MODELS",
+    );
+    expect(sharedGate, "shared gate counts self rows").not.toContain("ignoreModel");
     const matrixGate = flat(enclosingBody(launchGate, "export function matrixLaunchRefusal("));
     expect(matrixGate, "matrix delegates to the shared gate").toContain(
-      "return exclusiveGroupLaunchRefusal({",
+      "return launchGateRefusal(model.name, model.gguf_path);",
     );
     expect(matrixGate, "matrix gate counts self rows").not.toContain("ignoreModel");
     const perfGate = flat(enclosingBody(evalPerfLaunch, "export function launchRefusal("));
     expect(perfGate, "perf launch delegates to the shared gate").toContain(
-      "return exclusiveGroupLaunchRefusal({",
+      "return launchGateRefusal(model, gguf);",
     );
     expect(perfGate, "perf launch gate counts self rows").not.toContain("ignoreModel");
 

@@ -391,6 +391,21 @@ async function runConcurrencyLevel(run: PerfSuiteRun, level: number): Promise<vo
       ),
     );
     const elapsedSec = (run.clock.now() - t0) / 1000;
+    // A stream that ends cleanly with zero completion tokens is a broken
+    // serving path, not slow throughput: averaging it in would understate the
+    // level, so the whole burst is marked unavailable (#521).
+    const empty = streams.filter(
+      (stream) => !(Number.isFinite(stream.completionTokens) && stream.completionTokens > 0),
+    ).length;
+    if (empty > 0) {
+      run.record(
+        metricName,
+        unavailableMetric(
+          `${String(empty)} of ${String(level)} concurrent streams produced no completion tokens`,
+        ),
+      );
+      return;
+    }
     const totalTokens = streams.reduce((sum, stream) => sum + stream.completionTokens, 0);
     const tps = totalTokens / elapsedSec;
     run.record(

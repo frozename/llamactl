@@ -11,7 +11,10 @@
 // must name existing paths inside the models dir (or absolute paths), and a
 // flag token is never taken as a flag value. A declared readiness may only add
 // conditions to the built-in GET /health 200 {"status":"ok"} gate, never
-// replace it with an earlier or weaker signal.
+// replace it with an earlier or weaker signal. The hosted model rel must stay
+// lexically inside the models dir and is refused at validateSpec, so apply and
+// start refuse an escaping rel before the manifest is saved or a prior host is
+// reaped; existence is still checked at launch.
 
 import { basename, isAbsolute, join, normalize, resolve, sep } from "node:path";
 
@@ -208,6 +211,17 @@ function assetFlagError(flag: string, value: string | undefined): string | null 
   return null;
 }
 
+// Same lexical rule as assetFlagError, except absolute rels are refused too:
+// resolveModelFile refuses them at launch, so validation must agree.
+function modelRelError(rel: string): string | null {
+  if (isAbsolute(rel)) return `hostedModel rel escapes models dir: ${rel}`;
+  const lexical = normalize(rel);
+  if (lexical === "." || lexical === ".." || lexical.startsWith(`..${sep}`)) {
+    return `hostedModel rel escapes models dir: ${rel}`;
+  }
+  return null;
+}
+
 function validateOsValues(args: ParsedOsArgs): string | null {
   if (args.maxContext === undefined) return "--max-context is required";
   const ints: [string, string | undefined][] = [
@@ -349,26 +363,59 @@ function writeOsmosJson(spec: ModelHostSpecForEngine, bootEnv: EngineBootEnv): v
 
 /**
  * Rewrite the greedy-only sampling fields of an OpenAI-style request body
- * in place for osmos-api, which answers 400 on temperature != 0, top_p != 1,
- * any `stop` key, or n != 1. Returns the rewritten field names in the fixed
+ * in place for osmos-api, which answers 400 on a sampled temperature, top_p,
+ * stop or n (see below). Returns the rewritten field names in the fixed
  * order temperature, top_p, stop, n; absent keys are never added and
  * already-greedy values are left untouched.
+ *
+ * osmos-api 934b51b9 tools/api/request.c samples these fields:
+ * - `temperature`: rewritten to 0 only when the key is present, the value is
+ *   not null, and the value !== 0. A non-number (e.g. `"0"`, `true`) counts
+ *   as sampled and is rewritten.
+ * - `top_p`: rewritten to 1 only when the key is present, the value is not
+ *   null, and the value !== 1.
+ * - `stop`: deleted only when the key is present, the value is not null, and
+ *   it is not an empty array (`!(Array.isArray(v) && v.length === 0)`). A
+ *   string or a non-empty array is still deleted.
+ * - `n`: rewritten to 1 only when `typeof v === "number" &&
+ *   Number.isInteger(v) && v !== 1`. Null, strings, booleans and fractional
+ *   numbers are left untouched: osmos refuses only a JSON_INT other than "1".
+ *
+ * Null values, a null or empty stop list, and non-integer n are already
+ * accepted by osmos-api and are left untouched.
  */
 export function sanitizeLibosmosGreedyBody(body: Record<string, unknown>): string[] {
   const rewritten: string[] = [];
-  if (Object.prototype.hasOwnProperty.call(body, "temperature") && body["temperature"] !== 0) {
+  if (
+    Object.prototype.hasOwnProperty.call(body, "temperature") &&
+    body["temperature"] !== null &&
+    body["temperature"] !== 0
+  ) {
     body["temperature"] = 0;
     rewritten.push("temperature");
   }
-  if (Object.prototype.hasOwnProperty.call(body, "top_p") && body["top_p"] !== 1) {
+  if (
+    Object.prototype.hasOwnProperty.call(body, "top_p") &&
+    body["top_p"] !== null &&
+    body["top_p"] !== 1
+  ) {
     body["top_p"] = 1;
     rewritten.push("top_p");
   }
-  if (Object.prototype.hasOwnProperty.call(body, "stop")) {
+  if (
+    Object.prototype.hasOwnProperty.call(body, "stop") &&
+    body["stop"] !== null &&
+    !(Array.isArray(body["stop"]) && body["stop"].length === 0)
+  ) {
     delete body["stop"];
     rewritten.push("stop");
   }
-  if (Object.prototype.hasOwnProperty.call(body, "n") && body["n"] !== 1) {
+  if (
+    Object.prototype.hasOwnProperty.call(body, "n") &&
+    typeof body["n"] === "number" &&
+    Number.isInteger(body["n"]) &&
+    body["n"] !== 1
+  ) {
     body["n"] = 1;
     rewritten.push("n");
   }
@@ -416,6 +463,8 @@ export const libosmosEngine: EngineAdapter = {
     if (pack === "" || Buffer.byteLength(pack, "utf8") > PACK_MAX_BYTES) {
       return { ok: false, error: "libosmos model pack must be 1-63 bytes" };
     }
+    const relError = modelRelError(model.rel);
+    if (relError !== null) return { ok: false, error: relError };
     return validateArgsAndReadiness(spec);
   },
 
