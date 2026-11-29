@@ -54,6 +54,7 @@ import { omitUndefined } from "@llamactl/core/object";
 import {
   isRecordedPidGone,
   type PidIdentityDeps,
+  type PidVerdict,
   readRecordedPidEvidence,
   type SignalIdentity,
   verifyPidFile,
@@ -65,6 +66,7 @@ import { type WorkloadKey, workloadRuntimeDir } from "@llamactl/core/workloadRun
 import { type ChildProcess, spawn as nodeSpawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 
 import type { StopFenceRefusal } from "../residency/stop-fence.js";
@@ -207,6 +209,7 @@ export interface StopModelHostOptions {
   graceSeconds?: number;
   runtimeDir?: string;
   env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
   teardown?: (pid: number, graceSeconds?: number) => Promise<void>;
   /** Identity resolver seams for tests; production uses the defaults. */
   identity?: PidIdentityDeps;
@@ -2481,6 +2484,31 @@ export async function startModelHost(opts: StartModelHostOptions): Promise<Start
   }
 }
 
+const MANAGED_STOP_PROOF_WAIT_MS = 5_000;
+const MANAGED_STOP_PROOF_POLL_MS = 100;
+
+async function waitForManagedStopProof(
+  verify: () => PidVerdict,
+  signal: AbortSignal | undefined,
+): Promise<PidVerdict> {
+  const deadline = performance.now() + MANAGED_STOP_PROOF_WAIT_MS;
+  const options = omitUndefined({ signal });
+  // A detached worker can outlive its leader. Keep the record and use the
+  // same exact verifier until the whole group is absent or the wait expires.
+  for (;;) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return "unknown";
+    const elapsed = await sleep(
+      Math.min(MANAGED_STOP_PROOF_POLL_MS, remaining),
+      true,
+      options,
+    ).catch((): false => false);
+    if (!elapsed || signal?.aborted === true || performance.now() >= deadline) return "unknown";
+    const verdict = verify();
+    if (verdict !== "unknown") return verdict;
+  }
+}
+
 async function teardownStoppedHost(
   opts: StopModelHostOptions,
   recordPath: string,
@@ -2499,7 +2527,11 @@ async function teardownStoppedHost(
   } catch {
     // A resolved or thrown teardown is not proof of release.
   }
-  const verdict = verifyPidFile(recordPath, host.pid, identity);
+  const verify = (): PidVerdict => verifyPidFile(recordPath, host.pid, identity);
+  let verdict = verify();
+  if (verdict === "unknown" && identity.verifyGeneration !== undefined) {
+    verdict = await waitForManagedStopProof(verify, opts.signal);
+  }
   if (isRecordedPidGone(verdict)) return undefined;
   return verdict === "alive"
     ? "process still alive after teardown"

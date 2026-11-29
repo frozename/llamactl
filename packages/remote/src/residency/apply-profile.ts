@@ -31,6 +31,7 @@ import type { ResidencyLeases } from "@llamactl/core/residency/leases";
 import type { OkPlan } from "@llamactl/core/residency/planner";
 
 import { catalog, server as serverMod, target as targetMod } from "@llamactl/core";
+import { omitUndefined } from "@llamactl/core/object";
 import { randomUUID } from "node:crypto";
 
 import type { ManagedLaunchAdmission } from "./managed-launch-admission.js";
@@ -249,6 +250,7 @@ async function stopWorkload(
   workloadsDir: string,
   workload: string,
   managed?: ManagedLaunchAdmission,
+  signal?: AbortSignal,
 ): Promise<ProfileSwitchStepOutcome> {
   const manifest = loadWorkloadByNameAny(workload, workloadsDir);
   const release = managed?.prepareStopRelease?.(workload, manifest.kind);
@@ -257,7 +259,7 @@ async function stopWorkload(
     return { ok: false, detail: `managed stop cannot prove the claim for ${workload}` };
   }
   if (manifest.kind === "ModelHost") {
-    return await stopProfileHost(workload, withOwnership, release);
+    return await stopProfileHost(workload, withOwnership, release, signal);
   }
   const stop = (): ReturnType<typeof serverMod.stopServer> =>
     serverMod.stopServer({
@@ -287,13 +289,17 @@ async function stopProfileHost(
   workload: string,
   withOwnership: ManagedLaunchAdmission["runOwnedLifecycle"],
   release: ProfileStopProof | undefined,
+  signal: AbortSignal | undefined,
 ): Promise<ProfileSwitchStepOutcome> {
   const stop = (): ReturnType<typeof stopModelHost> =>
     stopModelHost({
       key: { name: workload },
       ...(release === undefined
         ? {}
-        : { identity: { verifyGeneration: release.verifyGeneration } }),
+        : {
+            identity: { verifyGeneration: release.verifyGeneration },
+            ...omitUndefined({ signal }),
+          }),
     });
   const stopped = await (withOwnership === undefined ? stop() : withOwnership(stop));
   if (!stopped.ok) return { ok: false, detail: stopped.error ?? "modelHost stop failed" };
@@ -373,7 +379,8 @@ export function defaultResidencyApplyProfileSteps(
   opts: ProfileWorkloadSteps,
 ): ProfileSwitchExecutorDeps {
   return {
-    stop: (workload) => stopWorkload(opts.workloadsDir, workload, opts.managedLaunchAdmission),
+    stop: (workload, ctx) =>
+      stopWorkload(opts.workloadsDir, workload, opts.managedLaunchAdmission, ctx?.signal),
     start: (workload, ctx) => startWorkload(opts.workloadsDir, workload, opts, ctx?.signal),
   };
 }

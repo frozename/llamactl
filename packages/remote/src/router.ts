@@ -3785,7 +3785,7 @@ export const router = t.router({
   }),
 
   modelHostStop: t.procedure.input(modelHostStopInput).mutation(
-    async ({ ctx, input }): Promise<StopModelHostResult> =>
+    async ({ ctx, input, signal }): Promise<StopModelHostResult> =>
       !ctx.ownerStopIntent && managedLocalRuntime()
         ? { ok: false, pid: null, error: "ManagedStopIntentRequired" }
         : await fenceWorkloadStop<StopModelHostResult>({
@@ -3808,7 +3808,10 @@ export const router = t.router({
                         : {}),
                       ...(proof === undefined
                         ? {}
-                        : { identity: { verifyGeneration: proof.verifyGeneration } }),
+                        : {
+                            identity: { verifyGeneration: proof.verifyGeneration },
+                            ...omitUndefined({ signal }),
+                          }),
                     }),
                   );
                   return stopped.ok && !stopReleased(proof, stopped.pid)

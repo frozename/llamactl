@@ -4042,6 +4042,71 @@ describe("llamacpp fork process identity (#516)", () => {
     }
   });
 
+  test.each([
+    ["waits for the exact proof", "verified"],
+    ["retains the records at the operation deadline", "deadline"],
+    ["retains the records when the local proof window expires", "timeout"],
+  ])(
+    "managed ModelHost stop %s after teardown",
+    async (_case, outcome) => {
+      const runtimeDir = mkdtempSync(join(tmpdir(), "llamactl-managed-stop-proof-"));
+      const pid = 4242;
+      const hostDir = seedLlamaRecord(runtimeDir, { pid });
+      const operation = new AbortController();
+      let teardownCalls = 0;
+      let exitObservations = 0;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const began = performance.now();
+        const result = await stopModelHost({
+          key: LLAMA_KEY,
+          runtimeDir,
+          ...(outcome === "deadline" ? { signal: operation.signal } : {}),
+          identity: {
+            probe: (): void => undefined,
+            processStartMs: () => statSync(join(hostDir, "modelhost.pid")).mtimeMs,
+            processCommand: (): string => STOCK_CMDLINE,
+            verifyGeneration: () => {
+              if (teardownCalls === 0) return "alive";
+              exitObservations++;
+              expect(existsSync(join(hostDir, "modelhost.state"))).toBe(true);
+              if (outcome !== "verified" || exitObservations === 1) return "unknown";
+              return "dead";
+            },
+          },
+          teardown: () => {
+            teardownCalls++;
+            if (outcome === "deadline") {
+              timer = setTimeout(() => {
+                operation.abort();
+              }, 25);
+            }
+            return Promise.resolve();
+          },
+        });
+        expect(teardownCalls).toBe(1);
+        if (outcome === "deadline") {
+          expect(operation.signal.aborted).toBe(true);
+          expect(performance.now() - began).toBeLessThan(2_000);
+        } else {
+          expect(exitObservations).toBeGreaterThan(1);
+        }
+        const expires = outcome !== "verified";
+        if (expires) {
+          expect(result).toEqual({ ok: false, pid, error: "pid identity unknown after teardown" });
+        } else {
+          expect(result).toEqual({ ok: true, pid });
+        }
+        expect(existsSync(join(hostDir, "modelhost.pid"))).toBe(expires);
+        expect(existsSync(join(hostDir, "modelhost.state"))).toBe(expires);
+      } finally {
+        clearTimeout(timer);
+        rmSync(runtimeDir, { recursive: true, force: true });
+      }
+    },
+    8_000,
+  );
+
   test("stopModelHost starting path reports ok:false with 'pid identity unknown after teardown' when identity becomes unverifiable post-teardown", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "llamactl-modelhost-unknown-after-teardown-starting-"));
     const runtimeDir = join(tmp, "runtime");

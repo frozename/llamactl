@@ -1,3 +1,5 @@
+import { readModelHostState, writeModelHostState } from "@llamactl/core/engines/state";
+import { resolveEnv } from "@llamactl/core/env";
 import { expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -10,6 +12,7 @@ import {
   openLocalAdmissionRuntime,
 } from "../../src/residency/process-generation.js";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "../../src/safe-fs.js";
+import { stopModelHost } from "../../src/server/modelhost.js";
 
 test("Linux stat reads birth ticks and PGID despite spaces and closing parentheses in comm", () => {
   const line = [
@@ -148,6 +151,113 @@ test.skipIf(!nativePlatform)(
       writeFileSync(finish, "");
       await exited;
       for (let i = 0; i < 100 && !existsSync(finished); i += 1) await Bun.sleep(10);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test.skipIf(!nativePlatform)(
+  "managed ModelHost stop waits for a real detached worker after the leader exits",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "llamactl-modelhost-detached-stop-"));
+    const env = { DEV_STORAGE: dir, LOCAL_AI_RUNTIME_DIR: dir };
+    const resolved = resolveEnv(env);
+    const key = { name: "detached-host" };
+    const finish = join(dir, "finish");
+    const leader = spawn(
+      "/bin/sh",
+      [
+        "-c",
+        '(while [ -d "$2" ] && [ ! -e "$1" ]; do sleep 0.02; done) & printf "ready\\n"; read -r done || true',
+        "fixture-leader",
+        finish,
+        dir,
+      ],
+      { detached: true, stdio: ["pipe", "pipe", "ignore"] },
+    );
+    const ready = new Promise<void>((resolve) => {
+      leader.stdout.once("data", () => {
+        resolve();
+      });
+    });
+    const exited = new Promise<number | null>((resolve) => leader.once("exit", resolve));
+    const pid = leader.pid;
+    let runtime: Awaited<ReturnType<typeof openLocalAdmissionRuntime>> | undefined;
+    let finishTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await ready;
+      if (pid === undefined) throw new Error("fixture leader did not start");
+      writeModelHostState(
+        {
+          kind: "ModelHost",
+          engine: "llamacpp",
+          pid,
+          host: "127.0.0.1",
+          port: 8095,
+          modelAliases: ["fixture.gguf"],
+          startedAt: new Date().toISOString(),
+        },
+        key,
+        resolved,
+      );
+      runtime = await openLocalAdmissionRuntime({
+        storePath: join(dir, "admission.db"),
+        budgetGiB: (): number => 8,
+        readPidFile: () => readModelHostState(key, resolved)?.pid,
+      });
+      const generation = runtime.capture(pid);
+      if (generation?.processGroupId !== pid) throw new Error("fixture group was not captured");
+      const claim = runtime.authority.admit({
+        runtimeKey: key.name,
+        kind: "ModelHost",
+        specDigest: "fixture",
+        allocationGiB: 8,
+      });
+      if (claim.kind !== "admitted") throw new Error("fixture admission refused");
+      expect(runtime.authority.recordGeneration(claim.claimId, claim.fenceToken, generation)).toBe(
+        true,
+      );
+      expect(runtime.authority.completeReady(claim.claimId, claim.fenceToken)).toBe(true);
+      const proof = runtime.authority.prepareStopRelease(key.name, "ModelHost");
+      if (proof === undefined) throw new Error("fixture stop proof is missing");
+      let afterLeader:
+        | { exit: number | null; group: string; release: ReturnType<typeof proof.release> }
+        | undefined;
+      const result = await stopModelHost({
+        key,
+        env,
+        identity: {
+          processCommand: (): string => "/fixture/llama-server",
+          verifyGeneration: proof.verifyGeneration,
+        },
+        async teardown(): Promise<void> {
+          leader.stdin.end();
+          afterLeader = {
+            exit: await exited,
+            group: observeLocalDetachedGroup(generation),
+            release: proof.release(pid),
+          };
+          finishTimer = setTimeout(() => {
+            writeFileSync(finish, "");
+          }, 50);
+        },
+      });
+      expect(afterLeader).toMatchObject({
+        exit: 0,
+        group: "present",
+        release: { kind: "retained", reason: "live-detached-group" },
+      });
+      expect(result).toEqual({ ok: true, pid });
+      expect(observeLocalDetachedGroup(generation)).toBe("absent");
+      expect(readModelHostState(key, resolved)).toBeNull();
+      expect(proof.release(pid)).toEqual({ kind: "released", claimId: claim.claimId });
+      expect(runtime.authority.snapshot()).toEqual([]);
+    } finally {
+      clearTimeout(finishTimer);
+      runtime?.authority.close();
+      leader.stdin.end();
+      writeFileSync(finish, "");
+      await exited;
       rmSync(dir, { recursive: true, force: true });
     }
   },
