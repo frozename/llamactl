@@ -446,6 +446,46 @@ test("G5: libosmos capacity refuses osmos.json at one MiB or larger", async () =
   expect(requireWorkload(observations, "osmos-large").capacity).toBeNull();
 });
 
+function paddedOsmosConfig(size: number): string {
+  const base = osmosConfig({ max_context: 65536, parallel: 2 });
+  const content = base + " ".repeat(size - Buffer.byteLength(base));
+  expect(Buffer.byteLength(content)).toBe(size);
+  return content;
+}
+
+test("G5b: libosmos capacity refuses an osmos.json of exactly one MiB", async () => {
+  useTempRuntime();
+  writeOsmosConfig("osmos-exact-mib", paddedOsmosConfig(1 << 20));
+  fixture.routes = [libosmosRoute("osmos-exact-mib")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-exact-mib").capacity).toBeNull();
+});
+
+test("R5: libosmos capacity accepts an osmos.json one byte under one MiB", async () => {
+  useTempRuntime();
+  writeOsmosConfig("osmos-under-mib", paddedOsmosConfig((1 << 20) - 1));
+  fixture.routes = [libosmosRoute("osmos-under-mib")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-under-mib").capacity).toEqual({
+    slots: 2,
+    context: 65536,
+  });
+});
+
+test("G7: libosmos capacity is null when osmos.json is a directory", async () => {
+  useTempRuntime();
+  mkdirSync(join(fixture.runtimeRoot, "osmos-dir", ".osmos", "osmos.json"), { recursive: true });
+  fixture.routes = [libosmosRoute("osmos-dir")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-dir").capacity).toBeNull();
+});
+
 test("G6: osmos.json does not set capacity for non-libosmos engines", async () => {
   useTempRuntime();
   writeOsmosConfig("osmos-omlx", osmosConfig({ max_context: 65536, parallel: 2 }));
