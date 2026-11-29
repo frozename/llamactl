@@ -11,6 +11,7 @@ import type {
   PerfSuiteReaderReasons,
   PerfSuiteReaders,
   ProcPidRusage,
+  ProvenanceInput,
   ProvenanceReaders,
 } from "@llamactl/eval";
 
@@ -20,6 +21,7 @@ import {
   createPerfHostReaders,
   defaultProvenanceReaders,
   EVAL_ENGINES,
+  lastCtxSize,
   listPerfRuns,
   probeEngineSlots,
   resolvePerfSuite,
@@ -244,7 +246,24 @@ function resolveRunInput(values: Record<string, string>, launch = false): Resolv
   };
 }
 
-function buildProvenance(values: Record<string, string>, input: RunInput): Promise<EvalProvenance> {
+/** #521: with --launch the context size is whatever the launch flags declare, so
+ * an absent one is the launched server's own choice, not a missing --ctx. */
+function launchCtxReason(launch: boolean, ctx: number | null): string | null {
+  if (!launch || ctx !== null) return null;
+  return "--launch flags declare no positive --ctx-size/-c; the launched llama-server picks its context size itself";
+}
+
+function buildProvenance(
+  values: Record<string, string>,
+  input: RunInput,
+  launch: boolean,
+): Promise<EvalProvenance> {
+  const reasons: NonNullable<ProvenanceInput["reasons"]> = {};
+  if (input.flags === null) {
+    reasons.flags = `no --flags given; the launch flags of the engine at ${input.url} are not known`;
+  }
+  const ctxReason = launchCtxReason(launch, input.ctx);
+  if (ctxReason !== null) reasons.ctx = ctxReason;
   return collectEvalProvenance(
     {
       engine: input.engine,
@@ -254,13 +273,7 @@ function buildProvenance(values: Record<string, string>, input: RunInput): Promi
       ctx: input.ctx,
       flags: input.flags,
       ...(values["--hf-revision"] !== undefined ? { hf_revision: values["--hf-revision"] } : {}),
-      ...(input.flags === null
-        ? {
-            reasons: {
-              flags: `no --flags given; the launch flags of the engine at ${input.url} are not known`,
-            },
-          }
-        : {}),
+      ...(Object.keys(reasons).length > 0 ? { reasons } : {}),
     },
     seams.provenanceReaders ?? defaultProvenanceReaders(),
   );
@@ -452,7 +465,8 @@ async function prepareRequestedLaunch(
 
 function provenanceRunInput(input: RunInput, spec: ModelSpec | null): RunInput {
   if (spec === null) return input;
-  return { ...input, flags: spec.extra_args ?? [] };
+  const flags = spec.extra_args ?? [];
+  return { ...input, flags, ctx: lastCtxSize(flags) };
 }
 
 function pidForRun(
@@ -504,10 +518,8 @@ export async function runEvalPerf(argv: string[]): Promise<number> {
     }
   }
 
-  const provenance = await buildProvenance(
-    values,
-    provenanceRunInput(resolved, launchContext.spec),
-  );
+  const runInput = provenanceRunInput(resolved, launchContext.spec);
+  const provenance = await buildProvenance(values, runInput, parsed.launch);
   const { slots, slotsReason } = parsed.launch
     ? resolveLaunchSlots(resolved)
     : await resolveSlots(resolved);
@@ -529,7 +541,7 @@ export async function runEvalPerf(argv: string[]): Promise<number> {
     await runner(
       db,
       buildOpts({
-        ...resolved,
+        ...runInput,
         runId,
         client,
         clock,

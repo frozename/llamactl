@@ -31,12 +31,9 @@ import {
 import { controllerLogSource, type LogSource, type SnapshotHost } from "./procedure.js";
 import {
   ancestorPids,
-  cgroupWithin,
   checkServiceMatch,
   DEFAULT_UNITS,
   enclosingService,
-  killModeProblem,
-  killsChildren,
   LAUNCHD_AGENT_FALLBACK,
   makeServiceManager,
   parseCgroupPath,
@@ -47,6 +44,7 @@ import {
   type ServiceManager,
   type ServiceManagerKind,
   type ServiceRole,
+  unitKillModeProblems,
 } from "./services.js";
 
 export interface HostStatus extends SnapshotHost {
@@ -276,28 +274,7 @@ function killModeProblems(
   hosts: readonly HostStatus[],
 ): string[] {
   if (services.kind !== "systemd") return [];
-  return loadedUnits(services).flatMap((unit) => {
-    if (unit.cgroup === null || !killsChildren(unit)) return [];
-    if (unit.cgroupProcs === null) return hostsInUnitCgroup(deps, unit, unit.cgroup, hosts);
-    const problem = killModeProblem(unit);
-    return problem === null ? [] : [problem];
-  });
-}
-
-/** Fallback when the unit's cgroup.procs is unreadable: the hosts found through pid files. */
-function hostsInUnitCgroup(
-  deps: UpdateDeps,
-  unit: ServiceInfo,
-  cgroup: string,
-  hosts: readonly HostStatus[],
-): string[] {
-  return hosts.flatMap((h) => {
-    const hostCgroup = parseCgroupPath(deps.readFile(`/proc/${String(h.pid)}/cgroup`) ?? "");
-    if (hostCgroup === null || !cgroupWithin(hostCgroup, cgroup)) return [];
-    return [
-      `${unit.name} has KillMode=${String(unit.killMode)}: stopping it would kill ${h.name} (pid ${String(h.pid)}); set KillMode=process on the unit first`,
-    ];
-  });
+  return loadedUnits(services).flatMap((unit) => unitKillModeProblems(unit, hosts, deps.readFile));
 }
 
 /** A unit whose main process is a model host is the wrong unit (e.g. a misnamed one). */

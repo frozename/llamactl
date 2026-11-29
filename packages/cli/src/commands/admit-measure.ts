@@ -5,7 +5,11 @@ import type { ChildProcess } from "node:child_process";
 // bypassing the node_modules symlink that points at the main checkout.
 import { catalog } from "@llamactl/core";
 import { writeMeasuredMemoryCache } from "@llamactl/fleet-supervisor/measured-memory";
-import { defaultResidencyStorePath, exclusiveGroupLaunchRefusal } from "@llamactl/remote";
+import {
+  defaultResidencyStorePath,
+  exclusiveGroupLaunchRefusal,
+  residencyGroupLabelOf,
+} from "@llamactl/remote";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:net";
 import yaml from "yaml";
@@ -142,16 +146,24 @@ interface LaunchConfig {
   residencyGroup?: string;
 }
 
+// Membership comes from the shared residency normalizer (remote
+// residencyGroupLabelOf, #517) so `llamactl admit measure` sees the same group
+// as the planner and the lifecycle decorator: a trimmed non-empty label wins
+// even when it names an undeclared group, and a missing, blank or
+// whitespace-only label hands membership to the catalog fallback. yaml.parse
+// can yield non-string label values, and the normalizer trims what it reads,
+// so the record is filtered to strings first.
 function resolveResidencyGroup(
   meta: Record<string, unknown>,
   modelRel: string,
 ): string | undefined {
-  const labels = meta["labels"] as Record<string, unknown> | undefined;
-  const label = labels?.["llamactl.io/residency-group"];
-  if (typeof label === "string" && label.length > 0) {
-    return label;
+  const labels: Record<string, string> = {};
+  for (const [key, value] of Object.entries((meta["labels"] ?? {}) as Record<string, unknown>)) {
+    if (typeof value === "string") {
+      labels[key] = value;
+    }
   }
-  return catalog.findByRel(modelRel)?.residencyGroup;
+  return residencyGroupLabelOf(labels) ?? catalog.findByRel(modelRel)?.residencyGroup;
 }
 
 function readLaunchConfig(target: string, manifestPath: string): LaunchConfig | { error: string } {
