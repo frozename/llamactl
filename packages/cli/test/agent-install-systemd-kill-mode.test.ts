@@ -40,6 +40,7 @@ interface SpawnStubConfig {
   responses?: {
     match: (command: string, args: string[]) => boolean;
     response: SpawnSyncReturns<string>;
+    sticky?: boolean;
   }[];
   fallback?: SpawnSyncReturns<string>;
 }
@@ -67,7 +68,7 @@ function makeSpawnStub(config: SpawnStubConfig): {
     for (let i = 0; i < queued.length; i++) {
       const entry = queued[i]!;
       if (entry.match(command, args)) {
-        queued.splice(i, 1);
+        if (entry.sticky !== true) queued.splice(i, 1);
         return entry.response;
       }
     }
@@ -256,6 +257,7 @@ function makeInstallFixture(opts: InstallFixtureOptions): InstallFixture {
       {
         match: (command, args): boolean => command === "systemctl" && args.includes("ControlGroup"),
         response: okExit(opts.guardStdout ?? LOADED_GUARD_SHOW),
+        sticky: true,
       },
       {
         match: (command, args): boolean =>
@@ -436,6 +438,7 @@ describe("install-systemd KillMode", () => {
       expect(mutatingSystemctlCalls(fixture)).toEqual([]);
       expect(fixture.counts.unitWrites).toBe(0);
       expect(fixture.counts.binaryCopies).toBe(0);
+      expect(fixture.counts.cgroupProcsReads).toBe(1);
     });
   });
 
@@ -451,6 +454,7 @@ describe("install-systemd KillMode", () => {
       expect(mutatingSystemctlCalls(fixture)).toEqual([]);
       expect(fixture.counts.unitWrites).toBe(0);
       expect(fixture.counts.binaryCopies).toBe(0);
+      expect(fixture.counts.cgroupProcsReads).toBe(1);
     });
   });
 
@@ -462,10 +466,11 @@ describe("install-systemd KillMode", () => {
       );
 
       expect(code).toBe(0);
+      expect(fixture.counts.cgroupProcsReads).toBe(2);
       expect(readFileSync(fixture.unitPath, "utf8")).toContain("KillMode=mixed");
 
       const systemctlCalls = fixture.spawnCalls.filter((call) => call.command === "systemctl");
-      const guardIndex = systemctlCalls.findIndex((call) => call.args.includes("ControlGroup"));
+      const guardIndex = systemctlCalls.findLastIndex((call) => call.args.includes("ControlGroup"));
       expect(guardIndex).toBeGreaterThanOrEqual(0);
       expect(systemctlCalls[guardIndex]?.args).toEqual(GUARD_SHOW_ARGS);
       expect(systemctlCalls[guardIndex + 1]?.args).toEqual(["--user", "daemon-reload"]);
@@ -544,7 +549,7 @@ describe("install-systemd KillMode", () => {
         );
 
         expect(code).toBe(0);
-        expect(fixture.counts.cgroupProcsReads).toBe(1);
+        expect(fixture.counts.cgroupProcsReads).toBe(2);
         expect(readFileSync(fixture.unitPath, "utf8")).toContain("KillMode=mixed");
       },
     );
