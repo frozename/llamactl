@@ -72,14 +72,21 @@ async function requestViaTunnel(peer: AggregatorPeer, timeoutMs: number): Promis
   };
 }
 
-async function readBoundedText(res: Response, maxBytes: number, peerId: string): Promise<string> {
+/**
+ * #367: decode a peer response body under a hard byte cap. `label` prefixes the
+ * error messages (e.g. "peer p1 snapshot"). A missing body decodes to "". Shared
+ * by the supervisor's direct pull and the agent's peer-snapshot poller.
+ */
+export async function readBoundedText(
+  res: Response,
+  maxBytes: number,
+  label: string,
+): Promise<string> {
   const declared = Number(res.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) {
     // Reject before buffering anything; cancelling stops the transfer.
     await res.body?.cancel().catch(() => undefined);
-    throw new Error(
-      `peer ${peerId} snapshot declares ${String(declared)} bytes, cap is ${String(maxBytes)}`,
-    );
+    throw new Error(`${label} declares ${String(declared)} bytes, cap is ${String(maxBytes)}`);
   }
   if (res.body === null) return "";
 
@@ -96,7 +103,7 @@ async function readBoundedText(res: Response, maxBytes: number, peerId: string):
       }
       total += chunk.value.byteLength;
       if (total > maxBytes) {
-        throw new Error(`peer ${peerId} snapshot exceeded ${String(maxBytes)} bytes`);
+        throw new Error(`${label} exceeded ${String(maxBytes)} bytes`);
       }
       chunks.push(chunk.value);
     }
@@ -119,14 +126,9 @@ async function requestDirect(peer: AggregatorPeer, timeoutMs: number): Promise<P
   if (token) headers["authorization"] = `Bearer ${token}`;
   const target = new URL("/v1/fleet/snapshot", peer.endpoint);
   const controller = new AbortController();
-  let timedOut = false;
   const timer = setTimeout(() => {
-    timedOut = true;
     controller.abort();
   }, timeoutMs);
-  // Read through a closure: the timer callback is the only writer and control-flow
-  // analysis would otherwise pin `timedOut` to its initial value in the catch.
-  const didTimeOut = (): boolean => timedOut;
   const init: RequestInit & { tls?: { ca: string; serverName?: string } } = {
     method: "GET",
     signal: controller.signal,
@@ -150,11 +152,10 @@ async function requestDirect(peer: AggregatorPeer, timeoutMs: number): Promise<P
     }
     return {
       statusCode: 200,
-      body: await readBoundedText(res, PEER_FETCH_MAX_BODY_BYTES, peer.id),
+      body: await readBoundedText(res, PEER_FETCH_MAX_BODY_BYTES, `peer ${peer.id} snapshot`),
     };
   } catch (err) {
-    // Only the timer marks a timeout, so an over-cap read is never relabelled.
-    if (didTimeOut()) {
+    if (controller.signal.aborted) {
       throw new Error(`peer ${peer.id} snapshot timed out after ${String(timeoutMs)}ms`);
     }
     throw err;
