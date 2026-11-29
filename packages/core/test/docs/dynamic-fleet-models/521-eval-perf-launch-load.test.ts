@@ -58,6 +58,12 @@ describe("#521 eval perf launch load", () => {
       doc: "--pid cannot be combined with --launch; the launched engine's PID is not known before the suite starts",
     },
     {
+      name: "ctx refusal",
+      source:
+        "--ctx cannot be combined with --launch; the launched engine's context size comes from --ctx-size/-c in --flags",
+      doc: "--ctx cannot be combined with --launch; the launched engine's context size comes from --ctx-size/-c in --flags",
+    },
+    {
       name: "launch-value refusal",
       source: "--launch takes no value",
       doc: "--launch takes no value",
