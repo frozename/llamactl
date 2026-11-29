@@ -177,7 +177,9 @@ export async function runDeployNode(argv: string[]): Promise<number> {
       : `${centralUrl}/install-agent.sh?token=${token}`;
   const extraNote =
     parsed.flags.killMode === "mixed"
-      ? `  (The agent unit is written with KillMode=mixed; the install script refuses while other processes share the unit's cgroup.)\n`
+      ? `  (KillMode=mixed: an agent restart kills every process in the agent's cgroup, so engines survive only if each runs in its own systemd scope;\n` +
+        `   an engine spawned inside the agent cgroup (no user bus, LLAMACTL_ENGINE_SCOPE=off, or a failed scope setup) is still killed. The install script\n` +
+        `   refuses only while other processes already share an existing unit's cgroup. systemd (Linux) installs only; no effect on macOS launchd.)\n`
       : "";
   process.stdout.write(
     `Bootstrap token minted for node '${record.nodeName}'.\n` +
