@@ -170,8 +170,8 @@ export interface AdmissionStore {
   commitResident(claimId: string, fenceToken: string): boolean;
   /** CAS pending→uncertain. Rotates the row's fenceToken on success. */
   markUncertain(claimId: string, fenceToken: string): boolean;
-  /** Delete a pristine reservation after the trusted caller proves it never started. */
-  abandonUnstarted(claimId: string, fenceToken: string): boolean;
+  /** Delete a pending reservation whose generation ledger has never been written. */
+  releaseUncapturedPending(claimId: string, fenceToken: string): boolean;
   /**
    * Append one captured generation to the claim's persisted evidence. The
    * fence token still drives the subsequent CAS transitions. Increment the
@@ -617,7 +617,7 @@ class SqliteAdmissionStore implements AdmissionStore {
     return this.#cas(claimId, fenceToken, "pending", "uncertain");
   }
 
-  abandonUnstarted(claimId: string, fenceToken: string): boolean {
+  releaseUncapturedPending(claimId: string, fenceToken: string): boolean {
     const db = this.#db;
     if (db === null) return false;
     try {

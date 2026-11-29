@@ -383,6 +383,38 @@ describe("admission-authority", () => {
     }
   });
 
+  test("early ModelHost exit requires its pending fence, matching pid and uncaptured ledger", () => {
+    const h = openAuthority(24);
+    try {
+      const early = mustAdmit(h.authority, request("early", "d", "ModelHost", 20));
+      const { claimId, fenceToken } = early;
+      const pid = 4252;
+      const absent = (): boolean => true;
+      expect(h.authority.releaseEarlyExitedModelHost(claimId, fenceToken, pid, absent)).toBe(false);
+      h.pidFiles.set("early", pid);
+      expect(h.authority.releaseEarlyExitedModelHost(claimId, "stale", pid, absent)).toBe(false);
+      expect(h.authority.releaseEarlyExitedModelHost(claimId, fenceToken, pid + 1, absent)).toBe(
+        false,
+      );
+      expect(h.authority.releaseEarlyExitedModelHost(claimId, fenceToken, pid, () => false)).toBe(
+        false,
+      );
+      expect(row(h.authority, claimId)?.state).toBe("pending");
+      expect(h.authority.recordGeneration(claimId, fenceToken, { pid })).toBe(true);
+      expect(h.authority.releaseEarlyExitedModelHost(claimId, fenceToken, pid, absent)).toBe(false);
+      expect(row(h.authority, claimId)?.generations).toEqual([{ pid }]);
+      expect(h.authority.failUncertain(claimId, fenceToken, "test")).toBe(true);
+      const uncertainFence = row(h.authority, claimId)!.fenceToken;
+      expect(h.authority.releaseEarlyExitedModelHost(claimId, uncertainFence, pid, absent)).toBe(
+        false,
+      );
+      expect(row(h.authority, claimId)?.state).toBe("uncertain");
+    } finally {
+      h.authority.close();
+      h.cleanup();
+    }
+  });
+
   test("timeout or disconnect -> failUncertain keeps the memory charged", () => {
     const h = openAuthority(24);
     try {

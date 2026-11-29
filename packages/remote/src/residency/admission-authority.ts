@@ -124,6 +124,13 @@ export interface AdmissionAuthority {
   failUncertain(claimId: string, fenceToken: string, reason: string): boolean;
   /** Reserved for a trusted launch adapter that proves its engine callback never ran. */
   abandonUnstarted(claimId: string, fenceToken: string): boolean;
+  /** Only a live owner with the actual reaped child and absent detached group may call this. */
+  releaseEarlyExitedModelHost(
+    claimId: string,
+    fenceToken: string,
+    pid: number,
+    verifyAbsent: () => boolean,
+  ): boolean;
   /**
    * Release a settled claim on verified whole-runtime absence. Every
    * recorded generation must judge verified-absent under a fresh
@@ -453,7 +460,28 @@ function claimWithBudget(
   );
 }
 
-export function openAdmissionAuthority(opts: {
+function releaseUncapturedModelHost(
+  ledger: () => AdmissionStore | null,
+  readPidFile: (runtimeKey: string) => number | undefined,
+  claimId: string,
+  fenceToken: string,
+  pid: number,
+  verifyAbsent: () => boolean,
+): boolean {
+  const active = ledger();
+  if (active === null) return false;
+  const row = ledgerRows(active).find((claim) => claim.claimId === claimId);
+  return (
+    row?.kind === "ModelHost" &&
+    row.state === "pending" &&
+    row.fenceToken === fenceToken &&
+    readPidFile(row.runtimeKey) === pid &&
+    verifyAbsent() &&
+    active.releaseUncapturedPending(claimId, fenceToken)
+  );
+}
+
+interface AdmissionAuthorityOptions {
   storePath: string;
   requireExisting?: boolean | undefined;
   budgetGiB: () => number | undefined;
@@ -462,7 +490,9 @@ export function openAdmissionAuthority(opts: {
   readPidFile: (runtimeKey: string) => number | undefined;
   owner: OwnerIdentity;
   nativeAllocationFence?: NativeAllocationFence | undefined;
-}): AdmissionAuthority {
+}
+
+export function openAdmissionAuthority(opts: AdmissionAuthorityOptions): AdmissionAuthority {
   let store: AdmissionStore | null = null;
   try {
     store = openAdmissionStore({ path: opts.storePath, requireExisting: opts.requireExisting });
@@ -521,8 +551,14 @@ export function openAdmissionAuthority(opts: {
     },
 
     abandonUnstarted(claimId: string, fenceToken: string): boolean {
-      return ledger()?.abandonUnstarted(claimId, fenceToken) ?? false;
+      return ledger()?.releaseUncapturedPending(claimId, fenceToken) ?? false;
     },
+
+    releaseEarlyExitedModelHost: releaseUncapturedModelHost.bind(
+      undefined,
+      ledger,
+      opts.readPidFile,
+    ),
 
     tryRelease(claimId: string): ReleaseAttemptResult {
       const active = ledger();

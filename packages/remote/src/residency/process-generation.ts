@@ -3,6 +3,7 @@ import type {
   ProcessObservation,
 } from "@llamactl/core/residency/generation-evidence";
 import type { dlopen, ptr } from "bun:ffi";
+import type { ChildProcess } from "node:child_process";
 
 import { readFileSync, readlinkSync } from "../safe-fs.js";
 import {
@@ -175,12 +176,34 @@ export function observeLocalDetachedGroup(
   ) {
     return "unknown";
   }
+  return zeroSignalState(-processGroupId, probe);
+}
+
+function zeroSignalState(
+  target: number,
+  probe: (pid: number, signal: 0) => unknown,
+): DetachedGroupState {
   try {
-    probe(-processGroupId, 0);
+    probe(target, 0);
     return "present";
   } catch (error: unknown) {
     return (error as NodeJS.ErrnoException).code === "ESRCH" ? "absent" : "unknown";
   }
+}
+
+/** The live caller must own the real ChildProcess returned by a detached spawn. */
+export function verifyExitedDetachedChild(child: ChildProcess, pid: number): boolean {
+  if (
+    (process.platform !== "darwin" && process.platform !== "linux") ||
+    !Number.isInteger(pid) ||
+    pid <= 1 ||
+    pid > 2_147_483_647 ||
+    child.pid !== pid ||
+    (typeof child.exitCode !== "number" && typeof child.signalCode !== "string")
+  )
+    return false;
+  const probe = (pid: number, signal: 0): boolean => process.kill(pid, signal);
+  return zeroSignalState(pid, probe) === "absent" && zeroSignalState(-pid, probe) === "absent";
 }
 
 export interface LocalAdmissionRuntime {

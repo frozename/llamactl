@@ -77,7 +77,10 @@ import {
   matchesLlamacppSleepGeneration,
   readLlamacppSleepResidency,
 } from "../residency/llamacpp-sleep-status.js";
-import { managedNativeLaunch } from "../residency/managed-launch-admission.js";
+import {
+  managedNativeLaunch,
+  settleEarlyManagedModelHostExit,
+} from "../residency/managed-launch-admission.js";
 import { connectOmlxOwnerSocket } from "../residency/omlx-owner-socket.js";
 import {
   closeSync,
@@ -1225,9 +1228,9 @@ async function raceModelHostAbort<T>(
   });
 }
 
-// #806 phase 3: a scoped engine can die during the readiness wait; racing the
-// probe against the child's exit settles the wait immediately instead of
-// polling out the full budget. Never rejects.
+class ModelHostEarlyExit extends Error {}
+
+// A scoped or directly managed engine can die before its first ready receipt.
 function watchChildExit(
   child: ChildProcess,
 ): Promise<{ exited: true; code: number | null; signal: NodeJS.Signals | null }> {
@@ -1643,7 +1646,9 @@ async function awaitModelHostReadiness(
   scoped: ModelHostScopeLaunch | null,
 ): Promise<void> {
   const endpoint = manifest.spec.endpoint;
-  const exitWatch = scoped === null ? null : watchChildExit(child);
+  const watchExit =
+    scoped !== null || (opts.commitReadiness !== undefined && opts.spawn === undefined);
+  const exitWatch = watchExit ? watchChildExit(child) : null;
   const readinessWork = (opts.probeReady ?? engine.probeReady)(
     endpoint,
     (opts.timeoutSeconds ?? manifest.spec.timeoutSeconds) * 1000,
@@ -1657,10 +1662,9 @@ async function awaitModelHostReadiness(
     throw new Error(MODEL_HOST_ABORT_MESSAGE);
   }
   if ("exited" in readiness) {
-    // exitWatch is armed only for a scoped launch, so scoped is set here.
-    const scopeUnit = scoped?.scopeUnit ?? "unknown";
-    throw new Error(
-      `engine pid ${String(pid)} exited before readiness (code ${String(readiness.code)}, signal ${String(readiness.signal)}) in scope ${scopeUnit}`,
+    const scope = scoped === null ? "" : ` in scope ${scoped.scopeUnit}`;
+    throw new ModelHostEarlyExit(
+      `engine pid ${String(pid)} exited before readiness (code ${String(readiness.code)}, signal ${String(readiness.signal)})${scope}`,
     );
   }
   if (!readiness.ready) {
@@ -1777,9 +1781,35 @@ function publishReadyModelHost(
   clearStartingRecordIfOwned(opts.key, resolved, pid);
 }
 
-// #806 phase 3: a scoped child that never exited (hung-unreaped) may still be
-// alive inside its scope; keep the starting record so a later reap can find
-// it. Every other failure clears the record as before.
+async function teardownFailedNativeModelHostLaunch(
+  child: ChildProcess | null,
+  engine: (typeof ENGINES)[keyof typeof ENGINES],
+  startingPid: number | null,
+  opts: StartModelHostOptions,
+  resolved: ReturnType<typeof resolveEnv>,
+  nativeBoot: OwnedOmlxBoot,
+): Promise<void> {
+  if (child === null || startingPid === null) return;
+  const exited = (): boolean =>
+    typeof child.exitCode === "number" || typeof child.signalCode === "string";
+  const verifyGeneration: NonNullable<PidIdentityDeps["verifyGeneration"]> = (pid) => {
+    if (pid !== startingPid) return "unknown";
+    if (exited()) return "dead";
+    return nativeBoot.ticket?.processCurrent() === true ? "alive" : "unknown";
+  };
+  if (verifyGeneration(startingPid) === "alive") {
+    await engine
+      .teardown(startingPid, {
+        recordPath: modelhostStartingFile(resolved, opts.key),
+        deps: { verifyGeneration },
+      })
+      .catch(() => undefined);
+  }
+  if (exited()) clearStartingRecordIfOwned(opts.key, resolved, startingPid);
+}
+
+// Keep the starting record when later cleanup may need to find the process
+// generation, including a directly managed group with incomplete exit proof.
 async function teardownFailedModelHostLaunch(
   child: ChildProcess | null,
   engine: (typeof ENGINES)[keyof typeof ENGINES],
@@ -1788,32 +1818,68 @@ async function teardownFailedModelHostLaunch(
   opts: StartModelHostOptions,
   resolved: ReturnType<typeof resolveEnv>,
   nativeBoot: OwnedOmlxBoot | undefined,
+  failure: { error: unknown; scopedDispatch: boolean; specHash: string },
 ): Promise<void> {
   if (nativeBoot !== undefined) {
-    if (child === null || startingPid === null) return;
-    const exited = (): boolean =>
-      typeof child.exitCode === "number" || typeof child.signalCode === "string";
-    const verifyGeneration: NonNullable<PidIdentityDeps["verifyGeneration"]> = (pid) => {
-      if (pid !== startingPid) return "unknown";
-      if (exited()) return "dead";
-      return nativeBoot.ticket?.processCurrent() === true ? "alive" : "unknown";
-    };
-    if (verifyGeneration(startingPid) === "alive") {
-      await engine
-        .teardown(startingPid, {
-          recordPath: modelhostStartingFile(resolved, opts.key),
-          deps: { verifyGeneration },
-        })
-        .catch(() => undefined);
-    }
-    if (exited()) clearStartingRecordIfOwned(opts.key, resolved, startingPid);
+    await teardownFailedNativeModelHostLaunch(
+      child,
+      engine,
+      startingPid,
+      opts,
+      resolved,
+      nativeBoot,
+    );
     return;
+  }
+  const managedDirect =
+    !failure.scopedDispatch && opts.commitReadiness !== undefined && opts.spawn === undefined;
+  if (managedDirect && failure.error instanceof ModelHostEarlyExit) {
+    settleDirectManagedExit(opts, resolved, child, startingPid, failure.specHash);
   }
   await teardownChildSilently(child, engine);
   const keepStartingRecord =
-    scoped !== null && child !== null && child.exitCode === null && child.signalCode === null;
+    managedDirect ||
+    (scoped !== null && child !== null && child.exitCode === null && child.signalCode === null);
   if (startingPid !== null && !keepStartingRecord) {
     clearStartingRecordIfOwned(opts.key, resolved, startingPid);
+  }
+}
+
+function settleDirectManagedExit(
+  opts: StartModelHostOptions,
+  resolved: ReturnType<typeof resolveEnv>,
+  child: ChildProcess | null,
+  startingPid: number | null,
+  startSpecHash: string,
+): void {
+  if (
+    child === null ||
+    startingPid === null ||
+    managedRuntimeRefusesMutation(resolved.LOCAL_AI_RUNTIME_DIR)
+  )
+    return;
+  const record = readModelHostStarting(opts.key, resolved);
+  if (
+    record?.pid === startingPid &&
+    record.scopeUnit === undefined &&
+    record.specHash === startSpecHash &&
+    hasNoReadyModelHostRecords(opts.key, resolved) &&
+    settleEarlyManagedModelHostExit(opts.key.name, child, startingPid)
+  )
+    clearStartingRecordIfOwned(opts.key, resolved, startingPid);
+}
+
+function hasNoReadyModelHostRecords(
+  key: WorkloadKey,
+  resolved: ReturnType<typeof resolveEnv>,
+): boolean {
+  try {
+    return (
+      readRecordedPidEvidence(modelhostPidFile(resolved, key)).kind === "absent" &&
+      lstatSync(modelhostStateFile(resolved, key), { throwIfNoEntry: false }) === undefined
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -2095,7 +2161,7 @@ async function launchModelHostWithBootLog(
   let child: ChildProcess | null = null;
   let startingPid: number | null = null;
   let scoped: ModelHostScopeLaunch | null = null;
-  const dispatch = { attempted: false };
+  const dispatch = { attempted: false, scoped: false };
   let nativeBoot: OwnedOmlxBoot | undefined;
   const startSpecHash = computeModelHostSpecHash(specForHash(manifest.spec));
   try {
@@ -2115,6 +2181,7 @@ async function launchModelHostWithBootLog(
       resolved,
       startSpecHash,
       (spawnedChild, spawnedPid, scope) => {
+        dispatch.scoped = true;
         child = spawnedChild;
         startingPid = spawnedPid;
         scoped = scope;
@@ -2184,6 +2251,7 @@ async function launchModelHostWithBootLog(
       opts,
       resolved,
       nativeBoot,
+      { error, scopedDispatch: dispatch.scoped, specHash: startSpecHash },
     );
     const result = failedModelHostStart(
       error,

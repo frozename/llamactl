@@ -2,6 +2,7 @@ import type { ManagedClaimState, ManagedWorkloadKind } from "@llamactl/core/resi
 import type { OkPlan } from "@llamactl/core/residency/planner";
 import type { ManagedProfileSelection } from "@llamactl/core/residency/profile-selection";
 import type { ManagedMemoryCalibrationKey } from "@llamactl/core/resources/memory";
+import type { ChildProcess } from "node:child_process";
 
 import { AsyncLocalStorage } from "node:async_hooks";
 
@@ -20,6 +21,8 @@ import type {
 } from "./durable-omlx-parking.js";
 import type { InferenceHoldState } from "./inference-holds.js";
 import type { ReadOwnedOmlxStatus } from "./omlx-capability.js";
+
+import { verifyExitedDetachedChild } from "./process-generation.js";
 
 export interface ManagedLaunchRequest {
   kind: ManagedWorkloadKind;
@@ -121,6 +124,7 @@ interface ManagedLaunchOptions {
     | "completeReady"
     | "failUncertain"
     | "abandonUnstarted"
+    | "releaseEarlyExitedModelHost"
     | "prepareStopRelease"
     | "snapshot"
   >;
@@ -181,11 +185,21 @@ type BindNativeLaunch = (pid: number) => ManagedNativeLaunchTicket | undefined;
 const nativeLaunchScope = new AsyncLocalStorage<{
   workload: string;
   select: () => BindNativeLaunch;
+  settleEarlyExit: (child: ChildProcess, pid: number) => boolean;
 }>();
 
 export function managedNativeLaunch(workload: string): BindNativeLaunch | undefined {
   const active = nativeLaunchScope.getStore();
   return active?.workload === workload ? active.select() : undefined;
+}
+
+export function settleEarlyManagedModelHostExit(
+  workload: string,
+  child: ChildProcess,
+  pid: number,
+): boolean {
+  const active = nativeLaunchScope.getStore();
+  return active?.workload === workload && active.settleEarlyExit(child, pid);
 }
 
 function nativeLaunchTicket(
@@ -289,11 +303,12 @@ function verifyReadyGeneration(
 function startWithNativeTicket<T>(
   native: ReturnType<typeof nativeLaunchTicket> | undefined,
   workload: string,
+  settleEarlyExit: (child: ChildProcess, pid: number) => boolean,
   start: () => T,
 ): T {
   return native === undefined
     ? start()
-    : nativeLaunchScope.run({ workload, select: native.select }, start);
+    : nativeLaunchScope.run({ workload, select: native.select, settleEarlyExit }, start);
 }
 
 async function runClaimedLaunch<T extends LaunchResult>(
@@ -309,6 +324,7 @@ async function runClaimedLaunch<T extends LaunchResult>(
   let capturedPid: number | undefined;
   let committedPid: number | undefined;
   let abandoned = false;
+  const earlyExit = { released: false, launchOpen: true };
   const commitReadiness: CommitLaunchReadiness = (pid) => {
     if (committedPid !== undefined) {
       return committedPid === pid ? undefined : "ManagedReadyUnverified";
@@ -322,12 +338,32 @@ async function runClaimedLaunch<T extends LaunchResult>(
     committedPid = pid;
     return undefined;
   };
+  const settleEarlyExit = (child: ChildProcess, pid: number): boolean => {
+    if (
+      !earlyExit.launchOpen ||
+      signal.aborted ||
+      committedPid !== undefined ||
+      capturedPid !== undefined ||
+      earlyExit.released
+    )
+      return false;
+    earlyExit.released = opts.authority.releaseEarlyExitedModelHost(
+      claimId,
+      fenceToken,
+      pid,
+      () => !signal.aborted && verifyExitedDetachedChild(child, pid),
+    );
+    return earlyExit.released;
+  };
   try {
     const outcome = settlePreDispatchRefusal(
       signal.aborted
         ? refuse("LaunchCanceled")
-        : await startWithNativeTicket(native, request.runtimeKey, () => start(commitReadiness)),
+        : await startWithNativeTicket(native, request.runtimeKey, settleEarlyExit, () =>
+            start(commitReadiness),
+          ),
     );
+    if (earlyExit.released) return outcome;
     if (!outcome.ran) {
       abandoned =
         committedPid === undefined && opts.authority.abandonUnstarted(claimId, fenceToken);
@@ -348,8 +384,9 @@ async function runClaimedLaunch<T extends LaunchResult>(
     }
     return outcome;
   } finally {
+    earlyExit.launchOpen = false;
     native?.close();
-    if (committedPid === undefined && !abandoned) {
+    if (committedPid === undefined && !abandoned && !earlyExit.released) {
       opts.authority.failUncertain(claimId, fenceToken, "launch outcome could not be committed");
     }
   }

@@ -1,6 +1,7 @@
 import type { ManagedCapacitySample } from "@llamactl/core/resources/managed-capacity";
 
 import { server } from "@llamactl/core";
+import { modelhostStateFile, readModelHostStarting } from "@llamactl/core/engines/state";
 import { resolveEnv } from "@llamactl/core/env";
 import {
   managedRuntimeRefusesMutation,
@@ -370,6 +371,111 @@ async function withCapacityOwner(
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test.each(["early exit", "conflicting record", "survivor", "disconnect", "timeout"] as const)(
+  "managed detached ModelHost startup settles %s from real child evidence",
+  async (scenario) => {
+    await withCapacityOwner(
+      () => localCapacity(56),
+      async ({ admission, authority }, request, runtimeDir) => {
+        const dir = join(runtimeDir, "..");
+        const binary = join(dir, "modelhost-early-exit");
+        const ready = join(dir, "worker-ready");
+        const release = join(dir, "worker-release");
+        const hasWorker = scenario !== "early exit" && scenario !== "conflicting record";
+        writeFileSync(
+          binary,
+          hasWorker
+            ? `#!/bin/sh
+trap 'exit 0' TERM
+(trap '' TERM; : > "$FIXTURE_READY"; while [ -d "$FIXTURE_DIR" ] && [ ! -e "$FIXTURE_RELEASE" ]; do sleep 0.02; done) &
+while [ ! -e "$FIXTURE_READY" ]; do sleep 0.02; done
+${scenario === "survivor" ? "exit 23" : "wait"}
+`
+            : "#!/bin/sh\nexit 23\n",
+          { mode: 0o700 },
+        );
+        const manifest = {
+          ...request.launch.manifest,
+          spec: {
+            ...request.launch.manifest.spec,
+            binary,
+            env: { FIXTURE_DIR: dir, FIXTURE_READY: ready, FIXTURE_RELEASE: release },
+          },
+        };
+        saveModelHost(manifest, dir);
+        const pinned = pinModelHostStartup(manifest);
+        const controller = new AbortController();
+        let probeFinished = false;
+        try {
+          const outcome = await admission.run(
+            {
+              ...request,
+              effectiveSpecDigest: pinned.effectiveSpecDigest,
+              effectiveLaunch: pinned.effectiveLaunch,
+              launch: { manifest },
+            },
+            controller.signal,
+            async (commitReadiness, checkSpawn) => ({
+              ran: true,
+              result: await startModelHost({
+                key: { name: workload },
+                manifest,
+                workloadsDir: dir,
+                engineScope: null,
+                timeoutSeconds: 0.1,
+                signal: controller.signal,
+                commitReadiness,
+                ...(checkSpawn === undefined ? {} : { checkSpawn }),
+                async probeReady(_endpoint, timeoutMs) {
+                  if (scenario === "conflicting record") {
+                    writeFileSync(modelhostStateFile(resolveEnv(), { name: workload }), "corrupt");
+                  }
+                  if (!hasWorker || scenario === "survivor") await Bun.sleep(750);
+                  else {
+                    for (let i = 0; i < 100 && !existsSync(ready); i++) await Bun.sleep(10);
+                    if (scenario === "disconnect") controller.abort();
+                    else await Bun.sleep(timeoutMs);
+                  }
+                  probeFinished = true;
+                  return { ready: false, modelIds: [] };
+                },
+              }),
+            }),
+          );
+          expect(outcome).toMatchObject({ ran: true, result: { ok: false } });
+          if (!outcome.ran) throw new Error("fixture launch was refused before dispatch");
+          const { spawnedPid, error } = outcome.result;
+          if (spawnedPid === undefined) throw new Error("fixture expected a started child");
+          const starting = readModelHostStarting({ name: workload });
+          if (scenario === "early exit") {
+            expect(probeFinished).toBe(false);
+            expect(error).toContain("exited before readiness");
+            expect(starting).toBeNull();
+            expect(authority.snapshot()).toEqual([]);
+          } else {
+            expect(starting?.pid).toBe(spawnedPid);
+            if (hasWorker) {
+              expect(existsSync(ready)).toBe(true);
+              expect(() => process.kill(-spawnedPid, 0)).not.toThrow();
+            }
+            expect(authority.snapshot()).toMatchObject([{ state: "uncertain", allocationGiB: 16 }]);
+            expect(error).toContain(
+              {
+                "conflicting record": "exited before readiness",
+                survivor: "exited before readiness",
+                disconnect: "modelHostStart aborted",
+                timeout: "modelhost failed readiness probe",
+              }[scenario],
+            );
+          }
+        } finally {
+          writeFileSync(release, "");
+        }
+      },
+    );
+  },
+);
 
 test.each(["endpoint", "engine argument"])(
   "managed ModelHost rejects an external %s before any reservation or start",
