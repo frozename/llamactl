@@ -19,6 +19,19 @@ import {
 import { toTextContent } from "@novaproto/mcp-shared";
 import { z } from "zod";
 
+/** Adds `qualificationStage` only for rels the router treats as risky, so an
+ *  unflagged row serialises byte-identically to before (#518). Stage lookup
+ *  and overlay rules stay in core (`catalogQualificationStages`). */
+function withQualificationStage<Row extends { rel: string }>(
+  row: Row,
+  stages: ReadonlyMap<string, string>,
+): Row | (Row & { qualificationStage: string }) {
+  const stage = stages.get(row.rel);
+  return stage === "experimental" || stage === "degraded"
+    ? { ...row, qualificationStage: stage }
+    : row;
+}
+
 export function registerReadTools(server: McpServer): void {
   server.registerTool(
     "llamactl.catalog.list",
@@ -110,10 +123,11 @@ export function registerReadTools(server: McpServer): void {
     {
       title: "List persisted ModelRun + ModelHost manifests",
       description:
-        "Return every ModelRun and ModelHost manifest under ~/.llamactl/workloads/, each tagged with `kind` and its last-recorded status field. ModelHosts (oMLX etc.) are charged against the same node budget as ModelRuns, so they are listed here too. Live runtime phase (per-node server probing) is a CLI-only operation — callers chaining several steps should cross-reference llamactl.server.status for the control plane's node.",
+        "Return every ModelRun and ModelHost manifest under ~/.llamactl/workloads/, each tagged with `kind` and its last-recorded status field. ModelHosts (oMLX etc.) are charged against the same node budget as ModelRuns, so they are listed here too. Live runtime phase (per-node server probing) is a CLI-only operation — callers chaining several steps should cross-reference llamactl.server.status for the control plane's node. Rows whose rel's routing stage (catalog stage with qualification pin/applied overrides, #518) is experimental or degraded carry `qualificationStage`: an experimental workload is served only on an exact model pin, a degraded one is served but ranked behind healthy routes, and other rows are unchanged.",
       inputSchema: {},
     },
     () => {
+      const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
       const rows = workloadStore.listWorkloads().map((m) => ({
         name: m.metadata.name,
         kind: "ModelRun" as const,
@@ -132,7 +146,9 @@ export function registerReadTools(server: McpServer): void {
         restartPolicy: h.spec.restartPolicy,
         status: null,
       }));
-      const workloads = [...rows, ...hostRows].sort((a, b) => a.name.localeCompare(b.name));
+      const workloads = [...rows, ...hostRows]
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map((row) => withQualificationStage(row, stages));
       return toTextContent({ count: workloads.length, workloads });
     },
   );
