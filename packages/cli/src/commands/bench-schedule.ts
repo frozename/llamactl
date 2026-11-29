@@ -583,10 +583,14 @@ function parseAddArgs(argv: string[]): AddParse {
     hfRevision: undefined,
   };
   const rest = [...argv];
+  const seen = new Set<string>();
   let arg = rest.shift();
   while (arg !== undefined) {
     if (arg === "-h" || arg === "--help") return { kind: "help" };
     if (!arg.startsWith("--")) {
+      if (args.positional.length > 0) {
+        return { kind: "error", message: `unexpected argument '${arg}'` };
+      }
       args.positional.push(arg);
       arg = rest.shift();
       continue;
@@ -595,8 +599,15 @@ function parseAddArgs(argv: string[]): AddParse {
     if (!VALUED_ADD_FLAGS.has(name)) {
       return { kind: "error", message: `Unknown flag: ${arg}` };
     }
+    if (seen.has(name)) {
+      return { kind: "error", message: `${name} given more than once` };
+    }
+    seen.add(name);
     if (name === "--flags" && !arg.includes("=") && (rest[0]?.startsWith("-") ?? false)) {
       return { kind: "error", message: FLAGS_ATTACH_REQUIRED };
+    }
+    if (!arg.includes("=") && (rest[0]?.startsWith("-") ?? false)) {
+      return { kind: "error", message: `Missing value for ${name}` };
     }
     const value = flagInlineValue(arg, rest);
     if (value === undefined) return { kind: "error", message: `Missing value for ${name}` };
@@ -817,7 +828,10 @@ function planAddArgs(args: AddArgs): AddPlan {
   if (mode !== "auto" && mode !== "text" && mode !== "vision") {
     return { error: "--mode must be one of auto, text, vision" };
   }
-  const kind = args.kind ? (args.kind as "preset" | "suite") : undefined;
+  const kind = args.kind !== undefined ? (args.kind as "preset" | "suite") : undefined;
+  if (args.kind !== undefined && args.kind !== "preset" && args.kind !== "suite") {
+    return { error: "--kind must be one of preset, suite" };
+  }
   const kindError = validateSuiteArgs(kind, args.suite, args.engine);
   if (kindError) return { error: kindError };
   const slotsResult = validateSlotsArg(kind, args.slots);
