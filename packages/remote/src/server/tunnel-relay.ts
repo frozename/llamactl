@@ -1,7 +1,7 @@
 import type { TunnelServer } from "../tunnel/index.js";
 
 import { appendTunnelJournal, type TunnelJournalEntry } from "../tunnel/journal.js";
-import { isInferenceRpcProcedure } from "../tunnel/messages.js";
+import { isInferenceRpcProcedure, TUNNEL_MAX_FRAME_BYTES } from "../tunnel/messages.js";
 import { unauthorizedResponse, verifyBearer } from "./auth.js";
 
 function relayOnlyRefusal(): Response {
@@ -21,6 +21,51 @@ function relayCredentialMatches(req: Request, hashes: readonly string[]): boolea
   let matched = false;
   for (const hash of hashes) if (verifyBearer(req, hash)) matched = true;
   return matched;
+}
+
+/**
+ * #367: a relay body larger than one tunnel frame can never reach the node,
+ * because messages.ts treats such a frame as malformed. Reject it at the HTTP
+ * edge, before it is buffered and parsed.
+ */
+export const TUNNEL_RELAY_MAX_BODY_BYTES = TUNNEL_MAX_FRAME_BYTES;
+
+/** A bounded relay-body read: the body text, or over-cap. */
+type RelayBodyRead =
+  | { readonly kind: "body"; readonly text: string }
+  | { readonly kind: "too-large" };
+
+/**
+ * Reads the request body up to `maxBytes` without buffering more than the
+ * cap allows: a declared content-length is refused unread, a streamed body
+ * is refused the moment it passes the cap.
+ */
+async function readBoundedRelayBody(req: Request, maxBytes: number): Promise<RelayBodyRead> {
+  const declared = Number(req.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) return { kind: "too-large" };
+  if (req.body === null) return { kind: "body", text: "" };
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let done = false;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        done = true;
+        break;
+      }
+      total += chunk.value.byteLength;
+      if (total > maxBytes) return { kind: "too-large" };
+      chunks.push(chunk.value);
+    }
+  } finally {
+    // A stream that ran to completion must not be cancelled; anything else
+    // (over cap, error, abort) must release the connection.
+    if (!done) await reader.cancel().catch(() => undefined);
+  }
+  return { kind: "body", text: new TextDecoder().decode(Buffer.concat(chunks)) };
 }
 
 type RelayAccess = "operator" | "relay-only";
@@ -54,6 +99,7 @@ function relayAccess(
  *   - 403 for a relay-only credential asking for anything other than a
  *     worker-RPC procedure, named exactly
  *   - 405 on non-POST verbs
+ *   - 413 when the body exceeds TUNNEL_RELAY_MAX_BODY_BYTES (one tunnel frame)
  *
  * POST /tunnel-relay/<nodeName>?stream=true
  *   Body: same shape as above; `type` should be `'subscription'`.
@@ -79,7 +125,7 @@ function relayAccess(
  *
  * Journal policy: the `tunnel-relay-call` / `tunnel-relay-error`
  * entries fire ONLY for the actual tunnel-send path (the inner
- * try/catch around `tunnelServer.send`). The 401/405/400 HTTP-layer
+ * try/catch around `tunnelServer.send`). The 401/405/400/413 HTTP-layer
  * rejections above are client-side errors that never touch the
  * tunnel; journaling them would just produce operator noise and
  * possibly leak bearer-probe patterns from unauth'd scanners. The
@@ -125,7 +171,10 @@ export async function handleTunnelRelay(
     input?: unknown;
   };
   try {
-    body = (await req.json()) as typeof body;
+    const read = await readBoundedRelayBody(req, TUNNEL_RELAY_MAX_BODY_BYTES);
+    // 413 — HTTP-layer rejection like the 400/401 above: not a tunnel event.
+    if (read.kind === "too-large") return new Response("payload too large", { status: 413 });
+    body = JSON.parse(read.text) as typeof body;
   } catch {
     return new Response("invalid json", { status: 400 });
   }
