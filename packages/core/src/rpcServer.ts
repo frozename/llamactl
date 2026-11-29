@@ -134,6 +134,12 @@ export interface StartRpcServerOptions {
   onEvent?: (e: RpcServerEvent) => void;
   resolved?: ResolvedEnv;
   env?: NodeJS.ProcessEnv;
+  /**
+   * Aborting before the readiness poll settles SIGTERMs the spawned rpc-server.
+   * Once startRpcServer returns (ready or timeout) the listener is detached, so
+   * a later abort leaves the process to the caller (stopRpcServer) — callers
+   * such as the router's bridgeEventStream abort when their stream completes.
+   */
   signal?: AbortSignal;
 }
 
@@ -322,6 +328,10 @@ export async function startRpcServer(opts: StartRpcServerOptions): Promise<Start
 
   const timeoutSeconds = opts.timeoutSeconds ?? 10;
   const outcome = await pollTcp(advertiseHost, port, timeoutSeconds, opts.onEvent, opts.signal);
+  // Start has settled: stop killing, otherwise a long-lived signal (e.g. a
+  // stream's AbortController) would kill a process the caller now owns.
+  // Removing a once-listener that already fired is a no-op.
+  opts.signal?.removeEventListener("abort", killOnAbort);
   if (outcome === "ready") {
     opts.onEvent?.({ type: "ready", pid, endpoint });
     return { ok: true, pid, endpoint };
