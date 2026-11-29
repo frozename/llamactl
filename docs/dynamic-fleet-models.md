@@ -1886,9 +1886,10 @@ timed until `/health` and the `/v1` boot probe pass (`ensureModelServing`,
 are measured only for an engine eval perf starts. The OS page cache is not
 dropped, so warm load includes whatever cache the cold boot left behind.
 
-The residency group comes from the `--gguf` path relative to
+The residency group comes from the `--gguf` path relative to the resolved
 `LLAMA_CPP_MODELS` when that relative path names a catalog row, falling back
-to `--model` (`launchRefusal`, `packages/cli/src/commands/eval-perf-launch.ts`).
+to `--model` (`launchRefusal`, `packages/cli/src/commands/eval-perf-launch.ts`,
+which delegates to `launchGateRefusal`, `packages/eval/src/matrix/launch-gate.ts`).
 Provenance flags are the launch args: the `--flags` list becomes the launched
 spec's `extra_args`, and no `--flags` records an explicit empty list rather
 than the not-known reason used for an externally launched engine.

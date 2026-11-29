@@ -10,6 +10,7 @@ describe("#521 eval perf launch load", () => {
   const evalPerfSrc = readOrEmpty(join(REPO, "packages/cli/src/commands/eval-perf.ts"));
   const launchSrc = readOrEmpty(join(REPO, "packages/cli/src/commands/eval-perf-launch.ts"));
   const src = `${evalPerfSrc}\n${launchSrc}`;
+  const gateSrc = readOrEmpty(join(REPO, "packages/eval/src/matrix/launch-gate.ts"));
   const sec = flat(sectionBody(/^### Measured load with --launch/) ?? "");
 
   const stringPins = [
@@ -105,7 +106,7 @@ describe("#521 eval perf launch load", () => {
   test("source pins the matrix lifecycle dependency seam", () => {
     expect(launchSrc).toContain("defaultLaunchDeps");
     expect(launchSrc).toContain(
-      'import { ensureModelServing, teardownIfOwned } from "@llamactl/eval";',
+      'import { ensureModelServing, launchGateRefusal, teardownIfOwned } from "@llamactl/eval";',
     );
     const deps = enclosingBody(launchSrc, "export const defaultLaunchDeps");
     expect(deps, "defaultLaunchDeps body").not.toBe("");
@@ -134,13 +135,24 @@ describe("#521 eval perf launch load", () => {
 
   // Kills: dropping the exclusive-group gate, or keying it only on --model
   // without resolving a gguf path inside LLAMA_CPP_MODELS back to its rel.
+  // launchRefusal delegates to the shared launchGateRefusal (#517).
   test("source pins the residency gate and models-dir group derivation", () => {
-    expect(src).toContain("exclusiveGroupLaunchRefusal(");
-    const needles = ["LLAMA_CPP_MODELS", "catalog.findByRel", "residencyGroup"] as const;
+    expect(flat(enclosingBody(launchSrc, "export function launchRefusal("))).toContain(
+      "return launchGateRefusal(model, gguf);",
+    );
+    const gate = enclosingBody(gateSrc, "export function launchGateRefusal(");
+    expect(gate, "launchGateRefusal body").not.toBe("");
+    expect(gate).toContain("return exclusiveGroupLaunchRefusal({");
+    const needles = [
+      "env.resolveEnv().LLAMA_CPP_MODELS",
+      "catalog.findByRel(rel)",
+      "catalog.findByRel(name)",
+      "group: row?.residencyGroup",
+    ] as const;
     for (const needle of needles) {
-      expect(src.indexOf(needle), needle).toBeGreaterThanOrEqual(0);
+      expect(gate.indexOf(needle), needle).toBeGreaterThanOrEqual(0);
     }
-    const positions = needles.map((needle) => src.indexOf(needle));
+    const positions = needles.map((needle) => gate.indexOf(needle));
     expect(Math.max(...positions) - Math.min(...positions)).toBeLessThan(1200);
   });
 
