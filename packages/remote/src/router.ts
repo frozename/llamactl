@@ -171,6 +171,7 @@ import {
   profileMutationSchema,
   RESIDENCY_APPLY_PROFILE_TOOL,
 } from "./residency/profile-protocol.js";
+import { buildResidencyProfiles } from "./residency/profiles.js";
 import { recoverAbandonedProfileIntentsOnNode } from "./residency/recovery.js";
 import { fenceWorkloadStop, reopenWorkloadAfterLoad } from "./residency/stop-fence.js";
 import {
@@ -3530,6 +3531,17 @@ export const router = t.router({
     .query(
       ({ ctx, input }) => residencyPlanFor({ ...input, managed: ctx.managedLaunchAdmission }).plan,
     ),
+
+  // #284 (DF-11): read-only listing of declared --to targets for residency
+  // plan/apply-profile.  Manifests only; never reads the residency store,
+  // never probes processes, never starts or stops anything.
+  residencyProfiles: t.procedure.input(z.object({ node: z.string().min(1) })).query(({ input }) =>
+    buildResidencyProfiles({
+      node: input.node,
+      modelRuns: workloadStoreMod.listWorkloads(),
+      modelHosts: modelHostStoreMod.listModelHosts(),
+    }),
+  ),
 
   residencyControl: t.procedure.input(residencyControlInput).mutation(
     async ({ ctx, input, signal }): Promise<ResidencyControlResult> =>

@@ -81,8 +81,8 @@ See [tsv-schemas.md](tsv-schemas.md) for the column-9 wire format.
 
 ### The z13-large-gpu builtin rows
 
-Eight builtin catalog rows declare `residencyGroup: z13-large-gpu`.
-All eight are qualification stage `experimental`. Declared
+Nine builtin catalog rows declare `residencyGroup: z13-large-gpu`.
+All nine are qualification stage `experimental`. Declared
 availability and reason, copied verbatim from
 `packages/core/src/catalog.ts`:
 
@@ -96,6 +96,7 @@ availability and reason, copied verbatim from
 | `mimo26-flash-mopd-a4x`              | unavailable               | `artifact-not-downloaded; runtime-unverified`                               |
 | `mimo26-flash-mopd-bpw30`            | unavailable               | `exceeds-node-budget`                                                       |
 | `glm53-flash-aj-iq2xxs`              | availability not declared | —                                                                           |
+| `glm53-flash-ud-iq2xxs`              | availability not declared | —                                                                           |
 
 Changing availability:
 
@@ -745,6 +746,8 @@ the MCP `llamactl.catalog.promote` tool returns `ok: false` (a dry run reports
 `resolvePreset` skips an env or file preset override whose rel is experimental, read through `catalogQualificationStages` (so pins count), and falls through to the next layer. Each skip is reported on `skippedExperimental` in layer order. This covers a row written before the rel was pinned experimental, and every `resolveTarget` caller (server start, keepAlive, bench, workload apply) and `recommendationsForProfile`. When the builtin itself is pinned experimental (a pin row set after the rel was promoted), no lower layer exists to fall back to, so the builtin default is returned even when it is pinned experimental.
 
 `recommendationsForProfile` copies `skippedExperimental` onto each recommendation row when it is non-empty. `llamactl recommendations`, local or `--node`, appends `skipped-experimental=<source>:<rel>` entries, comma-separated in layer order, after any `promoted=` note, and the row then shows the layer that actually won. The qwen and qwen27 rows never carry the field.
+
+`recommendationsForProfile` sets `qualificationStage` on a recommendation row when the effective stage of the row's resolved rel is `experimental` or `degraded`. The stage comes from `catalogQualificationStages` (`packages/core/src/workloadRuntime.ts`): the catalog stage overlaid by `applied`, then `pin` rows. This applies to every row, including the `qwen` and `qwen27` rows. Any other stage, or a rel with no stage, omits the key, so those rows are unchanged. The field is a signal only: preset resolution and promotion are unchanged, so a degraded promoted rel is still served, and a skipped experimental override does not flag the builtin row that replaced it. `llamactl recommendations` appends ` qualification=<stage>` after the `promoted=` and `skipped-experimental=` notes (`formatRow`, `packages/cli/src/commands/recommendations.ts`), and its `--help` text describes the suffix. With `--node`, the target agent's `recommendations` procedure (`packages/remote/src/router.ts`) builds the rows, so the stage reflects that node's catalog and qualification overrides file.
 
 `llamactl qualification evidence --db <matrix.db> --model <name> --map <file.json> [--run-id <id>] [--baseline-run-id <id> [--baseline-model <name>]]`
 builds promotion evidence from eval matrix cells plus an optional baseline
@@ -1488,8 +1491,8 @@ Notes:
 
 - Catalog row `glm53-flash-a4e3s` is `artifact-not-downloaded`; the
   catalog `glm53-flash-aj-iq2xxs` row backs the Gufo arm.
-- `llamacpp-glm53-hip-b12206` has no catalog row yet
-  (`TODO(#557)`).
+- Catalog row `glm53-flash-ud-iq2xxs` backs `llamacpp-glm53-hip-b12206` and
+  `llamacpp-glm53-g-h1-t03-z13` by rel.
 - No z13 measurement is committed in this repo, mirroring the
   `MetricValue` `{ value: null, status: "unavailable", reason }`
   convention in `packages/eval/src/matrix/types.ts`. Template headers
@@ -1917,6 +1920,8 @@ Prefill runs after the load phase. The model context comes from the suite's
 `ctx` option (`--ctx` on `eval perf`), then the provenance `ctx`, then the
 first `/v1/models` entry's `context_length`, `max_model_len`, `meta.n_ctx` or
 `meta.n_ctx_train` (`resolveModelCtx`, `packages/eval/src/perf/runner.ts`).
+With `--launch`, the suite `ctx` is the launch flags' context size instead of
+`--ctx` (see Measured load with --launch).
 With no context, each of `prefill_4k_tps`, `prefill_16k_tps`,
 `prefill_32k_tps` and `prefill_64k_tps` is recorded `unavailable` with
 `model context unknown`. Otherwise each size builds a token-exact prompt
@@ -1948,12 +1953,19 @@ timed until `/health` and the `/v1` boot probe pass (`ensureModelServing`,
 are measured only for an engine eval perf starts. The OS page cache is not
 dropped, so warm load includes whatever cache the cold boot left behind.
 
-The residency group comes from the `--gguf` path relative to
+The residency group comes from the `--gguf` path relative to the resolved
 `LLAMA_CPP_MODELS` when that relative path names a catalog row, falling back
-to `--model` (`launchRefusal`, `packages/cli/src/commands/eval-perf-launch.ts`).
+to `--model` (`launchRefusal`, `packages/cli/src/commands/eval-perf-launch.ts`,
+which delegates to `launchGateRefusal`, `packages/eval/src/matrix/launch-gate.ts`).
 Provenance flags are the launch args: the `--flags` list becomes the launched
 spec's `extra_args`, and no `--flags` records an explicit empty list rather
-than the not-known reason used for an externally launched engine.
+than the not-known reason used for an externally launched engine. Provenance
+`ctx` is the last `--ctx-size N`, `--ctx-size=N` or `-c N` in those launch
+flags, the same rule the matrix runner applies (`lastCtxSize`,
+`packages/eval/src/matrix/runner.ts`), and the suite uses that value as the
+model context for prefill. Launch flags that declare none record `ctx` null
+with the reason
+`--launch flags declare no positive --ctx-size/-c; the launched llama-server picks its context size itself`.
 
 Validation refuses, in order, with
 `--launch starts llama-server through the eval matrix lifecycle and supports only --engine llamacpp (got <engine>)`,
@@ -1962,8 +1974,9 @@ Validation refuses, in order, with
 `--launch needs an explicit port in --url`,
 `--launch needs --binary <path> and --gguf <path>`,
 `--launch needs an existing --binary (not found: <path>)`,
-`--launch needs an existing --gguf (not found: <path>)`, and
-`--pid cannot be combined with --launch; the launched engine's PID is not known before the suite starts`.
+`--launch needs an existing --gguf (not found: <path>)`,
+`--pid cannot be combined with --launch; the launched engine's PID is not known before the suite starts`, and
+`--ctx cannot be combined with --launch; the launched engine's context size comes from --ctx-size/-c in --flags`.
 Giving the boolean a value refuses with `--launch takes no value`.
 
 Before launching, `preflightLaunch` (`packages/cli/src/commands/eval-perf-launch.ts`)

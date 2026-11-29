@@ -8,7 +8,7 @@ import {
 import { AsyncLocalStorage } from "node:async_hooks";
 
 import {
-  parseProfiles,
+  parseResidencyProfiles,
   RESIDENCY_PROFILES_ANNOTATION,
   RESIDENCY_PROTECTED_ANNOTATION,
 } from "./coordinator.js";
@@ -48,7 +48,7 @@ export function managedProfileMemberProfiles(
 ): string[] {
   return annotations?.[RESIDENCY_PROTECTED_ANNOTATION] === "true"
     ? []
-    : parseProfiles(annotations?.[RESIDENCY_PROFILES_ANNOTATION]);
+    : parseResidencyProfiles(annotations?.[RESIDENCY_PROFILES_ANNOTATION]);
 }
 
 function projectSelection(view: ReturnType<typeof readProfileOperations>): ManagedProfileSelection {

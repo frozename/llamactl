@@ -8,6 +8,7 @@ import type {
   SleepResidency,
 } from "@llamactl/core/residency/llamacpp-sleep";
 
+import { catalog } from "@llamactl/core";
 import { resolveSecret } from "@llamactl/core/config/secret";
 import { type EngineName, ENGINES, formatHostForUrl } from "@llamactl/core/engines";
 import {
@@ -68,6 +69,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import type { StopFenceRefusal } from "../residency/stop-fence.js";
 
+import { residencyGroupLabelOf } from "../residency/coordinator.js";
 import {
   getNodeLlamacppSleepController,
   matchesLlamacppSleepGeneration,
@@ -106,9 +108,11 @@ import { currentNativeOmlxOwner } from "./omlx-native-owner.js";
 
 /**
  * Label marking ModelHosts that share exclusive memory on a node (#557 S5):
- * at most one host per group value may hold the group's memory at a time,
- * so startModelHost refuses a same-group start while a peer is Running,
- * Starting, or unverifiable (Unknown).
+ * membership is the trimmed label, else the catalog `residencyGroup` of the
+ * first hosted rel (#517); a label always wins, and an uncatalogued,
+ * unlabelled host has no group. At most one host per group may hold the
+ * group's memory at a time, so startModelHost refuses a same-group start
+ * while a peer is Running, Starting, or unverifiable (Unknown).
  */
 export const RESIDENCY_GROUP_LABEL = "llamactl.io/residency-group";
 
@@ -164,6 +168,11 @@ export interface StartModelHostOptions {
    *  means the process-wide launcher (`getEngineScopeLauncher()`); an explicit
    *  null, or a launcher whose resolve fails, keeps the direct spawn. */
   engineScope?: EngineScopeLauncher | null;
+  /** #517: optional test seam for catalog-based residency-group lookup.
+   *  When undefined, production uses `catalog.findByRel(rel)?.residencyGroup`
+   *  on the first hosted model's rel. The seam must trim and treat blank as
+   *  undefined, matching the label normalizer. */
+  catalogGroupOf?: (rel: string) => string | undefined;
 }
 
 export interface StartModelHostResult {
@@ -2175,6 +2184,28 @@ async function launchModelHost(
   }
 }
 
+// #517: derive the residency group for a ModelHost: the trimmed label wins
+// when present (including a label naming an undeclared group), otherwise the
+// catalog `residencyGroup` of the first hosted model's rel. A missing rel,
+// an undefined or blank catalog value, or a throwing lookup returns undefined,
+// so the guard never aborts a start on the catalog.
+function modelHostResidencyGroup(
+  manifest: ModelHostManifest,
+  lookup: (rel: string) => string | undefined,
+): string | undefined {
+  const label = residencyGroupLabelOf(manifest.metadata.labels);
+  if (label !== undefined) return label;
+  const firstHostedModel = manifest.spec.hostedModels[0];
+  if (!firstHostedModel) return undefined;
+  try {
+    const result = lookup(firstHostedModel.rel);
+    const trimmed = typeof result === "string" ? result.trim() : "";
+    return trimmed.length > 0 ? trimmed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // #557 S5: the residency state a same-group peer is observed in, or null
 // when it holds nothing. Ordered cheapest-first: an in-flight registration
 // or a live/unverifiable starting record means Starting; otherwise the
@@ -2210,27 +2241,33 @@ function residencyPeerState(
   return null;
 }
 
-// #557 S5: ModelHosts carrying the same residency-group label share
-// exclusive memory on the node, so at most one may hold the group at a
-// time. The guard runs before the manifest is persisted and before any
-// reap/spawn, so a refused start leaves no desired state behind. The scope
-// is this agent's store and runtime dir — that IS the node, so spec.node
-// is deliberately not consulted. In-process starts are race-free because
-// in-flight registration is synchronous; two separate agent processes
-// (e.g. a CLI in-process apply and the daemon) starting different group
-// members at the same instant can both pass, because a peer's starting
-// record is written only after prepareLaunch and spawn — a known limit; a
-// per-group lock file under the runtime dir is out of scope.
+// #557 S5 / #517: ModelHosts carrying the same residency-group share exclusive
+// memory on the node, so at most one may hold the group at a time. The guard
+// runs before the manifest is persisted and before any reap/spawn, so a refused
+// start leaves no desired state behind. The scope is this agent's store and
+// runtime dir — that IS the node, so spec.node is deliberately not consulted.
+// In-process starts are race-free because in-flight registration is synchronous;
+// two separate agent processes (e.g. a CLI in-process apply and the daemon)
+// starting different group members at the same instant can both pass, because a
+// peer's starting record is written only after prepareLaunch and spawn — a known
+// limit; a per-group lock file under the runtime dir is out of scope.
+// Membership is the trimmed label, else the catalog residencyGroup of the
+// first hosted rel; a label wins, and an uncatalogued, unlabelled host has
+// no group.
 function residencyGroupConflict(
   manifest: ModelHostManifest,
   opts: StartModelHostOptions,
   resolved: ReturnType<typeof resolveEnv>,
 ): { group: string; host: string; state: "Running" | "Starting" | "Unknown" } | null {
-  const group = manifest.metadata.labels?.[RESIDENCY_GROUP_LABEL];
-  if (group === undefined || group === "") return null;
+  const lookup =
+    opts.catalogGroupOf ??
+    ((rel: string): string | undefined => catalog.findByRel(rel)?.residencyGroup);
+  const group = modelHostResidencyGroup(manifest, lookup);
+  if (group === undefined) return null;
   for (const peer of listModelHosts(opts.workloadsDir)) {
     if (peer.metadata.name === manifest.metadata.name) continue;
-    if (peer.metadata.labels?.[RESIDENCY_GROUP_LABEL] !== group) continue;
+    const peerGroup = modelHostResidencyGroup(peer, lookup);
+    if (peerGroup === undefined || peerGroup !== group) continue;
     const state = residencyPeerState({ name: peer.metadata.name }, opts, resolved);
     if (state !== null) {
       return { group, host: peer.metadata.name, state };

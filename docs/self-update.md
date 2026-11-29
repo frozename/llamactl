@@ -200,13 +200,35 @@ services, `--apply` and `--rollback` refuse and say what to configure.
 (or `agent serve`). A unit named with `--controller-unit`/`--agent-unit` (or
 the matching environment variable) is trusted, with a warning when its
 command line does not show the checkout, e.g. behind a wrapper script.
-The model hosts the controller starts live in its cgroup, so the controller
-unit needs `KillMode=process`: with `control-group` or `mixed`, the updater
-refuses whenever the unit's `cgroup.procs` lists anything besides its main
-process (when the cgroup is unreadable, it falls back to the model hosts found
-through their pid files). The same holds for the agent unit. It also refuses
+The model hosts the controller starts live in its cgroup (it runs the local
+node's applies in-process and never launches engines in systemd scopes), so
+the controller unit needs `KillMode=process`: with `control-group` or `mixed`,
+the updater refuses whenever the unit's `cgroup.procs` lists anything besides
+its main process (when the cgroup is unreadable, it falls back to the model
+hosts found through their pid files). It also refuses
 a unit whose main process is a managed model host, which catches a wrongly
 named unit. Stops, starts and restarts go through `systemctl --user`.
+
+Engines the agent launches normally run outside its cgroup. On Linux the
+agent starts each ModelHost and ModelRun engine through `systemd-run --user
+--scope` in its own transient scope, `llamactl-engine-<workload>-<12 hex>.scope`,
+in `llamactl-engines.slice`. `LLAMACTL_ENGINE_SCOPE=off` in the agent's
+environment turns this off, so engines are direct spawns inside the agent
+cgroup again. With scopes on, an engine whose scope cannot be set up (an
+environment conflict or a failed systemd check) falls back to a direct spawn
+inside the agent cgroup. `LLAMACTL_ENGINE_SCOPE=require` refuses an engine
+start that cannot get a scope instead of falling back to a direct spawn. With
+scopes on, the agent unit can run `KillMode=mixed`: the same check applies
+(the updater refuses while the cgroup holds any process besides the main one,
+such as an engine that fell back to a direct spawn, with the same pid-file
+fallback), and a unit whose cgroup holds only its main process is stopped and
+restarted normally. New agent units still default to `KillMode=process`. To
+opt in, use `llamactl agent install-systemd --kill-mode=mixed`. It is for user
+units only: it refuses `--scope=system`, `LLAMACTL_ENGINE_SCOPE=off` in
+`--env` or `--env-file`, and an existing unit whose cgroup holds other
+processes. On hosts set up with the install script, use
+`install-agent.sh?token=<token>&killMode=mixed` instead, which checks the same
+cgroup before it downloads the agent, writes the unit or registers the node.
 
 **launchd (macOS)**: default labels `com.llamactl.controller` and
 `com.llamactl.agent` in `gui/<uid>`. The controller is stopped with

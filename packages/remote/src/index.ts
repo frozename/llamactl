@@ -187,6 +187,7 @@ export {
 } from "./rag/pipeline/store.js";
 export type { CapturedRequest, RequestSummary } from "./request-capture/store.js";
 export type { ResidencyApplyProfileResult } from "./residency/apply-profile.js";
+export { RESIDENCY_GROUP_LABEL, residencyGroupLabelOf } from "./residency/coordinator.js";
 export {
   type DirectLifecycleOpts,
   exclusiveGroupLaunchRefusal,
