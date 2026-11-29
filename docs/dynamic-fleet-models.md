@@ -2015,8 +2015,12 @@ evidence on an arm, run `llamactl eval perf` against the engine's own URL.
 
 Prefill runs after the load phase. The model context comes from the suite's
 `ctx` option (`--ctx` on `eval perf`), then the provenance `ctx`, then the
-first `/v1/models` entry's `context_length`, `max_model_len`, `meta.n_ctx` or
-`meta.n_ctx_train` (`resolveModelCtx`, `packages/eval/src/perf/runner.ts`).
+`context_length`, `max_model_len`, `meta.n_ctx` or `meta.n_ctx_train` of the
+`/v1/models` entry whose `id` is the suite's model name, or of the only entry
+when the engine lists exactly one (`resolveModelCtx`,
+`packages/eval/src/perf/runner.ts`). When the engine lists several entries and
+none has that `id`, no context is resolved; another served model's context is
+never borrowed.
 With `--launch`, the suite `ctx` is the launch flags' context size instead of
 `--ctx` (see Measured load with --launch).
 With no context, each of `prefill_4k_tps`, `prefill_16k_tps`,
