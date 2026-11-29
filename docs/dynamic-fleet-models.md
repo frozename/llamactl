@@ -1935,6 +1935,44 @@ described above: the engine records `llamacpp`, c2/c4 record unavailable
 without a slot count, and quant, ctx, flags and hf_revision record null
 with the gateway reason. `--json` still prints every stored field.
 
+### Argument refusals for bench schedule add
+
+`llamactl bench schedule add` takes each valued flag as `--flag value` or
+`--flag=value`. Every refusal below prints `bench schedule add: <message>` on
+stderr and exits 1 (`runAdd`, `packages/cli/src/commands/bench-schedule.ts`).
+The argv is parsed (`parseAddArgs`) and planned (`planAddArgs`) before the
+control plane is called, so a refused `add` saves no schedule.
+
+The valued flags are `--every`, `--mode`, `--rel`, `--kind`, `--suite`,
+`--engine`, `--slots`, `--quant`, `--ctx`, `--flags` and `--hf-revision`
+(`VALUED_ADD_FLAGS`). `--node` is the global flag and is not on that list.
+Any other `--` token refuses with `Unknown flag: <arg>`.
+
+A valued flag given twice refuses with `<flag> given more than once`, in
+either form (`flagTokenError`). `--quant=Q4_K_M --quant=Q8_0` refuses, and
+so does a repeated `--rel`, so a later flag never silently overrides an
+earlier one.
+
+A valued flag with no value refuses with `Missing value for <flag>`, and so
+does one whose separate value starts with `-` (`separatedValueError`). For
+example, `--rel --kind suite` refuses instead of saving `--kind` as the rel,
+and `--quant --ctx 4096` refuses instead of reporting a quant-label error.
+Unlike `eval perf`, a single leading `-` counts too: `--ctx -1` refuses with
+`Missing value for --ctx`. A separate `--flags` value that starts with a
+dash keeps its own message (see [Declared launch flags for a suite
+schedule](#declared-launch-flags-for-a-suite-schedule)).
+
+`add` takes one positional argument, the schedule `<id>`, and it can appear
+anywhere in the argv. A second positional argument refuses with `unexpected
+argument '<arg>'` (`addPositional`). So unquoted launch flags after an
+attached value refuse: `--flags=--ctx-size 4096 -fa` refuses with `unexpected
+argument '4096'`. Quote the list instead: `--flags="--ctx-size 4096 -fa"`.
+
+`--kind` must be `preset` or `suite`. Any other value, including an empty
+`--kind=`, refuses with `--kind must be one of preset, suite` (`validateKind`).
+
+Coverage: `packages/cli/test/bench-schedule-add-argv.test.ts`.
+
 ### Comparing perf runs for an arm
 
 `perf.sqlite` rows from `llamactl eval perf` and from scheduled suites can
