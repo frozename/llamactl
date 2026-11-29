@@ -4,14 +4,20 @@
  * manifests.  This module never reads the residency store, never probes
  * processes, and never starts or stops anything — it is purely a
  * manifest-parser that feeds the residency plan/apply-profile flows.
+ *
+ * The readout reports each workload's residency group exactly as the
+ * planner's buildWorkload resolves it (label wins, catalog fallback).
  */
 import type { ModelHostManifest } from "../workload/modelhost-schema.js";
 import type { ModelRun } from "../workload/schema.js";
 
 import {
+  catalogResidencyGroupOf,
   parseResidencyProfiles,
+  type ProfileWorkloadSource,
   RESIDENCY_PROFILES_ANNOTATION,
   RESIDENCY_PROTECTED_ANNOTATION,
+  residencyGroupLabelOf,
 } from "./coordinator.js";
 
 export type ResidencyProfileMember = {
@@ -19,6 +25,7 @@ export type ResidencyProfileMember = {
   kind: "ModelRun" | "ModelHost";
   protected: boolean;
   disabled: boolean;
+  group?: string;
 };
 
 export type ResidencyProfiles = {
@@ -31,6 +38,7 @@ export type ResidencyProfiles = {
   pinned: {
     workload: string;
     kind: "ModelRun" | "ModelHost";
+    group?: string;
   }[];
   duplicateIds: string[];
 };
@@ -41,23 +49,45 @@ function compareStrings(a: string, b: string): number {
   return 0;
 }
 
-function nameOf(src: { manifest: ModelRun | ModelHostManifest }): string {
+function nameOf(src: ProfileWorkloadSource): string {
   return src.manifest.metadata.name;
+}
+
+// The group buildWorkload assigns: the label wins, else the injected or
+// default catalog resolver, whose failure is no group — matching
+// coordinator.ts catalogGroupFor so the readout never aborts on the catalog.
+// Returned as a spreadable field so a group-less entry omits the key.
+function groupFieldOf(
+  src: ProfileWorkloadSource,
+  catalogGroupOfFn: (src: ProfileWorkloadSource) => string | undefined,
+): { group?: string } {
+  let group = residencyGroupLabelOf(src.manifest.metadata.labels);
+  if (group === undefined) {
+    try {
+      group = catalogGroupOfFn(src);
+    } catch {
+      group = undefined;
+    }
+  }
+  return group === undefined ? {} : { group };
 }
 
 export function buildResidencyProfiles(input: {
   node: string;
   modelRuns: readonly ModelRun[];
   modelHosts: readonly ModelHostManifest[];
+  catalogGroupOf?: (src: ProfileWorkloadSource) => string | undefined;
 }): ResidencyProfiles {
+  const catalogGroupOfFn = input.catalogGroupOf ?? catalogResidencyGroupOf;
+
   // Drop off-node and gateway ModelRuns (same filter collectResidencyObservations uses).
-  const onNode = [
+  const onNode: ProfileWorkloadSource[] = [
     ...input.modelRuns
       .filter((m) => m.spec.node === input.node && !m.spec.gateway)
-      .map((m): { manifest: ModelRun } => ({ manifest: m })),
+      .map((m): ProfileWorkloadSource => ({ kind: "ModelRun", manifest: m })),
     ...input.modelHosts
       .filter((m) => m.spec.node === input.node)
-      .map((m): { manifest: ModelHostManifest } => ({ manifest: m })),
+      .map((m): ProfileWorkloadSource => ({ kind: "ModelHost", manifest: m })),
   ];
 
   // Collect duplicate names across all on-node sources.
@@ -72,7 +102,7 @@ export function buildResidencyProfiles(input: {
 
   // Build per-workload entries.
   const profileMembers: ResidencyProfileMember[] = [];
-  const pinnedEntries: { workload: string; kind: "ModelRun" | "ModelHost" }[] = [];
+  const pinnedEntries: { workload: string; kind: "ModelRun" | "ModelHost"; group?: string }[] = [];
   const profileMap = new Map<string, ResidencyProfileMember[]>();
   let optedIn = false;
 
@@ -81,11 +111,14 @@ export function buildResidencyProfiles(input: {
     const profiles = parseResidencyProfiles(annotations?.[RESIDENCY_PROFILES_ANNOTATION]);
     const protectedAnnotated = annotations?.[RESIDENCY_PROTECTED_ANNOTATION] === "true";
 
+    const groupField = groupFieldOf(src, catalogGroupOfFn);
+
     const member: ResidencyProfileMember = {
       workload: nameOf(src),
       kind: src.manifest.kind,
       protected: protectedAnnotated,
       disabled: !src.manifest.spec.enabled,
+      ...groupField,
     };
 
     if (profiles.length === 0) {
@@ -93,6 +126,7 @@ export function buildResidencyProfiles(input: {
       pinnedEntries.push({
         workload: nameOf(src),
         kind: src.manifest.kind,
+        ...groupField,
       });
     } else {
       optedIn = true;
