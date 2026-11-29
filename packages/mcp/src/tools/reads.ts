@@ -7,6 +7,7 @@ import {
   nodeFacts as nodeFactsMod,
   presets,
   server as serverMod,
+  workloadRuntime,
 } from "@llamactl/core";
 import {
   config as kubecfg,
@@ -168,12 +169,15 @@ export function registerReadTools(server: McpServer): void {
     {
       title: "List preset promotions",
       description:
-        "Read the current preset-overrides.tsv rows — the active (profile, preset) → rel bindings the control plane will resolve.",
+        "Read the current preset-overrides.tsv rows — the active (profile, preset) → rel bindings the control plane will resolve. Rows whose rel's routing stage (catalog stage with qualification pin/applied overrides, #518) is experimental or degraded carry `qualificationStage`: an experimental promotion is inert (resolvePreset skips it) and a degraded one is still served but demoted. Other rows are unchanged.",
       inputSchema: {},
     },
     () => {
       const resolved = envMod.resolveEnv();
-      return toTextContent(presets.readPresetOverrides(resolved.LOCAL_AI_PRESET_OVERRIDES_FILE));
+      const rows = presets.readPresetOverrides(resolved.LOCAL_AI_PRESET_OVERRIDES_FILE);
+      return toTextContent(
+        presets.flagPromotionStages(rows, workloadRuntime.catalogQualificationStages(resolved)),
+      );
     },
   );
 }
