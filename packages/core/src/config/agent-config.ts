@@ -212,6 +212,12 @@ export const ManagedColdModelRunsSchema = z
       workload: z.string().regex(/^[a-z0-9][-a-z0-9]{0,62}$/),
       sha256: z.string().regex(SHA256_HEX),
       maxArtifactBytes: z.number().int().positive(),
+      chatInputTokens: z
+        .strictObject({
+          binarySha256: z.string().regex(SHA256_HEX),
+          maxBinaryBytes: z.number().int().positive(),
+        })
+        .optional(),
     }),
   )
   .refine((entries) => new Set(entries.map(({ workload }) => workload)).size === entries.length, {

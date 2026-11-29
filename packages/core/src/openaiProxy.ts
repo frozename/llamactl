@@ -3160,6 +3160,19 @@ function legacyDefaultFallback(
   );
 }
 
+function localCountedChatRequest(context: ProxyContext): boolean {
+  const { pathname, req } = context;
+  return (
+    pathname === "/v1/chat/completions" &&
+    req.method === "POST" &&
+    context.search === "" &&
+    context.isAnthropic !== true &&
+    context.isResponsesApi !== true &&
+    !req.headers.has(SESSION_HEADER) &&
+    !requestBodyContainsOmlxRequestHandle(context.bodyText)
+  );
+}
+
 function coldOwnerRoute(
   context: ProxyContext,
   declaration: DeclaredModelEntryV1,
@@ -4280,10 +4293,28 @@ function prepareProxyForward(context: ProxyContext): Promise<Response> | undefin
     );
   }
   sanitizeForwardBody(context);
-  if (context.coldRoute !== undefined && context.trustedColdOwner !== undefined) {
-    return forwardColdOwner(context, context.coldRoute, context.trustedColdOwner);
-  }
-  return undefined;
+  const { trustedColdOwner, coldRoute, route } = context;
+  if (trustedColdOwner === undefined) return undefined;
+  if (coldRoute !== undefined) return forwardColdOwner(context, coldRoute, trustedColdOwner);
+  if (
+    trustedColdOwner.canCountLocalChat === undefined ||
+    !localCountedChatRequest(context) ||
+    route === undefined ||
+    route.isPeer === true ||
+    route.kind !== "ModelRun" ||
+    route.engine !== "llamacpp" ||
+    context.bodyText === undefined ||
+    requestedModelFromBody(context.bodyText) !== route.model
+  )
+    return undefined;
+  const declaration = declaredModelBinding(route.model, context.resolved);
+  return declaration?.state === "ready" &&
+    declaration.ownerNodeId === LOCAL_NODE_NAME &&
+    declaration.workload === route.workload &&
+    trustedColdOwner.canCountLocalChat(declaration) &&
+    routeStillOwned(route, context.resolved)
+    ? forwardColdOwner(context, { path: "/v1/chat/completions", declaration }, trustedColdOwner)
+    : undefined;
 }
 
 function applyProxyOptions(context: ProxyContext, opts: ProxyOpenAIOptions): void {

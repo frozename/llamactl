@@ -11,17 +11,22 @@ export interface ColdModelArtifactReceipt {
   readonly sha256: string;
 }
 
-interface ReceiptInput extends ColdModelArtifactReceipt {
-  modelPath: string;
-  eligible: boolean;
+interface PinnedFile extends Pick<ColdModelArtifactReceipt, "generationDigest" | "sha256"> {
+  path: string;
   maxBytes: number;
   signal?: AbortSignal;
+}
+
+interface ReceiptInput extends Omit<PinnedFile, "path"> {
+  rel: string;
+  modelPath: string;
+  eligible: boolean;
 }
 
 const SHA256 = /^[0-9a-f]{64}$/;
 const CHUNK_BYTES = 32 * 1024;
 
-async function contentDigest(file: FileHandle, opts: ReceiptInput): Promise<string | undefined> {
+async function contentDigest(file: FileHandle, opts: PinnedFile): Promise<string | undefined> {
   const start = await file.stat({ bigint: true });
   if (
     !start.isFile() ||
@@ -49,40 +54,40 @@ async function contentDigest(file: FileHandle, opts: ReceiptInput): Promise<stri
     : undefined;
 }
 
-/** Verify an explicitly eligible artifact before publishing its receipt to an owner. */
-export async function verifyColdModelArtifactReceipt(
-  opts: ReceiptInput,
-): Promise<ColdModelArtifactReceipt | undefined> {
+export async function verifyPinnedColdFile(opts: PinnedFile): Promise<boolean> {
   if (
-    !opts.eligible ||
     opts.signal?.aborted === true ||
     !SHA256.test(opts.sha256) ||
     !SHA256.test(opts.generationDigest) ||
     !Number.isSafeInteger(opts.maxBytes) ||
     opts.maxBytes <= 0
   ) {
-    return undefined;
+    return false;
   }
   let file: FileHandle | undefined;
   try {
-    file = await open(
-      opts.modelPath,
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-    );
-    if ((await contentDigest(file, opts)) !== opts.sha256) return undefined;
-    const current = statSync(opts.modelPath, { bigint: true });
+    file = await open(opts.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    if ((await contentDigest(file, opts)) !== opts.sha256) return false;
+    const current = statSync(opts.path, { bigint: true });
     opts.signal?.throwIfAborted();
-    if (server.modelRunArtifactGenerationDigest(current) !== opts.generationDigest) {
-      return undefined;
-    }
-    return Object.freeze({
-      rel: opts.rel,
-      generationDigest: opts.generationDigest,
-      sha256: opts.sha256,
-    });
+    return server.modelRunArtifactGenerationDigest(current) === opts.generationDigest;
   } catch {
-    return undefined;
+    return false;
   } finally {
     await file?.close().catch(() => undefined);
   }
+}
+
+/** Verify an explicitly eligible artifact before publishing its receipt to an owner. */
+export async function verifyColdModelArtifactReceipt(
+  opts: ReceiptInput,
+): Promise<ColdModelArtifactReceipt | undefined> {
+  if (!opts.eligible || !(await verifyPinnedColdFile({ ...opts, path: opts.modelPath }))) {
+    return undefined;
+  }
+  return Object.freeze({
+    rel: opts.rel,
+    generationDigest: opts.generationDigest,
+    sha256: opts.sha256,
+  });
 }

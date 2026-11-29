@@ -23,6 +23,7 @@ import type { OwnerActivity } from "./owner-activity.js";
 
 import { bearerFromHeader } from "../server/auth.js";
 import { admissionErrorResponse } from "../server/chat-admission.js";
+import { readChatInputTokens } from "./owner-chat-input-tokens.js";
 import { boundOwnerRequest, type OwnerRequestBounds } from "./owner-request-bounds.js";
 import {
   type AdmissionRequest,
@@ -71,8 +72,19 @@ export type OwnerPreflight =
   | { request: Omit<AdmissionRequest, "model" | "requestId">; body: string | undefined }
   | { refusal: RequestAdmissionError };
 
+type CountChatInput = (
+  signal: AbortSignal,
+  body: string,
+  transport?: typeof fetch,
+) => Promise<Response>;
+
 export interface OwnerAdmission {
-  preflightCold: (request: LocalEngineRequest, model: string) => OwnerPreflight | undefined;
+  preflightCold: (
+    request: LocalEngineRequest,
+    model: string,
+    countedChat?: boolean,
+  ) => OwnerPreflight | undefined;
+  forwardCountedChat: (dispatch: LocalEngineDispatch, count: CountChatInput) => Promise<Response>;
   acquire: (request: LocalEngineRequest) => OwnerReservation | undefined;
   forward: LocalEngineForwarder;
   stop: () => void;
@@ -295,6 +307,12 @@ async function forwardGranted(
   dispatch: LocalEngineDispatch,
   hard: AbortSignal,
   release: Release,
+  countedChat?: {
+    count: CountChatInput;
+    body: string;
+    completionTokens: number;
+    maxContextTokens: number;
+  },
 ): Promise<Response> {
   const client = dispatch.clientSignal;
   const refusal = validateDial(group, dispatch, hard, release);
@@ -312,7 +330,7 @@ async function forwardGranted(
   }
   const lease = acquired?.lease;
   const hold = lease === undefined ? undefined : group.inferenceHolds?.begin(lease.workload);
-  if (group.inferenceHolds !== undefined && hold === undefined) {
+  if ((countedChat !== undefined || group.inferenceHolds !== undefined) && hold === undefined) {
     lease?.release();
     release();
     return Response.json(
@@ -343,7 +361,27 @@ async function forwardGranted(
 
   const work = (async (): Promise<Response> => {
     try {
-      const response = await dispatch.send(engineSignal, undefined, transport);
+      if (countedChat !== undefined) {
+        const result = await countedChat.count(engineSignal, countedChat.body, transport);
+        const inputTokens = await readChatInputTokens(result);
+        const changed = beforeDialRefusal(dispatch, engineSignal, group);
+        const issue =
+          inputTokens === undefined
+            ? "ContextUnverified"
+            : inputTokens > countedChat.maxContextTokens - countedChat.completionTokens
+              ? "ContextLimitExceeded"
+              : undefined;
+        const refusal =
+          changed ??
+          (issue === undefined
+            ? undefined
+            : admissionErrorResponse(new RequestAdmissionError(issue, null, "engine-chat-count")));
+        if (refusal !== undefined) {
+          complete(!engineSignal.aborted);
+          return refusal;
+        }
+      }
+      const response = await dispatch.send(engineSignal, countedChat?.body, transport);
       return bindEngineBody(response, dispatch, engineSignal, complete);
     } catch {
       complete(false);
@@ -372,6 +410,7 @@ function permitFor(
   request: LocalEngineRequest,
   release: Release,
   checkedBody: string | undefined,
+  countedChat?: Parameters<typeof forwardGranted>[4],
 ): OwnerPermit {
   let unused = true;
   return {
@@ -391,9 +430,13 @@ function permitFor(
       const bounded = typeof body === "object" ? body.body : body;
       return await forwardGranted(
         group,
-        { ...request, send: (signal, _body, transport) => send(signal, bounded, transport) },
+        {
+          ...request,
+          send: (signal, countedBody, transport) => send(signal, countedBody ?? bounded, transport),
+        },
         hardSignal(group, request),
         release,
+        countedChat,
       );
     },
     releaseUnused: (): void => {
@@ -410,6 +453,7 @@ function preflightMatched(
   request: LocalEngineRequest,
   noAuth: boolean,
   expectedModel?: string,
+  countedChat = false,
 ): OwnerPreflight {
   const id = "owner-preflight";
   if (group.unconfirmed.signal.aborted) return { refusal: new EngineGroupFencedError() };
@@ -419,7 +463,7 @@ function preflightMatched(
     return { refusal: new RequestAdmissionError("Aborted", null, id) };
   if (request.deadlineMs <= Date.now())
     return { refusal: new RequestAdmissionError("DeadlineExceeded", null, id) };
-  const bounded = boundOwnerRequest(request, group.bounds, expectedModel);
+  const bounded = boundOwnerRequest(request, group.bounds, expectedModel, countedChat);
   if ("code" in bounded) return { refusal: new RequestAdmissionError(bounded.code, null, id) };
   if (group.activity?.allowDemand() === false)
     return { refusal: new RequestAdmissionError("LoadFailed", 1_000, "owner-activity-paused") };
@@ -440,9 +484,30 @@ function acquireMatched(
   priority: RequestPriority,
   request: LocalEngineRequest,
   noAuth: boolean,
+  count?: CountChatInput,
 ): OwnerReservation {
-  const preflight = preflightMatched(group, priority, request, noAuth);
+  const preflight = preflightMatched(
+    group,
+    priority,
+    request,
+    noAuth,
+    undefined,
+    count !== undefined,
+  );
   if ("refusal" in preflight) return preflight;
+  const context = group.bounds.maxContextTokens;
+  if (count !== undefined && (context === undefined || preflight.body === undefined)) {
+    return { refusal: new RequestAdmissionError("ContextUnverified", null, "engine-chat-count") };
+  }
+  const countedChat =
+    count !== undefined && context !== undefined && preflight.body !== undefined
+      ? {
+          count,
+          body: preflight.body,
+          completionTokens: preflight.request.maxCompletionTokens,
+          maxContextTokens: context,
+        }
+      : undefined;
   const signal = AbortSignal.any([
     request.clientSignal,
     group.stopping.signal,
@@ -456,7 +521,7 @@ function acquireMatched(
   if ("refusal" in reservation) return reservation;
   return {
     pending: reservation.pending.then(
-      (release) => permitFor(group, request, release, preflight.body),
+      (release) => permitFor(group, request, release, preflight.body, countedChat),
       (error: unknown) => {
         if (group.unconfirmed.signal.aborted) throw new EngineGroupFencedError();
         throw error;
@@ -483,6 +548,34 @@ function groupQuiescent(group: ExecutionGroup): boolean {
   if (group.unconfirmed.signal.aborted || group.stopping.signal.aborted) return false;
   const { queued, executing } = group.admission.snapshot();
   return queued === 0 && executing === 0;
+}
+
+function forwardReservation(
+  ticket: OwnerReservation | undefined,
+  dispatch: LocalEngineDispatch,
+): Promise<Response> | undefined {
+  if (ticket === undefined) return undefined;
+  if (!("refusal" in ticket)) return forwardWithPermit(ticket.pending, dispatch);
+  const { refusal } = ticket;
+  if (refusal instanceof ManagedExecutionTargetError) return Promise.resolve(unconfiguredTarget());
+  return Promise.resolve(
+    refusal instanceof EngineGroupFencedError ? fencedResponse() : admissionErrorResponse(refusal),
+  );
+}
+
+function preflightBoundedColdGroup(
+  match: { group: ExecutionGroup; priority: RequestPriority } | undefined,
+  request: LocalEngineRequest,
+  model: string,
+  noAuth: boolean,
+  countedChat: boolean | undefined,
+): OwnerPreflight | undefined {
+  if (match === undefined) return undefined;
+  const { maxCompletionTokens, maxContextTokens } = match.group.bounds;
+  if (maxCompletionTokens === undefined || maxContextTokens === undefined) {
+    return { refusal: new RequestAdmissionError("ContextUnverified", null, "cold-owner") };
+  }
+  return preflightMatched(match.group, match.priority, request, noAuth, model, countedChat);
 }
 
 export function createOwnerAdmission(
@@ -551,10 +644,13 @@ export function createOwnerAdmission(
     const port = loopbackPort(target);
     return port === undefined ? undefined : targets.get(port);
   };
-  const acquire = (request: LocalEngineRequest): OwnerReservation | undefined => {
+  const acquire = (
+    request: LocalEngineRequest,
+    count?: CountChatInput,
+  ): OwnerReservation | undefined => {
     const match = matchTarget(request.target);
     if (match !== undefined) {
-      return acquireMatched(match.group, match.priority, request, options.noAuth === true);
+      return acquireMatched(match.group, match.priority, request, options.noAuth === true, count);
     }
     return options.inferenceHolds === undefined && options.selectEngineTransport === undefined
       ? undefined
@@ -562,30 +658,18 @@ export function createOwnerAdmission(
   };
   return {
     acquire,
-    preflightCold: (request, model): OwnerPreflight | undefined => {
-      const match = matchTarget(request.target);
-      if (match === undefined) return undefined;
-      const { maxCompletionTokens, maxContextTokens } = match.group.bounds;
-      if (maxCompletionTokens === undefined || maxContextTokens === undefined) {
-        return { refusal: new RequestAdmissionError("ContextUnverified", null, "cold-owner") };
-      }
-      return preflightMatched(match.group, match.priority, request, options.noAuth === true, model);
-    },
-    forward: (dispatch): Promise<Response> | undefined => {
-      const ticket = acquire(dispatch);
-      if (ticket === undefined) return undefined;
-      if ("refusal" in ticket) {
-        const error = ticket.refusal;
-        if (error instanceof ManagedExecutionTargetError)
-          return Promise.resolve(unconfiguredTarget());
-        return Promise.resolve(
-          error instanceof EngineGroupFencedError
-            ? fencedResponse()
-            : admissionErrorResponse(error),
-        );
-      }
-      return forwardWithPermit(ticket.pending, dispatch);
-    },
+    preflightCold: (request, model, countedChat) =>
+      preflightBoundedColdGroup(
+        matchTarget(request.target),
+        request,
+        model,
+        options.noAuth === true,
+        countedChat,
+      ),
+    forwardCountedChat: (dispatch, count) =>
+      forwardReservation(acquire(dispatch, count), dispatch) ??
+      Promise.resolve(unconfiguredTarget()),
+    forward: (dispatch) => forwardReservation(acquire(dispatch), dispatch),
     stop: (): void => {
       for (const group of groups) group.stopping.abort();
     },

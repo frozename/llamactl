@@ -1,6 +1,7 @@
 import type {
   ColdEngineDispatch,
   ColdEngineForwarder,
+  LocalEngineDispatch,
   LocalEngineRequest,
 } from "@llamactl/core/residency/engine-forwarder";
 
@@ -35,6 +36,7 @@ export interface TrustedColdPin {
   policyRevision: string;
   endpoint: string;
   pretokenizedCompletion?: true;
+  chatInputTokens?: true;
 }
 
 export interface ReadyColdDeployment {
@@ -98,6 +100,7 @@ function pinKey(pin: Readonly<TrustedColdPin>): string {
     pin.policyRevision,
     pin.endpoint,
     pin.pretokenizedCompletion === true,
+    pin.chatInputTokens === true,
   ]);
 }
 
@@ -274,6 +277,7 @@ class ColdOwnerAdmissionImpl implements ColdOwnerAdmission {
     request: LocalEngineRequest,
     dispatch: ColdEngineDispatch,
     queued: Omit<AdmissionRequest, "model" | "requestId">,
+    countedChat: boolean,
   ): Promise<Response> {
     batch.waiters++;
     try {
@@ -297,11 +301,32 @@ class ColdOwnerAdmissionImpl implements ColdOwnerAdmission {
     if (proof === undefined || !this.stillOwns(batch, proof)) {
       return ownerRefusal("cold_owner_unavailable");
     }
-    return await (this.opts.warm.forward({
+    const granted: LocalEngineDispatch = {
       ...request,
       stillOwnsTarget: () => this.stillOwns(batch, proof),
       send: (signal, body, transport) => dispatch.send(request.target, signal, body, transport),
-    }) ?? ownerRefusal("cold_owner_unavailable"));
+    };
+    if (countedChat) {
+      const target = new URL("/v1/chat/completions/input_tokens", request.target).href;
+      return await this.opts.warm.forwardCountedChat(granted, (signal, body, transport) =>
+        dispatch.send(target, signal, body, transport),
+      );
+    }
+    return await (this.opts.warm.forward(granted) ?? ownerRefusal("cold_owner_unavailable"));
+  }
+
+  private resolveDispatchPin(
+    dispatch: ColdEngineDispatch,
+    declaration: Readonly<DeclaredModelEntryV1>,
+    expectedPinKey: string | undefined,
+  ): TrustedColdPin | undefined {
+    if (expectedPinKey !== undefined) {
+      const pin = this.currentPin(declaration, true);
+      return pin !== undefined && pinKey(pin) === expectedPinKey ? pin : undefined;
+    }
+    const chat = dispatch.path === "/v1/chat/completions";
+    const pin = this.currentPin(declaration, chat);
+    return declaration.state !== "ready" || pin?.chatInputTokens === true ? pin : undefined;
   }
 
   private async forwardRequest(
@@ -312,14 +337,14 @@ class ColdOwnerAdmissionImpl implements ColdOwnerAdmission {
     if (this.blocked.signal.aborted) return ownerRefusal("cold_owner_fenced");
     if (this.stopped.signal.aborted) return ownerRefusal("cold_owner_unavailable");
     const declaration = Object.freeze({ ...dispatch.declaration });
-    const pin = this.currentPin(declaration, expectedPinKey !== undefined);
-    const target = pin === undefined ? undefined : buildTarget(pin, dispatch.path);
-    if (
-      pin === undefined ||
-      target === undefined ||
-      (expectedPinKey !== undefined && pinKey(pin) !== expectedPinKey)
-    )
-      return ownerRefusal("cold_owner_unavailable");
+    const pin = this.resolveDispatchPin(dispatch, declaration, expectedPinKey);
+    if (pin === undefined) return ownerRefusal("cold_owner_unavailable");
+    const target = buildTarget(pin, dispatch.path);
+    if (target === undefined) return ownerRefusal("cold_owner_unavailable");
+    const countedChat =
+      expectedPinKey === undefined &&
+      dispatch.path === "/v1/chat/completions" &&
+      pin.chatInputTokens === true;
 
     const request: LocalEngineRequest = {
       target,
@@ -330,13 +355,13 @@ class ColdOwnerAdmissionImpl implements ColdOwnerAdmission {
       clientSignal: AbortSignal.any([dispatch.clientSignal, this.stopped.signal]),
       principal: dispatch.principal,
     };
-    const checked = this.opts.warm.preflightCold(request, pin.model);
+    const checked = this.opts.warm.preflightCold(request, pin.model, countedChat);
     if (checked === undefined) return ownerRefusal("cold_owner_unavailable");
     if ("refusal" in checked) return admissionErrorResponse(checked.refusal);
     const batch = this.getBatch(declaration, pin);
     if (batch === undefined) return ownerRefusal("cold_owner_unavailable");
     // Warm preflight owns the effective body. The queue keeps only its bounded costs.
-    return await this.queueAndForward(batch, request, dispatch, checked.request);
+    return await this.queueAndForward(batch, request, dispatch, checked.request, countedChat);
   }
 
   private async trackForward(
@@ -352,7 +377,13 @@ class ColdOwnerAdmissionImpl implements ColdOwnerAdmission {
     }
   }
 
-  forward: ColdEngineForwarder = (dispatch) => this.trackForward(dispatch);
+  forward: ColdEngineForwarder = Object.assign(
+    (dispatch: ColdEngineDispatch) => this.trackForward(dispatch),
+    {
+      canCountLocalChat: (declaration: Readonly<DeclaredModelEntryV1>): boolean =>
+        this.currentPin(declaration, true)?.chatInputTokens === true,
+    },
+  );
 
   bindPeer: ColdOwnerAdmission["bindPeer"] = (declaration, revision) => {
     if (this.blocked.signal.aborted || this.stopped.signal.aborted) return undefined;

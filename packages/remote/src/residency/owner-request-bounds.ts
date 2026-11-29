@@ -23,6 +23,48 @@ const PRETOKENIZED_FIELDS = new Set([
   ...SINGLE_COMPLETION_FIELDS,
 ]);
 
+const COUNTED_CHAT_FIELDS = new Set([
+  "model",
+  "messages",
+  "stream",
+  "stream_options",
+  "max_tokens",
+  "max_completion_tokens",
+  "n",
+]);
+
+function plainMessage(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const message = value as Record<string, unknown>;
+  return (
+    Object.keys(message).length === 2 &&
+    (message["role"] === "system" ||
+      message["role"] === "user" ||
+      message["role"] === "assistant") &&
+    typeof message["content"] === "string"
+  );
+}
+
+function plainChat(body: Record<string, unknown>): boolean {
+  const messages = body["messages"];
+  const stream = body["stream"];
+  const options = body["stream_options"];
+  return (
+    Object.keys(body).every((field) => COUNTED_CHAT_FIELDS.has(field)) &&
+    Array.isArray(messages) &&
+    messages.length > 0 &&
+    messages.every(plainMessage) &&
+    (stream === undefined || typeof stream === "boolean") &&
+    (options === undefined ||
+      (stream === true &&
+        typeof options === "object" &&
+        options !== null &&
+        Object.keys(options).length === 1 &&
+        "include_usage" in options &&
+        typeof options.include_usage === "boolean"))
+  );
+}
+
 function parseObject(text: string): Record<string, unknown> | null {
   try {
     const body: unknown = JSON.parse(text);
@@ -76,6 +118,7 @@ export function boundOwnerRequest(
   request: LocalEngineRequest,
   limits: OwnerRequestBounds,
   expectedModel?: string,
+  countedChat = false,
 ): BoundRequest {
   if (request.body === null) return { code: "InvalidRequest" };
   const bytes = Buffer.byteLength(request.body);
@@ -88,7 +131,31 @@ export function boundOwnerRequest(
     return limits.maxContextTokens === undefined ? zero : { code: "ContextUnverified" };
   }
 
-  return boundGeneration(request, request.body, pathname, bytes, limits, expectedModel);
+  return boundGeneration(
+    request,
+    request.body,
+    pathname,
+    bytes,
+    limits,
+    expectedModel,
+    countedChat,
+  );
+}
+
+function generationShapeError(
+  body: Record<string, unknown>,
+  pathname: string,
+  countedChat: boolean,
+  limits: OwnerRequestBounds,
+): "InvalidRequest" | "ContextUnverified" | undefined {
+  if (countedChat) {
+    return pathname === "/v1/chat/completions" && plainChat(body) ? undefined : "InvalidRequest";
+  }
+  const prompt = body["prompt"];
+  if (pathname === "/v1/completions" && typeof prompt !== "string" && !isFlatTokenPrompt(prompt)) {
+    return limits.maxContextTokens === undefined ? "InvalidRequest" : "ContextUnverified";
+  }
+  return undefined;
 }
 
 function boundGeneration(
@@ -97,23 +164,24 @@ function boundGeneration(
   pathname: string,
   bytes: number,
   limits: OwnerRequestBounds,
-  expectedModel?: string,
+  expectedModel: string | undefined,
+  countedChat: boolean,
 ): BoundRequest {
   const body = parseObject(text);
   if (body === null || (expectedModel !== undefined && body["model"] !== expectedModel)) {
     return { code: "InvalidRequest" };
   }
-  const prompt = body["prompt"];
-  if (pathname === "/v1/completions" && typeof prompt !== "string" && !isFlatTokenPrompt(prompt)) {
-    return { code: limits.maxContextTokens === undefined ? "InvalidRequest" : "ContextUnverified" };
-  }
+  const shapeError = generationShapeError(body, pathname, countedChat, limits);
+  if (shapeError !== undefined) return { code: shapeError };
   const completionTokens = explicitCompletionTokens(body);
   if (completionTokens === undefined) return { code: "InvalidRequest" };
   if (completionTokens > (limits.maxCompletionTokens ?? Number.MAX_SAFE_INTEGER)) {
     return { code: "ContextLimitExceeded" };
   }
   const promptTokens =
-    limits.maxContextTokens === undefined ? 0 : promptTokenCount(request, pathname, body);
+    limits.maxContextTokens === undefined || countedChat
+      ? 0
+      : promptTokenCount(request, pathname, body);
   if (promptTokens === undefined) return { code: "ContextUnverified" };
   if (promptTokens + completionTokens > (limits.maxContextTokens ?? Number.MAX_SAFE_INTEGER)) {
     return { code: "ContextLimitExceeded" };

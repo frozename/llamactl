@@ -14,6 +14,7 @@ import type { StartAgentOptions } from "./serve.js";
 import {
   type ColdModelArtifactReceipt,
   verifyColdModelArtifactReceipt,
+  verifyPinnedColdFile,
 } from "../residency/cold-artifact-receipt.js";
 import {
   createManagedColdModelRunFactory,
@@ -50,13 +51,32 @@ function readPolicyRevision(nodeName: string, workloadsDir: string): string | un
   }
 }
 
+type ColdConfig = NonNullable<StartAgentOptions["managedColdModelRuns"]>[number];
+type ColdArtifact = ColdModelArtifactReceipt & { countBinaryGeneration?: string };
+
+async function stageChatCountReceipt(
+  chat: ColdConfig["chatInputTokens"],
+  path: string,
+  generationDigest: string,
+): Promise<Pick<ColdArtifact, "countBinaryGeneration">> {
+  if (chat === undefined) return {};
+  return (await verifyPinnedColdFile({
+    path,
+    generationDigest,
+    sha256: chat.binarySha256,
+    maxBytes: chat.maxBinaryBytes,
+  }))
+    ? { countBinaryGeneration: generationDigest }
+    : {};
+}
+
 async function stageReceipts(
-  config: NonNullable<StartAgentOptions["managedColdModelRuns"]>,
+  config: readonly ColdConfig[],
   workloadsDir: string,
   execution: ReturnType<typeof boundedColdExecutionGroups>,
-): Promise<Map<string, ColdModelArtifactReceipt>> {
-  const staged = new Map<string, ColdModelArtifactReceipt>();
-  for (const { workload, sha256, maxArtifactBytes } of config) {
+): Promise<Map<string, ColdArtifact>> {
+  const staged = new Map<string, ColdArtifact>();
+  for (const { workload, sha256, maxArtifactBytes, chatInputTokens } of config) {
     try {
       const manifest = loadWorkloadByName(workload, workloadsDir);
       if (
@@ -71,7 +91,7 @@ async function stageReceipts(
         continue;
       const model = prepareManagedColdModelRun(manifest, execution);
       if (model === undefined || !["127.0.0.1", "::1"].includes(model.serving.host)) continue;
-      const { rel, modelPath, artifacts } = model.prepared.launch;
+      const { rel, modelPath, binary, artifacts } = model.prepared.launch;
       if (rel !== manifest.spec.target.value) continue;
       const receipt = await verifyColdModelArtifactReceipt({
         rel,
@@ -81,7 +101,13 @@ async function stageReceipts(
         generationDigest: artifacts.model.generationDigest,
         eligible: true,
       });
-      if (receipt !== undefined) staged.set(workload, receipt);
+      if (receipt === undefined) continue;
+      const chat = await stageChatCountReceipt(
+        chatInputTokens,
+        binary,
+        artifacts.binary.generationDigest,
+      );
+      staged.set(workload, { ...receipt, ...chat });
     } catch {
       // Other opted-in workloads can still qualify if this receipt cannot be staged.
     }
@@ -173,6 +199,7 @@ export async function registerManagedColdModelRuns(
       const receipt = staged.get(workload);
       return receipt?.rel === rel ? receipt : undefined;
     },
+    readCountBinaryGeneration: (workload) => staged.get(workload)?.countBinaryGeneration,
     readTargetPolicyRevision: () => readPolicyRevision(nodeName, workloadsDir),
     readResident,
     readReadyRoutes,

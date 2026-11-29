@@ -1,4 +1,5 @@
 import { findTcpListenerPid } from "@llamactl/core/probe";
+import { getResidencyLeaseRegistry } from "@llamactl/core/residency/leases";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -50,7 +51,7 @@ const verifiedCapacity: ManagedAgentDependencies = {
 
 async function fixtureEngine(
   dir: string,
-): Promise<{ port: number; binary: string; starts: string }> {
+): Promise<{ port: number; binary: string; starts: string; chats: string }> {
   const held = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -60,13 +61,30 @@ async function fixtureEngine(
   await held.stop(true);
   if (port === undefined) throw new Error("expected an ephemeral fixture engine port");
   const starts = join(dir, "engine-starts");
+  const chats = join(dir, "engine-chats");
   const program = `
-    import { appendFileSync } from "node:fs";
+    import { appendFileSync, existsSync } from "node:fs";
     appendFileSync(${JSON.stringify(starts)}, "start\\n");
     const listen = () => Bun.serve({hostname:"127.0.0.1", port:${String(port)},
-      fetch: (req) => new URL(req.url).pathname === "/v1/completions"
-        ? Response.json({fixture:"managed-owner"})
-        : new Response("ok")});
+      async fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path === "/v1/completions") return Response.json({fixture:"managed-owner"});
+        if (!path.startsWith("/v1/chat/completions")) return new Response("ok");
+        const body = await req.text();
+        appendFileSync(${JSON.stringify(chats)}, JSON.stringify({path, body}) + "\\n");
+        if (path.endsWith("/input_tokens")) {
+          const content = JSON.parse(body).messages[0].content;
+          if (content === "unavailable") return new Response("missing", {status:404});
+          if (content === "policy changed") {
+            const release = ${JSON.stringify(join(dir, "release-chat-count"))};
+            const deadline = Date.now() + 3000;
+            while (!existsSync(release) && Date.now() < deadline) await Bun.sleep(25);
+            if (!existsSync(release)) return new Response("expired", {status:504});
+          }
+          return Response.json({object:"response.input_tokens",input_tokens:content === "over" ? 128 : 4});
+        }
+        return Response.json({fixture:"chat",usage:{prompt_tokens:4}});
+      }});
     let listener = listen();
     process.on("SIGUSR2", async () => {
       if (listener === null) listener = listen();
@@ -81,7 +99,7 @@ async function fixtureEngine(
     `#!/bin/bash\nexec -a "$0" ${JSON.stringify(process.execPath)} -e ${JSON.stringify(program.replaceAll("\n", " "))} -- "$@"\n`,
     { mode: 0o755 },
   );
-  return { port, binary, starts };
+  return { port, binary, starts, chats };
 }
 
 function savePolicy(dir: string, memoryGiB: number): void {
@@ -165,6 +183,127 @@ function fixtureOptions(
     managedColdModelRuns: [{ workload: "enabled", sha256, maxArtifactBytes }],
   };
 }
+
+test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
+  "a locally opted-in ModelRun counts the exact body before cold and subsequent warm chat",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "llamactl-counted-cold-chat-"));
+    const engine = await fixtureEngine(dir);
+    const env = {
+      ...fixtureEnv(dir, engine.port),
+      LLAMACTL_UNIFIED_PROXY: "0",
+    };
+    const previous = Object.keys(env).map((key) => [key, process.env[key]] as const);
+    Object.assign(process.env, env);
+    let running: RunningAgent | undefined;
+    try {
+      const bytes = Buffer.alloc(48 * 1024, 42);
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      const modelDir = join(dir, "models");
+      const workloadsDir = join(dir, "workloads");
+      mkdirSync(modelDir);
+      writeFileSync(join(modelDir, REL), bytes);
+      fixtureWorkloads(workloadsDir, engine);
+      const cert = await generateSelfSignedCert({ dir, commonName: "127.0.0.1" });
+      const binary = readFileSync(engine.binary);
+      const chatInputTokens = {
+        binarySha256: createHash("sha256").update(binary).digest("hex"),
+        maxBinaryBytes: binary.length,
+      };
+      const boot = (binarySha256: string): Promise<RunningAgent> =>
+        startManagedAgentServer(
+          {
+            ...fixtureOptions(engine.port, cert, sha256, bytes.length),
+            managedColdModelRuns: [
+              {
+                workload: "enabled",
+                sha256,
+                maxArtifactBytes: bytes.length,
+                chatInputTokens: { ...chatInputTokens, binarySha256 },
+              },
+            ],
+          },
+          NODE,
+          verifiedCapacity,
+        );
+      const chat = (content: string, completionTokens = 3): Promise<Response> => {
+        if (running === undefined) throw new Error("expected running fixture owner");
+        return fetch(`${running.url}/v1/chat/completions`, {
+          method: "POST",
+          tls: { ca: cert.certPem },
+          headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            model: REL,
+            messages: [{ role: "user", content }],
+            max_completion_tokens: completionTokens,
+          }),
+        });
+      };
+      running = await boot("0".repeat(64));
+      expect((await chat("binary unverified")).status).toBe(400);
+      expect(existsSync(engine.starts)).toBe(false);
+      await running.stop();
+      running = await boot(chatInputTokens.binarySha256);
+      expect((await chat("no launch", 9)).status).toBe(400);
+      expect(existsSync(engine.starts)).toBe(false);
+
+      for (const content of ["first cold turn", "next warm turn"]) {
+        const response = await chat(content);
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({ fixture: "chat", usage: { prompt_tokens: 4 } });
+      }
+      expect((await chat("over")).status).toBe(400);
+      expect((await chat("unavailable")).status).toBe(400);
+      const inFlight = chat("policy changed");
+      await waitFor(
+        () => readFileSync(engine.chats, "utf8").includes("policy changed"),
+        "the engine to enter its count handler",
+        2000,
+      );
+      expect(getResidencyLeaseRegistry()?.snapshot("enabled").active).toHaveLength(1);
+      savePolicy(workloadsDir, 25);
+      writeFileSync(join(dir, "release-chat-count"), "");
+      expect((await inFlight).status).toBe(503);
+      expect(getResidencyLeaseRegistry()?.snapshot("enabled").active).toHaveLength(0);
+      savePolicy(workloadsDir, 24);
+      expect((await chat("policy restored")).status).toBe(200);
+      const sent = readFileSync(engine.chats, "utf8")
+        .trim()
+        .split("\n")
+        .map((line): unknown => JSON.parse(line));
+      const pair = (content: string): object[] => {
+        const body = JSON.stringify({
+          model: REL,
+          messages: [{ role: "user", content }],
+          max_tokens: 3,
+        });
+        return ["/v1/chat/completions/input_tokens", "/v1/chat/completions"].map((path) => ({
+          path,
+          body,
+        }));
+      };
+      expect(sent).toEqual([
+        ...pair("first cold turn"),
+        ...pair("next warm turn"),
+        pair("over")[0],
+        pair("unavailable")[0],
+        pair("policy changed")[0],
+        ...pair("policy restored"),
+      ]);
+      expect(readFileSync(engine.starts, "utf8")).toBe("start\n");
+    } finally {
+      await running?.stop();
+      const pid = await findTcpListenerPid("127.0.0.1", engine.port);
+      if (existsSync(engine.starts) && pid !== null) killQuiet(pid);
+      for (const [key, value] of previous) {
+        if (value === undefined) Reflect.deleteProperty(process.env, key);
+        else process.env[key] = value;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+  25_000,
+);
 
 test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
   "managed boot stages only configured artifacts and publishes owner-bound cold proof",

@@ -24,6 +24,7 @@ export interface ManagedColdModelRunProofs {
   readDeclarations: () => readonly Readonly<ColdEngineDispatch["declaration"]>[];
   /** Content receipt published before serving, for an explicitly cold-eligible artifact. */
   readArtifactReceipt(rel: string, workload: string): ColdModelArtifactReceipt | undefined;
+  readCountBinaryGeneration?: (workload: string) => string | undefined;
   /** Fresh revision of the target operator's launch policy, bound to its durable state. */
   readTargetPolicyRevision(): string | undefined;
   readResident: (workload: string) => Readonly<LocalModelRunResidentProof> | undefined;
@@ -164,6 +165,10 @@ function compileColdPlan(
     policyRevision: policyRevision(targetPolicy, manifest, group),
     endpoint: { host: serving.host, port: serving.port },
     contextTokens: serving.contextTokens,
+    ...(proofs.readCountBinaryGeneration?.(manifest.metadata.name) ===
+    launch.artifacts.binary.generationDigest
+      ? { chatInputTokens: true }
+      : {}),
   };
 }
 

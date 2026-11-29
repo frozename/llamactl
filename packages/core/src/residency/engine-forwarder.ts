@@ -40,7 +40,9 @@ export interface ColdEngineDispatch {
   ) => Promise<Response>;
 }
 
-export type ColdEngineForwarder = (request: ColdEngineDispatch) => Promise<Response>;
+export type ColdEngineForwarder = ((request: ColdEngineDispatch) => Promise<Response>) & {
+  canCountLocalChat?: (declaration: Readonly<DeclaredModelEntryV1>) => boolean;
+};
 
 export type LocalEngineForwarder = (dispatch: LocalEngineDispatch) => Promise<Response> | undefined;
 
