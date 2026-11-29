@@ -11,7 +11,10 @@
 // must name existing paths inside the models dir (or absolute paths), and a
 // flag token is never taken as a flag value. A declared readiness may only add
 // conditions to the built-in GET /health 200 {"status":"ok"} gate, never
-// replace it with an earlier or weaker signal.
+// replace it with an earlier or weaker signal. The hosted model rel must stay
+// lexically inside the models dir and is refused at validateSpec, so apply and
+// start refuse an escaping rel before the manifest is saved or a prior host is
+// reaped; existence is still checked at launch.
 
 import { basename, isAbsolute, join, normalize, resolve, sep } from "node:path";
 
@@ -204,6 +207,17 @@ function assetFlagError(flag: string, value: string | undefined): string | null 
   const lexical = normalize(value);
   if (lexical === "." || lexical === ".." || lexical.startsWith(`..${sep}`)) {
     return `${flag} path escapes models dir: ${value}`;
+  }
+  return null;
+}
+
+// Same lexical rule as assetFlagError, except absolute rels are refused too:
+// resolveModelFile refuses them at launch, so validation must agree.
+function modelRelError(rel: string): string | null {
+  if (isAbsolute(rel)) return `hostedModel rel escapes models dir: ${rel}`;
+  const lexical = normalize(rel);
+  if (lexical === "." || lexical === ".." || lexical.startsWith(`..${sep}`)) {
+    return `hostedModel rel escapes models dir: ${rel}`;
   }
   return null;
 }
@@ -449,6 +463,8 @@ export const libosmosEngine: EngineAdapter = {
     if (pack === "" || Buffer.byteLength(pack, "utf8") > PACK_MAX_BYTES) {
       return { ok: false, error: "libosmos model pack must be 1-63 bytes" };
     }
+    const relError = modelRelError(model.rel);
+    if (relError !== null) return { ok: false, error: relError };
     return validateArgsAndReadiness(spec);
   },
 

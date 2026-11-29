@@ -1,9 +1,6 @@
 import type { BootResult, ModelSpec, PerfSuiteLoadHooks } from "@llamactl/eval";
 
-import { catalog } from "@llamactl/core";
-import { ensureModelServing, teardownIfOwned } from "@llamactl/eval";
-import { defaultResidencyStorePath, exclusiveGroupLaunchRefusal } from "@llamactl/remote";
-import { isAbsolute, relative, resolve } from "node:path";
+import { ensureModelServing, launchGateRefusal, teardownIfOwned } from "@llamactl/eval";
 
 import { existsSync } from "../safe-fs.js";
 
@@ -112,30 +109,11 @@ export function validateLaunch(
   };
 }
 
+// #517: the launch gate is the eval matrix pre-spawn gate: the artifact's
+// catalog residency group from --gguf under the resolved LLAMA_CPP_MODELS, with
+// --model only as the fallback when --gguf does not resolve to a catalog rel.
 export function launchRefusal(model: string, gguf: string): string | null {
-  const modelsDir = process.env["LLAMA_CPP_MODELS"];
-  let matchedRel: string | null = null;
-  let row: ReturnType<typeof catalog.findByRel> = null;
-
-  if (modelsDir !== undefined) {
-    const rel = relative(resolve(modelsDir), resolve(gguf));
-    if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) {
-      const found = catalog.findByRel(rel);
-      if (found !== null) {
-        matchedRel = rel;
-        row = found;
-      }
-    }
-  }
-  row ??= catalog.findByRel(model);
-
-  // #517: the launch gate uses the artifact's catalog residency group, with
-  // --model only as the fallback when --gguf does not resolve to a catalog rel.
-  return exclusiveGroupLaunchRefusal({
-    id: matchedRel ?? model,
-    group: row?.residencyGroup,
-    storePath: defaultResidencyStorePath(),
-  });
+  return launchGateRefusal(model, gguf);
 }
 
 export function createLaunchLoadHooks(
