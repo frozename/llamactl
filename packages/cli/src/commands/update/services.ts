@@ -558,3 +558,36 @@ export function killModeProblem(info: ServiceInfo): string | null {
   if (others.length === 0) return null;
   return `${info.name} has KillMode=${String(info.killMode)} and ${String(others.length)} other process(es) in its cgroup (pid ${others.join(", ")}): stopping it would kill them; set KillMode=process on the unit first`;
 }
+
+/** Fallback when the unit's cgroup.procs is unreadable: the hosts found through pid files. */
+function hostsInUnitCgroup(
+  unit: ServiceInfo,
+  cgroup: string,
+  hosts: readonly { name: string; pid: number }[],
+  readFile: (path: string) => string | null,
+): string[] {
+  return hosts.flatMap((h) => {
+    const hostCgroup = parseCgroupPath(readFile(`/proc/${String(h.pid)}/cgroup`) ?? "");
+    if (hostCgroup === null || !cgroupWithin(hostCgroup, cgroup)) return [];
+    return [
+      `${unit.name} has KillMode=${String(unit.killMode)}: stopping it would kill ${h.name} (pid ${String(h.pid)}); set KillMode=process on the unit first`,
+    ];
+  });
+}
+
+/**
+ * Why stopping `unit` would take a model host down: with a readable cgroup any
+ * process besides the main one blocks a KillMode that kills the cgroup; with an
+ * unreadable one, the hosts found through their pid files stand in. The update
+ * asks twice, in the preflight and again right before each stop or restart.
+ */
+export function unitKillModeProblems(
+  unit: ServiceInfo,
+  hosts: readonly { name: string; pid: number }[],
+  readFile: (path: string) => string | null,
+): string[] {
+  if (unit.cgroup === null || !killsChildren(unit)) return [];
+  if (unit.cgroupProcs === null) return hostsInUnitCgroup(unit, unit.cgroup, hosts, readFile);
+  const problem = killModeProblem(unit);
+  return problem === null ? [] : [problem];
+}
