@@ -152,6 +152,43 @@ function streamOfString(body: string): ReadableStream<Uint8Array> {
   });
 }
 
+function spiedStreamOfString(body: string): InstrumentedStream {
+  const state = { enqueuedBytes: 0, cancelCalled: false };
+  const bytes = encoder.encode(body);
+  let sent = false;
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      pull(controller): void {
+        if (sent) {
+          controller.close();
+          return;
+        }
+        sent = true;
+        state.enqueuedBytes += bytes.byteLength;
+        controller.enqueue(bytes);
+      },
+      cancel(): void {
+        state.cancelCalled = true;
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return { stream, state };
+}
+
+function streamRequest(
+  stream: ReadableStream<Uint8Array>,
+  extraHeaders: Record<string, string> = {},
+): Request {
+  const init: RequestInit & { duplex: "half" } = {
+    method: "POST",
+    headers: { "content-type": "application/json", ...extraHeaders },
+    body: stream,
+    duplex: "half",
+  };
+  return new Request("http://agent/register", init);
+}
+
 beforeEach(() => {
   runtimeDir = mkdtempSync(join(tmpdir(), "llamactl-register-body-bound-"));
   tokensDir = join(runtimeDir, "bootstrap-tokens");
@@ -250,5 +287,103 @@ describe("handleRegister request body bound", () => {
     const res = await postStringBody("{not json");
     expect(res.status).toBe(400);
     expect(res.body).toEqual({ ok: false, error: "invalid JSON body" });
+  });
+  test("accepts a declared content-length exactly at the cap with a streamed body", async () => {
+    const token = mintToken();
+    const exact = paddedRegisterJson(token, makeBlob(), CAP);
+    expect(byteLength(exact)).toBe(CAP);
+    const req = streamRequest(streamOfString(exact), { "content-length": String(CAP) });
+    expect(req.headers.get("content-length")).toBe(String(CAP));
+
+    const res = await invokeRegister(req);
+    expect(res.status).toBe(200);
+    expect(res.body["ok"]).toBe(true);
+    expect(res.body["nodeName"]).toBe("gpu1");
+  });
+
+  test("returns 400 for a POST with no body", async () => {
+    const req = new Request("http://agent/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+    });
+    expect(req.body).toBeNull();
+
+    const res = await invokeRegister(req);
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ ok: false, error: "invalid JSON body" });
+  });
+
+  test("cancels the request body stream when the declared length is over the cap", async () => {
+    const token = mintToken();
+    const { stream, state } = spiedStreamOfString(smallRegisterJson(token));
+    const req = streamRequest(stream, { "content-length": String(CAP + 1) });
+
+    const refused = await invokeRegister(req);
+    expect(refused.status).toBe(413);
+    expect(refused.body).toEqual({ ok: false, error: "request body too large" });
+    expect(state.cancelCalled).toBe(true);
+    expect(state.enqueuedBytes).toBe(0);
+    expectGpu1Absent();
+  });
+
+  test("maps a stream error during the read to 400 without consuming the token", async () => {
+    const token = mintToken();
+    let pulls = 0;
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller): void {
+          pulls += 1;
+          if (pulls === 1) {
+            controller.enqueue(encoder.encode(`{"bootstrapToken":"${token}",`));
+            return;
+          }
+          controller.error(new Error("connection reset"));
+        },
+      },
+      { highWaterMark: 0 },
+    );
+
+    const res = await invokeRegister(streamRequest(stream));
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ ok: false, error: "invalid JSON body" });
+    expectGpu1Absent();
+
+    const retry = await postStringBody(smallRegisterJson(token));
+    expect(retry.status).toBe(200);
+    expect(retry.body["ok"]).toBe(true);
+  });
+
+  test("bounds bodies through a real Bun.serve round trip", async () => {
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: (req) =>
+        register.handleRegister(req, { bootstrapTokensDir: tokensDir, kubeconfigPath }),
+    });
+    try {
+      const url = new URL("/register", server.url).toString();
+      const token = mintToken();
+      const oversized = paddedRegisterJson(token, makeBlob(), CAP + 1);
+      const refused = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: oversized,
+      });
+      expect(refused.status).toBe(413);
+      expect(await refused.json()).toEqual({ ok: false, error: "request body too large" });
+      expectGpu1Absent();
+
+      const ok = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: smallRegisterJson(token),
+      });
+      expect(ok.status).toBe(200);
+      const okBody = (await ok.json()) as Record<string, unknown>;
+      expect(okBody["ok"]).toBe(true);
+      expect(okBody["nodeName"]).toBe("gpu1");
+    } finally {
+      await server.stop(true);
+    }
   });
 });
