@@ -16,6 +16,7 @@ import {
 } from "@llamactl/core/config/schema";
 import { createTRPCClient } from "@trpc/client";
 import { initTRPC, TRPCError } from "@trpc/server";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 
 import { buildPinnedLinks, type PinnedFetchFactory } from "../client/links.js";
@@ -232,22 +233,30 @@ export function resolveDispatchTarget(
 }
 
 /**
- * Pinned remote-client cache, keyed by the (endpoint + fingerprint +
- * token) tuple. A fresh node registration, token rotation, or cert
- * change produces a new key and a cache miss; existing keys reuse
- * the already-built `createTRPCClient` instance, avoiding the
- * linkBuilder + eventsource-ponyfill wiring cost on every query.
+ * Pinned remote-client cache: one client per node name. Any change to
+ * that node's endpoint, cert fingerprint, TLS server name or token
+ * (compared by full-token digest) replaces the entry. The console
+ * process therefore no longer keeps every rotated client, with its
+ * full bearer token and CA closure, for its whole lifetime, and never
+ * reuses a client that carries a revoked token whose prefix happens to
+ * match (Part of #367).
+ *
+ * Alternating identities under one node name rebuild the client.
+ *
+ * Clients for removed nodes are still retained until process exit
+ * (bounded by the node names seen); eviction on node removal is a
+ * follow-up.
  */
-const clientCache = new Map<string, RemoteClient>();
+const clientCache = new Map<string, { key: string; client: RemoteClient }>();
 
 function cacheKey(target: DispatchTarget): string {
   if (!target.node || !target.token) return "";
   const fp = target.node.certificateFingerprint ?? "";
-  // Use only the token's first 8 chars in the key — the full token is
-  // already the cache invalidation signal; 8 chars is enough to
-  // disambiguate independent rotations without keeping the secret in
-  // an in-memory map key any longer than necessary.
-  return `${target.node.endpoint}|${fp}|${target.node.tlsServerName ?? ""}|${target.token.slice(0, 8)}`;
+  // The key holds a digest of the full token, so any rotation
+  // (including the common `ll_agt_` prefix) changes it and no
+  // plaintext secret goes into the key.
+  const tokenDigest = createHash("sha256").update(target.token).digest("hex");
+  return `${target.node.endpoint}|${fp}|${target.node.tlsServerName ?? ""}|${tokenDigest}`;
 }
 
 export function getDispatchClient(
@@ -258,8 +267,8 @@ export function getDispatchClient(
     throw new Error("remote target missing node or token");
   }
   const key = cacheKey(target);
-  const cached = clientCache.get(key);
-  if (cached) return cached;
+  const cached = clientCache.get(target.node.name);
+  if (cached?.key === key) return cached.client;
   const node: ClusterNode = {
     name: target.node.name,
     endpoint: target.node.endpoint,
@@ -270,7 +279,9 @@ export function getDispatchClient(
   const client = createTRPCClient({
     links: buildPinnedLinks(node, target.token, fetchFactory),
   }) as unknown as RemoteClient;
-  clientCache.set(key, client);
+  // Replacing the entry drops the superseded client without closing it:
+  // in-flight calls and subscriptions keep their own references.
+  clientCache.set(target.node.name, { key, client });
   return client;
 }
 
@@ -280,6 +291,14 @@ export function getDispatchClient(
  */
 export function __resetDispatchClientCacheForTests(): void {
   clientCache.clear();
+}
+
+/**
+ * Test-only helper — number of retained pinned clients, i.e. the count
+ * of distinct node names seen.
+ */
+export function __dispatchClientCacheSizeForTests(): number {
+  return clientCache.size;
 }
 
 function formatUnknownError(err: unknown): string {
