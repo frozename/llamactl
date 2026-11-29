@@ -864,6 +864,7 @@ export function opsChatStopRefusal(
 
 function residencyToolRefusal(
   name: OpsChatToolName,
+  args: Record<string, unknown>,
   result: unknown,
 ): { code: string; message: string } | null {
   const record = asRecord(result);
@@ -879,6 +880,9 @@ function residencyToolRefusal(
   }
   if (name === RESIDENCY_APPLY_PROFILE_TOOL) {
     const reason = asRecord(record["refusal"])?.["reason"] ?? asRecord(record["busy"])?.["reason"];
+    if (args["managed"] !== true && reason !== "ConfirmationRequired") {
+      return residencyApplyProfileDispatchFailure(record);
+    }
     const code = typeof reason === "string" ? reason : "ProfileSwitchFailed";
     return { code, message: `Residency profile switch returned ${code}` };
   }
@@ -887,6 +891,49 @@ function residencyToolRefusal(
   return typeof reason === "string"
     ? { code: reason, message: `Managed residency control refused (${reason})` }
     : null;
+}
+
+/**
+ * #284 (DF-11): dispatch failure detector for the residency applyProfile.
+ * The procedure writes `ok: false` for refusals (with a `refusal` record)
+ * and for failed/cancelled/replayed-failure reports (no `refusal` —
+ * the transition executor's `buildReport` writes those with no
+ * `refusal`). Dispatch turns both into failed dispatches while keeping the
+ * payload in `result`.
+ */
+function residencyApplyProfileDispatchFailure(record: Record<string, unknown>): {
+  code: string;
+  message: string;
+} {
+  const outcome = typeof record["outcome"] === "string" ? record["outcome"] : "unknown";
+  const refusal = asRecord(record["refusal"]);
+  if (
+    refusal !== null &&
+    typeof refusal["reason"] === "string" &&
+    typeof refusal["detail"] === "string"
+  ) {
+    return {
+      code: "apply_profile_refused",
+      message: `residencyApplyProfile ${outcome} (${refusal["reason"]}): ${refusal["detail"]}`,
+    };
+  }
+  const failedStep = recordEntries(record["steps"]).find(
+    (step): step is { status: "failed"; action: string; workload: string; detail: string } =>
+      step["status"] === "failed" &&
+      typeof step["action"] === "string" &&
+      typeof step["workload"] === "string" &&
+      typeof step["detail"] === "string",
+  );
+  if (failedStep !== undefined) {
+    return {
+      code: "apply_profile_failed",
+      message: `residencyApplyProfile ${outcome} at ${failedStep.action} ${failedStep.workload}: ${failedStep.detail}`,
+    };
+  }
+  return {
+    code: "apply_profile_failed",
+    message: `residencyApplyProfile ${outcome}`,
+  };
 }
 
 async function executeToolCall(
@@ -933,7 +980,7 @@ export async function dispatchOpsChatTool(
     const result = await executeToolCall(caller, input.name, input.arguments, input.dryRun);
 
     const refusal =
-      residencyToolRefusal(input.name, result) ??
+      residencyToolRefusal(input.name, input.arguments, result) ??
       opsChatStopRefusal(input.name, input.arguments, result);
     if (refusal !== null) {
       return {
