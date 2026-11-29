@@ -11,6 +11,8 @@ import { readFileSync } from "../safe-fs.js";
 export interface LocalManagedCapacityDeps {
   platform?: NodeJS.Platform;
   nowMs?: () => number;
+  includeSwapIo?: boolean;
+  monotonicMs?: () => number;
   readFile?: (path: string) => string;
   exec?: (file: string, args: string[]) => string;
 }
@@ -165,18 +167,36 @@ function linuxCgroup(read: ReadFile): {
   }
 }
 
-function linuxMeasurements(read: ReadFile): Measurements {
+function linuxSwapIo(read: ReadFile, monotonicMs: () => number): ManagedCapacitySample["swapIo"] {
+  const raw = readSafely(() => read("/proc/vmstat"));
+  const values = new Map<string, number | null>();
+  for (const [, name, count] of raw.matchAll(/^(pswpin|pswpout)\b([^\n]*)$/gm)) {
+    if (name !== undefined) values.set(name, values.has(name) ? null : unsigned(count));
+  }
+  const inPages = values.get("pswpin") ?? null;
+  const outPages = values.get("pswpout") ?? null;
+  return inPages === null || outPages === null
+    ? undefined
+    : { monotonicAtMs: monotonicMs(), inPages, outPages };
+}
+
+function linuxMeasurements(read: ReadFile, deps: LocalManagedCapacityDeps): Measurements {
   const fields = readMeminfo(readSafely(() => read("/proc/meminfo")));
   const total = fields.get("SwapTotal") ?? null;
   const free = fields.get("SwapFree") ?? null;
   const hostPressure = linuxPressure(readSafely(() => read("/proc/pressure/memory")));
   const cgroup = linuxCgroup(read);
+  const swapIo =
+    deps.includeSwapIo === true
+      ? linuxSwapIo(read, deps.monotonicMs ?? ((): number => performance.now()))
+      : undefined;
   return {
     source: "linux-procfs",
     physicalBytes: fields.get("MemTotal") ?? null,
     availableBytes: fields.get("MemAvailable") ?? null,
     pressure: worsePressure(hostPressure, cgroup.pressure),
     swapUsedBytes: total !== null && free !== null && total >= free ? total - free : null,
+    ...(swapIo === undefined ? {} : { swapIo }),
     scope: cgroup.scope,
   };
 }
@@ -230,7 +250,7 @@ const defaultExec: Exec = (file, args) =>
 
 function readMeasurements(deps: LocalManagedCapacityDeps): Measurements {
   const platform = deps.platform ?? process.platform;
-  if (platform === "linux") return linuxMeasurements(deps.readFile ?? defaultRead);
+  if (platform === "linux") return linuxMeasurements(deps.readFile ?? defaultRead, deps);
   if (platform === "darwin") return darwinMeasurements(deps.exec ?? defaultExec);
   return {
     source: "unsupported",

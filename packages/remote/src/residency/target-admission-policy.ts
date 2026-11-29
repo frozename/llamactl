@@ -82,6 +82,7 @@ import {
   readManagedProfileSelection,
 } from "./managed-profile-selection.js";
 import { type LocalAdmissionRuntime, openLocalAdmissionRuntime } from "./process-generation.js";
+import { QUIET_SWAP_PENDING, QuietSwapWindow } from "./quiet-swap.js";
 import { defaultResidencyStorePath } from "./store.js";
 
 export interface VerifiedNodeCapacity {
@@ -96,7 +97,7 @@ export interface NodeManagedAdmissionOptions {
   aliases?: readonly string[];
   workloadsDir?: string;
   verifiedCapacity?: () => VerifiedNodeCapacity | undefined;
-  readCapacity?: () => ManagedCapacitySample | undefined;
+  readCapacity?: (includeSwapIo: boolean) => ManagedCapacitySample | undefined;
   onCapacityAudit?: (entry: ManagedCapacityAudit) => void;
   nowMs?: () => number;
   requireExistingStore?: boolean;
@@ -124,11 +125,13 @@ function readDesired<T>(load: () => T): T | undefined {
   }
 }
 
+type OwnerNodeRun = ReturnType<typeof loadNodeRunByName> | null | undefined;
+
 function ownerNodeRun(
   opts: NodeManagedAdmissionOptions,
   workloadsDir: string,
   aliases: ReadonlySet<string>,
-): ReturnType<typeof loadNodeRunByName> | null | undefined {
+): OwnerNodeRun {
   const nodeRun = readDesired(() => loadNodeRunByName(opts.nodeName, workloadsDir));
   if (nodeRun === undefined) {
     return existsSync(nodeRunPath(opts.nodeName, workloadsDir)) ? undefined : null;
@@ -185,6 +188,9 @@ type OwnerCapacity =
   | ({ refusal: string } & Partial<CapacityLimits>);
 
 const GiB = 1024 ** 3;
+const MiB = 1024 ** 2;
+
+export const MANAGED_QUIET_SWAP_PENDING = `ManagedCapacity: ${QUIET_SWAP_PENDING}`;
 
 function capacityRefusal(reason: string): { refusal: string } {
   return { refusal: "ManagedCapacity: " + reason };
@@ -204,24 +210,56 @@ function ceilingWithoutHeadroom(
   return Math.min(host, scope, configured ?? host);
 }
 
-function physicalCapacity(
+function quietSwapLimit(nodeRun: OwnerNodeRun): number {
+  return nodeRun?.spec.residency?.maxQuietSwapMiB ?? 0;
+}
+
+function capacityPolicyKey(nodeRun: OwnerNodeRun): string {
+  return JSON.stringify([
+    nodeRun?.spec.node,
+    nodeRun?.spec.budget?.memoryGiB,
+    nodeRun?.spec.residency?.safetyMarginRatio,
+    quietSwapLimit(nodeRun),
+  ]);
+}
+
+function createPhysicalMeasurement(
   opts: NodeManagedAdmissionOptions,
-  workloadsDir: string,
-  aliases: ReadonlySet<string>,
-): OwnerCapacity {
-  const nodeRun = ownerNodeRun(opts, workloadsDir, aliases);
-  if (nodeRun === undefined) return capacityRefusal("NodeBudgetUnknown");
-  const sample = readDesired(() => opts.readCapacity?.());
-  if (sample === undefined) return capacityRefusal("CapacityUnknown");
-  const configured = nodeRun?.spec.budget?.memoryGiB;
-  const ratio = nodeRun?.spec.residency?.safetyMarginRatio ?? MEMORY_BUDGET_HEADROOM_RATIO;
+  readNodeRun: () => OwnerNodeRun,
+): { measure: () => OwnerCapacity; refreshQuietSwapProof: () => void } {
+  const quiet = new QuietSwapWindow();
+  let policyKey: string | undefined;
+  function measure(nodeRun: OwnerNodeRun): OwnerCapacity {
+    const key = capacityPolicyKey(nodeRun);
+    if (key !== policyKey) quiet.clear();
+    policyKey = key;
+    return physicalCapacity(opts, nodeRun, quiet, () => capacityPolicyKey(readNodeRun()) === key);
+  }
+  return {
+    measure: () => measure(readNodeRun()),
+    refreshQuietSwapProof(): void {
+      const nodeRun = readNodeRun();
+      if (quietSwapLimit(nodeRun) === 0) quiet.clear();
+      else measure(nodeRun);
+    },
+  };
+}
+
+function projectOwnerLimits(
+  sample: ManagedCapacitySample,
+  nowMs: number,
+  ratio: number,
+  configured: number | undefined,
+  swapLimitMiB: number,
+): CapacityLimits | ({ reason: string } & Partial<CapacityLimits>) {
   const projected = projectManagedCapacity(sample, {
-    nowMs: (opts.nowMs ?? Date.now)(),
+    nowMs,
     safetyMarginRatio: ratio,
+    maxSwapUsedGiB: (swapLimitMiB * MiB) / GiB,
     ...(configured === undefined ? {} : { configuredBudgetGiB: configured }),
   });
   if (!projected.ok && projected.reason !== "NoMemoryHeadroom") {
-    return capacityRefusal(projected.reason);
+    return { reason: projected.reason };
   }
   const ledgerCeilingGiB = projected.ok
     ? projected.ledgerCeilingGiB
@@ -231,10 +269,48 @@ function physicalCapacity(
     launchHeadroomGiB: projected.ok ? projected.launchHeadroomGiB : 0,
   };
   if (configured !== undefined && configured > ledgerCeilingGiB) {
-    return { ...limits, ...capacityRefusal("ConfiguredBudgetExceedsCapacity") };
+    return { ...limits, reason: "ConfiguredBudgetExceedsCapacity" };
   }
-  if (ledgerCeilingGiB <= 0) return { ...limits, ...capacityRefusal("NoMemoryHeadroom") };
-  return { ...limits, observedAtMs: sample.observedAtMs };
+  return ledgerCeilingGiB > 0 ? limits : { ...limits, reason: "NoMemoryHeadroom" };
+}
+
+function physicalCapacity(
+  opts: NodeManagedAdmissionOptions,
+  nodeRun: OwnerNodeRun,
+  quiet: QuietSwapWindow,
+  policyStillCurrent: () => boolean,
+): OwnerCapacity {
+  const invalidate = (reason: string): { refusal: string } => {
+    quiet.clear();
+    return capacityRefusal(reason);
+  };
+  if (nodeRun === undefined) return invalidate("NodeBudgetUnknown");
+  const swapLimitMiB = quietSwapLimit(nodeRun);
+  const sample = readDesired(() => opts.readCapacity?.(swapLimitMiB > 0));
+  if (sample === undefined) return invalidate("CapacityUnknown");
+  const watchSwap = swapLimitMiB > 0 && sample.source === "linux-procfs";
+  const configured = nodeRun?.spec.budget?.memoryGiB;
+  const ratio = nodeRun?.spec.residency?.safetyMarginRatio ?? MEMORY_BUDGET_HEADROOM_RATIO;
+  const now = opts.nowMs ?? Date.now;
+  const projected = projectOwnerLimits(
+    sample,
+    now(),
+    ratio,
+    configured,
+    watchSwap ? swapLimitMiB : 0,
+  );
+  if ("reason" in projected) {
+    const { reason, ...limits } = projected;
+    return { ...limits, ...invalidate(reason) };
+  }
+  if (watchSwap) {
+    if (!policyStillCurrent()) return invalidate("SwapPolicyChanged");
+    const refusal = quiet.check(sample, now());
+    if (refusal !== undefined) return capacityRefusal(refusal);
+  } else {
+    quiet.clear();
+  }
+  return { ...projected, observedAtMs: sample.observedAtMs };
 }
 
 function auditCapacity(
@@ -904,7 +980,8 @@ interface NodeManagedAdmission {
   authority: AdmissionAuthority;
   readColdResidentGeneration: ColdResidentReader;
   readNativeWakeLimits(): NativeWakeLimits | undefined;
-  verifyActivation(): string | undefined;
+  refreshQuietSwapProof: () => void;
+  verifyActivation: () => string | undefined;
 }
 
 function verifyManagedActivation(
@@ -947,10 +1024,10 @@ export async function openNodeManagedAdmission(
   const compile = planCompiler(opts.nodeName, opts.nowMs ?? Date.now);
   const desired = new AsyncLocalStorage<DesiredManifest>();
   const engineGate = new AsyncLocalStorage<ManagedEngineGate>();
-  const measure =
-    opts.readCapacity === undefined
-      ? undefined
-      : (): OwnerCapacity => physicalCapacity(opts, workloadsDir, aliases);
+  const measurement = createPhysicalMeasurement(opts, () =>
+    ownerNodeRun(opts, workloadsDir, aliases),
+  );
+  const measure = opts.readCapacity === undefined ? undefined : measurement.measure;
   const budgetGiB = (): number | undefined => {
     if (measure === undefined) return localBudget(opts, workloadsDir, aliases);
     const measured = measure();
@@ -1052,6 +1129,7 @@ export async function openNodeManagedAdmission(
     authority,
     readColdResidentGeneration: coldResidentReader(resolved, runtime, opts.verifyJournalPair),
     readNativeWakeLimits: () => readNativeWakeLimits(opts, physical, inspectAllocation),
+    refreshQuietSwapProof: measurement.refreshQuietSwapProof,
     verifyActivation: () =>
       verifyManagedActivation(opts, authority, physical, budgetGiB, inspectRuntime),
   };

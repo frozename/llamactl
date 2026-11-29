@@ -835,6 +835,150 @@ test("a granted launch rechecks at the engine boundary and an unstarted refusal 
   );
 });
 
+function setQuietSwapLimit(runtimeDir: string, limit: number): void {
+  writeFileSync(
+    join(runtimeDir, "..", `${node}.yaml`),
+    `apiVersion: llamactl/v1
+kind: NodeRun
+metadata: { name: ${node} }
+spec:
+  node: ${node}
+  residency: { maxQuietSwapMiB: ${String(limit)} }
+`,
+  );
+}
+
+test("the owner requires explicit bounded quiet swap and rechecks the policy on every gate", async () => {
+  let monotonicAtMs = 0;
+  let swapUsedBytes = 48 * 1024 ** 2;
+  let changePolicyDuringRead: (() => void) | undefined;
+  await withCapacityOwner(
+    () => {
+      changePolicyDuringRead?.();
+      return {
+        ...localCapacity(56),
+        swapUsedBytes,
+        swapIo: { monotonicAtMs: (monotonicAtMs += 0.01), inPages: 12, outPages: 48 },
+      };
+    },
+    async ({ verifyActivation, refreshQuietSwapProof, admission }, request, runtimeDir) => {
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapUsed");
+      setQuietSwapLimit(runtimeDir, 65);
+      expect(verifyActivation()).toBe("ManagedCapacity: NodeBudgetUnknown");
+      setQuietSwapLimit(runtimeDir, 64);
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapIoWindowPending");
+      monotonicAtMs += 999;
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapIoWindowPending");
+      monotonicAtMs += 1;
+      expect(verifyActivation()).toBeUndefined();
+      expect(
+        admission.preflightProfile?.({ victims: [], retained: [], replacements: [workload] }),
+      ).toBeUndefined();
+      const launch = mock(() => Promise.resolve({ ran: false as const, detail: "reached launch" }));
+      expect(await admission.run(request, new AbortController().signal, launch)).toEqual({
+        ran: false,
+        detail: "reached launch",
+      });
+      expect(launch).toHaveBeenCalledTimes(1);
+      for (let tick = 0; tick < 6; tick++) {
+        monotonicAtMs += 1_000;
+        refreshQuietSwapProof();
+      }
+      expect(verifyActivation()).toBeUndefined();
+      changePolicyDuringRead = (): void => {
+        setQuietSwapLimit(runtimeDir, 63);
+      };
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapPolicyChanged");
+      changePolicyDuringRead = undefined;
+      setQuietSwapLimit(runtimeDir, 48);
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapIoWindowPending");
+      monotonicAtMs += 1_000;
+      expect(verifyActivation()).toBeUndefined();
+      swapUsedBytes += 1;
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapUsed");
+      setQuietSwapLimit(runtimeDir, 0);
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapUsed");
+    },
+  );
+});
+
+test.each([
+  ["swap-in", { inPages: 13 }, {}, "SwapIoActive"],
+  ["swap-out", { outPages: 49 }, {}, "SwapIoActive"],
+  ["counter reset", { outPages: 0 }, {}, "SwapIoUnknown"],
+  ["occupied swap growth", {}, { swapUsedBytes: 49 * 1024 ** 2 }, "SwapUsedGrew"],
+  ["critical pressure", {}, { pressure: "critical" as const }, "MemoryPressure"],
+])(
+  "a changed %s reading fences spawn and abandons its unstarted claim",
+  async (_case, io, sample, reason) => {
+    let monotonicAtMs = 0;
+    let changed = false;
+    await withCapacityOwner(
+      () => ({
+        ...localCapacity(56),
+        swapUsedBytes: 48 * 1024 ** 2,
+        ...(changed ? sample : {}),
+        swapIo: {
+          monotonicAtMs: (monotonicAtMs += 0.01),
+          inPages: 12,
+          outPages: 48,
+          ...(changed ? io : {}),
+        },
+      }),
+      async ({ verifyActivation, admission, authority }, request, runtimeDir) => {
+        setQuietSwapLimit(runtimeDir, 64);
+        expect(verifyActivation()).toBe("ManagedCapacity: SwapIoWindowPending");
+        monotonicAtMs += 1_000;
+        expect(verifyActivation()).toBeUndefined();
+        let spawned = false;
+        const result = await admission.run(
+          request,
+          new AbortController().signal,
+          (_commit, checkSpawn) => {
+            changed = true;
+            const refusal = checkSpawn?.();
+            spawned = refusal === undefined;
+            return Promise.resolve({ ran: false, detail: refusal ?? "unexpected spawn" });
+          },
+        );
+        expect(result).toEqual({ ran: false, detail: `ManagedCapacity: ${reason}` });
+        expect(spawned).toBe(false);
+        expect(authority.snapshot()).toEqual([]);
+      },
+    );
+  },
+);
+
+test("quiet swap does not reuse missing, repeated, or expired observations", async () => {
+  let monotonicAtMs = 1;
+  let missing = false;
+  await withCapacityOwner(
+    () => ({
+      ...localCapacity(56),
+      swapUsedBytes: 48 * 1024 ** 2,
+      ...(missing ? {} : { swapIo: { monotonicAtMs, inPages: 0, outPages: 0 } }),
+    }),
+    ({ verifyActivation }, _request, runtimeDir) => {
+      setQuietSwapLimit(runtimeDir, 64);
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapIoWindowPending");
+      monotonicAtMs += 1_000;
+      expect(verifyActivation()).toBeUndefined();
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapIoUnknown");
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapIoWindowPending");
+      monotonicAtMs += 1_000;
+      missing = true;
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapIoUnknown");
+      missing = false;
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapIoWindowPending");
+      monotonicAtMs += 1_000;
+      expect(verifyActivation()).toBeUndefined();
+      monotonicAtMs += 5_001;
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapIoWindowPending");
+      return Promise.resolve();
+    },
+  );
+});
+
 test("unsettled and unverified resident claims still charge fresh launch headroom", async () => {
   let available = 56;
   await withCapacityOwner(

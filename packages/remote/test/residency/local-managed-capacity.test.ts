@@ -39,6 +39,25 @@ function linuxFixture(overrides: Record<string, string> = {}): LocalManagedCapac
   };
 }
 
+test("Linux managed swap proof reads exact page counters for the requested observation", () => {
+  const fixture = linuxFixture({ "/proc/vmstat": "nr_free_pages 193\npswpin 2\npswpout 37\n" });
+  expect(readLocalManagedCapacity(fixture).swapIo).toBeUndefined();
+  expect(
+    readLocalManagedCapacity({ ...fixture, includeSwapIo: true, monotonicMs: () => 12.5 }).swapIo,
+  ).toEqual({ monotonicAtMs: 12.5, inPages: 2, outPages: 37 });
+});
+
+test.each([
+  "pswpin 1\n",
+  "pswpin 1\npswpout 2\npswpout 2\n",
+  "pswpin 1\npswpout 2\npswpout invalid\n",
+  "pswpin 1\npswpout 2\npswpout\n",
+  "pswpin 9007199254740992\npswpout 2\n",
+])("Linux managed swap proof leaves invalid vmstat evidence unavailable (%j)", (vmstat) => {
+  const fixture = linuxFixture({ "/proc/vmstat": vmstat });
+  expect(readLocalManagedCapacity({ ...fixture, includeSwapIo: true }).swapIo).toBeUndefined();
+});
+
 test("a finite configured budget cannot override fresh physical capacity or host reserve", () => {
   const sample = readLocalManagedCapacity(linuxFixture());
   expect(sample).toMatchObject({

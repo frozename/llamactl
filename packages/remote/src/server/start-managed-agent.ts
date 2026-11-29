@@ -11,8 +11,10 @@ import type { ManagedLaunchAdmission } from "../residency/managed-launch-admissi
 import { createDurableInferenceHolds } from "../residency/inference-holds.js";
 import { readLocalManagedCapacity } from "../residency/local-managed-capacity.js";
 import { manageJournalPair } from "../residency/managed-journals.js";
+import { QUIET_SWAP_WINDOW_MS } from "../residency/quiet-swap.js";
 import { defaultResidencyStorePath, openResidencyOperationStore } from "../residency/store.js";
 import {
+  MANAGED_QUIET_SWAP_PENDING,
   type ManagedCapacityAudit,
   openNodeManagedAdmission,
 } from "../residency/target-admission-policy.js";
@@ -27,7 +29,7 @@ import { type RunningAgent, type StartAgentOptions, startAgentServer } from "./s
 const activeRuntimeRoots = new Set<string>();
 
 export interface ManagedAgentDependencies {
-  readCapacity?: () => ManagedCapacitySample | undefined;
+  readCapacity?: (includeSwapIo: boolean) => ManagedCapacitySample | undefined;
   nowMs?: () => number;
   onCapacityAudit?: (entry: ManagedCapacityAudit) => void;
   ownerActivity?: StartAgentOptions["managedOwnerActivity"];
@@ -138,6 +140,19 @@ function withNativeOmlxOperators(
   };
 }
 
+async function verifyOwnerActivation(
+  runtime: Awaited<ReturnType<typeof openNodeManagedAdmission>>,
+  checkOtherWorkloads: () => void,
+): Promise<void> {
+  let refusal = runtime.verifyActivation();
+  if (refusal === MANAGED_QUIET_SWAP_PENDING) {
+    await Bun.sleep(QUIET_SWAP_WINDOW_MS);
+    checkOtherWorkloads();
+    refusal = runtime.verifyActivation();
+  }
+  if (refusal !== undefined) throw new Error(refusal);
+}
+
 export async function startManagedAgentServer(
   opts: StartAgentOptions,
   nodeName: string | undefined,
@@ -175,7 +190,9 @@ export async function startManagedAgentServer(
     const runtime = await openNodeManagedAdmission({
       nodeName,
       aliases: ["local"],
-      readCapacity: deps.readCapacity ?? readLocalManagedCapacity,
+      readCapacity:
+        deps.readCapacity ??
+        ((includeSwapIo): ManagedCapacitySample => readLocalManagedCapacity({ includeSwapIo })),
       onCapacityAudit: deps.onCapacityAudit ?? logCapacity,
       ...(deps.nowMs === undefined ? {} : { nowMs: deps.nowMs }),
       requireExistingStore: journals.prior,
@@ -194,8 +211,7 @@ export async function startManagedAgentServer(
         runtime.authority.isOperational() &&
         runtime.admission.allowsProfileServing?.(workload) === true,
     });
-    const refusal = runtime.verifyActivation();
-    if (refusal !== undefined) throw new Error(refusal);
+    await verifyOwnerActivation(runtime, checkOtherWorkloads);
     openResidencyOperationStore({
       path: operationsPath,
       requireExisting: journals.prior,
@@ -223,9 +239,11 @@ export async function startManagedAgentServer(
       selectManagedEngineReadiness: nativeOwner?.readiness,
       ...(deps.ownerActivity === undefined ? {} : { managedOwnerActivity: deps.ownerActivity }),
     });
+    const swapMonitor = setInterval(runtime.refreshQuietSwapProof, QUIET_SWAP_WINDOW_MS).unref();
     return {
       ...running,
       async stop(): Promise<void> {
+        clearInterval(swapMonitor);
         await running.stop();
         runtime.authority.close();
         activeRuntimeRoots.delete(runtimeDir);

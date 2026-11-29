@@ -71,6 +71,79 @@ test("an owner marker blocks unmanaged engine lifecycle on the same runtime root
   }
 });
 
+test("managed agent activation obtains a fresh quiet swap window before installing ownership", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "llamactl-managed-quiet-swap-"));
+  const runtimeDir = join(dir, "runtime");
+  const workloadsDir = join(dir, "workloads");
+  const env = {
+    DEV_STORAGE: dir,
+    LOCAL_AI_RUNTIME_DIR: runtimeDir,
+    LLAMACTL_WORKLOADS_DIR: workloadsDir,
+    LLAMACTL_RESIDENCY_STORE: join(dir, "operations.sqlite"),
+  };
+  const previous = Object.keys(env).map((key) => [key, process.env[key]] as const);
+  Object.assign(process.env, env);
+  const marker = join(runtimeDir, "managed-residency-v1");
+  const name = "quiet-swap-owner";
+  const opts = {
+    bindHost: "127.0.0.1",
+    port: 0,
+    tokenHash: createHash("sha256").update("quiet-swap-fixture").digest("hex"),
+  };
+  let running: RunningAgent | undefined;
+  let markedWhilePending = false;
+  const audit: ManagedCapacityAudit[] = [];
+  try {
+    saveNodeRun(
+      parseNodeRun(`
+apiVersion: llamactl/v1
+kind: NodeRun
+metadata: { name: ${name} }
+spec:
+  node: ${name}
+  budget: { memoryGiB: 24 }
+  residency: { maxQuietSwapMiB: 64 }
+`),
+      workloadsDir,
+    );
+    running = await startManagedAgentServer(opts, name, {
+      readCapacity: (includeSwapIo) => ({
+        ...capacityFixture,
+        observedAtMs: Date.now(),
+        swapUsedBytes: 48 * 1024 ** 2,
+        ...(includeSwapIo
+          ? { swapIo: { monotonicAtMs: performance.now(), inPages: 10, outPages: 20 } }
+          : {}),
+      }),
+      onCapacityAudit(entry): void {
+        if (entry.refusal === "ManagedCapacity: SwapIoWindowPending")
+          markedWhilePending ||= existsSync(marker);
+        audit.push(entry);
+      },
+    });
+    expect(audit).toContainEqual({
+      nodeName: name,
+      phase: "bootstrap",
+      refusal: "ManagedCapacity: SwapIoWindowPending",
+    });
+    expect(audit).toContainEqual({
+      nodeName: name,
+      phase: "bootstrap",
+      ledgerCeilingGiB: 24,
+      launchHeadroomGiB: 40,
+    });
+    expect(markedWhilePending).toBe(false);
+    expect(existsSync(marker)).toBe(true);
+  } finally {
+    await running?.stop();
+    for (const [key, value] of previous) {
+      if (value === undefined) Reflect.deleteProperty(process.env, key);
+      else process.env[key] = value;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
   "agent activation requires a local budget and retains ownership across a clean restart",
   async () => {
