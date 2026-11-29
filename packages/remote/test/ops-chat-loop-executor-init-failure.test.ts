@@ -10,9 +10,12 @@ import { resetSessions, runLoopExecutor, sessionCount } from "../src/ops-chat/lo
 import { sessionEventBus } from "../src/ops-chat/sessions/event-bus.js";
 import { mkdtempSync, rmSync, writeFileSync } from "../src/safe-fs.js";
 
+let plannerCalls = 0;
+
 const noWorkExecutor: PlannerExecutor = {
   name: "no-work",
   async generate() {
+    plannerCalls += 1;
     await Promise.resolve();
     return {
       ok: true,
@@ -33,11 +36,18 @@ async function drain(): Promise<OpsChatStreamEvent[]> {
   return events;
 }
 
+/** The session_started journal write fails on `mkdir` under a file. */
+function expectInitFailure(err: unknown): void {
+  expect(err).toBeInstanceOf(Error);
+  expect(err).toMatchObject({ code: "ENOTDIR" });
+}
+
 describe("loop-executor session-init failure cleanup", () => {
   let tmp: string;
   let prev: string | undefined;
 
   beforeEach(() => {
+    plannerCalls = 0;
     prev = process.env["DEV_STORAGE"];
     tmp = mkdtempSync(join(tmpdir(), "ops-loop-init-"));
     const blocker = join(tmp, "blocker");
@@ -56,8 +66,9 @@ describe("loop-executor session-init failure cleanup", () => {
     const baseline = sessionEventBus.retainedChannelCount();
     const baseSessions = sessionCount();
 
-    expect(await drain().catch((err: unknown) => err)).toBeInstanceOf(Error);
+    expectInitFailure(await drain().catch((err: unknown) => err));
 
+    expect(plannerCalls).toBe(0);
     expect(sessionEventBus.retainedChannelCount()).toBe(baseline);
     expect(sessionCount()).toBe(baseSessions);
   });
@@ -66,14 +77,16 @@ describe("loop-executor session-init failure cleanup", () => {
     const baseline = sessionEventBus.retainedChannelCount();
 
     for (let i = 0; i < 5; i += 1) {
-      expect(await drain().catch((err: unknown) => err)).toBeInstanceOf(Error);
+      expectInitFailure(await drain().catch((err: unknown) => err));
     }
 
+    expect(plannerCalls).toBe(0);
     expect(sessionEventBus.retainedChannelCount()).toBe(baseline);
   });
 
   test("a successful start after an init failure still releases its channel", async () => {
-    expect(await drain().catch((err: unknown) => err)).toBeInstanceOf(Error);
+    expectInitFailure(await drain().catch((err: unknown) => err));
+    expect(plannerCalls).toBe(0);
     const baseline = sessionEventBus.retainedChannelCount();
     const writable = mkdtempSync(join(tmpdir(), "ops-loop-init-writable-"));
 
