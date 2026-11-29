@@ -140,6 +140,7 @@ import {
   type ResidencyPlan,
   runIdleEviction,
 } from "./residency/procedures.js";
+import { buildResidencyProfiles } from "./residency/profiles.js";
 import { fenceWorkloadStop, reopenWorkloadAfterLoad } from "./residency/stop-fence.js";
 import {
   defaultResidencyStorePath,
@@ -2777,6 +2778,17 @@ export const router = t.router({
       }),
     )
     .query(({ input }) => residencyPlanFor(input)),
+
+  // #284 (DF-11): read-only listing of declared --to targets for residency
+  // plan/apply-profile.  Manifests only; never reads the residency store,
+  // never probes processes, never starts or stops anything.
+  residencyProfiles: t.procedure.input(z.object({ node: z.string().min(1) })).query(({ input }) =>
+    buildResidencyProfiles({
+      node: input.node,
+      modelRuns: workloadStoreMod.listWorkloads(),
+      modelHosts: modelHostStoreMod.listModelHosts(),
+    }),
+  ),
 
   // #284 (DF-11): dry-run-by-default profile switch. A bare call plans and
   // reports without opening the store; dryRun:false requires confirm:true,

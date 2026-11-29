@@ -86,6 +86,12 @@ export function validateLaunch(
         "--pid cannot be combined with --launch; the launched engine's PID is not known before the suite starts",
     };
   }
+  if (values["--ctx"] !== undefined) {
+    return {
+      error:
+        "--ctx cannot be combined with --launch; the launched engine's context size comes from --ctx-size/-c in --flags",
+    };
+  }
 
   const model = values["--model"] ?? input.model;
   return {
