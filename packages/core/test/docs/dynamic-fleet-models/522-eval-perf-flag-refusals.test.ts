@@ -80,9 +80,17 @@ describe("#522 eval perf flag refusals", () => {
       .sort();
     expect(members).toEqual(["--binary", "--db", "--gguf", "--quant", "--run-id"]);
 
-    for (const member of members) {
-      expect(sec, member).toContain(`\`${member}\``);
-    }
+    const listStart = sec.indexOf("A blank or whitespace-only value for");
+    expect(listStart, "missing blank-value list sentence").toBeGreaterThanOrEqual(0);
+    const listEnd = sec.indexOf("(`NON_BLANK_VALUE_FLAGS`", listStart);
+    expect(listEnd, "missing NON_BLANK_VALUE_FLAGS citation").toBeGreaterThan(listStart);
+    const list = sec.slice(listStart, listEnd);
+    const documented = [...list.matchAll(/`(--[^`]+)`/g)]
+      .flatMap((m) => (m[1] === undefined ? [] : [m[1]]))
+      .sort();
+    expect(documented).toEqual(members);
+    expect(sec).toContain("The other valued flags refuse an empty value with their own message.");
+    expect(sec).not.toContain("refuse a blank with their own message");
     expect(sec).toContain("`--flags=`");
     expect(sec).toContain("empty launch-flag list");
 

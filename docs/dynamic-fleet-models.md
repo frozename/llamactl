@@ -1583,8 +1583,9 @@ A blank or whitespace-only value for `--binary`, `--db`, `--gguf`,
 refuses with `missing value for <flag>`, because nothing validates them
 later: a blank `--db` would open an anonymous temp store, and a blank
 `--run-id` would store a run that no perf diff can address. The other
-valued flags refuse a blank with their own message. `--flags=` stays an
-explicit empty launch-flag list, recorded as `flags: []` rather than null.
+valued flags refuse an empty value with their own message. `--flags=`
+stays an explicit empty launch-flag list, recorded as `flags: []` rather
+than null.
 
 The argv is parsed first in `runEvalPerf`, so every refusal here happens
 before the engine is contacted and before a perf store is opened.
