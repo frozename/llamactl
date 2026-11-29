@@ -71,6 +71,7 @@
  * - only `loading`/`warming` rows count; every other state keeps the default;
  * - elapsed time is measured from the row's last transition (`updatedAtMs`),
  *   so a freshly entered `warming` row is charged up to the full default;
+ * - a non-finite `updatedAtMs` is ignored, so the row keeps the default;
  * - overdue rows (elapsed >= default) keep the default;
  * - a future timestamp is capped at the default;
  * - an absent or errored store, or every ranking knob at 0, emits nothing;
@@ -354,6 +355,7 @@ function inFlightUpdatedAtByDeployment(
   const inFlight = new Map<string, number>();
   for (const row of lifecycle) {
     if (row.state !== "loading" && row.state !== "warming") continue;
+    if (!Number.isFinite(row.updatedAtMs)) continue;
     inFlight.set(residentDeploymentId(nodeId, row.model), row.updatedAtMs);
   }
   return inFlight;
@@ -443,6 +445,12 @@ function inFlightLoadSignal(input: {
  * group is charged (a candidate with no lifecycle row is never charged),
  * peers are never charged, an absent or errored store charges nothing, and
  * a candidate is never dropped — ranking only orders.
+ *
+ * The in-flight load signal (Part of #518 (c)) maps `loading`/`warming`
+ * lifecycle rows to the ranker's `expectedLoadMs` — rows with a
+ * non-finite `updatedAtMs` are ignored (skipped from the map), so the
+ * live signal returns `undefined` for them (the ranker charges the full
+ * default), and the read-out omits them from `loadCredited`.
  */
 export function residencyRankingInputs(input: {
   residency: NodeRunResidency | null | undefined;
@@ -606,14 +614,15 @@ function readoutLoadCredited(input: {
  * `operationalStates`; `loadCredited` lists the sorted `{ model,
  * expectedReadyAtMs }` entries for `loading`/`warming` rows the live
  * `expectedLoadMs` signal still credits at `nowMs`, via
- * `inFlightUpdatedAtByDeployment` and `inFlightCreditMs`. When
- * `residentPreference` and `coldLoadPenaltyMs` are both 0 the ranker emits no
- * `resident`, `residencyKnown`, `drainMs` or `expectedLoadMs`, so `resident`,
- * `drainCharged` and `loadCredited` are empty while the cooldown and tier
- * fields still report. A local workload with no lifecycle row is never
- * listed, but the live ranker still charges it the switch cooldown (which
- * `switchGates` reports). This is a status read-out: it never ranks or
- * mutates anything.
+ * `inFlightUpdatedAtByDeployment` and `inFlightCreditMs` (non-finite
+ * `updatedAtMs` rows are skipped from the map, so they are omitted from
+ * `loadCredited`). When `residentPreference` and `coldLoadPenaltyMs` are
+ * both 0 the ranker emits no `resident`, `residencyKnown`, `drainMs` or
+ * `expectedLoadMs`, so `resident`, `drainCharged` and `loadCredited` are
+ * empty while the cooldown and tier fields still report. A local workload
+ * with no lifecycle row is never listed, but the live ranker still charges
+ * it the switch cooldown (which `switchGates` reports). This is a status
+ * read-out: it never ranks or mutates anything.
  */
 export function residencyRankingReadout(input: {
   residency: NodeRunResidency | null | undefined;
