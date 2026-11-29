@@ -1059,6 +1059,48 @@ gate's re-parse of the policy refuses it; and, for `apply` only,
 row or the write fails. Only the Zod refusal guarantees that nothing was
 written; an IO failure says nothing about the file.
 
+### Qualification flags in the MCP promotions and bench history tools
+
+Both tools read this machine's files and take no node argument (Part of
+#518). Both flag the same two stages, `experimental` and `degraded`, and
+the flag never changes routing.
+
+`llamactl.promotions.list` (`packages/mcp/src/tools/reads.ts`) returns the
+`preset-overrides.tsv` rows as JSON, in file order. The rows pass through
+`flagPromotionStages` (`packages/core/src/presets.ts`) with the
+`catalogQualificationStages` map (`packages/core/src/workloadRuntime.ts`),
+which holds the catalog row's stage, overlaid first by the `applied` rows
+and then by the `pin` rows. A row whose rel's stage is `experimental` or
+`degraded` carries `qualificationStage` with that stage. Every other stage,
+and a rel with no stage, gets a plain copy with no extra key, so its JSON
+is unchanged. An `experimental` promotion is inert, because `resolvePreset`
+skips it and reports it on `skippedExperimental`; a `degraded` one is still
+served, but demoted. The key is a signal for the consumer only and never
+changes resolution.
+
+`llamactl.bench.history` (`packages/mcp/src/tools/operator.ts`) returns
+`count`, `total`, `legacyCount` and `rows`. The rows are the current
+bench-history rows only, filtered by an exact `rel` match when `rel` is
+given, sorted newest `updated_at` first and cut to the first `limit` rows
+(default 50, max 500). `total` counts the filtered rows, before that cut.
+Legacy rows are counted on `legacyCount` and are never returned, so they
+are never flagged. A row whose rel's stage is `experimental` or `degraded`
+carries `qualificationStage`: an experimental rel is served only on an exact
+model pin, and a degraded one is demoted behind healthy candidates. The
+stage is the current one, not the stage at record time, so re-pinning a rel
+restages every row that names it.
+
+The Ops Chat tools of the same names do not carry the flag
+(`packages/remote/src/ops-chat/dispatch.ts`): `llamactl.promotions.list`
+maps to the router's `promotions` query and `llamactl.bench.history` maps
+to `benchHistory` (`packages/remote/src/router.ts`), and both procedures
+return the rows without `qualificationStage`. `benchHistory` also returns
+the legacy rows, each marked `kind: "legacy"`, sorts them oldest first and
+returns the last `limit` rows.
+
+Covered by `packages/mcp/test/promotions-list-qualification-tool.test.ts`
+and `packages/mcp/test/bench-history-qualification-tool.test.ts`.
+
 ## Exclusive-window runbook
 
 Manual procedure, before DF-06 / #279 automates the swap.
