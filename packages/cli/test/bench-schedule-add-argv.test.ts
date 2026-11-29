@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
-import * as benchCmd from "../src/commands/bench.js";
 import {
   __resetBenchScheduleTestSeams,
   __setBenchScheduleTestSeams,
 } from "../src/commands/bench-schedule.js";
+import * as benchCmd from "../src/commands/bench.js";
 import { getGlobals, resetGlobals, setGlobals } from "../src/dispatcher.js";
 import { captureProcessStreams, requireRecord } from "./helpers.js";
 
