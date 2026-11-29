@@ -20,6 +20,7 @@ import { Database, type SQLQueryBindings } from "bun:sqlite";
 import type { MetricValue } from "./types.js";
 
 import { existsSync } from "../safe-fs.js";
+import { mdCell } from "./md-cell.js";
 
 export interface DiffArgs {
   db: string;
@@ -115,10 +116,6 @@ function fmt(n: number, digits: number): string {
   return Number.isFinite(n) ? n.toFixed(digits) : String(n);
 }
 
-function mdField(value: string): string {
-  return value.replaceAll("\\", "\\\\").replaceAll("|", "\\|");
-}
-
 function csvField(value: string): string {
   if (/[,"\n\r]/.test(value)) {
     return `"${value.replaceAll('"', '""')}"`;
@@ -181,10 +178,10 @@ export function renderMd(cells: Cell[]): string {
     const isUnscored = c.n_rows <= 0;
     lines.push(
       `| ${[
-        mdField(c.workload_name),
-        mdField(c.model_name),
+        mdCell(c.workload_name),
+        mdCell(c.model_name),
         String(c.n_rows),
-        mdField(c.primary_metric_name),
+        mdCell(c.primary_metric_name),
         isUnscored ? "unavailable" : fmt(c.primary_metric_value, 4),
         isUnscored ? "unavailable" : fmt(c.throughput_tps, 2),
         isUnscored ? "unavailable" : fmt(c.latency_p50_ms, 0),
