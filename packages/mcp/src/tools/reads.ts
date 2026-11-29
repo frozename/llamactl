@@ -19,18 +19,7 @@ import {
 import { toTextContent } from "@novaproto/mcp-shared";
 import { z } from "zod";
 
-/** Adds `qualificationStage` only for rels the router treats as risky, so an
- *  unflagged row serialises byte-identically to before (#518). Stage lookup
- *  and overlay rules stay in core (`catalogQualificationStages`). */
-function withQualificationStage<Row extends { rel: string }>(
-  row: Row,
-  stages: ReadonlyMap<string, string>,
-): Row | (Row & { qualificationStage: string }) {
-  const stage = stages.get(row.rel);
-  return stage === "experimental" || stage === "degraded"
-    ? { ...row, qualificationStage: stage }
-    : row;
-}
+import { withQualificationStage } from "./shared.js";
 
 export function registerReadTools(server: McpServer): void {
   server.registerTool(

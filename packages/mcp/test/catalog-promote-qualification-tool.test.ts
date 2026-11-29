@@ -398,7 +398,76 @@ describe("llamactl.catalog.promote/promoteDelete qualificationStage", () => {
 
     expect(parsed.refused).toContain("is experimental (#518)");
     expect(parsed.message.startsWith("would refuse")).toBe(true);
+    expect(parsed.prior).toBeNull();
+    expect(parsed.next).toEqual({
+      profile: PROFILE,
+      preset: "best",
+      rel: EXP_REL,
+      qualificationStage: "experimental",
+    });
     expect(existsSync(join(runtimeDir, "preset-overrides.tsv"))).toBe(false);
+  });
+
+  test("G3 dry-run refusal over an experimental prior flags prior and next", async () => {
+    writePresetRows([presetLine(PROFILE, "best", "acme/exp-prior.gguf")]);
+    writeQualificationRows([qualificationLine("acme/exp-prior.gguf", "pin", "experimental")]);
+    const file = join(runtimeDir, "preset-overrides.tsv");
+    const before = readFileSync(file, "utf8");
+
+    const parsed = await callTool<PromoteDryRunResult>("llamactl.catalog.promote", {
+      profile: PROFILE,
+      preset: "best",
+      rel: EXP_REL,
+      dryRun: true,
+    });
+
+    expect(parsed.refused).toContain("is experimental (#518)");
+    expect(parsed.prior).toEqual({
+      ...row(PROFILE, "best", "acme/exp-prior.gguf"),
+      qualificationStage: "experimental",
+    });
+    expect(parsed.next).toEqual({
+      profile: PROFILE,
+      preset: "best",
+      rel: EXP_REL,
+      qualificationStage: "experimental",
+    });
+    expect(readFileSync(file, "utf8")).toBe(before);
+  });
+
+  test("G5 dry-run promote leaves prior and next pinned validated unflagged", async () => {
+    writePresetRows([presetLine(PROFILE, "best", "acme/val-prior.gguf")]);
+    writeQualificationRows([
+      qualificationLine("acme/val-prior.gguf", "pin", "validated"),
+      qualificationLine("acme/val-next.gguf", "pin", "validated"),
+    ]);
+
+    const parsed = await callTool<PromoteDryRunResult>("llamactl.catalog.promote", {
+      profile: PROFILE,
+      preset: "best",
+      rel: "acme/val-next.gguf",
+      dryRun: true,
+    });
+
+    expect(parsed.refused).toBeUndefined();
+    expect(parsed.prior).toEqual(row(PROFILE, "best", "acme/val-prior.gguf"));
+    expect(parsed.next).toEqual({ profile: PROFILE, preset: "best", rel: "acme/val-next.gguf" });
+    expect("qualificationStage" in parsed.prior!).toBe(false);
+    expect("qualificationStage" in parsed.next).toBe(false);
+  });
+
+  test("G5 dry-run promoteDelete leaves a prior pinned validated unflagged", async () => {
+    writePresetRows([presetLine(PROFILE, "fast", "acme/val-prior.gguf")]);
+    writeQualificationRows([qualificationLine("acme/val-prior.gguf", "pin", "validated")]);
+
+    const parsed = await callTool<PromoteDeleteDryRunResult>("llamactl.catalog.promoteDelete", {
+      profile: PROFILE,
+      preset: "fast",
+      dryRun: true,
+    });
+
+    expect(parsed.prior).toEqual(row(PROFILE, "fast", "acme/val-prior.gguf"));
+    expect("qualificationStage" in parsed.prior!).toBe(false);
   });
 
   test("G4 wet promote with no stage leaves the row unflagged", async () => {
