@@ -158,7 +158,10 @@ Subcommands:
   promote <profile> <best|vision|balanced|fast> <rel-or-alias>
       Write a preset override so <profile>:<preset> resolves to the
       given rel. Updates in place when a row for (profile, preset)
-      already exists.
+      already exists. When the promoted rel's routing stage (catalog
+      stage with qualification pin/applied overrides, #518) is
+      degraded, a third line 'qualification=degraded' follows: the rel
+      is still served, demoted. Local node only.
 
   promotions
       Print the active preset-override rows. A row whose rel's routing
@@ -481,7 +484,21 @@ async function runPromote(args: string[]): Promise<number> {
 
   process.stdout.write(`Promoted ${rel}\n`);
   process.stdout.write(`profile=${normalized} preset=${preset}\n`);
+  const stageLine = promotedStageLine(rel);
+  if (stageLine) process.stdout.write(stageLine);
   return 0;
+}
+
+/** Part of #518: the routing stage line a successful promote may append.
+ *  The stage map is node-local, so a --node promote is not annotated
+ *  (same rule as runPromotions), and the line is a consumer signal only:
+ *  it never changes resolution or the TSV row. Experimental cannot
+ *  normally get here, because writePresetOverride refuses it first; the
+ *  check keeps parity with formatPromotionsList and flagPromotionStages. */
+function promotedStageLine(rel: string): string {
+  if (!isLocalDispatch()) return "";
+  const stage = workloadRuntime.catalogQualificationStages(envMod.resolveEnv()).get(rel);
+  return stage === "experimental" || stage === "degraded" ? `qualification=${stage}\n` : "";
 }
 
 function resolvePromoteRel(targetArg: string | undefined): string | { error: string } {
