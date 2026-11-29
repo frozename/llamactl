@@ -216,6 +216,7 @@ export const ManagedColdModelRunsSchema = z
         .strictObject({
           binarySha256: z.string().regex(SHA256_HEX),
           maxBinaryBytes: z.number().int().positive(),
+          ingress: z.enum(["local", "peer"]).optional(),
         })
         .optional(),
     }),

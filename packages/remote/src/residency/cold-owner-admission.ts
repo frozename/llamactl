@@ -23,6 +23,8 @@ import {
 } from "./request-admission.js";
 
 type DeclaredModelEntryV1 = ColdEngineDispatch["declaration"];
+type BoundPeerChat = Readonly<{ deploymentEpoch?: string }>;
+type PeerPin = { key: string; chat?: BoundPeerChat };
 type ColdRevision = Pick<TrustedColdPin, "artifactRevision" | "policyRevision">;
 type BoundColdDispatch = (request: Omit<ColdEngineDispatch, "declaration">) => Promise<Response>;
 
@@ -36,7 +38,7 @@ export interface TrustedColdPin {
   policyRevision: string;
   endpoint: string;
   pretokenizedCompletion?: true;
-  chatInputTokens?: true;
+  chatInputTokens?: "local" | "peer";
 }
 
 export interface ReadyColdDeployment {
@@ -83,6 +85,7 @@ export interface ColdOwnerAdmission {
   bindPeer: (
     declaration: Readonly<DeclaredModelEntryV1>,
     revision: Readonly<ColdRevision>,
+    chat?: BoundPeerChat,
   ) => BoundColdDispatch | undefined;
   stop: () => void;
   whenIdle: () => Promise<void>;
@@ -100,7 +103,7 @@ function pinKey(pin: Readonly<TrustedColdPin>): string {
     pin.policyRevision,
     pin.endpoint,
     pin.pretokenizedCompletion === true,
-    pin.chatInputTokens === true,
+    pin.chatInputTokens,
   ]);
 }
 
@@ -278,6 +281,7 @@ class ColdOwnerAdmissionImpl implements ColdOwnerAdmission {
     dispatch: ColdEngineDispatch,
     queued: Omit<AdmissionRequest, "model" | "requestId">,
     countedChat: boolean,
+    expectedEpoch: string | undefined,
   ): Promise<Response> {
     batch.waiters++;
     try {
@@ -298,7 +302,11 @@ class ColdOwnerAdmissionImpl implements ColdOwnerAdmission {
     }
 
     const proof = batch.ready;
-    if (proof === undefined || !this.stillOwns(batch, proof)) {
+    if (
+      proof === undefined ||
+      (expectedEpoch !== undefined && proof.runtimeGeneration !== expectedEpoch) ||
+      !this.stillOwns(batch, proof)
+    ) {
       return ownerRefusal("cold_owner_unavailable");
     }
     const granted: LocalEngineDispatch = {
@@ -318,33 +326,29 @@ class ColdOwnerAdmissionImpl implements ColdOwnerAdmission {
   private resolveDispatchPin(
     dispatch: ColdEngineDispatch,
     declaration: Readonly<DeclaredModelEntryV1>,
-    expectedPinKey: string | undefined,
+    peer: PeerPin | undefined,
   ): TrustedColdPin | undefined {
-    if (expectedPinKey !== undefined) {
+    if (peer !== undefined) {
       const pin = this.currentPin(declaration, true);
-      return pin !== undefined && pinKey(pin) === expectedPinKey ? pin : undefined;
+      return pin !== undefined && pinKey(pin) === peer.key ? pin : undefined;
     }
     const chat = dispatch.path === "/v1/chat/completions";
     const pin = this.currentPin(declaration, chat);
-    return declaration.state !== "ready" || pin?.chatInputTokens === true ? pin : undefined;
+    return declaration.state !== "ready" || pin?.chatInputTokens === "local" ? pin : undefined;
   }
 
-  private async forwardRequest(
-    dispatch: ColdEngineDispatch,
-    expectedPinKey?: string,
-  ): Promise<Response> {
+  private async forwardRequest(dispatch: ColdEngineDispatch, peer?: PeerPin): Promise<Response> {
     if (dispatch.clientSignal.aborted) return new Response(null, { status: 499 });
     if (this.blocked.signal.aborted) return ownerRefusal("cold_owner_fenced");
     if (this.stopped.signal.aborted) return ownerRefusal("cold_owner_unavailable");
     const declaration = Object.freeze({ ...dispatch.declaration });
-    const pin = this.resolveDispatchPin(dispatch, declaration, expectedPinKey);
+    const pin = this.resolveDispatchPin(dispatch, declaration, peer);
     if (pin === undefined) return ownerRefusal("cold_owner_unavailable");
     const target = buildTarget(pin, dispatch.path);
     if (target === undefined) return ownerRefusal("cold_owner_unavailable");
     const countedChat =
-      expectedPinKey === undefined &&
       dispatch.path === "/v1/chat/completions" &&
-      pin.chatInputTokens === true;
+      (peer === undefined ? pin.chatInputTokens === "local" : peer.chat !== undefined);
 
     const request: LocalEngineRequest = {
       target,
@@ -361,17 +365,21 @@ class ColdOwnerAdmissionImpl implements ColdOwnerAdmission {
     const batch = this.getBatch(declaration, pin);
     if (batch === undefined) return ownerRefusal("cold_owner_unavailable");
     // Warm preflight owns the effective body. The queue keeps only its bounded costs.
-    return await this.queueAndForward(batch, request, dispatch, checked.request, countedChat);
+    return await this.queueAndForward(
+      batch,
+      request,
+      dispatch,
+      checked.request,
+      countedChat,
+      peer?.chat?.deploymentEpoch,
+    );
   }
 
-  private async trackForward(
-    dispatch: ColdEngineDispatch,
-    expectedPinKey?: string,
-  ): Promise<Response> {
+  private async trackForward(dispatch: ColdEngineDispatch, peer?: PeerPin): Promise<Response> {
     // Keep cold demand visible through the handoff to warm admission.
     this.pendingAdmissions++;
     try {
-      return await this.forwardRequest(dispatch, expectedPinKey);
+      return await this.forwardRequest(dispatch, peer);
     } finally {
       this.pendingAdmissions--;
     }
@@ -381,11 +389,11 @@ class ColdOwnerAdmissionImpl implements ColdOwnerAdmission {
     (dispatch: ColdEngineDispatch) => this.trackForward(dispatch),
     {
       canCountLocalChat: (declaration: Readonly<DeclaredModelEntryV1>): boolean =>
-        this.currentPin(declaration, true)?.chatInputTokens === true,
+        this.currentPin(declaration, true)?.chatInputTokens === "local",
     },
   );
 
-  bindPeer: ColdOwnerAdmission["bindPeer"] = (declaration, revision) => {
+  bindPeer: ColdOwnerAdmission["bindPeer"] = (declaration, revision, chat) => {
     if (this.blocked.signal.aborted || this.stopped.signal.aborted) return undefined;
     const owned = Object.freeze({ ...declaration });
     const pin = this.currentPin(owned, true);
@@ -394,8 +402,13 @@ class ColdOwnerAdmissionImpl implements ColdOwnerAdmission {
       pin.policyRevision !== revision.policyRevision
     )
       return undefined;
-    const expectedPinKey = pinKey(pin);
-    return (request) => this.trackForward({ ...request, declaration: owned }, expectedPinKey);
+    if (chat !== undefined && pin.chatInputTokens !== "peer") return undefined;
+    const peer = { key: pinKey(pin), ...(chat === undefined ? {} : { chat }) };
+    const expectedPath = chat === undefined ? "/v1/completions" : "/v1/chat/completions";
+    return (request) =>
+      request.path === expectedPath
+        ? this.trackForward({ ...request, declaration: owned }, peer)
+        : Promise.resolve(ownerRefusal("cold_owner_unavailable"));
   };
 
   stop = (): void => {

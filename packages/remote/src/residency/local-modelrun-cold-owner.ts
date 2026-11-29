@@ -27,7 +27,7 @@ export interface LocalModelRunColdPlan<Launch> {
   /** Actual context cap after compiling the pinned invocation. */
   contextTokens: number;
   endpoint: Endpoint;
-  chatInputTokens?: true;
+  chatInputTokens?: TrustedColdPin["chatInputTokens"];
 }
 
 export interface LocalModelRunResidentProof {
@@ -250,7 +250,7 @@ function compile<Launch>(
         policyRevision: plan.policyRevision,
         endpoint,
         pretokenizedCompletion: true,
-        ...(plan.chatInputTokens === true ? { chatInputTokens: true } : {}),
+        ...(plan.chatInputTokens === undefined ? {} : { chatInputTokens: plan.chatInputTokens }),
       }),
     };
   } catch {

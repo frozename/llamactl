@@ -52,13 +52,15 @@ function readPolicyRevision(nodeName: string, workloadsDir: string): string | un
 }
 
 type ColdConfig = NonNullable<StartAgentOptions["managedColdModelRuns"]>[number];
-type ColdArtifact = ColdModelArtifactReceipt & { countBinaryGeneration?: string };
+type ColdArtifact = ColdModelArtifactReceipt & {
+  chatCount?: { generationDigest: string; ingress: "local" | "peer" };
+};
 
 async function stageChatCountReceipt(
   chat: ColdConfig["chatInputTokens"],
   path: string,
   generationDigest: string,
-): Promise<Pick<ColdArtifact, "countBinaryGeneration">> {
+): Promise<Pick<ColdArtifact, "chatCount">> {
   if (chat === undefined) return {};
   return (await verifyPinnedColdFile({
     path,
@@ -66,7 +68,7 @@ async function stageChatCountReceipt(
     sha256: chat.binarySha256,
     maxBytes: chat.maxBinaryBytes,
   }))
-    ? { countBinaryGeneration: generationDigest }
+    ? { chatCount: { generationDigest, ingress: chat.ingress ?? "local" } }
     : {};
 }
 
@@ -199,7 +201,7 @@ export async function registerManagedColdModelRuns(
       const receipt = staged.get(workload);
       return receipt?.rel === rel ? receipt : undefined;
     },
-    readCountBinaryGeneration: (workload) => staged.get(workload)?.countBinaryGeneration,
+    readChatCount: (workload) => staged.get(workload)?.chatCount,
     readTargetPolicyRevision: () => readPolicyRevision(nodeName, workloadsDir),
     readResident,
     readReadyRoutes,

@@ -6,8 +6,11 @@ import { z } from "zod";
 import type { ColdOwnerAdmission } from "./cold-owner-admission.js";
 
 import { extractBearer, namedBearerFor, type NamedBearerToken } from "../server/auth.js";
+import { isCountedChatShape } from "./owner-request-bounds.js";
 
 export const PEER_COLD_ROUTE = "/_llamactl/peer-cold/v1";
+export const PEER_CHAT_ROUTE = "/_llamactl/peer-cold/v2";
+const CHAT_PATH = "/v1/chat/completions";
 const RECEIPT_TTL_MS = 15_000;
 export const PEER_COLD_MAX_BODY_BYTES = 1024 * 1024;
 const MAX_PENDING = 32;
@@ -29,6 +32,19 @@ const resolveSchema = z.strictObject({
   path: z.literal("/v1/completions"),
   budgetMs: z.number().int().min(1).max(MAX_BUDGET_MS),
 });
+const resolveChatSchema = resolveSchema.extend({
+  version: z.literal(2),
+  path: z.literal(CHAT_PATH),
+  deploymentEpoch: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/u)
+    .optional(),
+});
+const executeChatSchema = z.strictObject({
+  receipt: z.uuid(),
+  path: z.literal(CHAT_PATH),
+  body: z.string().min(1).max(PEER_COLD_MAX_BODY_BYTES),
+});
 const executeSchema = z.strictObject({
   receipt: z.uuid(),
   completion: z.string().min(1).max(PEER_COLD_MAX_BODY_BYTES),
@@ -41,12 +57,13 @@ export function peerColdBodyDigest(body: string): string {
   return `sha256:${createHash("sha256").update(body).digest("hex")}`;
 }
 
-type ResolveInput = z.output<typeof resolveSchema>;
+type ResolveInput = z.output<typeof resolveSchema> | z.output<typeof resolveChatSchema>;
 type BoundDispatch = NonNullable<ReturnType<ColdOwnerAdmission["bindPeer"]>>;
 type Declaration = ColdEngineDispatch["declaration"];
 
 export interface PeerColdCredential extends NamedBearerToken {
   models: readonly string[];
+  chatModels?: readonly string[];
 }
 
 interface PeerColdOptions {
@@ -194,6 +211,7 @@ class PeerColdReceipts {
     id: string,
     model: string,
     digest: string,
+    version: ResolveInput["version"],
     now: number,
   ): { row: Receipt; dispatch: BoundDispatch } | undefined {
     const row = this.byId.get(id);
@@ -202,6 +220,7 @@ class PeerColdReceipts {
       row.issuedUntil <= now ||
       row.dispatch === undefined ||
       row.input.model !== model ||
+      row.input.version !== version ||
       row.input.bodyDigest !== digest
     )
       return undefined;
@@ -214,7 +233,7 @@ class PeerColdReceipts {
 
 function receiptResponse(row: Receipt): Response {
   return Response.json(
-    { version: 1, receipt: row.id },
+    { version: row.input.version, receipt: row.id },
     { headers: { "cache-control": "no-store" } },
   );
 }
@@ -232,14 +251,31 @@ function resolvePeerDispatch(
     entry.kind !== "ModelRun"
   )
     return undefined;
-  return opts.bind(entry, {
+  const revision = {
     artifactRevision: input.artifactRevision,
     policyRevision: input.policyRevision,
-  });
+  };
+  if (input.version === 1) return opts.bind(entry, revision);
+  const ready = entry.state === "ready";
+  if (ready !== (input.deploymentEpoch !== undefined)) return undefined;
+  return opts.bind(
+    entry,
+    revision,
+    input.deploymentEpoch === undefined
+      ? {}
+      : {
+          deploymentEpoch: input.deploymentEpoch,
+        },
+  );
 }
 
-function sendEngine(target: string, signal: AbortSignal, body?: string): Promise<Response> {
-  return fetch(target, {
+function sendEngine(
+  target: string,
+  signal: AbortSignal,
+  body?: string,
+  transport = fetch,
+): Promise<Response> {
+  return transport(target, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: body ?? null,
@@ -252,13 +288,42 @@ function readAuthorizedResolve(
   input: unknown,
   opts: PeerColdOptions,
   credential: PeerColdCredential,
+  version: ResolveInput["version"],
 ): ResolveInput | Response {
-  const parsed = resolveSchema.safeParse(input);
+  const parsed = (version === 1 ? resolveSchema : resolveChatSchema).safeParse(input);
   if (!parsed.success) return refuse(400, "peer_request_invalid");
-  if (parsed.data.owner !== opts.nodeName || !credential.models.includes(parsed.data.model)) {
+  const { model, owner } = parsed.data;
+  if (
+    owner !== opts.nodeName ||
+    !credential.models.includes(model) ||
+    (version === 2 && credential.chatModels?.includes(model) !== true)
+  ) {
     return refuse(403, "peer_model_scope");
   }
   return parsed.data;
+}
+
+function readExecution(
+  input: unknown,
+  version: ResolveInput["version"],
+): { receipt: string; model: string; body: string } | Response {
+  const parsed = (version === 1 ? executeSchema : executeChatSchema).safeParse(input);
+  if (!parsed.success) return refuse(400, "peer_request_invalid");
+  const raw = "completion" in parsed.data ? parsed.data.completion : parsed.data.body;
+  let body: unknown;
+  try {
+    body = JSON.parse(raw) as unknown;
+  } catch {
+    return refuse(400, "peer_completion_invalid");
+  }
+  const content = completionSchema.safeParse(body);
+  if (
+    !content.success ||
+    (version === 2 && (!isCountedChatShape(content.data) || JSON.stringify(body) !== raw))
+  ) {
+    return refuse(400, "peer_completion_invalid");
+  }
+  return { receipt: parsed.data.receipt, model: content.data.model, body: raw };
 }
 
 async function executeReceipt(
@@ -267,23 +332,16 @@ async function executeReceipt(
   principal: string,
   receipts: PeerColdReceipts,
   now: number,
+  version: ResolveInput["version"],
 ): Promise<Response> {
-  const parsed = executeSchema.safeParse(input);
-  if (!parsed.success) return refuse(400, "peer_request_invalid");
-  const { receipt, completion } = parsed.data;
-  let body: unknown;
-  try {
-    body = JSON.parse(completion) as unknown;
-  } catch {
-    return refuse(400, "peer_completion_invalid");
-  }
-  const content = completionSchema.safeParse(body);
-  if (!content.success) return refuse(400, "peer_completion_invalid");
+  const parsed = readExecution(input, version);
+  if (parsed instanceof Response) return parsed;
   const used = receipts.consume(
     principal,
-    receipt,
-    content.data.model,
-    peerColdBodyDigest(completion),
+    parsed.receipt,
+    parsed.model,
+    peerColdBodyDigest(parsed.body),
+    version,
     now,
   );
   if (used === undefined) return refuse(409, "peer_receipt_unavailable");
@@ -293,8 +351,11 @@ async function executeReceipt(
       deadlineMs: Date.now() + used.row.input.budgetMs - (now - used.row.issuedAt),
       clientSignal: req.signal,
       principal: { service: "peer-cold", scope: principal },
-      body: completion,
-      send: sendEngine,
+      body: parsed.body,
+      send:
+        version === 1
+          ? (target, signal, body): Promise<Response> => sendEngine(target, signal, body)
+          : sendEngine,
     });
     const headers = new Headers({ "cache-control": "no-store" });
     for (const name of ["content-type", "retry-after"]) {
@@ -317,15 +378,33 @@ function scopedCredentials(
       !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(supplied.name) ||
       !/^[a-f0-9]{64}$/.test(supplied.tokenHash) ||
       supplied.models.length === 0 ||
+      supplied.chatModels?.some((model) => !supplied.models.includes(model)) === true ||
       out.has(supplied.name) ||
       hashes.has(supplied.tokenHash)
     ) {
       throw new Error("InvalidPeerColdCredentials");
     }
     hashes.add(supplied.tokenHash);
-    out.set(supplied.name, { ...supplied, models: [...supplied.models] });
+    out.set(supplied.name, {
+      ...supplied,
+      models: [...supplied.models],
+      ...(supplied.chatModels === undefined ? {} : { chatModels: [...supplied.chatModels] }),
+    });
   }
   return out;
+}
+
+function peerRoute(
+  pathname: string,
+): { version: ResolveInput["version"]; resolve: boolean } | undefined {
+  for (const [prefix, version] of [
+    [PEER_COLD_ROUTE, 1],
+    [PEER_CHAT_ROUTE, 2],
+  ] as const) {
+    if (pathname === `${prefix}/resolve`) return { version, resolve: true };
+    if (pathname === `${prefix}/execute`) return { version, resolve: false };
+  }
+  return undefined;
 }
 
 export function createPeerColdHandler(opts: PeerColdOptions): (req: Request) => Promise<Response> {
@@ -337,12 +416,12 @@ export function createPeerColdHandler(opts: PeerColdOptions): (req: Request) => 
 
   return async (req): Promise<Response> => {
     const url = new URL(req.url);
-    const resolve = url.pathname === `${PEER_COLD_ROUTE}/resolve`;
+    const route = peerRoute(url.pathname);
     if (
       url.protocol !== "https:" ||
       url.search !== "" ||
       req.method !== "POST" ||
-      (!resolve && url.pathname !== `${PEER_COLD_ROUTE}/execute`)
+      route === undefined
     )
       return refuse(404, "peer_protocol_unavailable");
     const principal = namedBearerFor(extractBearer(req), bindings);
@@ -353,14 +432,15 @@ export function createPeerColdHandler(opts: PeerColdOptions): (req: Request) => 
     bodyReaders++;
     let input: unknown;
     try {
-      input = await readPeerBody(req, resolve ? 4096 : PEER_COLD_MAX_BODY_BYTES);
+      input = await readPeerBody(req, route.resolve ? 4096 : PEER_COLD_MAX_BODY_BYTES);
     } finally {
       bodyReaders--;
     }
     const now = nowMs();
     receipts.prune(now);
-    if (!resolve) return await executeReceipt(req, input, allowed.name, receipts, now);
-    const parsed = readAuthorizedResolve(input, opts, allowed);
+    if (!route.resolve)
+      return await executeReceipt(req, input, allowed.name, receipts, now, route.version);
+    const parsed = readAuthorizedResolve(input, opts, allowed, route.version);
     return parsed instanceof Response
       ? parsed
       : receipts.resolve(allowed.name, parsed, () => resolvePeerDispatch(opts, parsed), now);

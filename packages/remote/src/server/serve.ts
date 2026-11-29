@@ -75,7 +75,11 @@ import {
   type OwnerAdmission,
   type SelectOwnerTransport,
 } from "../residency/owner-admission.js";
-import { PEER_COLD_ROUTE, type PeerColdCredential } from "../residency/peer-cold.js";
+import {
+  PEER_CHAT_ROUTE,
+  PEER_COLD_ROUTE,
+  type PeerColdCredential,
+} from "../residency/peer-cold.js";
 import {
   createResidencyLeaseAuditSink,
   defaultResidencyStorePath,
@@ -1035,7 +1039,7 @@ function handlePeerColdRequest(
   server: AgentFetchServer,
 ): Promise<Response> | Response | undefined {
   if (serving === undefined) return undefined;
-  if (pathname.startsWith(PEER_COLD_ROUTE + "/")) {
+  if (pathname.startsWith(PEER_COLD_ROUTE + "/") || pathname.startsWith(PEER_CHAT_ROUTE + "/")) {
     server.timeout?.(req, 360);
     return serving.handle(req);
   }

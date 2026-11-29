@@ -31,6 +31,7 @@ export function preparePeerColdHandler(
   const credentials = opts.managedPeerColdCredentials?.map((entry) => ({
     ...entry,
     models: [...entry.models],
+    ...(entry.chatModels === undefined ? {} : { chatModels: [...entry.chatModels] }),
   }));
   if (credentials === undefined || credentials.length === 0) return undefined;
   if (
@@ -54,7 +55,8 @@ export function preparePeerColdHandler(
         .validatedDeclaredModelEntries()
         .filter((entry) => entry.ownerNodeId === LOCAL_NODE_ID)
         .map((entry) => ({ ...entry, ownerNodeId: nodeName })),
-    bind: (entry, revision) => cold.bindPeer({ ...entry, ownerNodeId: LOCAL_NODE_ID }, revision),
+    bind: (entry, revision, chat) =>
+      cold.bindPeer({ ...entry, ownerNodeId: LOCAL_NODE_ID }, revision, chat),
   });
   return {
     handle: (req) => (isDistinct() ? handle(req) : Promise.resolve(unauthorizedResponse())),

@@ -40,8 +40,8 @@ const resolveInput = {
   budgetMs: 30_000,
 };
 
-function request(path: string, input: unknown, bearer = token): Request {
-  return new Request(`https://worker.invalid/_llamactl/peer-cold/v1/${path}`, {
+function request(path: string, input: unknown, bearer = token, version = 1): Request {
+  return new Request(`https://worker.invalid/_llamactl/peer-cold/v${String(version)}/${path}`, {
     method: "POST",
     headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
     body: JSON.stringify(input),
@@ -107,6 +107,66 @@ test("a scoped peer receipt admits one exact request and refuses public credenti
   expect(overflow.headers.get("retry-after")).toBe("1");
 });
 
+test("counted-chat receipts require a dedicated scope and exact version, path and canonical body", async () => {
+  const chat = JSON.stringify({
+    model: declared.id,
+    messages: [{ role: "user", content: "one" }],
+    max_tokens: 3,
+  });
+  const path = "/v1/chat/completions";
+  const resolve = { ...resolveInput, version: 2, path, bodyDigest: peerColdBodyDigest(chat) };
+  let sends = 0;
+  const handle = createPeerColdHandler({
+    nodeName: "worker-a",
+    credentials: [
+      { name: "gateway-completion", tokenHash: hashToken(publicToken), models: [declared.id] },
+      {
+        name: "gateway-chat",
+        tokenHash: hashToken(token),
+        models: [declared.id],
+        chatModels: [declared.id],
+      },
+    ],
+    readDeclarations: () => [declared],
+    bind: (_entry, _revision, chatScope) => {
+      expect(chatScope).toEqual({});
+      return (input): Promise<Response> => {
+        expect(input.path).toBe(path);
+        expect(input.body).toBe(chat);
+        sends++;
+        return Promise.resolve(new Response(null, { status: 204 }));
+      };
+    },
+  });
+  expect((await handle(request("resolve", resolve, publicToken, 2))).status).toBe(403);
+  expect((await handle(request("resolve", resolve))).status).toBe(400);
+  expect(
+    (await handle(request("resolve", { ...resolve, deploymentEpoch: "a".repeat(64) }, token, 2)))
+      .status,
+  ).toBe(503);
+  const accepted = await handle(request("resolve", resolve, token, 2));
+  expect(accepted.status).toBe(200);
+  const { receipt, version } = (await accepted.json()) as { receipt: string; version: number };
+  expect(version).toBe(2);
+  const exact = { receipt, path, body: chat };
+  expect((await handle(request("execute", exact, publicToken, 2))).status).toBe(409);
+  expect((await handle(request("execute", { receipt, completion: chat }))).status).toBe(409);
+  expect(
+    (await handle(request("execute", { ...exact, path: "/v1/completions" }, token, 2))).status,
+  ).toBe(400);
+  expect((await handle(request("execute", { ...exact, body: chat + " " }, token, 2))).status).toBe(
+    400,
+  );
+  expect(
+    (await handle(request("execute", { ...exact, body: chat.replace("one", "two") }, token, 2)))
+      .status,
+  ).toBe(409);
+  expect(sends).toBe(0);
+  expect((await handle(request("execute", exact, token, 2))).status).toBe(204);
+  expect((await handle(request("execute", exact, token, 2))).status).toBe(409);
+  expect(sends).toBe(1);
+});
+
 test("an accepted peer execution with an incomplete non-stream response is unknown and never retried", async () => {
   const dir = mkdtempSync(join(tmpdir(), "llamactl-peer-reply-loss-"));
   let server: Bun.Server<undefined> | undefined;
@@ -152,6 +212,13 @@ test("an accepted peer execution with an incomplete non-stream response is unkno
       deadlineMs: Date.now() + 700,
       signal: new AbortController().signal,
     };
+    const older = await dispatchPinnedPeerCold({
+      ...input,
+      path: "/v1/chat/completions",
+      stillSelected: () => Promise.resolve(true),
+    });
+    expect(older.status).toBe(503);
+    expect(submissions).toBe(0);
     const stopped = await dispatchPinnedPeerCold({
       ...input,
       stillSelected: () => Promise.resolve(false),

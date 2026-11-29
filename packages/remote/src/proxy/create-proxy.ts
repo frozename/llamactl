@@ -36,6 +36,7 @@ import type { NodeRun } from "../workload/noderun-schema.js";
 
 import { acquireWorkerRpcExecutor } from "../inference/client.js";
 import { createLegacyLocalExecutor } from "../inference/legacy-local-executor.js";
+import { isCountedChatShape } from "../residency/owner-request-bounds.js";
 import { PEER_COLD_MAX_BODY_BYTES, readPeerText } from "../residency/peer-cold.js";
 import { dispatchPinnedPeerCold } from "./peer-cold-client.js";
 import { selectPeerColdOwner } from "./peer-cold-selection.js";
@@ -94,6 +95,7 @@ export interface UnifiedProxyOptions {
       current: () => boolean;
       localNodeId: string;
     };
+    countedChat?: readonly Readonly<{ ownerNodeId: string; model: string }>[];
   };
   advertisements?: readonly routingCatalog.RouteAdvertisementV1[];
   nodeId?: string;
@@ -229,7 +231,8 @@ interface UnifiedDeps {
     ctx: BackendExecutionContext,
     bodyText: string | undefined,
     canSubmit: boolean,
-    confirmNoOtherRoute: () => Promise<boolean>,
+    confirmSelection: () => Promise<boolean>,
+    candidate?: routingCatalog.RouteCandidate,
   ) => Promise<Response> | undefined;
   resolveCredentials?: UnifiedProxyOptions["resolveCredentials"];
   acquireExecutor?: UnifiedProxyOptions["acquireExecutor"];
@@ -449,8 +452,24 @@ async function gatedExecute(
     return await deps.executor.execute(envelope, ctx);
   }
 
-  return await executeRouteCandidates(deps, features, envelope, ctx, candidates, (candidate) =>
-    trySelectedLocalCountedChat(ctx, declaration, bodyText, trustedColdOwner, candidate),
+  return await executeRouteCandidates(
+    deps,
+    features,
+    envelope,
+    ctx,
+    candidates,
+    (candidate) =>
+      trySelectedLocalCountedChat(ctx, declaration, bodyText, trustedColdOwner, candidate) ??
+      (pinned && declaration === undefined
+        ? deps.tryPeerCold(
+            model,
+            ctx,
+            bodyText,
+            true,
+            () => sameWarmPeerSelection(deps, model, ctx.resolved, features, candidate),
+            candidate,
+          )
+        : undefined),
   );
 }
 
@@ -482,6 +501,46 @@ function trySelectedLocalCountedChat(
   });
 }
 
+function pickUnifiedRoute(
+  deps: UnifiedDeps,
+  candidates: readonly routingCatalog.RouteCandidate[],
+): routingCatalog.RouteCandidate | undefined {
+  return routingRanking.pickRouteCandidate(candidates, {
+    now: deps.now(),
+    signals: deps.rankingSignals(),
+    policy: deps.residencyPolicy(),
+  });
+}
+
+async function sameWarmPeerSelection(
+  deps: UnifiedDeps,
+  model: string,
+  resolved: ResolvedEnv,
+  features: routingCapabilities.RequiredFeatures,
+  current: routingCatalog.RouteCandidate,
+): Promise<boolean> {
+  const catalog = await deps.catalogForGate();
+  if (catalog === null || openaiProxy.declaredModelBinding(model, resolved) !== undefined)
+    return false;
+  const { eligible } = routingCatalog.selectCatalogCandidates(catalog, model, { pinned: true });
+  const matched = routingCapabilities.filterCandidatesByCapabilities(
+    features,
+    eligible,
+    (candidate) => candidate.advertisement.capabilities,
+  );
+  const next = pickUnifiedRoute(deps, matched.eligible);
+  const previous = current.advertisement;
+  return (
+    next?.source === current.source &&
+    next.alias === current.alias &&
+    next.advertisement.routeId === previous.routeId &&
+    next.advertisement.deploymentId === previous.deploymentId &&
+    next.advertisement.ownerNodeId === previous.ownerNodeId &&
+    next.advertisement.endpoint === previous.endpoint &&
+    next.advertisement.transport === previous.transport
+  );
+}
+
 async function executeRouteCandidates(
   deps: UnifiedDeps,
   features: routingCapabilities.RequiredFeatures,
@@ -495,11 +554,7 @@ async function executeRouteCandidates(
     candidates,
     (candidate) => candidate.advertisement.capabilities,
   );
-  const candidate = routingRanking.pickRouteCandidate(eligible, {
-    now: deps.now(),
-    signals: deps.rankingSignals(),
-    policy: deps.residencyPolicy(),
-  });
+  const candidate = pickUnifiedRoute(deps, eligible);
   if (candidate === undefined) {
     const rejection = rejected.at(0)?.rejection;
     if (rejection !== undefined) return capabilityError(rejection, envelope.ingressProtocol);
@@ -654,6 +709,22 @@ function discoverPeers(): PeerNode[] {
   }
 }
 
+function matchesWarmPeerChat(
+  candidate: routingCatalog.RouteCandidate,
+  owner: PeerNode,
+  model: string,
+): boolean {
+  const ad = candidate.advertisement;
+  return (
+    candidate.source === "legacy" &&
+    ad.transport === "worker-rpc" &&
+    ad.ownerNodeId === owner.id &&
+    candidate.alias === model &&
+    routingCatalog.workloadOfDeployment(ad.deploymentId, owner.id) === `${owner.id}:${model}` &&
+    URL.parse(ad.endpoint)?.origin === URL.parse(owner.endpoint)?.origin
+  );
+}
+
 function createPeerColdDispatch(
   opts: UnifiedProxyOptions,
   nodeId: string,
@@ -665,6 +736,7 @@ function createPeerColdDispatch(
     (peer) => peer.id !== LOCAL_NODE_NAME && peer.id !== nodeId,
   );
   const models = new Set(policy.models);
+  const chat = (policy.countedChat ?? []).map((entry) => ({ ...entry }));
   const unavailable = (): Promise<Response> =>
     Promise.resolve(
       Response.json(
@@ -672,9 +744,13 @@ function createPeerColdDispatch(
         { status: 503 },
       ),
     );
-  return (model, ctx, bodyText, canSubmit, confirmNoOtherRoute) => {
+  return (model, ctx, bodyText, canSubmit, confirmSelection, candidate) => {
     const url = new URL(ctx.req.url);
-    if (!models.has(model) || url.pathname !== "/v1/completions") return undefined;
+    const path = url.pathname;
+    const counted = path === "/v1/chat/completions" && chat.some((entry) => entry.model === model);
+    if (!counted && (candidate !== undefined || !models.has(model) || path !== "/v1/completions")) {
+      return undefined;
+    }
     if (
       !canSubmit ||
       bodyText === undefined ||
@@ -702,26 +778,41 @@ function createPeerColdDispatch(
           ? snapshots
           : new Map([...snapshots].filter(([id]) => id !== inventory.localNodeId)),
         now(),
+        candidate === undefined ? "cold" : "ready",
       );
     };
     const offer = selected();
     const owner =
       offer === undefined ? undefined : peers.find((peer) => peer.id === offer.ownerNodeId);
-    if (offer === undefined || owner === undefined) return unavailable();
+    if (
+      offer === undefined ||
+      owner === undefined ||
+      (counted && !chat.some((entry) => entry.model === model && entry.ownerNodeId === owner.id)) ||
+      (candidate !== undefined && !matchesWarmPeerChat(candidate, owner, model))
+    )
+      return unavailable();
     const credential = policy.credentialFor(owner.id);
     const body = JSON.parse(bodyText) as unknown;
     if (credential === undefined || !isRecord(body) || Object.hasOwn(body, "x_omlx_request_handle"))
       return unavailable();
+    if (counted && !isCountedChatShape(body)) {
+      return Promise.resolve(
+        Response.json(
+          { error: { type: "invalid_request_error", code: "peer_chat_shape" } },
+          { status: 400 },
+        ),
+      );
+    }
     return dispatchPinnedPeerCold({
       node: peerColdNode(owner),
       serviceCredential: credential,
       declaration: offer,
-      path: "/v1/completions",
+      path,
       body,
       deadlineMs: ctx.deadline,
       signal: ctx.req.signal,
       stillSelected: async () =>
-        (await confirmNoOtherRoute()) &&
+        (await confirmSelection()) &&
         samePeerColdOffer(offer, selected()) &&
         (policy.inventory === undefined || policy.credentialFor(owner.id) === credential),
     });
@@ -736,7 +827,9 @@ function samePeerColdOffer(
     current?.ownerNodeId === offered.ownerNodeId &&
     current.workload === offered.workload &&
     current.artifactRevision === offered.artifactRevision &&
-    current.policyRevision === offered.policyRevision
+    current.policyRevision === offered.policyRevision &&
+    current.state === offered.state &&
+    current.deploymentEpoch === offered.deploymentEpoch
   );
 }
 

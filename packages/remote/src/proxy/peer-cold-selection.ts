@@ -13,6 +13,7 @@ export function selectPeerColdOwner(
   peers: readonly PeerNode[],
   snapshots: ReadonlyMap<string, PeerSnapshot>,
   now: number,
+  state: "cold" | "ready" = "cold",
 ): Declaration | undefined {
   const configured = new Set(peers.map((peer) => peer.id));
   if (configured.size !== peers.length || [...snapshots.keys()].some((id) => !configured.has(id))) {
@@ -23,15 +24,17 @@ export function selectPeerColdOwner(
     const snapshot = snapshots.get(peer.id);
     if (
       snapshot === undefined ||
-      !snapshotIsFresh(snapshot, model, now) ||
+      !snapshotIsFresh(snapshot, now) ||
       snapshot.declarationIdentity !== peerDeclarationIdentity(peer)
     )
       return undefined;
+    const routes = snapshot.workloads.filter((workload) => workload.modelId === model);
     const declarations = snapshot.declaredProvenance?.entries.filter((entry) => entry.id === model);
     const candidate = declarations?.[0];
     if (candidate === undefined) {
       if (
         snapshot.declaredInventory?.ownerNodeId !== peer.id ||
+        routes.length > 0 ||
         snapshot.declaredDenials?.aliases.has(model) === true
       )
         return undefined;
@@ -42,7 +45,8 @@ export function selectPeerColdOwner(
       declarations?.length !== 1 ||
       candidate.ownerNodeId !== peer.id ||
       candidate.kind !== "ModelRun" ||
-      candidate.state !== "cold"
+      candidate.state !== state ||
+      !provedState(state, routes.length, candidate.deploymentEpoch)
     )
       return undefined;
     owner = candidate;
@@ -50,14 +54,17 @@ export function selectPeerColdOwner(
   return owner;
 }
 
-function snapshotIsFresh(snapshot: PeerSnapshot, model: string, now: number): boolean {
+function provedState(state: "cold" | "ready", routes: number, epoch: string | undefined): boolean {
+  return state === "cold" ? routes === 0 : routes === 1 && /^[a-f0-9]{64}$/u.test(epoch ?? "");
+}
+
+function snapshotIsFresh(snapshot: PeerSnapshot, now: number): boolean {
   const age = now - snapshot.fetchedAt;
   return (
     Number.isFinite(age) &&
     age >= 0 &&
     age <= PEER_ROUTE_STALE_MS &&
     snapshot.pressure === "NORMAL" &&
-    snapshot.declaredDenials?.saturated !== true &&
-    !snapshot.workloads.some((workload) => workload.modelId === model)
+    snapshot.declaredDenials?.saturated !== true
   );
 }

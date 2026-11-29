@@ -10,6 +10,7 @@ import { join } from "node:path";
 import type { RunningAgent, StartAgentOptions } from "../../src/server/serve.js";
 
 import { __setSharedUnifiedProxyForTests, createProxy } from "../../src/proxy/create-proxy.js";
+import { peerColdBodyDigest } from "../../src/residency/peer-cold.js";
 import {
   existsSync,
   mkdirSync,
@@ -332,6 +333,202 @@ test
     } finally {
       await running?.stop();
       if (unified === "1") __setSharedUnifiedProxyForTests(null);
+      const pid = await findTcpListenerPid("127.0.0.1", engine.port);
+      if (existsSync(engine.starts) && pid !== null) killQuiet(pid);
+      for (const [key, value] of previous) {
+        if (value === undefined) Reflect.deleteProperty(process.env, key);
+        else process.env[key] = value;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+  25_000,
+);
+
+async function assertStalePeerChatEpoch(
+  origin: string,
+  ca: string,
+  peerCredential: string,
+): Promise<void> {
+  const snapshot = await fetch(`${origin}/v1/fleet/snapshot?include=local-routes`, {
+    tls: { ca },
+    headers: { authorization: `Bearer ${TOKEN}`, "x-llamactl-declaration-provenance": "1" },
+  });
+  const current = (await snapshot.json()) as { declaredProvenance: unknown };
+  const provenance = routingCatalog.readPeerDeclarationProvenance(current.declaredProvenance, NODE);
+  const entry = provenance?.entries.find((one) => one.id === REL && one.state === "ready");
+  if (entry === undefined) throw new Error("expected authenticated ready epoch");
+  const path = "/v1/chat/completions";
+  const body = JSON.stringify({
+    model: REL,
+    messages: [{ role: "user", content: "retired epoch" }],
+    max_tokens: 3,
+  });
+  const send = (operation: "resolve" | "execute", payload: unknown): Promise<Response> =>
+    fetch(`${origin}/_llamactl/peer-cold/v2/${operation}`, {
+      method: "POST",
+      tls: { ca },
+      headers: { authorization: `Bearer ${peerCredential}`, "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  const resolved = await send("resolve", {
+    version: 2,
+    requestId: crypto.randomUUID(),
+    owner: NODE,
+    model: REL,
+    workload: entry.workload,
+    artifactRevision: entry.artifactRevision,
+    policyRevision: entry.policyRevision,
+    path,
+    deploymentEpoch: "0".repeat(64),
+    bodyDigest: peerColdBodyDigest(body),
+    budgetMs: 5000,
+  });
+  expect(resolved.status).toBe(200);
+  const { receipt } = (await resolved.json()) as { receipt: string };
+  expect((await send("execute", { receipt, path, body })).status).toBe(503);
+}
+
+test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
+  "an authenticated HTTPS gateway uses the scoped peer chat protocol for cold and warm turns",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "llamactl-counted-peer-chat-"));
+    const engine = await fixtureEngine(dir);
+    const env = fixtureEnv(dir, engine.port);
+    const previous = Object.keys(env).map((key) => [key, process.env[key]] as const);
+    Object.assign(process.env, env);
+    const peerCredential = "fixture-scoped-peer-chat";
+    const gatewayToken = "fixture-gateway-chat-client";
+    let running: RunningAgent | undefined;
+    let gateway: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      const bytes = Buffer.alloc(48 * 1024, 42);
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      const modelDir = join(dir, "models");
+      mkdirSync(modelDir);
+      writeFileSync(join(modelDir, REL), bytes);
+      fixtureWorkloads(join(dir, "workloads"), engine);
+      const ownerCert = await generateSelfSignedCert({ dir, commonName: "127.0.0.1" });
+      const binary = readFileSync(engine.binary);
+      running = await startManagedAgentServer(
+        {
+          ...fixtureOptions(engine.port, ownerCert, sha256, bytes.length),
+          managedColdModelRuns: [
+            {
+              workload: "enabled",
+              sha256,
+              maxArtifactBytes: bytes.length,
+              chatInputTokens: {
+                binarySha256: createHash("sha256").update(binary).digest("hex"),
+                maxBinaryBytes: binary.length,
+                ingress: "peer",
+              },
+            },
+          ],
+          managedPeerColdCredentials: [
+            {
+              name: "gateway",
+              tokenHash: hashToken(peerCredential),
+              models: [REL],
+              chatModels: [REL],
+            },
+          ],
+        },
+        NODE,
+        verifiedCapacity,
+      );
+      const gatewayDir = join(dir, "gateway");
+      mkdirSync(gatewayDir);
+      const gatewayCert = await generateSelfSignedCert({
+        dir: gatewayDir,
+        commonName: "127.0.0.1",
+      });
+      const resultPath = join(gatewayDir, "url");
+      const input = {
+        peer: {
+          id: NODE,
+          endpoint: running.url,
+          token: TOKEN,
+          certificate: ownerCert.certPem,
+          fingerprint: ownerCert.fingerprint,
+        },
+        peerCredential,
+        clientToken: gatewayToken,
+        model: REL,
+        certPath: gatewayCert.certPath,
+        keyPath: gatewayCert.keyPath,
+        resultPath,
+      };
+      const child = Bun.spawn(
+        [process.execPath, join(import.meta.dir, "peer-counted-chat-gateway-fixture.ts")],
+        {
+          env: { ...process.env, ...fixtureEnv(gatewayDir, engine.port) },
+          stdin: new Blob([JSON.stringify(input)]),
+          stdout: "ignore",
+          stderr: "inherit",
+        },
+      );
+      gateway = child;
+      await waitFor(
+        () => existsSync(resultPath) || child.exitCode !== null,
+        "gateway HTTPS bind",
+        4000,
+      );
+      expect(child.exitCode).toBeNull();
+      const gatewayUrl = readFileSync(resultPath, "utf8");
+      const request = (
+        url: string,
+        pem: string,
+        token: string,
+        content: string,
+      ): Promise<Response> =>
+        fetch(`${url}/v1/chat/completions`, {
+          method: "POST",
+          tls: { ca: pem },
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            model: REL,
+            messages: [{ role: "user", content }],
+            max_tokens: 3,
+          }),
+        });
+      for (const content of ["peer cold", "peer warm"]) {
+        const response = await request(gatewayUrl, gatewayCert.certPem, gatewayToken, content);
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({ fixture: "chat", usage: { prompt_tokens: 4 } });
+      }
+      expect((await request(running.url, ownerCert.certPem, TOKEN, "ordinary bearer")).status).toBe(
+        400,
+      );
+      expect(
+        (await request(gatewayUrl, gatewayCert.certPem, TOKEN, "wrong gateway credential")).status,
+      ).toBe(401);
+      expect((await request(gatewayUrl, gatewayCert.certPem, gatewayToken, "over")).status).toBe(
+        400,
+      );
+      await assertStalePeerChatEpoch(running.url, ownerCert.certPem, peerCredential);
+      expect(readFileSync(engine.starts, "utf8")).toBe("start\n");
+      const calls = readFileSync(engine.chats, "utf8")
+        .trim()
+        .split("\n")
+        .map((line): unknown => JSON.parse(line));
+      const expected = (content: string, path: string): object => ({
+        path,
+        body: JSON.stringify({ model: REL, messages: [{ role: "user", content }], max_tokens: 3 }),
+      });
+      expect(calls).toEqual([
+        expected("peer cold", "/v1/chat/completions/input_tokens"),
+        expected("peer cold", "/v1/chat/completions"),
+        expected("peer warm", "/v1/chat/completions/input_tokens"),
+        expected("peer warm", "/v1/chat/completions"),
+        expected("over", "/v1/chat/completions/input_tokens"),
+      ]);
+    } finally {
+      if (gateway !== undefined) {
+        gateway.kill();
+        await gateway.exited;
+      }
+      await running?.stop();
       const pid = await findTcpListenerPid("127.0.0.1", engine.port);
       if (existsSync(engine.starts) && pid !== null) killQuiet(pid);
       for (const [key, value] of previous) {

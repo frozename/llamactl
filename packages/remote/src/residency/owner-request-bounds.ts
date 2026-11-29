@@ -45,7 +45,7 @@ function plainMessage(value: unknown): boolean {
   );
 }
 
-function plainChat(body: Record<string, unknown>): boolean {
+export function isCountedChatShape(body: Record<string, unknown>): boolean {
   const messages = body["messages"];
   const stream = body["stream"];
   const options = body["stream_options"];
@@ -149,7 +149,9 @@ function generationShapeError(
   limits: OwnerRequestBounds,
 ): "InvalidRequest" | "ContextUnverified" | undefined {
   if (countedChat) {
-    return pathname === "/v1/chat/completions" && plainChat(body) ? undefined : "InvalidRequest";
+    return pathname === "/v1/chat/completions" && isCountedChatShape(body)
+      ? undefined
+      : "InvalidRequest";
   }
   const prompt = body["prompt"];
   if (pathname === "/v1/completions" && typeof prompt !== "string" && !isFlatTokenPrompt(prompt)) {
