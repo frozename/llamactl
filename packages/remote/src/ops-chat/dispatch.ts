@@ -1,4 +1,6 @@
-import type { MachineProfile, presets, SafetyTier } from "@llamactl/core";
+import type { MachineProfile, SafetyTier } from "@llamactl/core";
+
+import { env as envMod, presets, workloadRuntime } from "@llamactl/core";
 
 import type { router as AppRouterType } from "../router.js";
 
@@ -267,6 +269,27 @@ function requireString(obj: Record<string, unknown>, key: string): string {
   return v;
 }
 
+/**
+ * Part of #518: the routing stage to attach to a row — the catalog stage
+ * overlaid by qualification `applied` and `pin` overrides, read from
+ * `workloadRuntime.catalogQualificationStages`. Dispatch runs in the router
+ * process (`operatorRunTool` uses `router.createCaller`), so the env resolved
+ * here is the same one the procedure resolves. Only `experimental` (served on
+ * an exact pin only) and `degraded` (demoted behind healthy candidates) change
+ * how a consumer must read a row, so every other stage and an unmapped rel
+ * yield `{}` and leave the row byte-identical. The key is a consumer signal
+ * only; it never changes resolution. Parity target: MCP `promotions.list`
+ * (#1057) and `bench.history` (#1064).
+ */
+function stageFlag(
+  stages: ReadonlyMap<string, string>,
+  rel: string,
+): { qualificationStage?: "experimental" | "degraded" } {
+  const stage = stages.get(rel);
+  if (stage === "experimental" || stage === "degraded") return { qualificationStage: stage };
+  return {};
+}
+
 function buildBenchHistoryInput(args: Record<string, unknown>): { rel?: string; limit?: number } {
   const opts: { rel?: string; limit?: number } = {};
   if (typeof args["rel"] === "string") opts.rel = args["rel"];
@@ -337,7 +360,12 @@ async function executeReadTool(
     case "llamactl.residency.evictIdle":
       return await caller.residencyEvictIdle({ node: requireString(args, "node") });
     case "llamactl.promotions.list":
-      return await caller.promotions();
+      // #518: reuse core's row transform so the flags match MCP's tool and the
+      // CLI's text output; unflagged rows stay plain copies.
+      return presets.flagPromotionStages(
+        await caller.promotions(),
+        workloadRuntime.catalogQualificationStages(envMod.resolveEnv()),
+      );
     case "llamactl.workload.list":
       return await caller.workloadList();
     case "llamactl.catalog.list":
@@ -354,8 +382,13 @@ async function executeReadTool(
             | undefined) ?? "all",
         scopeFilter: (args["scopeFilter"] as string | undefined) ?? "all",
       });
-    case "llamactl.bench.history":
-      return await caller.benchHistory(buildBenchHistoryInput(args));
+    case "llamactl.bench.history": {
+      // #518: flag by rel, legacy rows included; order, filter and limit
+      // come from the procedure untouched.
+      const rows = await caller.benchHistory(buildBenchHistoryInput(args));
+      const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+      return rows.map((row) => ({ ...row, ...stageFlag(stages, row.rel) }));
+    }
     case "llamactl.cost.snapshot":
       return await caller.costSnapshot({
         days: typeof args["days"] === "number" ? args["days"] : 7,
