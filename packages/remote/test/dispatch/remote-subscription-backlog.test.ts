@@ -472,13 +472,20 @@ describe("dispatch router remote subscription caps (stub client)", () => {
   });
 
   test("an overflow delivered synchronously inside subscribe() unsubscribes the returned handle", async () => {
+    // An in-frame event queues first, so the first next() yields it without
+    // reaching the generator's finally: only the post-subscribe check can
+    // have released the producer by then.
     const stub = installStub("serverLogs", (h) => {
-      h.onData(sized(200, 1));
+      h.onData(sized(50, 1));
+      h.onData(sized(200, 2));
     });
     const { it } = await openStubStream("serverLogs", { maxFrameBytes: 100, maxQueuedBytes: 1000 });
+    const first = await settle(it.next());
+    expect(first.err).toBeUndefined();
+    expect(tagOf(first.value)).toBe(1);
+    expect(stub.unsubscribes()).toBeGreaterThan(0);
     const r = await settle(it.next());
     expect(matchesOverflow(r.err, /200-byte event exceeds the 100-byte frame cap/)).toBe(true);
-    expect(stub.unsubscribes()).toBeGreaterThan(0);
   });
 
   test("it.return() mid-stream releases the remote producer", async () => {
