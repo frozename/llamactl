@@ -1426,6 +1426,22 @@ line per row (`formatPromotionsList`). With no rows it prints
 `No preset promotions recorded` and exits 1, so an empty promotion list
 is a non-zero exit by design.
 
+On the local node, `catalog promotions` also flags a row whose rel's
+routing stage is `experimental` or `degraded` (Part of #518): the line
+ends with ` qualification=experimental` or ` qualification=degraded`.
+The CLI passes the `catalogQualificationStages` map
+(`packages/core/src/workloadRuntime.ts`) to `formatPromotionsList`. The
+stage is the catalog row's `qualification.stage`, replaced by an
+`applied` row and then by a `pin` row in the qualification overrides
+file. An `experimental` promotion is inert, because `resolvePreset`
+skips it and reports it on `skippedExperimental`; a `degraded` one is
+still served, but demoted. Any other stage, or a rel with no stage,
+prints the unflagged line. The suffix is an operator signal only and
+never changes resolution. With `--node <name>` naming a remote node,
+the rows come from that node's `promotions` query
+(`packages/remote/src/router.ts`) and print without the suffix, because
+the stage map is node-local.
+
 The CLI has no `unpromote` verb. A row is removed by one of three levers:
 the `promoteDelete` procedure (`packages/remote/src/router.ts`), the MCP
 tool `llamactl.catalog.promoteDelete`
