@@ -154,6 +154,11 @@ export const OPS_CHAT_TOOLS = [
     surfaces: OPS_CHAT_AND_MCP_SURFACES,
   },
   {
+    name: "llamactl.residency.applyProfile",
+    tier: "mutation-destructive",
+    surfaces: OPS_CHAT_AND_MCP_SURFACES,
+  },
+  {
     name: "llamactl.residency.cancelOperation",
     tier: "mutation-destructive",
     surfaces: OPS_CHAT_AND_MCP_SURFACES,
@@ -689,6 +694,26 @@ async function executeMutationDestructiveTool(
         async (): Promise<unknown> => await caller.projectRemove(payload),
       );
     }
+    case "llamactl.residency.applyProfile": {
+      // The procedure supports dry run natively: it plans only, runs no step
+      // and opens no store. So unlike cancelOperation, no synthesized preview
+      // is built.
+      // The Ops Chat destructive approval stands in for `confirm: true` on
+      // the wet run, as cancelOperation does.
+      // The wet run keeps the procedure's NotServingNode and ControllerActive
+      // guards.
+      const node = requireString(args, "node");
+      const to = requireString(args, "to");
+      const fromPart =
+        typeof args["from"] === "string" && args["from"] !== "" ? { from: args["from"] } : {};
+      return await caller.residencyApplyProfile({
+        node,
+        to,
+        ...fromPart,
+        dryRun,
+        confirm: !dryRun,
+      });
+    }
     case "llamactl.residency.cancelOperation": {
       // #284 (DF-11): the cancel is process-local — it reaches only profile
       // switches running in the process that hosts this router caller. The dry
@@ -846,6 +871,52 @@ function residencyCancelRefusal(
   };
 }
 
+/**
+ * #284 (DF-11): dispatch failure detector for the residency applyProfile.
+ * The procedure writes `ok: false` for refusals (with a `refusal` record)
+ * and for failed/cancelled/replayed-failure reports (no `refusal` —
+ * the transition executor's `buildReport` writes those with no
+ * `refusal`). Dispatch turns both into failed dispatches while keeping the
+ * payload in `result`.
+ */
+function residencyApplyProfileDispatchFailure(
+  name: OpsChatToolName,
+  result: unknown,
+): { code: string; message: string } | null {
+  if (name !== "llamactl.residency.applyProfile") return null;
+  const record = asRecord(result);
+  if (record?.["ok"] !== false) return null;
+  const outcome = typeof record["outcome"] === "string" ? record["outcome"] : "unknown";
+  const refusal = asRecord(record["refusal"]);
+  if (
+    refusal !== null &&
+    typeof refusal["reason"] === "string" &&
+    typeof refusal["detail"] === "string"
+  ) {
+    return {
+      code: "apply_profile_refused",
+      message: `residencyApplyProfile ${outcome} (${refusal["reason"]}): ${refusal["detail"]}`,
+    };
+  }
+  const failedStep = recordEntries(record["steps"]).find(
+    (step): step is { status: "failed"; action: string; workload: string; detail: string } =>
+      step["status"] === "failed" &&
+      typeof step["action"] === "string" &&
+      typeof step["workload"] === "string" &&
+      typeof step["detail"] === "string",
+  );
+  if (failedStep !== undefined) {
+    return {
+      code: "apply_profile_failed",
+      message: `residencyApplyProfile ${outcome} at ${failedStep.action} ${failedStep.workload}: ${failedStep.detail}`,
+    };
+  }
+  return {
+    code: "apply_profile_failed",
+    message: `residencyApplyProfile ${outcome}`,
+  };
+}
+
 async function executeToolCall(
   caller: Caller,
   name: OpsChatToolName,
@@ -891,7 +962,8 @@ export async function dispatchOpsChatTool(
 
     const refusal =
       opsChatStopRefusal(input.name, input.arguments, result) ??
-      residencyCancelRefusal(input.name, result);
+      residencyCancelRefusal(input.name, result) ??
+      residencyApplyProfileDispatchFailure(input.name, result);
     if (refusal !== null) {
       return {
         ok: false,
