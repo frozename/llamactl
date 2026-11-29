@@ -3407,13 +3407,15 @@ function forwardColdOwner(
   context: ProxyContext,
   route: NonNullable<ProxyContext["coldRoute"]>,
   owner: ColdEngineForwarder,
+  options?: Partial<Pick<ColdEngineDispatch, "deadlineMs" | "stillOwnsTarget">>,
 ): Promise<Response> {
   const init = context.init;
   return owner({
     ...route,
     body: requestBodyForAdmission(init.body),
     clientSignal: context.req.signal,
-    deadlineMs: Date.now() + upstreamTimeoutMs(),
+    deadlineMs: Math.min(options?.deadlineMs ?? Infinity, Date.now() + upstreamTimeoutMs()),
+    ...omitUndefined({ stillOwnsTarget: options?.stillOwnsTarget }),
     principal: { bearer: context.req.headers.get("authorization") },
     send: (target, signal, body, transport = fetch) => {
       const upstream: RequestInit & { timeout: boolean } = {
@@ -4236,6 +4238,37 @@ function sanitizeForwardBody(context: ProxyContext): void {
   sanitizeLibosmosGreedyFromBody(context);
 }
 
+function exactLocalModelRun(expected: DeclaredModelEntryV1): DeclaredModelEntryV1 | undefined {
+  const [declaration, duplicate] = validatedDeclaredModelEntries().filter(
+    (entry) => entry.id === expected.id,
+  );
+  return duplicate === undefined &&
+    declaration?.ownerNodeId === LOCAL_NODE_NAME &&
+    declaration.ownerNodeId === expected.ownerNodeId &&
+    declaration.workload === expected.workload &&
+    declaration.kind === expected.kind &&
+    declaration.kind === "ModelRun"
+    ? declaration
+    : undefined;
+}
+
+function exactOwnerContext(req: Request, resolved: ResolvedEnv, bodyText: string): ProxyContext {
+  const url = new URL(req.url);
+  return {
+    req,
+    resolved,
+    target: `${llamaEndpoint(resolved)}${url.pathname}${url.search}`,
+    pathname: url.pathname,
+    search: url.search,
+    bodyText,
+    init: { method: req.method, headers: proxyForwardHeaders(req), body: bodyText },
+  };
+}
+
+function excessiveOwnerBody(req: Request, bodyText: string): boolean {
+  return isOversizedJsonBody(req) || bodyText.length > MAX_JSON_BODY_BYTES;
+}
+
 /** Unified ingress has already selected an exact id without a catalog route. */
 export function forwardExactLocalColdCompletion(
   req: Request,
@@ -4244,46 +4277,96 @@ export function forwardExactLocalColdCompletion(
   bodyText: string,
   owner: ColdEngineForwarder,
 ): Promise<Response> {
-  const url = new URL(req.url);
   const model = expected.id;
-  const [declaration, duplicate] = validatedDeclaredModelEntries().filter(
-    (entry) => entry.id === model,
-  );
+  const declaration = exactLocalModelRun(expected);
   if (
-    url.pathname !== "/v1/completions" ||
+    new URL(req.url).pathname !== "/v1/completions" ||
     requestedModelFromBody(bodyText) !== model ||
     declaration === undefined ||
-    duplicate !== undefined ||
-    declaration.ownerNodeId !== LOCAL_NODE_NAME ||
-    declaration.ownerNodeId !== expected.ownerNodeId ||
-    declaration.workload !== expected.workload ||
-    declaration.kind !== expected.kind ||
-    declaration.kind !== "ModelRun" ||
     defaultTargetModelIds(resolved).has(model) ||
     (getRouteMap(resolved).candidates.get(model)?.length ?? 0) > 0
   ) {
     return Promise.resolve(declaredNotLoadedResponse(model, expected, bodyText));
   }
-  if (isOversizedJsonBody(req) || bodyText.length > MAX_JSON_BODY_BYTES) {
+  if (excessiveOwnerBody(req, bodyText)) {
     return Promise.resolve(new Response("Payload Too Large", { status: 413 }));
   }
   const unavailable = declaredUnavailableRejectionFor(model, resolved);
   if (unavailable !== null) return Promise.resolve(unavailable);
-  const context = coldOwnerRoute(
-    {
-      req,
-      resolved,
-      target: `${llamaEndpoint(resolved)}${url.pathname}${url.search}`,
-      pathname: url.pathname,
-      search: url.search,
-      bodyText,
-      init: { method: req.method, headers: proxyForwardHeaders(req), body: bodyText },
-    },
-    declaration,
-  );
+  const context = coldOwnerRoute(exactOwnerContext(req, resolved, bodyText), declaration);
   if (context instanceof Response) return Promise.resolve(context);
   sanitizeForwardBody(context);
   return forwardColdOwner(context, context.coldRoute, owner);
+}
+
+type SelectedLocalChatRoute = { endpoint: string; epoch: string };
+
+function findSelectedLocalChatRoute(
+  context: ProxyContext,
+  declaration: DeclaredModelEntryV1,
+  selected: SelectedLocalChatRoute,
+): RoutedEntry | undefined {
+  const endpoint = URL.parse(selected.endpoint);
+  if (endpoint?.protocol !== "http:" || endpoint.pathname !== "/") return undefined;
+  const matching = (getRouteMap(context.resolved).candidates.get(declaration.id) ?? []).find(
+    ({ entry }) =>
+      entry.isPeer !== true &&
+      entry.kind === "ModelRun" &&
+      entry.engine === "llamacpp" &&
+      entry.workload === declaration.workload &&
+      `pid:${String(entry.pid)}` === selected.epoch &&
+      URL.parse(targetForEntry(entry, context.pathname, ""))?.origin === endpoint.origin,
+  )?.entry;
+  return matching === undefined
+    ? undefined
+    : { ...matching, target: targetForEntry(matching, context.pathname, "") };
+}
+
+/** The unified selector and the owner must agree on the exact local deployment. */
+export function forwardExactLocalCountedChat(options: {
+  req: Request;
+  resolved: ResolvedEnv;
+  expected: DeclaredModelEntryV1;
+  bodyText: string;
+  owner: ColdEngineForwarder;
+  deadlineMs: number;
+  selected?: SelectedLocalChatRoute;
+}): Promise<Response> | undefined {
+  const { req, resolved, expected, bodyText, owner, deadlineMs, selected } = options;
+  const context = exactOwnerContext(req, resolved, bodyText);
+  if (!localCountedChatRequest(context) || owner.canCountLocalChat?.(expected) !== true)
+    return undefined;
+  const model = expected.id;
+  const declaration = exactLocalModelRun(expected);
+  const refuse = (): Promise<Response> =>
+    Promise.resolve(declaredNotLoadedResponse(model, expected, bodyText));
+  if (declaration === undefined || requestedModelFromBody(bodyText) !== model) return refuse();
+  if (excessiveOwnerBody(req, bodyText)) {
+    return Promise.resolve(new Response("Payload Too Large", { status: 413 }));
+  }
+  const unavailable = declaredUnavailableRejectionFor(model, resolved);
+  if (unavailable !== null) return Promise.resolve(unavailable);
+  sanitizeForwardBody(context);
+  if (selected === undefined) {
+    if (
+      defaultTargetModelIds(resolved).has(model) ||
+      (getRouteMap(resolved).candidates.get(model)?.length ?? 0) > 0
+    )
+      return refuse();
+    const route = coldOwnerRoute(context, declaration);
+    return route instanceof Response
+      ? Promise.resolve(route)
+      : forwardColdOwner(route, route.coldRoute, owner, { deadlineMs });
+  }
+
+  const route = findSelectedLocalChatRoute(context, declaration, selected);
+  if (declaration.state !== "ready" || route === undefined || !routeStillOwned(route, resolved)) {
+    return refuse();
+  }
+  return forwardColdOwner(context, { path: "/v1/chat/completions", declaration }, owner, {
+    deadlineMs,
+    stillOwnsTarget: () => routeStillOwned(route, resolved),
+  });
 }
 
 function prepareProxyForward(context: ProxyContext): Promise<Response> | undefined {
@@ -4313,7 +4396,9 @@ function prepareProxyForward(context: ProxyContext): Promise<Response> | undefin
     declaration.workload === route.workload &&
     trustedColdOwner.canCountLocalChat(declaration) &&
     routeStillOwned(route, context.resolved)
-    ? forwardColdOwner(context, { path: "/v1/chat/completions", declaration }, trustedColdOwner)
+    ? forwardColdOwner(context, { path: "/v1/chat/completions", declaration }, trustedColdOwner, {
+        stillOwnsTarget: () => routeStillOwned(route, context.resolved),
+      })
     : undefined;
 }
 

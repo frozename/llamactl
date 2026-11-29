@@ -303,7 +303,7 @@ class ColdOwnerAdmissionImpl implements ColdOwnerAdmission {
     }
     const granted: LocalEngineDispatch = {
       ...request,
-      stillOwnsTarget: () => this.stillOwns(batch, proof),
+      stillOwnsTarget: () => dispatch.stillOwnsTarget?.() !== false && this.stillOwns(batch, proof),
       send: (signal, body, transport) => dispatch.send(request.target, signal, body, transport),
     };
     if (countedChat) {

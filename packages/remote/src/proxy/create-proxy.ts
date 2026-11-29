@@ -313,7 +313,7 @@ interface PeerAliasEvidence {
   warm: boolean;
 }
 
-function tryUnroutedLocalColdCompletion(
+function tryUnroutedLocalColdRequest(
   peer: PeerAliasEvidence,
   selection: ReturnType<typeof routingCatalog.selectCatalogCandidates> | null,
   ctx: BackendExecutionContext,
@@ -330,11 +330,20 @@ function tryUnroutedLocalColdCompletion(
     declaration?.ownerNodeId !== LOCAL_NODE_NAME ||
     declaration.kind !== "ModelRun" ||
     declaration.state === "ready" ||
-    new URL(ctx.req.url).pathname !== "/v1/completions" ||
     owner === undefined ||
     bodyText === undefined
   )
     return undefined;
+  if (new URL(ctx.req.url).pathname !== "/v1/completions") {
+    return openaiProxy.forwardExactLocalCountedChat({
+      req: ctx.req,
+      resolved: ctx.resolved,
+      expected: declaration,
+      bodyText,
+      owner,
+      deadlineMs: ctx.deadline,
+    });
+  }
   return openaiProxy.forwardExactLocalColdCompletion(
     ctx.req,
     ctx.resolved,
@@ -344,7 +353,7 @@ function tryUnroutedLocalColdCompletion(
   );
 }
 
-function planUnroutedCompletion(
+function planUnroutedRequests(
   deps: UnifiedDeps,
   model: string,
   selection: ReturnType<typeof routingCatalog.selectCatalogCandidates> | null,
@@ -360,7 +369,7 @@ function planUnroutedCompletion(
   const peer = deps.unroutedPeerAlias(model);
   const bound = declaration ?? (pinned ? (peer.declared ?? peer.denied) : peer.denied);
   if (!pinned) return { dispatch: undefined, declaration: bound };
-  const local = tryUnroutedLocalColdCompletion(
+  const local = tryUnroutedLocalColdRequest(
     peer,
     selection,
     ctx,
@@ -417,7 +426,7 @@ async function gatedExecute(
       : undefined;
   if (remote !== undefined) return await remote;
   if (routes.length === 0) {
-    const unrouted = planUnroutedCompletion(
+    const unrouted = planUnroutedRequests(
       deps,
       model,
       selection,
@@ -440,7 +449,37 @@ async function gatedExecute(
     return await deps.executor.execute(envelope, ctx);
   }
 
-  return await executeRouteCandidates(deps, features, envelope, ctx, candidates);
+  return await executeRouteCandidates(deps, features, envelope, ctx, candidates, (candidate) =>
+    trySelectedLocalCountedChat(ctx, declaration, bodyText, trustedColdOwner, candidate),
+  );
+}
+
+function trySelectedLocalCountedChat(
+  ctx: BackendExecutionContext,
+  declaration: routingCatalog.DeclaredModelEntryV1 | undefined,
+  bodyText: string | undefined,
+  owner: ColdEngineForwarder | undefined,
+  candidate: routingCatalog.RouteCandidate,
+): Promise<Response> | undefined {
+  const { endpoint, deploymentEpoch } = candidate.advertisement;
+  if (
+    declaration?.ownerNodeId !== LOCAL_NODE_NAME ||
+    declaration.state !== "ready" ||
+    owner === undefined ||
+    bodyText === undefined ||
+    deploymentEpoch.status !== "known" ||
+    !matchesDeclaredOwner(candidate, declaration)
+  )
+    return undefined;
+  return openaiProxy.forwardExactLocalCountedChat({
+    req: ctx.req,
+    resolved: ctx.resolved,
+    expected: declaration,
+    bodyText,
+    owner,
+    deadlineMs: ctx.deadline,
+    selected: { endpoint, epoch: deploymentEpoch.value },
+  });
 }
 
 async function executeRouteCandidates(
@@ -449,6 +488,7 @@ async function executeRouteCandidates(
   envelope: inferenceContracts.InferenceEnvelopeV1,
   ctx: BackendExecutionContext,
   candidates: readonly routingCatalog.RouteCandidate[],
+  tryLocalChat: (candidate: routingCatalog.RouteCandidate) => Promise<Response> | undefined,
 ): Promise<Response> {
   const { eligible, rejected } = routingCapabilities.filterCandidatesByCapabilities(
     features,
@@ -469,6 +509,8 @@ async function executeRouteCandidates(
   }
 
   if (deps.resolveCredentials !== undefined) await deps.resolveCredentials(candidate);
+  const localChat = tryLocalChat(candidate);
+  if (localChat !== undefined) return await localChat;
   // #520: the worker RPC is sessionless — `fenceFeatures` in
   // packages/remote/src/inference/procedures.ts refuses `envelope.session` and
   // `makeEnvelope` does not carry the header — so a session request sent there

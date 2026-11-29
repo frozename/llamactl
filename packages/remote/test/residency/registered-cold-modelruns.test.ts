@@ -1,5 +1,7 @@
+import { routingCatalog } from "@llamactl/core";
 import { findTcpListenerPid } from "@llamactl/core/probe";
 import { getResidencyLeaseRegistry } from "@llamactl/core/residency/leases";
+import { listLocalRoutes } from "@llamactl/core/workloadRuntime";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -7,6 +9,7 @@ import { join } from "node:path";
 
 import type { RunningAgent, StartAgentOptions } from "../../src/server/serve.js";
 
+import { __setSharedUnifiedProxyForTests, createProxy } from "../../src/proxy/create-proxy.js";
 import {
   existsSync,
   mkdirSync,
@@ -184,14 +187,42 @@ function fixtureOptions(
   };
 }
 
-test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
-  "a locally opted-in ModelRun counts the exact body before cold and subsequent warm chat",
-  async () => {
+async function assertMismatchedCountedChatRoutes(
+  enginePort: number,
+  chat: (content: string) => Promise<Response>,
+): Promise<void> {
+  const mismatchedPort = enginePort === 65535 ? enginePort - 1 : enginePort + 1;
+  for (const mismatch of [{ port: mismatchedPort }, { pid: 1 }, { workload: "different" }]) {
+    __setSharedUnifiedProxyForTests(
+      createProxy({
+        catalog: () =>
+          routingCatalog.buildRouteCatalog({
+            routes: listLocalRoutes().map((route) => ({ ...route, ...mismatch })),
+            now: Date.now(),
+          }),
+        peers: [],
+      }),
+    );
+    try {
+      expect((await chat("ranked deployment changed")).status).toBe(503);
+    } finally {
+      __setSharedUnifiedProxyForTests(null);
+    }
+  }
+}
+
+test
+  .skipIf(process.platform !== "darwin" && process.platform !== "linux")
+  .each(["0", "1"] as const)(
+  "a locally opted-in ModelRun counts the exact body before cold and subsequent warm chat (unified=%s)",
+  async (unified) => {
     const dir = mkdtempSync(join(tmpdir(), "llamactl-counted-cold-chat-"));
     const engine = await fixtureEngine(dir);
     const env = {
       ...fixtureEnv(dir, engine.port),
-      LLAMACTL_UNIFIED_PROXY: "0",
+      LLAMACTL_UNIFIED_PROXY: unified,
+      LLAMA_CPP_SERVER_ALIAS: "fixture-default",
+      LLAMA_CPP_DEFAULT_MODEL: "unlisted.gguf",
     };
     const previous = Object.keys(env).map((key) => [key, process.env[key]] as const);
     Object.assign(process.env, env);
@@ -210,7 +241,7 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
         binarySha256: createHash("sha256").update(binary).digest("hex"),
         maxBinaryBytes: binary.length,
       };
-      const boot = (binarySha256: string): Promise<RunningAgent> =>
+      const boot = (binarySha256?: string): Promise<RunningAgent> =>
         startManagedAgentServer(
           {
             ...fixtureOptions(engine.port, cert, sha256, bytes.length),
@@ -219,7 +250,9 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
                 workload: "enabled",
                 sha256,
                 maxArtifactBytes: bytes.length,
-                chatInputTokens: { ...chatInputTokens, binarySha256 },
+                ...(binarySha256 === undefined
+                  ? {}
+                  : { chatInputTokens: { ...chatInputTokens, binarySha256 } }),
               },
             ],
           },
@@ -239,8 +272,12 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
           }),
         });
       };
+      running = await boot();
+      expect((await chat("opt-in absent")).status).toBe(unified === "1" ? 503 : 400);
+      expect(existsSync(engine.starts)).toBe(false);
+      await running.stop();
       running = await boot("0".repeat(64));
-      expect((await chat("binary unverified")).status).toBe(400);
+      expect((await chat("binary unverified")).status).toBe(unified === "1" ? 503 : 400);
       expect(existsSync(engine.starts)).toBe(false);
       await running.stop();
       running = await boot(chatInputTokens.binarySha256);
@@ -254,6 +291,7 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
       }
       expect((await chat("over")).status).toBe(400);
       expect((await chat("unavailable")).status).toBe(400);
+      if (unified === "1") await assertMismatchedCountedChatRoutes(engine.port, chat);
       const inFlight = chat("policy changed");
       await waitFor(
         () => readFileSync(engine.chats, "utf8").includes("policy changed"),
@@ -293,6 +331,7 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
       expect(readFileSync(engine.starts, "utf8")).toBe("start\n");
     } finally {
       await running?.stop();
+      if (unified === "1") __setSharedUnifiedProxyForTests(null);
       const pid = await findTcpListenerPid("127.0.0.1", engine.port);
       if (existsSync(engine.starts) && pid !== null) killQuiet(pid);
       for (const [key, value] of previous) {

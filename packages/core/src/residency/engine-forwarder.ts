@@ -32,6 +32,7 @@ export interface ColdEngineDispatch {
   body: string | null;
   clientSignal: AbortSignal;
   principal: LocalEngineRequest["principal"];
+  stillOwnsTarget?: () => boolean;
   send: (
     target: string,
     signal: AbortSignal,
