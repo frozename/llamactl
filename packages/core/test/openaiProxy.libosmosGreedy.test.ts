@@ -1,10 +1,12 @@
 // #557 S5: engine-gated libosmos greedy sanitiser. osmos-api decodes
-// greedy-only and answers HTTP 400 for temperature != 0, top_p != 1, any
-// `stop` key, or n != 1, so the proxy must rewrite those sampling fields
-// on libosmos routes before forwarding. R1-R3 pin the rewrite contract
-// and fail by assertion at base (the 400 passthrough, the unrewritten
-// body, the missing log); G1-G2 are non-regression pins proving
-// already-greedy bodies and every other engine stay byte-identical.
+// greedy-only; 934b51b9 tools/api/request.c accepts absent or null
+// temperature/top_p as greedy, refuses non-numbers and numeric values other
+// than the greedy 0/1, accepts absent, null or empty-list stop, and refuses
+// n only as a JSON integer other than 1. The proxy must rewrite refused
+// sampling fields on libosmos routes before forwarding. R1-R3 pin the
+// rewrite contract and fail by assertion at base (the 400 passthrough, the
+// unrewritten body, the missing log); G1-G3 pin byte-identical forwarding:
+// accepted bodies on libosmos and every other engine unchanged.
 
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { tmpdir } from "node:os";
@@ -95,8 +97,16 @@ function hasKey(record: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(record, key);
 }
 
-// Fake upstream: port 8185 is the greedy-only libosmos decoder — it 400s
-// any body carrying a non-greedy sampling field and 200s otherwise. Every
+function sampled(value: unknown, greedy: number): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value === "number") return value !== greedy;
+  return true;
+}
+
+// Fake upstream: port 8185 mirrors the request.c acceptance described in
+// the file header — absent/null numeric sampling fields are greedy,
+// non-number temperature/top_p are refused, null or empty-list stop is
+// accepted, and n is refused only as a JSON integer other than 1. Every
 // other port is a generic 200 upstream with no sampling check.
 function installUpstreamStub(calls: ForwardedCall[]): void {
   globalThis.fetch = ((input: Request | URL | string, init?: RequestInit) => {
@@ -108,11 +118,13 @@ function installUpstreamStub(calls: ForwardedCall[]): void {
       return Response.json({ ok: true });
     }
     const parsed = JSON.parse(body) as Record<string, unknown>;
+    const stop = parsed["stop"];
+    const n = parsed["n"];
     const nonGreedy =
-      (hasKey(parsed, "temperature") && parsed["temperature"] !== 0) ||
-      (hasKey(parsed, "top_p") && parsed["top_p"] !== 1) ||
-      hasKey(parsed, "stop") ||
-      (hasKey(parsed, "n") && parsed["n"] !== 1);
+      sampled(parsed["temperature"], 0) ||
+      sampled(parsed["top_p"], 1) ||
+      (hasKey(parsed, "stop") && stop !== null && !(Array.isArray(stop) && stop.length === 0)) ||
+      (typeof n === "number" && Number.isInteger(n) && n !== 1);
     if (nonGreedy) {
       return Response.json({ error: { message: "greedy only" } }, { status: 400 });
     }
@@ -327,6 +339,41 @@ test("G2: non-greedy bodies to non-libosmos engines forward byte-identical", asy
     expect(runRes.status).toBe(200);
     expect(forwardedTo(calls, MODELRUN_PORT)?.body).toBe(runBody);
 
+    expect(greedyRewriteEvents(warnSpy.mock.calls)).toEqual([]);
+  } finally {
+    warnSpy.mockRestore();
+    t.cleanup();
+  }
+});
+
+test("G3: null sampling fields and an empty stop list forward byte-identical with no rewrite log", async () => {
+  const t = tempEnv();
+  const calls: ForwardedCall[] = [];
+  const warnSpy = spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    seedLibosmosHost(t.dir);
+    installUpstreamStub(calls);
+
+    const bodies = [
+      JSON.stringify({
+        model: LIBOSMOS_ALIAS,
+        messages: [{ role: "user", content: "hi" }],
+        temperature: null,
+        top_p: null,
+        n: null,
+        stop: null,
+      }),
+      JSON.stringify({
+        model: LIBOSMOS_ALIAS,
+        messages: [{ role: "user", content: "hi" }],
+        stop: [],
+      }),
+    ];
+    for (const bodyText of bodies) {
+      const res = await openaiProxy.proxyOpenAI(chatCompletionRequest(bodyText), t.env);
+      expect(res.status).toBe(200);
+      expect(forwardedTo(calls, LIBOSMOS_PORT)?.body).toBe(bodyText);
+    }
     expect(greedyRewriteEvents(warnSpy.mock.calls)).toEqual([]);
   } finally {
     warnSpy.mockRestore();

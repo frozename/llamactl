@@ -28,7 +28,13 @@ const LOOPBACK_URL = "http://127.0.0.1:18080";
 const GLM_REL = "GLM-5.3-Flash-AJ-GGUF/AJ-IQ2_XXS/GLM-5.3-Flash-AJ-IQ2_XXS-00001-of-00002.gguf";
 const GROUP = "z13-large-gpu";
 const NOW = 1_000_000_000;
-const ENV_KEYS = ["LLAMA_CPP_MODELS", "LLAMACTL_RESIDENCY_STORE"] as const;
+const ENV_KEYS = [
+  "LLAMA_CPP_MODELS",
+  "LLAMACTL_RESIDENCY_STORE",
+  "LLAMA_CPP_ROOT",
+  "DEV_STORAGE",
+  "LLAMACTL_TEST_PROFILE",
+] as const;
 
 const GTT_OK: GttObservation = {
   status: "ok",
@@ -723,6 +729,34 @@ describe("#521 eval perf --launch", () => {
     expect(result).toBe(0);
     expect(harness.ensureSpecs.length).toBeGreaterThan(0);
   });
+
+  for (const variant of [
+    { label: "unset", value: undefined },
+    { label: "empty", value: "" },
+  ] as const) {
+    test(`(j4) a gguf under the resolveEnv default models root derives the group with LLAMA_CPP_MODELS ${variant.label} (kills: reading raw process.env LLAMA_CPP_MODELS)`, async () => {
+      seedReady("qwen-prod");
+      Reflect.deleteProperty(process.env, "LLAMA_CPP_ROOT");
+      Reflect.deleteProperty(process.env, "LLAMACTL_TEST_PROFILE");
+      if (variant.value === undefined) Reflect.deleteProperty(process.env, "LLAMA_CPP_MODELS");
+      else process.env["LLAMA_CPP_MODELS"] = variant.value;
+      const devStorage = join(tmpDir, "ds");
+      process.env["DEV_STORAGE"] = devStorage;
+      const glmPath = join(devStorage, "ai-models/llama.cpp/models", GLM_REL);
+      mkdirSync(dirname(glmPath), { recursive: true });
+      writeFileSync(glmPath, "fake glm gguf");
+      const harness = installHarness();
+
+      const { result, stderr } = await captureProcessStreams(() =>
+        runEval(perfArgv({ dbPath: dbPath(), launch: true, gguf: glmPath })),
+      );
+
+      expect(result).toBe(1);
+      expect(stderr).toContain(`eval perf: residency lifecycle refused ${GLM_REL}`);
+      expect(stderr).toContain("ExclusiveGroupOccupied");
+      expect(harness.ensureSpecs).toHaveLength(0);
+    });
+  }
 
   test("(k) launch provenance flags are explicit empty (kills: recording a false not-known flags reason for an engine eval perf launched)", async () => {
     const run = fakeRunPerfSuite();

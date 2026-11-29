@@ -1364,6 +1364,22 @@ line per row (`formatPromotionsList`). With no rows it prints
 `No preset promotions recorded` and exits 1, so an empty promotion list
 is a non-zero exit by design.
 
+On the local node, `catalog promotions` also flags a row whose rel's
+routing stage is `experimental` or `degraded` (Part of #518): the line
+ends with ` qualification=experimental` or ` qualification=degraded`.
+The CLI passes the `catalogQualificationStages` map
+(`packages/core/src/workloadRuntime.ts`) to `formatPromotionsList`. The
+stage is the catalog row's `qualification.stage`, replaced by an
+`applied` row and then by a `pin` row in the qualification overrides
+file. An `experimental` promotion is inert, because `resolvePreset`
+skips it and reports it on `skippedExperimental`; a `degraded` one is
+still served, but demoted. Any other stage, or a rel with no stage,
+prints the unflagged line. The suffix is an operator signal only and
+never changes resolution. With `--node <name>` naming a remote node,
+the rows come from that node's `promotions` query
+(`packages/remote/src/router.ts`) and print without the suffix, because
+the stage map is node-local.
+
 The CLI has no `unpromote` verb. A row is removed by one of three levers:
 the `promoteDelete` procedure (`packages/remote/src/router.ts`), the MCP
 tool `llamactl.catalog.promoteDelete`
@@ -1891,9 +1907,10 @@ timed until `/health` and the `/v1` boot probe pass (`ensureModelServing`,
 are measured only for an engine eval perf starts. The OS page cache is not
 dropped, so warm load includes whatever cache the cold boot left behind.
 
-The residency group comes from the `--gguf` path relative to
+The residency group comes from the `--gguf` path relative to the resolved
 `LLAMA_CPP_MODELS` when that relative path names a catalog row, falling back
-to `--model` (`launchRefusal`, `packages/cli/src/commands/eval-perf-launch.ts`).
+to `--model` (`launchRefusal`, `packages/cli/src/commands/eval-perf-launch.ts`,
+which delegates to `launchGateRefusal`, `packages/eval/src/matrix/launch-gate.ts`).
 Provenance flags are the launch args: the `--flags` list becomes the launched
 spec's `extra_args`, and no `--flags` records an explicit empty list rather
 than the not-known reason used for an externally launched engine. Provenance
