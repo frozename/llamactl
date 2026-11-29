@@ -97,6 +97,22 @@ export function listNodeRuns(dir: string = defaultNodeRunsDir()): NodeRun[] {
   return out;
 }
 
+/**
+ * Returns the NodeRun whose metadata.name matches `name` (Part of #519).
+ * This is the by-name selection the residency knobs (router nodeRunResidency /
+ * nodeRunBudgetGiB, residencyStatus), node budget (nodeBudget), reconciler,
+ * CLI (nodeRunResidencyLookup, createResidencyRankingSource), and
+ * describe-noderun consumers all use.
+ *
+ * Returns the canonical <name>.yaml when it is valid; otherwise the
+ * lowest-named valid file with that metadata.name.  A file whose stem
+ * matches but whose metadata.name differs never matches.  Invalid files
+ * are skipped.
+ */
+export function findNodeRun(name: string, dir: string = defaultNodeRunsDir()): NodeRun | null {
+  return listNodeRuns(dir).find((run) => run.metadata.name === name) ?? null;
+}
+
 export function deleteNodeRun(name: string, dir: string = defaultNodeRunsDir()): boolean {
   const path = nodeRunPath(name, dir);
   if (!existsSync(path)) return false;
