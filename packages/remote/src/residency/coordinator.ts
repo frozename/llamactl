@@ -107,7 +107,7 @@ function compareStrings(a: string, b: string): number {
   return 0;
 }
 
-function parseProfiles(raw: string | undefined): string[] {
+export function parseResidencyProfiles(raw: string | undefined): string[] {
   if (raw === undefined) return [];
   const seen = new Set<string>();
   for (const part of raw.split(",")) {
@@ -149,7 +149,7 @@ function buildWorkload(
   input: BuildProfileSwitchRequestInput,
 ): PlannerWorkload {
   const annotations = src.manifest.metadata.annotations;
-  const profiles = parseProfiles(annotations?.[RESIDENCY_PROFILES_ANNOTATION]);
+  const profiles = parseResidencyProfiles(annotations?.[RESIDENCY_PROFILES_ANNOTATION]);
   // The label always wins, even one naming an undeclared group: the planner
   // still refuses that as InvalidRequest, unchanged by the #517 fallback.
   const group = residencyGroupLabelOf(src.manifest.metadata.labels) ?? catalogGroupFor(src, input);
@@ -194,7 +194,8 @@ export function buildProfileSwitchRequest(
 
   const annotated = onNode.some(
     (src) =>
-      parseProfiles(src.manifest.metadata.annotations?.[RESIDENCY_PROFILES_ANNOTATION]).length > 0,
+      parseResidencyProfiles(src.manifest.metadata.annotations?.[RESIDENCY_PROFILES_ANNOTATION])
+        .length > 0,
   );
   if (!annotated) {
     return { ok: false, reason: "NotOptedIn", workloads: [] };

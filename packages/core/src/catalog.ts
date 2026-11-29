@@ -199,6 +199,27 @@ export const BUILTIN_CATALOG: readonly CuratedModel[] = [
     residencyGroup: "z13-large-gpu",
   },
   {
+    // The unsloth quant, repo unsloth/GLM-5.3-Flash-GGUF at revision
+    // a38483c8cd5df544f53d70fb281afe97369d5ab6: arch glm5next, the NextN
+    // head ships in shard 4, and 4 shards sit on the Z13 models dir. The G-H1
+    // tier-0 arm (llamacpp-glm53-hip-b12206) and the W4 G-H1-T03 arm
+    // (llamacpp-glm53-g-h1-t03-z13) join it by rel (#557). Unlike the AJ
+    // quant, the G-H1-T03 template header records the W2/W2b/W4 windows
+    // loading this quant on mainline b12206 @ cf34d311332e.
+    id: "glm53-flash-ud-iq2xxs",
+    label: "GLM-5.3-Flash UD-IQ2_XXS",
+    family: "glm53",
+    class: "reasoning",
+    scope: "candidate",
+    rel: "GLM-5.3-Flash-GGUF/UD-IQ2_XXS/GLM-5.3-Flash-UD-IQ2_XXS-00001-of-00004.gguf",
+    repo: "unsloth/GLM-5.3-Flash-GGUF",
+    format: "gguf",
+    qualification: { stage: "experimental" },
+    runtime: { engines: ["llamacpp"], minBuild: "b12206" },
+    contextMax: 1048576,
+    residencyGroup: "z13-large-gpu",
+  },
+  {
     // Revision 2688c0c3c2c3b052ec4f6d10a8417b0ef7ee4eba; diskBackedGiB is
     // the IQ4_NL Engram on SSD.
     id: "deepseek41-flash-1017-ud-iq1s",
