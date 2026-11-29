@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
-import { bench, env as envMod, SAFETY_TIERS } from "@llamactl/core";
+import { bench, env as envMod, SAFETY_TIERS, workloadRuntime } from "@llamactl/core";
 import { BUILT_IN_PLANNER_TOOLS, mergePlannerTools } from "@llamactl/remote";
 import { createOpenAICompatProvider } from "@novaproto/contracts";
 import {
@@ -76,7 +76,7 @@ export function registerOperatorTools(server: McpServer): void {
     {
       title: "Recent bench runs",
       description:
-        "Return merged bench-history rows (current + legacy) for the local machine. Optional rel filter narrows to a single model; limit defaults to 50 most recent.",
+        "Return merged bench-history rows (current + legacy) for the local machine. Optional rel filter narrows to a single model; limit defaults to 50 most recent. Rows whose rel's routing stage (catalog stage with qualification pin/applied overrides, #518) is experimental or degraded carry `qualificationStage`: an experimental rel is served only on an exact model pin and a degraded one is demoted behind healthy candidates. Other rows are unchanged.",
       inputSchema: {
         rel: z.string().optional().describe("Filter to a single rel path."),
         limit: z
@@ -90,17 +90,24 @@ export function registerOperatorTools(server: McpServer): void {
     },
     ({ rel, limit }) => {
       const resolved = envMod.resolveEnv();
+      const stages = workloadRuntime.catalogQualificationStages(resolved);
       const rows = bench.readBenchHistory(bench.benchHistoryFile(resolved));
-      const current = rows.current.map((r) => ({
-        updated_at: r.updated_at,
-        machine: r.machine,
-        rel: r.rel,
-        mode: r.mode,
-        profile: r.profile,
-        gen_ts: r.gen_ts,
-        prompt_ts: r.prompt_ts,
-        build: r.build,
-      }));
+      const current = rows.current.map((r) => {
+        const stage = stages.get(r.rel);
+        const signal = stage === "experimental" || stage === "degraded";
+        return {
+          updated_at: r.updated_at,
+          machine: r.machine,
+          rel: r.rel,
+          mode: r.mode,
+          profile: r.profile,
+          gen_ts: r.gen_ts,
+          prompt_ts: r.prompt_ts,
+          build: r.build,
+          // Part of #518
+          ...(signal ? { qualificationStage: stage } : {}),
+        };
+      });
       const filtered = rel ? current.filter((r) => r.rel === rel) : current;
       const sorted = [...filtered].sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1));
       const head = sorted.slice(0, limit);
