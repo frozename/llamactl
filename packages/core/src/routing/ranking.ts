@@ -26,6 +26,13 @@
  * is neither charged nor rewarded; without it the resident set speaks for
  * every candidate.
  *
+ * Part of #519: signal callbacks and weights are operator/node inputs at the
+ * routing boundary, so a non-finite or negative value counts as absent: a bad
+ * load/drain estimate falls back to the default or to no cost, a bad cooldown
+ * instant charges nothing and a bad weight uses the default. A score is
+ * therefore always finite and the comparator stays a total order. Finite
+ * inputs produce byte-identical scores and order.
+ *
  * Part of #518: operational availability (lifecycle draining/unloading/
  * failed) orders candidates but never changes eligibility. The optional
  * signals.operationalState callback folds a node-local lifecycle state into
@@ -102,6 +109,10 @@ function residencyKnownFor(ad: RouteAdvertisementV1, signals: RankingSignals): b
   return signals.resident !== undefined && (signals.residencyKnown?.(ad) ?? true);
 }
 
+function finiteNonNegative(value: number | undefined): number | undefined {
+  return value !== undefined && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
 function loadCostMs(
   ad: RouteAdvertisementV1,
   signals: RankingSignals,
@@ -109,18 +120,28 @@ function loadCostMs(
   policy: ResidencyPolicy,
 ): number {
   if (!residencyKnownFor(ad, signals) || isResident(ad, signals)) return 0;
-  return (signals.expectedLoadMs?.(ad) ?? weights.defaultExpectedLoadMs) + policy.coldLoadPenaltyMs;
+  const load = finiteNonNegative(signals.expectedLoadMs?.(ad)) ?? weights.defaultExpectedLoadMs;
+  return load + policy.coldLoadPenaltyMs;
 }
 
 function drainCostMs(ad: RouteAdvertisementV1, signals: RankingSignals): number {
   if (!residencyKnownFor(ad, signals) || isResident(ad, signals)) return 0;
-  return signals.drainMs?.(ad) ?? 0;
+  return finiteNonNegative(signals.drainMs?.(ad)) ?? 0;
 }
 
 function cooldownCostMs(ad: RouteAdvertisementV1, now: number, signals: RankingSignals): number {
   const until = signals.cooldownUntil?.(ad);
-  if (until === undefined) return 0;
+  if (until === undefined || !Number.isFinite(until) || !Number.isFinite(now)) return 0;
   return Math.max(0, until - now);
+}
+
+function resolveRankingWeights(overrides?: Partial<RankingWeights>): RankingWeights {
+  const weights: RankingWeights = { ...DEFAULT_RANKING_WEIGHTS };
+  for (const key of ["msPerQualityPoint", "defaultExpectedLoadMs"] as const) {
+    const value = finiteNonNegative(overrides?.[key]);
+    if (value !== undefined) weights[key] = value;
+  }
+  return weights;
 }
 
 function switchCostMs(
@@ -162,7 +183,7 @@ export function rankRouteCandidates(
   candidates: readonly RouteCandidate[],
   opts: RankingOptions,
 ): RankedCandidate[] {
-  const weights: RankingWeights = { ...DEFAULT_RANKING_WEIGHTS, ...opts.weights };
+  const weights: RankingWeights = resolveRankingWeights(opts.weights);
   const signals: RankingSignals = opts.signals ?? {};
   const policy = resolveResidencyPolicy(opts.policy ?? null);
   const ranked: RankedCandidate[] = candidates.map(
