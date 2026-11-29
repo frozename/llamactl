@@ -43,7 +43,7 @@ const ENGINE_VERSION_RE = /version:?\s+(\S+)(?:\s+\(([0-9a-f]{7,40})\))?/i;
 // revision, so an over-long hash becomes a named reason instead of a silent
 // truncated match. Every occurrence is scanned so an unrelated earlier
 // `snapshots/` directory (e.g. a backup mount) does not shadow the HF one.
-const SNAPSHOT_SEGMENT_RE = /\/snapshots\/([^/]+)(?=\/)/g;
+const HF_SNAPSHOT_RE = /\/snapshots\/([^/]+)(?=\/)/g;
 // The HF hub cache shape: models--<org>--<repo>/snapshots/<rev>/.
 const HF_CACHE_SNAPSHOT_RE = /\/models--[^/]+\/snapshots\/([^/]+)(?=\/)/g;
 const HF_COMMIT_RE = /^[0-9a-f]{40}$/;
@@ -311,9 +311,7 @@ export function hfSnapshotSegment(path: string): string | null {
 // The last `snapshots/<seg>/` segment that is an exact 40-character lowercase
 // hex commit, scanning past non-commit `snapshots/` directories.
 export function hfRevisionFromPath(path: string): string | null {
-  const commits = snapshotSegments(path, SNAPSHOT_SEGMENT_RE).filter((seg) =>
-    HF_COMMIT_RE.test(seg),
-  );
+  const commits = snapshotSegments(path, HF_SNAPSHOT_RE).filter((seg) => HF_COMMIT_RE.test(seg));
   return commits.at(-1) ?? null;
 }
 
