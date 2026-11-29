@@ -112,8 +112,13 @@ async function runCandidateTestRemote(
   }
 }
 
-function printCandidateSummary(result: candidateTest.CandidateTestResult): void {
-  process.stdout.write(
+/**
+ * Part of #518: the human-readable `candidate test` summary as a pure string,
+ * so the summary print path (including the compare table and its
+ * qualification suffix) is testable without capturing stdout.
+ */
+export function formatCandidateSummary(result: candidateTest.CandidateTestResult): string {
+  const parts: string[] = [
     [
       `rel=${result.rel}`,
       `machine=${result.machine} mode=${result.mode} ctx=${result.ctx} build=${result.build}`,
@@ -121,28 +126,31 @@ function printCandidateSummary(result: candidateTest.CandidateTestResult): void 
       `pull_code=${String(result.pull.code)} wasMissing=${String(result.pull.wasMissing)}${result.pull.mmproj ? ` mmproj=${result.pull.mmproj}` : ""}`,
       "",
     ].join("\n"),
-  );
+  ];
 
   if (result.preset.ran && result.preset.result) {
     const p = result.preset.result;
-    process.stdout.write(
-      `preset: profile=${p.bestProfile} gen_tps=${p.gen_ts} prompt_tps=${p.prompt_ts}\n`,
-    );
+    parts.push(`preset: profile=${p.bestProfile} gen_tps=${p.gen_ts} prompt_tps=${p.prompt_ts}\n`);
   } else {
-    process.stdout.write(`preset skipped: ${result.preset.reason ?? "no reason"}\n`);
+    parts.push(`preset skipped: ${result.preset.reason ?? "no reason"}\n`);
   }
 
   if (result.vision.ran && result.vision.result) {
     const v = result.vision.result;
-    process.stdout.write(
+    parts.push(
       `vision: load_ms=${v.load_ms} encode_ms=${v.image_encode_ms} prompt_tps=${v.prompt_tps} gen_tps=${v.gen_tps}\n`,
     );
   } else {
-    process.stdout.write(`vision skipped: ${result.vision.reason ?? "no reason"}\n`);
+    parts.push(`vision skipped: ${result.vision.reason ?? "no reason"}\n`);
   }
 
-  process.stdout.write("\ncompare:\n");
-  process.stdout.write(formatCandidateCompareTable(result.compare));
+  parts.push("\ncompare:\n");
+  parts.push(formatCandidateCompareTable(result.compare));
+  return parts.join("");
+}
+
+function printCandidateSummary(result: candidateTest.CandidateTestResult): void {
+  process.stdout.write(formatCandidateSummary(result));
 }
 
 async function runTest(args: string[]): Promise<number> {

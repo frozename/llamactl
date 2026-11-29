@@ -1,5 +1,5 @@
 // Part of frozename/llamactl#518: candidate test compare table flags experimental and degraded rels
-import type { bench } from "@llamactl/core";
+import type { bench, candidateTest } from "@llamactl/core";
 
 import { afterEach, describe, expect, test } from "bun:test";
 
@@ -10,6 +10,12 @@ function format(rows: readonly bench.BenchCompareRow[]): string {
   const fn = (candidateCmd as unknown as Record<string, unknown>)["formatCandidateCompareTable"];
   expect(typeof fn).toBe("function");
   return (fn as (r: readonly bench.BenchCompareRow[]) => string)(rows);
+}
+
+function summary(result: candidateTest.CandidateTestResult): string {
+  const fn = (candidateCmd as unknown as Record<string, unknown>)["formatCandidateSummary"];
+  expect(typeof fn).toBe("function");
+  return (fn as (r: candidateTest.CandidateTestResult) => string)(result);
 }
 
 function row(overrides: Partial<bench.BenchCompareRow> = {}): bench.BenchCompareRow {
@@ -109,6 +115,47 @@ describe("candidate test compare table qualification (#518)", () => {
   test("C6: untuned rows are omitted and an all-untuned list is empty", () => {
     expect(format([row({ tuned: null }), row()])).toBe(compareLine("Demo Q4"));
     expect(format([row({ tuned: null })])).toBe("");
+  });
+
+  test("C8: the printed summary ends with the compare table carrying the suffix", () => {
+    const result: candidateTest.CandidateTestResult = {
+      repo: "Demo-GGUF",
+      file: "Demo-Q4_K_M.gguf",
+      rel: "Demo-GGUF/Demo-Q4_K_M.gguf",
+      machine: "macbook-pro-48g",
+      mode: "text",
+      ctx: "32768",
+      build: "b1",
+      curatedAdded: false,
+      pull: {
+        repo: "Demo-GGUF",
+        file: "Demo-Q4_K_M.gguf",
+        rel: "Demo-GGUF/Demo-Q4_K_M.gguf",
+        target: "/tmp/models/Demo-GGUF",
+        wasMissing: false,
+        requestedFiles: ["Demo-Q4_K_M.gguf"],
+        mmproj: null,
+        code: 0,
+      },
+      preset: { ran: false, reason: "already tuned" },
+      vision: { ran: false, reason: "text model" },
+      compare: [row({ qualificationStage: "experimental" })],
+    };
+    const output = summary(result);
+    expect(output).toBe(
+      [
+        "rel=Demo-GGUF/Demo-Q4_K_M.gguf",
+        "machine=macbook-pro-48g mode=text ctx=32768 build=b1",
+        "curated_added=no",
+        "pull_code=0 wasMissing=false",
+        "preset skipped: already tuned",
+        "vision skipped: text model",
+        "",
+        "compare:",
+        compareLine("Demo Q4").replace(/\n$/, " qualification=experimental\n"),
+      ].join("\n"),
+    );
+    expect(output).toMatch(/\ncompare:\n[^\n]* qualification=experimental\n$/);
   });
 
   test("C7: candidate help documents experimental and degraded qualification suffixes", () => {
