@@ -38,6 +38,7 @@ export type ProfileSwitchRequest = {
   workloads: PlannerWorkload[];
   requiredServices?: string[];
   policy?: ProfileSwitchPolicy;
+  /** Time of the last succeeded switch; a future value clamps to nowMs, a non-finite value counts as unknown. */
   lastSwitchAtMs?: number | null;
   inFlightOperationId?: string | null;
   nowMs: number;
@@ -52,6 +53,7 @@ export type PlannerWorkload = {
   group?: string;
   protected?: boolean;
   disabled?: boolean;
+  /** When the workload entered `ready`; a future value clamps to nowMs, a non-finite value counts as unknown. */
   loadedAtMs?: number;
 };
 
@@ -449,18 +451,26 @@ function buildNoopPlan(
   };
 }
 
+// Part of #519: a future-dated instant is clamped to nowMs, the same way
+// buildResidencyPlan and the status switchGates already clamp, so the gates
+// never report a wait longer than the window; a non-finite instant is treated
+// as an unknown record, matching recordedSwitchAtMs and recordedReadySinceMs
+// in remote residency/procedures.ts.
+function pastInstantMs(value: number | null | undefined, nowMs: number): number | undefined {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return undefined;
+  }
+  return Math.min(value, nowMs);
+}
+
 function checkCooldown(request: ProfileSwitchRequest, nowMs: number): RefusalPlan | null {
   const policy = resolveResidencyPolicy(request.policy ?? null);
   const cooldownMs = policy.switchCooldownSeconds * 1000;
 
   if (cooldownMs > 0) {
-    const lastSwitchAtMs = request.lastSwitchAtMs;
-    if (
-      lastSwitchAtMs !== null &&
-      lastSwitchAtMs !== undefined &&
-      nowMs - lastSwitchAtMs < cooldownMs
-    ) {
-      const retryAfterMs = lastSwitchAtMs + cooldownMs - nowMs;
+    const since = pastInstantMs(request.lastSwitchAtMs, nowMs);
+    if (since !== undefined && nowMs - since < cooldownMs) {
+      const retryAfterMs = since + cooldownMs - nowMs;
       return buildRefusal(
         "Cooldown",
         `switch cooldown active (${String(retryAfterMs)}ms remaining)`,
@@ -526,15 +536,14 @@ function checkMinResidency(
   const minResidencySeconds = policy.minResidencySeconds;
 
   if (minResidencySeconds > 0) {
+    const minMs = minResidencySeconds * 1000;
     const tooYoung: { id: string; remainingMs: number }[] = [];
     for (const victim of partition.victims) {
-      const loadedAtMs = victim.loadedAtMs;
-      if (loadedAtMs !== undefined) {
-        const age = nowMs - loadedAtMs;
-        const minMs = minResidencySeconds * 1000;
-        if (age < minMs) {
-          tooYoung.push({ id: victim.id, remainingMs: minMs - age });
-        }
+      const since = pastInstantMs(victim.loadedAtMs, nowMs);
+      if (since === undefined) continue;
+      const age = nowMs - since;
+      if (age < minMs) {
+        tooYoung.push({ id: victim.id, remainingMs: minMs - age });
       }
     }
     if (tooYoung.length > 0) {
