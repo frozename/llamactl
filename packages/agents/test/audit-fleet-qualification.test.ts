@@ -133,6 +133,7 @@ describe("audit-fleet qualificationStage reporting", () => {
   test("Q4: bench.compare counts only installed+benched experimental and degraded rows", async () => {
     const rows: BenchInputRow[] = [
       benchedRow("experimental/installed.gguf", "experimental"),
+      benchedRow("experimental/installed-b.gguf", "experimental"),
       benchedRow("degraded/installed.gguf", "degraded"),
       benchedRow("healthy/installed.gguf"),
       {
@@ -154,13 +155,14 @@ describe("audit-fleet qualificationStage reporting", () => {
     const summary = result.summary as AuditSummary;
 
     expect(stepResult(result, "llamactl.bench.compare")).toEqual({
-      inspected: 5,
-      installedAndBenched: 3,
-      experimental: 1,
+      inspected: 6,
+      installedAndBenched: 4,
+      experimental: 2,
       degraded: 1,
     });
     expect(summary.installedAndBenched.map((row) => row.rel)).toEqual([
       "experimental/installed.gguf",
+      "experimental/installed-b.gguf",
       "degraded/installed.gguf",
       "healthy/installed.gguf",
     ]);
@@ -177,6 +179,12 @@ describe("audit-fleet qualificationStage reporting", () => {
       {
         profile: "p",
         preset: "best",
+        rel: "experimental/promotion-b.gguf",
+        qualificationStage: "experimental",
+      },
+      {
+        profile: "p",
+        preset: "best",
         rel: "degraded/promotion.gguf",
         qualificationStage: "degraded",
       },
@@ -188,8 +196,8 @@ describe("audit-fleet qualificationStage reporting", () => {
 
     expect(summary.promotions).toEqual(promotions);
     expect(stepResult(result, "llamactl.promotions.list")).toEqual({
-      count: 4,
-      experimental: 1,
+      count: 5,
+      experimental: 2,
       degraded: 1,
     });
   });
