@@ -200,4 +200,15 @@ describe("libosmos osmos.json replacement", () => {
     expect(readFileSync(fixture.configPath, "utf8")).toBe(oldConfig);
     expect(readdirSync(fixture.osmosDir)).toEqual(["osmos.json"]);
   });
+
+  test("G4: a failed rename removes the temp file", async () => {
+    const fixture = runtimeFixture("g4");
+    mkdirSync(fixture.configPath);
+    writeFileSync(join(fixture.configPath, "occupant"), "x\n");
+
+    await expect(prep(spec, fixture.env)).rejects.toThrow();
+
+    expect(readdirSync(fixture.osmosDir)).toEqual(["osmos.json"]);
+    expect(lstatSync(fixture.configPath).isDirectory()).toBe(true);
+  });
 });
