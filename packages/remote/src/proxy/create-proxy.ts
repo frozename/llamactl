@@ -89,6 +89,11 @@ export interface UnifiedProxyOptions {
   peerCold?: {
     models: readonly string[];
     credentialFor: (ownerNodeId: string) => string | undefined;
+    inventory?: {
+      peers: readonly PeerNode[];
+      current: () => boolean;
+      localNodeId: string;
+    };
   };
   advertisements?: readonly routingCatalog.RouteAdvertisementV1[];
   nodeId?: string;
@@ -614,7 +619,7 @@ function createPeerColdDispatch(
 ): UnifiedDeps["tryPeerCold"] {
   const policy = opts.peerCold;
   if (policy === undefined) return () => undefined;
-  const peers = (opts.peers ?? []).filter(
+  const peers = (policy.inventory?.peers ?? opts.peers ?? []).filter(
     (peer) => peer.id !== LOCAL_NODE_NAME && peer.id !== nodeId,
   );
   const models = new Set(policy.models);
@@ -636,8 +641,27 @@ function createPeerColdDispatch(
       ctx.req.headers.has(openaiProxy.SESSION_HEADER)
     )
       return unavailable();
-    const selected = (): ReturnType<typeof selectPeerColdOwner> =>
-      selectPeerColdOwner(model, peers, opts.peerSnapshots ?? publishedPeerSnapshots, now());
+    if (Buffer.byteLength(bodyText) > PEER_COLD_MAX_BODY_BYTES) {
+      return Promise.resolve(
+        Response.json(
+          { error: { type: "invalid_request_error", code: "request_body_too_large" } },
+          { status: 413 },
+        ),
+      );
+    }
+    const selected = (): ReturnType<typeof selectPeerColdOwner> => {
+      const inventory = policy.inventory;
+      if (inventory !== undefined && !inventory.current()) return undefined;
+      const snapshots = opts.peerSnapshots ?? publishedPeerSnapshots;
+      return selectPeerColdOwner(
+        model,
+        peers,
+        inventory === undefined || !snapshots.has(inventory.localNodeId)
+          ? snapshots
+          : new Map([...snapshots].filter(([id]) => id !== inventory.localNodeId)),
+        now(),
+      );
+    };
     const offer = selected();
     const owner =
       offer === undefined ? undefined : peers.find((peer) => peer.id === offer.ownerNodeId);
@@ -655,7 +679,9 @@ function createPeerColdDispatch(
       deadlineMs: ctx.deadline,
       signal: ctx.req.signal,
       stillSelected: async () =>
-        (await confirmNoOtherRoute()) && samePeerColdOffer(offer, selected()),
+        (await confirmNoOtherRoute()) &&
+        samePeerColdOffer(offer, selected()) &&
+        (policy.inventory === undefined || policy.credentialFor(owner.id) === credential),
     });
   };
 }
@@ -794,7 +820,9 @@ export function createProxy(opts: UnifiedProxyOptions = {}): UnifiedProxy {
       }
     },
     unroutedPeerAlias,
-    boundedColdGateway: opts.peerCold !== undefined,
+    // The declarative policy gates only cold dispatch so it cannot impose its
+    // body cap on requests that routed to an unrelated warm workload.
+    boundedColdGateway: opts.peerCold !== undefined && opts.peerCold.inventory === undefined,
     tryPeerCold: createPeerColdDispatch(opts, nodeId, now),
     ...(opts.resolveCredentials !== undefined
       ? { resolveCredentials: opts.resolveCredentials }

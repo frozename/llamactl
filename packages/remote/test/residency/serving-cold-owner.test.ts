@@ -998,7 +998,7 @@ test("scoped peer cold ingress reaches the managed queue over TLS and cannot be 
   }
 });
 
-test("an opted-in named gateway keeps its declared warm local route", async () => {
+test("an unavailable declarative gateway keeps its declared warm route and ingress limits", async () => {
   const dir = mkdtempSync(join(tmpdir(), "llamactl-peer-cold-warm-local-"));
   const restore = isolate(dir);
   const previous = process.env["LLAMACTL_UNIFIED_PROXY"];
@@ -1047,13 +1047,14 @@ spec:
       declaredModels: true,
       managedPeerColdGateway: {
         peers: [],
+        inventoryCurrent: () => false,
         peerCold: { models: [MODEL], credentialFor: () => undefined },
       },
     });
     const response = await fetch(`${running.url}/v1/completions`, {
       method: "POST",
       headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
-      body: JSON.stringify({ model: localModel, prompt: "fixture", max_tokens: 1 }),
+      body: JSON.stringify({ model: localModel, prompt: "x".repeat(1024 * 1024), max_tokens: 1 }),
       tls: { ca: cert.certPem },
     });
     expect(response.status).toBe(200);

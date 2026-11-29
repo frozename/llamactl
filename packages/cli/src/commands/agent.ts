@@ -27,6 +27,7 @@ import {
   writeFileSync,
 } from "../safe-fs.js";
 import { readBearerFile } from "./agent-bearer-file.js";
+import { buildPeerColdGatewayOptions } from "./agent-peer-cold-gateway.js";
 import {
   collectAgentStatus,
   defaultDescribeService,
@@ -265,6 +266,9 @@ ${DIR_FLAG_HELP}
 const SERVE_USAGE = `Usage: llamactl agent serve [flags]
 
 Run the node agent (blocks until SIGINT/SIGTERM).
+
+The optional agent.yaml managedPeerColdGateway block enables bounded peer
+cold V1 for exact model IDs when LLAMACTL_UNIFIED_PROXY=1.
 
 Flags:
 ${DIR_FLAG_HELP}
@@ -1993,6 +1997,7 @@ export function buildServeOptions(
     port: parsed.port ?? cfg.port,
     tokenHash: cfg.tokenHash,
     ...managedExecutionOptions(cfg),
+    ...buildPeerColdGatewayOptions(cfg, join(parsed.dir, "agent.yaml"), parsed.noAuth, env),
     // Named operator bearer tokens (#218), re-read on every request, so
     // 'agent token add' / 'revoke' apply without a restart.
     bearerTokens: agentConfigMod.bearerTokensReader(join(parsed.dir, "agent.yaml")),

@@ -382,7 +382,9 @@ export interface StartAgentOptions {
   managedColdOwnerFactory?: ManagedColdOwnerFactory;
   managedColdModelRuns?: ManagedColdModelRuns;
   managedPeerColdCredentials?: readonly PeerColdCredential[];
-  managedPeerColdGateway?: Required<Pick<UnifiedProxyOptions, "peers" | "peerCold">>;
+  managedPeerColdGateway?: Required<Pick<UnifiedProxyOptions, "peers" | "peerCold">> & {
+    inventoryCurrent?: () => boolean;
+  };
   executionAdmission?: ExecutionAdmissionConfig;
   managedInferenceHolds?: InferenceHolds;
   selectManagedEngineTransport?: SelectOwnerTransport | undefined;
@@ -2044,6 +2046,25 @@ function ownerAdmissionPause(
   };
 }
 
+function createPeerColdGateway(
+  gateway: NonNullable<StartAgentOptions["managedPeerColdGateway"]>,
+  nodeName: string,
+): UnifiedProxy {
+  const { inventoryCurrent, peerCold } = gateway;
+  const peers = gateway.peers.filter((peer) => peer.id !== nodeName);
+  return createSharedUnifiedProxy({
+    env: { ...process.env, LLAMACTL_UNIFIED_PROXY: "1" },
+    ...(inventoryCurrent === undefined
+      ? { peers, peerCold }
+      : {
+          peerCold: {
+            ...peerCold,
+            inventory: { peers, current: inventoryCurrent, localNodeId: nodeName },
+          },
+        }),
+  });
+}
+
 function coldServingOptions(
   opts: StartAgentOptions,
   nodeName: string,
@@ -2057,14 +2078,7 @@ function coldServingOptions(
     ...opts,
     trustedColdOwner: cold?.forward,
     peerCold: preparePeerColdHandler(opts, nodeName, cold),
-    peerColdGateway:
-      gateway === undefined
-        ? undefined
-        : createSharedUnifiedProxy({
-            ...gateway,
-            peers: gateway.peers.filter((peer) => peer.id !== nodeName),
-            env: { ...process.env, LLAMACTL_UNIFIED_PROXY: "1" },
-          }),
+    peerColdGateway: gateway === undefined ? undefined : createPeerColdGateway(gateway, nodeName),
   };
 }
 

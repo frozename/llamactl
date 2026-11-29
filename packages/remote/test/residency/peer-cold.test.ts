@@ -1,13 +1,17 @@
 import type { ColdEngineDispatch } from "@llamactl/core/residency/engine-forwarder";
+import type { PeerSnapshot } from "@llamactl/core/workloadRuntime";
 
+import { routingCatalog } from "@llamactl/core";
 import { expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { createProxy } from "../../src/proxy/create-proxy.js";
 import { dispatchPinnedPeerCold } from "../../src/proxy/peer-cold-client.js";
 import { createPeerColdHandler, peerColdBodyDigest } from "../../src/residency/peer-cold.js";
 import { mkdtempSync, readFileSync, rmSync } from "../../src/safe-fs.js";
 import { hashToken } from "../../src/server/auth.js";
+import { recordPeerDeclarationDenials } from "../../src/server/peer-declaration-denials.js";
 import { generateSelfSignedCert } from "../../src/server/tls.js";
 
 const token = "fixture-peer-cold-service";
@@ -165,6 +169,88 @@ test("an accepted peer execution with an incomplete non-stream response is unkno
     expect(submissions).toBe(1);
   } finally {
     if (server !== undefined) await server.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a declarative gateway rechecks membership before Execute and presents only the owner service credential", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "llamactl-peer-membership-change-"));
+  let server: Bun.Server<undefined> | undefined;
+  let member = true;
+  const calls: { stage: string; authorization: string | null }[] = [];
+  try {
+    const cert = await generateSelfSignedCert({ dir, commonName: "127.0.0.1" });
+    server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls: { cert: cert.certPem, key: cert.keyPem },
+      fetch(req): Response {
+        const stage = new URL(req.url).pathname.split("/").at(-1) ?? "";
+        calls.push({ stage, authorization: req.headers.get("authorization") });
+        member = false;
+        return stage === "resolve"
+          ? Response.json({ version: 1, receipt: crypto.randomUUID() })
+          : Response.json({ id: "forbidden-execute" });
+      },
+    });
+    const peer = {
+      id: declared.ownerNodeId,
+      endpoint: server.url.origin,
+      certificate: cert.certPem,
+      fingerprint: cert.fingerprint,
+      token: publicToken,
+    };
+    const now = Date.now();
+    const snapshots = new Map<string, PeerSnapshot>([
+      [
+        peer.id,
+        {
+          fetchedAt: now,
+          pressure: "NORMAL",
+          workloads: [],
+          declaredProvenance: {
+            schemaVersion: 1,
+            entries: [
+              {
+                id: declared.id,
+                ownerNodeId: declared.ownerNodeId,
+                workload: declared.workload,
+                kind: "ModelRun",
+                state: "cold",
+                artifactRevision,
+                policyRevision,
+              },
+            ],
+          },
+        },
+      ],
+    ]);
+    recordPeerDeclarationDenials(new Map(), [peer], new Set(), snapshots);
+    const proxy = createProxy({
+      env: { LLAMACTL_UNIFIED_PROXY: "1" },
+      peers: [],
+      nodeId: "gateway",
+      now: () => now,
+      peerSnapshots: snapshots,
+      peerCold: {
+        models: [declared.id],
+        credentialFor: () => token,
+        inventory: { peers: [peer], localNodeId: "gateway", current: () => member },
+      },
+      catalog: () => routingCatalog.buildRouteCatalog({ routes: [], nodeId: "gateway", now }),
+    });
+    const response = await proxy.handleRequest(
+      new Request("http://gateway.invalid/v1/completions", {
+        method: "POST",
+        headers: { authorization: `Bearer ${publicToken}`, "content-type": "application/json" },
+        body: completion,
+      }),
+    );
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ error: { code: "peer_cold_owner_unavailable" } });
+    expect(calls).toEqual([{ stage: "resolve", authorization: `Bearer ${token}` }]);
+  } finally {
+    await server?.stop(true);
     rmSync(dir, { recursive: true, force: true });
   }
 });

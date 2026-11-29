@@ -146,6 +146,35 @@ A `Cooldown` or `MinResidency` planner refusal carries `retryAfterMs`: the remai
 
 `llamactl residency plan --node <name> --to <profile>` prints an `InFlight:` line with the in-flight operation id before `Result:` when the plan reports one (use it with `llamactl residency cancel-operation <operationId> --yes`). An ok, non-noop plan also prints a numbered `Steps:` block after `Peak:`: one line per planned step, with its workloads, `(frees <n> GiB)` on verify-release, `(reserves <n> GiB)` on reserve and `-> <profile>` on publish (`renderResidencyPlan` in `packages/cli/src/commands/residency.ts`). A field an older agent omits is left out of the line (Part of #284).
 
+## Bounded peer cold gateway
+
+A TLS-authenticated gateway with a named `agent.yaml` can opt in to peer cold
+V1 for `POST /v1/completions` by setting `LLAMACTL_UNIFIED_PROXY=1` and adding:
+
+```yaml
+managedPeerColdGateway:
+  version: 1
+  models: [org/exact-model]
+  peers:
+    - node: worker-a
+      credentialRef: file:/var/llamactl/peer-cold-worker-a
+    - node: worker-b
+      credentialRef: env:LLAMACTL_COLD_WORKER_B
+```
+
+List every remote agent in the active kubeconfig cluster, including agents
+that own none of the listed model IDs. Each needs a direct HTTPS endpoint and
+an individual pinned certificate. The gateway checks authenticated snapshots
+from that entire inventory before choosing a cold owner. Unrelated warm
+inference continues through ordinary routing and snapshot polling.
+
+Each `credentialRef` uses `file:/absolute/path`, `env:NAME`, or
+`keychain:service/account` and resolves to a dedicated credential configured on
+that owner for peer cold V1. Ordinary request and snapshot bearers are excluded
+from Resolve and Execute. Peer identities and credentials are bound at
+startup. Restart the gateway with the updated configuration to enable cold
+routing after a membership, pin, policy, or credential change.
+
 ## Direct ModelHost start and stop
 
 The agent's `modelHostStart` and `modelHostStop` procedures (`packages/remote/src/router.ts`) wrap `startModelHost`/`stopModelHost` in `runDirectResidencyStart`/`runDirectResidencyStop` (`packages/remote/src/residency/direct-lifecycle.ts`). `llamactl apply -f` and `llamactl enable` of a ModelHost reach `modelHostStart` (`startModelHostProcess` in `packages/remote/src/workload/apply.ts`), and `llamactl disable` (`disableModelHost`) or deleting a ModelHost reaches `modelHostStop`. The agent's ModelRun `serverStart` and `serverStop` procedures wrap `startServer`/`stopServer` the same way (#517), recording the group from the agent-side ModelRun `llamactl.io/residency-group` label, and deleting a ModelRun reaches `serverStop` (`stopWorkloadForDelete`). A profile switch's own `applyManifest` calls run inside `runInResidencySwitchScope`, where the wrapper neither records nor refuses, because the switch's walk owns the row.

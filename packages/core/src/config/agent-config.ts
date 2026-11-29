@@ -245,6 +245,33 @@ const managedPeerColdCredentials = z
     message: "peer cold credential hashes must be unique",
   });
 
+const PeerColdGatewayCredentialRefSchema = z
+  .string()
+  .regex(/^(?:env:[a-zA-Z_]\w*|file:\/[^\r\n]+|keychain:[^/\r\n]+\/[^\r\n]+)$/);
+
+export const PeerColdGatewayConfigSchema = z
+  .strictObject({
+    version: z.literal(1),
+    models: z.array(z.string().regex(/^[^\s*?]+$/)).min(1),
+    peers: z
+      .array(
+        z.strictObject({
+          node: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/),
+          credentialRef: PeerColdGatewayCredentialRefSchema,
+        }),
+      )
+      .min(1),
+  })
+  .refine(
+    ({ models, peers }) =>
+      new Set(models).size === models.length &&
+      new Set(peers.map(({ node }) => node)).size === peers.length &&
+      new Set(peers.map(({ credentialRef }) => credentialRef)).size === peers.length,
+    { message: "peer cold gateway model IDs, nodes and credential refs must each be unique" },
+  );
+
+export type PeerColdGatewayConfig = z.infer<typeof PeerColdGatewayConfigSchema>;
+
 export const AgentConfigSchema = z.object({
   apiVersion: z.literal("llamactl/v1"),
   kind: z.literal("AgentConfig"),
@@ -274,6 +301,7 @@ export const AgentConfigSchema = z.object({
    * it back as it was read.
    */
   workerRpc: z.unknown().optional(),
+  managedPeerColdGateway: z.unknown().optional(),
   executionAdmission: ExecutionAdmissionSchema.optional(),
   managedColdModelRuns: ManagedColdModelRunsSchema.optional(),
   managedPeerColdCredentials: managedPeerColdCredentials.optional(),
@@ -294,7 +322,12 @@ export type AgentConfig = z.infer<typeof AgentConfigSchema>;
 const LiveCredentialConfigSchema = AgentConfigSchema.omit({ managedPeerColdCredentials: true });
 
 /** The blocks only their readers validate; a re-save keeps their source text. */
-const OPAQUE_BLOCKS = ["workerRpc", "workerRpcRelay", "bearerTokens"] as const;
+const OPAQUE_BLOCKS = [
+  "workerRpc",
+  "workerRpcRelay",
+  "bearerTokens",
+  "managedPeerColdGateway",
+] as const;
 
 interface BlockSource {
   /** The block's value as read, to tell an unchanged block from an edited one. */
@@ -506,6 +539,17 @@ function agentYamlBlockReader<T>(
     }
     return value;
   };
+}
+
+export function peerColdGatewayConfigReader(
+  path: string,
+  nodeName: string,
+): () => PeerColdGatewayConfig | undefined {
+  return agentYamlBlockReader(path, (config) => {
+    if (config.nodeName !== nodeName) return undefined;
+    const parsed = PeerColdGatewayConfigSchema.safeParse(config.managedPeerColdGateway);
+    return parsed.success ? parsed.data : undefined;
+  });
 }
 
 /**
