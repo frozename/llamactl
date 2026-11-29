@@ -289,7 +289,7 @@ function qualificationFlag(stage: string | undefined): string | null {
   return stage === "experimental" || stage === "degraded" ? stage : null;
 }
 
-function qualificationSuffix(row: bench.BenchCompareRow): string {
+export function qualificationSuffix(row: bench.BenchCompareRow): string {
   const stage = qualificationFlag(row.qualificationStage);
   return stage === null ? "" : ` qualification=${stage}`;
 }

@@ -2,6 +2,7 @@ import type { MatrixProvenanceRow } from "./store.js";
 import type { CellRow, EvalProvenance } from "./types.js";
 
 import { PERF_PROVENANCE_DIFF_FIELDS } from "../perf/diff.js";
+import { mdCell } from "./md-cell.js";
 
 export interface ReportOpts {
   runId?: string;
@@ -63,10 +64,6 @@ function fmtMs(value: number): string {
 
 function fmtTps(value: number): string {
   return value.toFixed(2);
-}
-
-function mdField(value: string): string {
-  return value.replaceAll("|", "\\|");
 }
 
 function csvField(value: string): string {
@@ -143,7 +140,7 @@ function renderProvenanceSection(
   for (const row of sorted) {
     for (const field of PERF_PROVENANCE_DIFF_FIELDS) {
       lines.push(
-        `| ${mdField(row.run_id)} | ${mdField(row.model_name)} | ${field} | ${mdField(provenanceValue(row.provenance, field))} |`,
+        `| ${mdCell(row.run_id)} | ${mdCell(row.model_name)} | ${field} | ${mdCell(provenanceValue(row.provenance, field))} |`,
       );
     }
   }
@@ -160,7 +157,7 @@ function renderProvenanceSection(
       const mName = parts[1];
       if (rId !== undefined && mName !== undefined) {
         lines.push(
-          `| ${mdField(rId)} | ${mdField(mName)} | ${ALIAS_MARKER} | unavailable (${NOT_RECORD_REASON}) |`,
+          `| ${mdCell(rId)} | ${mdCell(mName)} | ${ALIAS_MARKER} | unavailable (${NOT_RECORD_REASON}) |`,
         );
       }
     }
@@ -175,9 +172,7 @@ function renderUnavailableList(lookup: Map<string, CellRow>): string[] {
   for (const cell of lookup.values()) {
     const reason = cellUnavailableReason(cell);
     if (reason === null) continue;
-    lines.push(
-      `- ${mdField(cell.model_name)} / ${mdField(cell.workload_name)}: ${mdField(reason)}\n`,
-    );
+    lines.push(`- ${mdCell(cell.model_name)} / ${mdCell(cell.workload_name)}: ${mdCell(reason)}\n`);
   }
   return lines.length > 0 ? ["## Unavailable cells", "", ...lines, ""] : [];
 }
@@ -200,10 +195,10 @@ function renderWinnerList(workloads: string[], lookup: Map<string, CellRow>): st
     }
     if (!winner) {
       const hasCells = [...lookup.values()].some((cell) => cell.workload_name === workload);
-      if (hasCells) return `- ${mdField(workload)}: unavailable (no cell scored any rows)`;
+      if (hasCells) return `- ${mdCell(workload)}: unavailable (no cell scored any rows)`;
       return `- ${workload}: -`;
     }
-    return `- ${mdField(workload)}: **${mdField(winner.model_name)}** (${mdField(fmtMetric(winner.primary_metric_value))})`;
+    return `- ${mdCell(workload)}: **${mdCell(winner.model_name)}** (${mdCell(fmtMetric(winner.primary_metric_value))})`;
   });
   return ["## Per-workload winner", "", ...lines, ""].join("\n");
 }
@@ -216,9 +211,9 @@ export function renderMarkdownReport(cells: CellRow[], opts: ReportOpts = {}): s
     models.map((model) => {
       const values = workloads.map((workload) => {
         const mapped = mapper(lookup.get(cellKey(model, workload)));
-        return mdField(mapped === "" ? "-" : mapped);
+        return mdCell(mapped === "" ? "-" : mapped);
       });
-      return `| ${[mdField(model), ...values].join(" | ")} |`;
+      return `| ${[mdCell(model), ...values].join(" | ")} |`;
     });
   const sections: string[] = [
     "# Matrix report",
@@ -228,13 +223,13 @@ export function renderMarkdownReport(cells: CellRow[], opts: ReportOpts = {}): s
     "",
     `## Primary metric (${primaryMetricName})`,
     "",
-    `| ${["Model", ...workloads.map(mdField)].join(" | ")} |`,
+    `| ${["Model", ...workloads.map(mdCell)].join(" | ")} |`,
     `| ${["--", ...workloads.map(() => "--")].join(" | ")} |`,
     ...sectionRows("primary_metric", (cell) => pivotValue("primary_metric", cell)),
     "",
     `## Latency (p50 / p95, ms)`,
     "",
-    `| ${["Model", ...workloads.map(mdField)].join(" | ")} |`,
+    `| ${["Model", ...workloads.map(mdCell)].join(" | ")} |`,
     `| ${["--", ...workloads.map(() => "--")].join(" | ")} |`,
     ...models.map((model) => {
       const values = workloads.map((workload) => {
@@ -242,34 +237,34 @@ export function renderMarkdownReport(cells: CellRow[], opts: ReportOpts = {}): s
         if (!cell) return "-";
         const reason = cellUnavailableReason(cell);
         return reason !== null
-          ? mdField("unavailable")
-          : mdField(`${fmtMs(cell.latency_p50_ms)} / ${fmtMs(cell.latency_p95_ms)}`);
+          ? mdCell("unavailable")
+          : mdCell(`${fmtMs(cell.latency_p50_ms)} / ${fmtMs(cell.latency_p95_ms)}`);
       });
-      return `| ${[mdField(model), ...values].join(" | ")} |`;
+      return `| ${[mdCell(model), ...values].join(" | ")} |`;
     }),
     "",
     `## Throughput (tps)`,
     "",
-    `| ${["Model", ...workloads.map(mdField)].join(" | ")} |`,
+    `| ${["Model", ...workloads.map(mdCell)].join(" | ")} |`,
     `| ${["--", ...workloads.map(() => "--")].join(" | ")} |`,
     ...models.map((model) => {
       const values = workloads.map((workload) => {
         const value = pivotValue("throughput_tps", lookup.get(cellKey(model, workload)));
-        return value ? mdField(value) : "-";
+        return value ? mdCell(value) : "-";
       });
-      return `| ${[mdField(model), ...values].join(" | ")} |`;
+      return `| ${[mdCell(model), ...values].join(" | ")} |`;
     }),
     "",
     `## Errors`,
     "",
-    `| ${["Model", ...workloads.map(mdField)].join(" | ")} |`,
+    `| ${["Model", ...workloads.map(mdCell)].join(" | ")} |`,
     `| ${["--", ...workloads.map(() => "--")].join(" | ")} |`,
     ...models.map((model) => {
       const values = workloads.map((workload) => {
         const cell = lookup.get(cellKey(model, workload));
-        return cell ? mdField(String(cell.errors)) : "-";
+        return cell ? mdCell(String(cell.errors)) : "-";
       });
-      return `| ${[mdField(model), ...values].join(" | ")} |`;
+      return `| ${[mdCell(model), ...values].join(" | ")} |`;
     }),
     "",
     ...renderUnavailableList(lookup),
