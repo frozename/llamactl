@@ -1632,6 +1632,49 @@ lifecycle refuses with "... run the server externally"
 `packages/eval/src/matrix/lifecycle.ts`). The `gufo-glm53-exp`
 template is a `ModelHost` with `engine: llamacpp`, not the `gufo` engine.
 
+### Flag refusals for eval perf
+
+Flags are given as `--flag value` or `--flag=value`. Every refusal below
+prints `eval perf: <message>` on stderr and exits 1 (`parsePerfArgv`,
+`parseSingleArg` and `fail`, `packages/cli/src/commands/eval-perf.ts`).
+
+An unknown flag refuses with `eval perf: unknown flag '<arg>'`, so a
+mistyped flag never starts a suite. A bare argument refuses with
+`eval perf: unexpected argument '<arg>'`; `eval perf` takes no positional
+input. Giving the boolean a value refuses with
+`eval perf: --launch takes no value`: `--launch=1` is a refusal, not a
+truthy value.
+
+A valued flag given twice refuses with
+`eval perf: <flag> given more than once`, and a repeated boolean refuses
+with `eval perf: --launch given more than once`, so a later flag never
+silently overrides an earlier one.
+
+A valued flag with no value refuses with
+`eval perf: missing value for <flag>`, and so does one whose next token
+starts with `--` (`takeSeparateValue`). For example, `--quant --launch`
+refuses instead of taking `--launch` as the quant label. To pass launch
+flags that start with `--`, use the inline form, e.g.
+`--flags=--ctx-size 4096`. A separate value that starts with a single `-`
+is still taken as the value: `--pid -5` reaches the positive-integer check
+and refuses with `--pid must be a positive integer`.
+
+A blank or whitespace-only value for `--binary`, `--db`, `--gguf`,
+`--quant` or `--run-id` (`NON_BLANK_VALUE_FLAGS`, `isMissingValue`) also
+refuses with `missing value for <flag>`, because nothing validates them
+later: a blank `--db` would open an anonymous temp store, and a blank
+`--run-id` would store a run that no perf diff can address. The other
+valued flags refuse an empty value with their own message. `--flags=`
+stays an explicit empty launch-flag list, recorded as `flags: []` rather
+than null.
+
+The argv is parsed first in `runEvalPerf`, so every refusal here happens
+before the engine is contacted and before a perf store is opened.
+
+Coverage: `packages/cli/test/eval-perf-strict-flags.test.ts`. `perf-diff`
+applies the same contract with its own `perf-diff:` prefix, see
+[Comparing perf runs for an arm](#comparing-perf-runs-for-an-arm).
+
 ### Scheduled perf suites for an arm
 
 A schedule is the recurring alternative to `eval perf` for an arm that is
