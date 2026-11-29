@@ -159,7 +159,7 @@ managedPeerColdGateway:
     - node: worker-a
       credentialRef: file:/var/llamactl/peer-cold-worker-a
     - node: worker-b
-      credentialRef: env:LLAMACTL_COLD_WORKER_B
+      credentialRef: env:PEER_COLD_WORKER_B
 ```
 
 List every remote agent in the active kubeconfig cluster, including agents
