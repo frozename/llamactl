@@ -139,9 +139,7 @@ function fence(group: ExecutionGroup): void {
   group.unconfirmed.abort();
 }
 
-type CancelEngineBody = (
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-) => Promise<boolean | undefined>;
+type CancelEngineBody = (closeBody: () => Promise<void>) => Promise<boolean | undefined>;
 
 /** A disconnected client must not make a still-running engine slot available. */
 function bindEngineBody(
@@ -201,7 +199,7 @@ function bindEngineBody(
       return;
     }
     aborting = true;
-    void cancelEngine(reader).then(
+    void cancelEngine(() => reader.cancel()).then(
       (confirmed) => {
         if (confirmed !== undefined) {
           settle(confirmed);
@@ -356,13 +354,13 @@ async function forwardEngineResponse(
     "text/event-stream";
   const cancel: CancelEngineBody | undefined =
     abort !== undefined && response.ok && isEventStream
-      ? async (reader): Promise<boolean | undefined> =>
+      ? async (closeBody): Promise<boolean | undefined> =>
           await cancelCountedPeerEngine(
             dispatch,
             hard,
             async (): Promise<void> => {
               abort.abort();
-              await reader.cancel().catch(() => undefined);
+              await closeBody().catch(() => undefined);
             },
             transport,
           )
