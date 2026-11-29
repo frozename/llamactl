@@ -1129,16 +1129,24 @@ model pin, and a degraded one is demoted behind healthy candidates. The
 stage is the current one, not the stage at record time, so re-pinning a rel
 restages every row that names it.
 
-The Ops Chat tools of the same names do not carry the flag
-(`packages/remote/src/ops-chat/dispatch.ts`): `llamactl.promotions.list`
-maps to the router's `promotions` query and `llamactl.bench.history` maps
-to `benchHistory` (`packages/remote/src/router.ts`), and both procedures
-return the rows without `qualificationStage`. `benchHistory` also returns
-the legacy rows, each marked `kind: "legacy"`, sorts them oldest first and
-returns the last `limit` rows.
+The Ops Chat tools of the same names, `llamactl.promotions.list` and
+`llamactl.bench.history`, carry the flag too
+(`packages/remote/src/ops-chat/dispatch.ts`). Ops Chat
+`llamactl.promotions.list` maps to the router's `promotions` query and
+`llamactl.bench.history` maps to `benchHistory`
+(`packages/remote/src/router.ts`). Both procedures return the rows without
+`qualificationStage`; the Ops Chat dispatch adds it afterwards, from the same
+`catalogQualificationStages` map. Ops Chat `llamactl.promotions.list` passes
+the rows through `flagPromotionStages`, as the MCP tool does. Ops Chat
+`llamactl.bench.history` flags each row by its rel and leaves order, filter
+and limit to the procedure. `benchHistory` also returns the legacy rows, each
+marked `kind: "legacy"`, sorts them oldest first and returns the last
+`limit` rows, so in Ops Chat a legacy row is flagged like a current one. No
+other Ops Chat tool carries the flag.
 
-Covered by `packages/mcp/test/promotions-list-qualification-tool.test.ts`
-and `packages/mcp/test/bench-history-qualification-tool.test.ts`.
+Covered by `packages/mcp/test/promotions-list-qualification-tool.test.ts`,
+`packages/mcp/test/bench-history-qualification-tool.test.ts` and
+`packages/remote/test/ops-chat-qualification-stage.test.ts`.
 
 ## Exclusive-window runbook
 
