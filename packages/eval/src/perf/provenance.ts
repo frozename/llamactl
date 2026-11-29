@@ -39,7 +39,14 @@ export interface ProvenanceInput {
 
 const DIGEST_RE = /^[0-9a-f]{64}$/;
 const ENGINE_VERSION_RE = /version:?\s+(\S+)(?:\s+\(([0-9a-f]{7,40})\))?/i;
-const HF_SNAPSHOT_RE = /\/snapshots\/([0-9a-f]{40,})\//;
+// Captures whole snapshot segments; HF_COMMIT_RE decides whether one is a
+// revision, so an over-long hash becomes a named reason instead of a silent
+// truncated match. Every occurrence is scanned so an unrelated earlier
+// `snapshots/` directory (e.g. a backup mount) does not shadow the HF one.
+const HF_SNAPSHOT_RE = /\/snapshots\/([^/]+)(?=\/)/g;
+// The HF hub cache shape: models--<org>--<repo>/snapshots/<rev>/.
+const HF_CACHE_SNAPSHOT_RE = /\/models--[^/]+\/snapshots\/([^/]+)(?=\/)/g;
+const HF_COMMIT_RE = /^[0-9a-f]{40}$/;
 const VERSION_TIMEOUT_MS = 5000;
 
 interface Draft {
@@ -190,6 +197,15 @@ function collectHfRevision(input: ProvenanceInput, gguf: string | null, draft: D
     draft.hf_revision = derived;
     return;
   }
+  const segment = hfSnapshotSegment(gguf);
+  if (segment !== null) {
+    draft.unavailable.hf_revision = reasonFor(
+      input,
+      "hf_revision",
+      `gguf path snapshot directory '${segment}' is not a 40-character lowercase hex HF commit`,
+    );
+    return;
+  }
   draft.unavailable.hf_revision = reasonFor(
     input,
     "hf_revision",
@@ -280,9 +296,23 @@ export function parseEngineVersionOutput(text: string): EngineVersionInfo {
   return { version: match[1] ?? null, commit: match[2] ?? null };
 }
 
+function snapshotSegments(path: string, re: RegExp): string[] {
+  return Array.from(path.matchAll(re), (m) => m[1]).filter(
+    (seg): seg is string => seg !== undefined,
+  );
+}
+
+// The last snapshot segment under an HF cache `models--*/snapshots/` directory,
+// or null when the path has no HF cache shape.
+export function hfSnapshotSegment(path: string): string | null {
+  return snapshotSegments(path, HF_CACHE_SNAPSHOT_RE).at(-1) ?? null;
+}
+
+// The last `snapshots/<seg>/` segment that is an exact 40-character lowercase
+// hex commit, scanning past non-commit `snapshots/` directories.
 export function hfRevisionFromPath(path: string): string | null {
-  const match = HF_SNAPSHOT_RE.exec(path);
-  return match?.[1] ?? null;
+  const commits = snapshotSegments(path, HF_SNAPSHOT_RE).filter((seg) => HF_COMMIT_RE.test(seg));
+  return commits.at(-1) ?? null;
 }
 
 export interface ProvenanceSpawnResult {
