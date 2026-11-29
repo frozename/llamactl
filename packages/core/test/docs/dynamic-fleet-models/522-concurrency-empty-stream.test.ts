@@ -23,7 +23,7 @@ describe("#522 concurrency empty-stream evidence", () => {
     }
   });
 
-  test("S2 source pin: readEventStream counts deltas when usage is zero", () => {
+  test("S2 source pin: readEventStream counts deltas when usage is absent", () => {
     const body = enclosingBody(
       readOrEmpty(join(REPO, "packages/eval/src/perf/client.ts")),
       "async function readEventStream(",
@@ -42,7 +42,14 @@ describe("#522 concurrency empty-stream evidence", () => {
       join(REPO, "packages/eval/test/perf/runner-concurrency-empty-stream.test.ts"),
     );
 
-    expect(src).toContain("1 of 2 concurrent streams produced no completion tokens");
+    for (const needle of [
+      "1 of 2 concurrent streams produced no completion tokens",
+      "no measurable throughput",
+      "counts its content deltas",
+      "body-less",
+    ]) {
+      expect(src, needle).toContain(needle);
+    }
   });
 
   test("D1 doc pin: concurrency slots document empty-stream unavailability", () => {
@@ -51,6 +58,8 @@ describe("#522 concurrency empty-stream evidence", () => {
       "the whole level is recorded `unavailable`",
       "zero or non-finite completion tokens",
       "a broken serving path, not slow throughput",
+      "in a c1, c2 or c4 burst",
+      "The other levels and the decode metrics are still recorded.",
       "`runConcurrencyLevel`",
       "`packages/eval/src/perf/runner.ts`",
     ]) {
@@ -62,6 +71,9 @@ describe("#522 concurrency empty-stream evidence", () => {
     for (const needle of [
       "`usage.completion_tokens`",
       "count of content deltas",
+      "when the engine sends no usage",
+      "no finite `completion_tokens`",
+      "0 for a response with no body",
       "`readEventStream`",
       "`packages/eval/src/perf/client.ts`",
     ]) {

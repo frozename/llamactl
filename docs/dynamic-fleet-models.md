@@ -1619,7 +1619,8 @@ concurrency <level>` (`runConcurrencyLevel`,
 
 Every stream in a burst must produce tokens. A stream's count is its
 `usage.completion_tokens`, or its count of content deltas when the
-engine sends no usage, and 0 for a response with no body
+engine sends no usage or no finite `completion_tokens` in it, and 0 for
+a response with no body
 (`readEventStream`, `packages/eval/src/perf/client.ts`). When any stream
 in a c1, c2 or c4 burst ends cleanly with zero or non-finite completion
 tokens, the whole level is recorded `unavailable` as `<empty> of <level>
@@ -1630,8 +1631,9 @@ is a broken serving path, not slow throughput, so one empty stream makes
 c2 or c4 `unavailable` rather than recording a low `c2_tps` or `c4_tps`.
 The other levels and the decode metrics are still recorded. A burst
 whose streams all produced tokens, but whose total tokens over elapsed
-seconds is not a positive finite number, records `no measurable
-throughput`. The cases are pinned in
+seconds is not a positive finite number (zero or negative elapsed
+time), records `no measurable throughput`. These cases, the
+content-delta fallback and the body-less response are pinned in
 `packages/eval/test/perf/runner-concurrency-empty-stream.test.ts`.
 
 Without a declared count — that is, without `--slots`, scheduled suite
