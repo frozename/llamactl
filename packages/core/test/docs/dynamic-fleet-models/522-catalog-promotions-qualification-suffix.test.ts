@@ -1,6 +1,6 @@
 // Part of #522: catalog promotions qualification suffix
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import type { QualificationStage } from "../../../src/qualification/stages.js";
 import type { PresetOverride } from "../../../src/schemas.js";
@@ -12,7 +12,8 @@ import {
   qualificationOverridesFileFor,
   writeQualificationOverride,
 } from "../../../src/qualification/overrides.js";
-import { catalogQualificationStages } from "../../../src/workloadRuntime.js";
+import { mkdirSync, writeFileSync } from "../../../src/safe-fs.js";
+import { catalogQualificationStages, customCatalogFileFor } from "../../../src/workloadRuntime.js";
 import { envForTemp, makeTempRuntime } from "../../helpers.js";
 import { enclosingBody, flat, readOrEmpty, REPO, sectionBody } from "./helpers.js";
 
@@ -68,6 +69,15 @@ describe("#522 catalog promotions qualification suffix", () => {
       author: "ops",
       reason: "doc test",
     });
+  }
+
+  function seedCatalogStage(stage: QualificationStage): void {
+    const file = customCatalogFileFor(resolveEnv(env));
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(
+      file,
+      `acme\tacme label\texp\tcustom\tcustom\t${REL}\torg/acme\tgguf\t{"qualification":{"stage":"${stage}"}}\n`,
+    );
   }
 
   function listed(): string {
@@ -131,6 +141,25 @@ describe("#522 catalog promotions qualification suffix", () => {
 
     pin("pin", "experimental");
     expect(listed()).toBe(`${plain} qualification=experimental`);
+  });
+
+  test("T4b: a pin written before a later applied row still wins", () => {
+    pin("pin", "experimental");
+    expect(listed()).toBe(`${plain} qualification=experimental`);
+
+    pin("applied", "degraded");
+    expect(listed()).toBe(`${plain} qualification=experimental`);
+  });
+
+  test("T4c: a custom catalog stage is replaced by an applied row and then by a pin", () => {
+    seedCatalogStage("experimental");
+    expect(listed()).toBe(`${plain} qualification=experimental`);
+
+    pin("applied", "degraded");
+    expect(listed()).toBe(`${plain} qualification=degraded`);
+
+    pin("pin", "validated");
+    expect(listed()).toBe(plain);
   });
 
   test("T5: a remote --node read is unflagged", () => {
