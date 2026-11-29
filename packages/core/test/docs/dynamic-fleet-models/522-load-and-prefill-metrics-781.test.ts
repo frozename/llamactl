@@ -103,7 +103,7 @@ describe("#522 load and prefill metrics (#781)", () => {
     const resolveOrder = [
       "run.opts.ctx ?? null",
       "run.opts.provenance.ctx",
-      "ctxFromModelsPayload(await run.client.listModels())",
+      "ctxFromModelsPayload(await run.client.listModels(), run.opts.model_name)",
     ];
     let cursor = -1;
     for (const needle of resolveOrder) {
@@ -132,12 +132,14 @@ describe("#522 load and prefill metrics (#781)", () => {
     expect(ctxAt).toBeLessThan(prefillAt);
     for (const needle of [
       "Prefill runs after the load phase",
-      "the suite's `ctx` option (`--ctx` on `eval perf`), then the provenance `ctx`, then the first `/v1/models` entry's `context_length`, `max_model_len`, `meta.n_ctx` or `meta.n_ctx_train`",
+      "the suite's `ctx` option (`--ctx` on `eval perf`), then the provenance `ctx`, then the `context_length`, `max_model_len`, `meta.n_ctx` or `meta.n_ctx_train` of the `/v1/models` entry whose `id` is the suite's model name, or of the only entry when the engine lists exactly one",
+      "another served model's context is never borrowed",
       "(`resolveModelCtx`, `packages/eval/src/perf/runner.ts`)",
       "`model context unknown`",
     ]) {
       expect(sec, needle).toContain(needle);
     }
+    expect(sec).not.toContain("first `/v1/models` entry");
   });
 
   // Kills: changing any prefill reason or the 8-token tolerance, moving

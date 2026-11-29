@@ -234,10 +234,24 @@ async function runLoadPhase(run: PerfSuiteRun): Promise<void> {
   run.observeGtt(await readPeakGtt(run.opts.readers, run.opts.readerReasons));
 }
 
-function ctxFromModelsPayload(payload: unknown): number | null {
+// The /v1/models entry for the model under test: the entry whose id is
+// modelName, else the only entry when the engine lists exactly one (e.g. a
+// llama-server alias such as "local"). Several entries with no match yield
+// null: another served model's context is never borrowed (#521).
+function modelsPayloadEntry(payload: unknown, modelName: string): Record<string, unknown> | null {
   const data = asRecord(payload)?.["data"];
   if (!Array.isArray(data)) return null;
-  const entry = asRecord((data as unknown[])[0]);
+  const entries = (data as unknown[]).flatMap((item) => {
+    const record = asRecord(item);
+    return record === null ? [] : [record];
+  });
+  const match = entries.find((entry) => entry["id"] === modelName);
+  if (match !== undefined) return match;
+  return entries.length === 1 ? (entries[0] ?? null) : null;
+}
+
+function ctxFromModelsPayload(payload: unknown, modelName: string): number | null {
+  const entry = modelsPayloadEntry(payload, modelName);
   if (entry === null) return null;
   const meta = asRecord(entry["meta"]);
   // meta.n_ctx_train is only an upper bound for the served -c; any
@@ -262,7 +276,7 @@ async function resolveModelCtx(run: PerfSuiteRun): Promise<number | null> {
   const fromProvenance = run.opts.provenance.ctx;
   if (fromProvenance !== null && fromProvenance > 0) return fromProvenance;
   try {
-    return ctxFromModelsPayload(await run.client.listModels());
+    return ctxFromModelsPayload(await run.client.listModels(), run.opts.model_name);
   } catch {
     return null;
   }
