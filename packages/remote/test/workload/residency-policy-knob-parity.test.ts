@@ -19,12 +19,18 @@ import {
 import { describe, expect, test } from "bun:test";
 import { join, resolve } from "node:path";
 
+import { createResidencyRankingSource } from "../../src/proxy/residency-ranking.js";
 import {
   effectiveResidencyPolicy,
   RESIDENCY_POLICY_KNOBS,
 } from "../../src/residency/procedures.js";
 import { existsSync, readFileSync } from "../../src/safe-fs.js";
-import { NodeRunSchema, ResidencyPolicySchema } from "../../src/workload/noderun-schema.js";
+import {
+  type NodeRun,
+  type NodeRunResidency,
+  NodeRunSchema,
+  ResidencyPolicySchema,
+} from "../../src/workload/noderun-schema.js";
 
 type Knob = keyof ResidencyPolicy;
 
@@ -88,21 +94,34 @@ const ACCEPTED: Record<Knob, readonly number[]> = {
 };
 
 const REPO = resolve(import.meta.dir, "../../../..");
-const RANKING_SOURCE = join(REPO, "packages/remote/src/proxy/residency-ranking.ts");
 const REMOTE_INDEX = join(REPO, "packages/remote/src/index.ts");
 
 function readOrEmpty(path: string): string {
   return existsSync(path) ? readFileSync(path, "utf8") : "";
 }
 
-// The span of `signature` through the first later line that is exactly "}", so
-// a knob mention elsewhere in the file cannot satisfy a body pin.
-function functionBody(text: string, signature: string): string {
-  const start = text.indexOf(signature);
-  if (start === -1) return "";
-  const lines = text.slice(start).split("\n");
-  const close = lines.findIndex((line, index) => index > 0 && line === "}");
-  return close === -1 ? text.slice(start) : lines.slice(0, close + 1).join("\n");
+const RANKING_NODE = "mac-mini";
+
+function rankingNodeRun(residency: NodeRunResidency): NodeRun {
+  return NodeRunSchema.parse({
+    apiVersion: "llamactl/v1",
+    kind: "NodeRun",
+    metadata: { name: RANKING_NODE },
+    spec: { node: RANKING_NODE, residency },
+  });
+}
+
+// The policy the ranker actually receives: the cached ranking source's
+// policy() for a NodeRun carrying `residency`, read through the real copy.
+function rankingPolicy(residency: NodeRunResidency): Partial<ResidencyPolicy> | null {
+  const source = createResidencyRankingSource({
+    env: { LLAMACTL_NODE_NAME: RANKING_NODE },
+    nodeId: "local",
+    listNodeRuns: () => [rankingNodeRun(residency)],
+    readStore: () => ({ path: "/nonexistent/residency.json", present: false }),
+    now: () => 1_000_000,
+  });
+  return source.policy();
 }
 
 function sorted(values: readonly string[]): string[] {
@@ -141,14 +160,16 @@ describe("#519 residency knob lists", () => {
     expect(Object.isFrozen(DEFAULT_RESIDENCY_POLICY)).toBe(true);
   });
 
-  test("the ranking input copy carries every knob except the parse-only idle window", () => {
-    const body = functionBody(readOrEmpty(RANKING_SOURCE), "function toPartialResidencyPolicy(");
-    expect(body).not.toBe("");
+  test("the ranking input carries every knob value except the parse-only idle window", () => {
+    // idleEvictSeconds stays out of the ranking path on purpose: it is
+    // operator-invoked only, so the ranker must never see it.
     for (const knob of KNOBS) {
-      // idleEvictSeconds stays out of the ranking path on purpose: it is
-      // operator-invoked only, so the ranker must never see it.
-      expect(body.includes(`residency.${knob}`)).toBe(knob !== "idleEvictSeconds");
+      const policy = rankingPolicy(ResidencyPolicySchema.parse({ [knob]: OVERRIDES[knob] }));
+      expect(policy).toEqual(knob === "idleEvictSeconds" ? {} : { [knob]: OVERRIDES[knob] });
     }
+    const full = rankingPolicy(ResidencyPolicySchema.parse({ ...OVERRIDES }));
+    const { idleEvictSeconds: _idle, ...ranked } = OVERRIDES;
+    expect(full).toEqual(ranked);
   });
 
   test("the package entry re-exports the canonical list", () => {
@@ -241,6 +262,18 @@ describe("#519 effective policy read-out", () => {
     for (const entry of reported.knobs) {
       expect(entry.value).toBe(OVERRIDES[entry.name]);
       expect(entry.defaulted).toBe(false);
+    }
+  });
+
+  test("a resolver-rejected raw value reports the default as defaulted", () => {
+    // The margin bounds the resolver clamps away (0 and above 1): the read-out
+    // must report the effective default, not echo the raw value as set.
+    for (const raw of [0, 1.25]) {
+      const reported = effectiveResidencyPolicy({ safetyMarginRatio: raw });
+      const entry = reported.knobs.find((knob) => knob.name === "safetyMarginRatio");
+      expect(entry).toBeDefined();
+      expect(entry?.value).toBe(DEFAULTS.safetyMarginRatio);
+      expect(entry?.defaulted).toBe(true);
     }
   });
 
