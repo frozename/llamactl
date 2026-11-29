@@ -898,7 +898,7 @@ function applyProfileFailureLine(result: ResidencyApplyProfileView): string {
   const retry = formatRefusalRetry(result.refusal?.retryAfterMs);
   const retryText = retry === null ? "" : `; retry in ${retry}`;
   const head =
-    detail === "" && result.refusal === undefined
+    detail === ""
       ? "residency apply-profile: " + reason
       : "residency apply-profile: " + reason + ": " + detail;
   return (

@@ -225,6 +225,56 @@ describe("#284 apply-profile failure operation ids", () => {
     expect(stderr).toBe("residency apply-profile: Cooldown: x\n");
   });
 
+  test("F10: empty-string operation and in-flight ids add nothing", async () => {
+    const payload = applyProfilePayload({
+      dryRun: false,
+      outcome: "failed",
+      refusal: { reason: "ControllerActive", detail: "x" },
+      operationId: "",
+      inFlightOperationId: "",
+    });
+
+    const { code, stdout, stderr } = await runApplyProfile(payload, WET_ARGV);
+
+    expect(code).toBe(1);
+    expect(stdout).toBe("");
+    expect(stderr).not.toContain("; operation:");
+    expect(stderr).not.toContain("; in flight:");
+    expect(stderr).toBe("residency apply-profile: ControllerActive: x\n");
+  });
+
+  test("F11: a refusal with an empty detail omits the dangling separator", async () => {
+    const payload = applyProfilePayload({
+      dryRun: true,
+      outcome: "refused",
+      refusal: { reason: "Cooldown", detail: "" },
+    });
+
+    const { code, stdout, stderr } = await runApplyProfile(payload, DRY_ARGV);
+
+    expect(code).toBe(1);
+    expect(stdout).toBe("");
+    expect(stderr).toBe("residency apply-profile: Cooldown\n");
+  });
+
+  test("F12: operation id is printed before the in-flight id", async () => {
+    const payload = applyProfilePayload({
+      dryRun: false,
+      outcome: "failed",
+      operationId: "op-own-6",
+      inFlightOperationId: "op-other-7",
+      refusal: { reason: "NodeBusy", detail: "x" },
+    });
+
+    const { code, stdout, stderr } = await runApplyProfile(payload, WET_ARGV);
+
+    expect(code).toBe(1);
+    expect(stdout).toBe("");
+    expect(stderr).toBe(
+      "residency apply-profile: NodeBusy: x; operation: op-own-6; in flight: op-other-7\n",
+    );
+  });
+
   test("F9: --json output is unchanged by failure-id text rendering", async () => {
     const payload = nodeBusyPayload();
 
