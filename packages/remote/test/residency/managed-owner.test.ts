@@ -71,7 +71,10 @@ test("an owner marker blocks unmanaged engine lifecycle on the same runtime root
   }
 });
 
-test("managed agent activation obtains a fresh quiet swap window before installing ownership", async () => {
+test.each([
+  { label: "before installing ownership", coldRegistration: false },
+  { label: "after staging cold registration", coldRegistration: true },
+])("managed agent obtains a fresh quiet swap window $label", async ({ coldRegistration }) => {
   const dir = mkdtempSync(join(tmpdir(), "llamactl-managed-quiet-swap-"));
   const runtimeDir = join(dir, "runtime");
   const workloadsDir = join(dir, "workloads");
@@ -91,7 +94,8 @@ test("managed agent activation obtains a fresh quiet swap window before installi
     tokenHash: createHash("sha256").update("quiet-swap-fixture").digest("hex"),
   };
   let running: RunningAgent | undefined;
-  let markedWhilePending = false;
+  let markedBeforeFirstProof = false;
+  let reads = 0;
   const audit: ManagedCapacityAudit[] = [];
   try {
     saveNodeRun(
@@ -106,21 +110,35 @@ spec:
 `),
       workloadsDir,
     );
-    running = await startManagedAgentServer(opts, name, {
-      readCapacity: (includeSwapIo) => ({
-        ...capacityFixture,
-        observedAtMs: Date.now(),
-        swapUsedBytes: 48 * 1024 ** 2,
-        ...(includeSwapIo
-          ? { swapIo: { monotonicAtMs: performance.now(), inPages: 10, outPages: 20 } }
+    running = await startManagedAgentServer(
+      {
+        ...opts,
+        ...(coldRegistration
+          ? {
+              managedColdModelRuns: [
+                { workload: "cold", sha256: "a".repeat(64), maxArtifactBytes: 1 },
+              ],
+            }
           : {}),
-      }),
-      onCapacityAudit(entry): void {
-        if (entry.refusal === "ManagedCapacity: SwapIoWindowPending")
-          markedWhilePending ||= existsSync(marker);
-        audit.push(entry);
       },
-    });
+      name,
+      {
+        readCapacity: (includeSwapIo) => {
+          // The fourth observation follows cold registration, which may outlast the swap proof.
+          const monotonicAtMs = performance.now() + (++reads >= 4 ? 6_000 : 0);
+          return {
+            ...capacityFixture,
+            observedAtMs: Date.now(),
+            swapUsedBytes: 48 * 1024 ** 2,
+            ...(includeSwapIo ? { swapIo: { monotonicAtMs, inPages: 10, outPages: 20 } } : {}),
+          };
+        },
+        onCapacityAudit(entry): void {
+          if (audit.length === 0) markedBeforeFirstProof = existsSync(marker);
+          audit.push(entry);
+        },
+      },
+    );
     expect(audit).toContainEqual({
       nodeName: name,
       phase: "bootstrap",
@@ -132,7 +150,10 @@ spec:
       ledgerCeilingGiB: 24,
       launchHeadroomGiB: 40,
     });
-    expect(markedWhilePending).toBe(false);
+    expect(
+      audit.filter(({ refusal }) => refusal === "ManagedCapacity: SwapIoWindowPending"),
+    ).toHaveLength(coldRegistration ? 2 : 1);
+    expect(markedBeforeFirstProof).toBe(false);
     expect(existsSync(marker)).toBe(true);
   } finally {
     await running?.stop();

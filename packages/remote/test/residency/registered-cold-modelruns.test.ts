@@ -347,7 +347,7 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
     let bootCount = 0;
     async function boot(): Promise<string> {
       const result = join(dir, `started-${String(++bootCount)}`);
-      const inputs = { opts, node: NODE, capacity: verifiedCapacity.readCapacity?.(), result };
+      const inputs = { opts, node: NODE, capacity: verifiedCapacity.readCapacity?.(false), result };
       const spawn = Bun.spawn([process.execPath, "-e", program, JSON.stringify(inputs)], {
         env: { ...process.env, ...env },
         stdin: "ignore",

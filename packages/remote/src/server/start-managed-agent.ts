@@ -82,8 +82,7 @@ async function stageColdModelRuns(
     runtime.readColdResidentGeneration,
   );
   verifyExclusive();
-  const refusal = runtime.verifyActivation();
-  if (refusal !== undefined) throw new Error(refusal);
+  await verifyOwnerActivation(runtime, verifyExclusive);
   return cold === undefined
     ? {}
     : {
