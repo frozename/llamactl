@@ -293,3 +293,64 @@ describe("#517 bench exclusive-group normalized relative targets", () => {
     expect(existsSync(benchMarker)).toBe(false);
   }, 20_000);
 });
+
+// One custom-catalog row per [id, rel] keyed in the occupied group.
+function writeCustomCatalog(rows: readonly (readonly [string, string])[]): void {
+  const catalogFile = join(tmp, "custom-catalog.tsv");
+  writeFileSync(
+    catalogFile,
+    rows
+      .map(
+        ([id, rel]) =>
+          `${id}\t${id}\tcustom\tcustom\tcustom\t${rel}\tlocal/${id}\tgguf\t{"residencyGroup":"${GROUP}"}\n`,
+      )
+      .join(""),
+  );
+  Object.assign(process.env, { LOCAL_AI_CUSTOM_CATALOG_FILE: catalogFile });
+}
+
+function occupiedRefusal(id: string): string {
+  return `residency lifecycle refused ${id} downloaded -> loading: ExclusiveGroupOccupied: exclusive group ${GROUP} is held by peer-qwen in state ready`;
+}
+
+const RAW_REL = "./Raw-GGUF/raw-Q4_K_M.gguf";
+const RAW_CANON = "Raw-GGUF/raw-Q4_K_M.gguf";
+const ESCAPE_REL = `../elsewhere/${UNCATALOGUED_REL}`;
+
+describe("#517 benchLaunchRefusal raw-spelling fallback and escape guard", () => {
+  // Kills: dropping the raw fallback (candidates = [gateRel] only). The row
+  // is keyed on the non-canonical spelling, so only the raw candidate hits.
+  test("F1: a custom row keyed on a non-canonical spelling is refused under the raw id", () => {
+    seedReady("peer-qwen");
+    writeCustomCatalog([["raw-only", RAW_REL]]);
+    expect(benchLaunchRefusal(RAW_REL)).toBe(occupiedRefusal(RAW_REL));
+  }, 20_000);
+
+  // Kills: reversing the candidate order. With rows for both spellings the
+  // canonical row wins, so the refusal names the canonical rel.
+  test("F2: the canonical candidate is tried before the raw spelling", () => {
+    seedReady("peer-qwen");
+    writeCustomCatalog([
+      ["raw-first", RAW_REL],
+      ["canon-second", RAW_CANON],
+    ]);
+    expect(benchLaunchRefusal(RAW_REL)).toBe(occupiedRefusal(RAW_CANON));
+  }, 20_000);
+
+  // Positive control for F4: the escaping row is valid and matches its own
+  // raw spelling, so F4's null is not a dead row.
+  test("F3: a custom row keyed on an escaping spelling matches that exact spelling", () => {
+    seedReady("peer-qwen");
+    writeCustomCatalog([["escape-row", ESCAPE_REL]]);
+    expect(benchLaunchRefusal(ESCAPE_REL)).toBe(occupiedRefusal(ESCAPE_REL));
+  }, 20_000);
+
+  // Kills: dropping the escape guard. `../models/../elsewhere/<rel>` would
+  // canonicalize to the escaping `../elsewhere/<rel>` and match that row;
+  // with the guard the raw spelling is kept and no row names it.
+  test("F4: an escaping spelling is not matched through its canonical form", () => {
+    seedReady("peer-qwen");
+    writeCustomCatalog([["escape-row", ESCAPE_REL]]);
+    expect(benchLaunchRefusal(`../models/../elsewhere/${UNCATALOGUED_REL}`)).toBeNull();
+  }, 20_000);
+});
