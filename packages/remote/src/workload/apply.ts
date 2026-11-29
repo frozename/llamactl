@@ -169,6 +169,9 @@ export interface WorkloadClient {
         binary?: string;
         timeoutSeconds?: number;
         readiness?: ModelHostReadiness;
+        // #517: the manifest's metadata.labels, so an agent that never stored
+        // the ModelRun can read its residency group off the wire input.
+        labels?: Record<string, string>;
       },
       callbacks: SubscribeCallbacks,
     ): Unsubscribable;
@@ -3171,6 +3174,13 @@ async function startCoordinator(
           ...(manifest.spec.binary ? { binary: manifest.spec.binary } : {}),
           timeoutSeconds: manifest.spec.timeoutSeconds,
           ...(readiness !== undefined ? { readiness } : {}),
+          // Labels only, never annotations (#517): the residency group is a
+          // label, and a control-plane apply never stores the run on the agent.
+          // `applyModelRunManifest` zod-defaults metadata.labels, so this read
+          // is never undefined.
+          ...(Object.keys(manifest.metadata.labels).length > 0
+            ? { labels: { ...manifest.metadata.labels } }
+            : {}),
         },
         {
           onData: (evt: unknown) => {
