@@ -63,16 +63,16 @@ function applyPeerObservation(
   snapshot: PeerSnapshot | undefined,
 ): void {
   const previous = history.get(peer.id);
+  const identity = peerDeclarationIdentity(peer);
   if (snapshot?.declaredProvenance !== undefined) {
-    history.set(
-      peer.id,
-      appendAliases(previous, peerDeclarationIdentity(peer), snapshot.declaredProvenance.entries),
-    );
+    history.set(peer.id, appendAliases(previous, identity, snapshot.declaredProvenance.entries));
   } else if (
     snapshot?.declaredInventory?.ownerNodeId === peer.id &&
-    previous?.identity === peerDeclarationIdentity(peer)
+    previous?.identity === identity
   ) {
     history.delete(peer.id);
+  } else if (snapshot?.unmanagedPeerInventory?.nodeId === peer.id && previous === undefined) {
+    history.set(peer.id, appendAliases(undefined, identity, []));
   }
 }
 
@@ -104,6 +104,7 @@ function projectPeerDeclaration(
 ): PeerSnapshot {
   const {
     declaredInventory,
+    unmanagedPeerInventory,
     declarationIdentity: _identity,
     declaredDenials: _denials,
     ...current
@@ -115,12 +116,16 @@ function projectPeerDeclaration(
   const validIdentity =
     identity !== undefined && (recorded === undefined || recorded.identity === identity);
   const proved =
-    validIdentity && (snapshot.declaredProvenance !== undefined || declaredInventory !== undefined);
+    validIdentity &&
+    (snapshot.declaredProvenance !== undefined ||
+      declaredInventory !== undefined ||
+      unmanagedPeerInventory !== undefined);
   return {
     ...current,
     ...(proved ? { declarationIdentity: identity } : {}),
     ...(proved && declaredInventory !== undefined ? { declaredInventory } : {}),
-    ...(recorded === undefined
+    ...(proved && unmanagedPeerInventory !== undefined ? { unmanagedPeerInventory } : {}),
+    ...(recorded === undefined || recorded.aliases.size === 0
       ? {}
       : { declaredDenials: { aliases: recorded.aliases, saturated: recorded.saturated } }),
   };

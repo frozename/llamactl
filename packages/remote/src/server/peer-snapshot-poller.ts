@@ -43,6 +43,7 @@ interface RawFleetSnapshot {
   workloads?: unknown;
   declaredProvenance?: unknown;
   declaredInventory?: unknown;
+  unmanagedPeerInventory?: unknown;
 }
 
 // Treat a peer as HIGH pressure (routes dropped by listClusterRoutes) only when
@@ -173,6 +174,7 @@ async function readPeerSnapshotDirectWithTimeout(
   if (negotiatedProof) {
     headers[routingCatalog.PEER_DECLARATION_PROVENANCE_HEADER] = "1";
     headers[routingCatalog.PEER_DECLARATION_INVENTORY_HEADER] = "2";
+    headers[routingCatalog.UNMANAGED_PEER_INVENTORY_HEADER] = "1";
   }
   const pinnedFetch = makePinnedFetch({
     name: peer.id,
@@ -269,26 +271,48 @@ async function fetchPeerSnapshot(
   const workloads = collectPeerWorkloads(rawWorkloads);
   const declaredProvenance = readDeclarationProvenance(peer, snap.declaredProvenance, rawWorkloads);
   const declaredInventory =
-    snap.declaredProvenance === undefined && admitsPeerDeclarationEvidence(peer)
+    snap.declaredProvenance === undefined &&
+    snap.unmanagedPeerInventory === undefined &&
+    admitsPeerDeclarationEvidence(peer)
       ? routingCatalog.readEmptyPeerDeclarationInventory(snap.declaredInventory, peer.id)
       : undefined;
-  if (workloads.length === 0 && declaredProvenance === undefined && declaredInventory === undefined)
+  const unmanagedPeerInventory =
+    snap.declaredProvenance === undefined &&
+    snap.declaredInventory === undefined &&
+    admitsPeerDeclarationEvidence(peer)
+      ? routingCatalog.readUnmanagedPeerInventory(snap.unmanagedPeerInventory, peer.id)
+      : undefined;
+  if (
+    workloads.length === 0 &&
+    declaredProvenance === undefined &&
+    declaredInventory === undefined &&
+    unmanagedPeerInventory === undefined
+  )
     return null;
   return {
     workloads,
     ...(declaredProvenance === undefined ? {} : { declaredProvenance }),
     ...(declaredInventory === undefined ? {} : { declaredInventory }),
+    ...(unmanagedPeerInventory === undefined ? {} : { unmanagedPeerInventory }),
     pressure: computePeerPressure(snap.node_mem),
     fetchedAt: nowMs,
   };
 }
 
+function hasPeerInventory(snapshot: PeerSnapshot): boolean {
+  return (
+    snapshot.declaredProvenance !== undefined ||
+    snapshot.declaredInventory !== undefined ||
+    snapshot.unmanagedPeerInventory !== undefined
+  );
+}
+
 function withoutDeclarationProvenance(snapshot: PeerSnapshot): PeerSnapshot {
-  if (snapshot.declaredProvenance === undefined && snapshot.declaredInventory === undefined)
-    return snapshot;
+  if (!hasPeerInventory(snapshot)) return snapshot;
   const {
     declaredProvenance: _discarded,
     declaredInventory: _inventory,
+    unmanagedPeerInventory: _nonOwner,
     declarationIdentity: _identity,
     ...legacy
   } = snapshot;
@@ -345,7 +369,7 @@ export function startPeerSnapshotPoller(opts: PeerSnapshotPollerOptions = {}): (
       return discover();
     } catch {
       // A broken kubeconfig cannot vouch for the previous set of owners.
-      if ([...lastPublished.values()].some((snap) => snap.declaredProvenance !== undefined)) {
+      if ([...lastPublished.values()].some(hasPeerInventory)) {
         const legacy = new Map(
           [...lastPublished].map(([id, snap]) => [id, withoutDeclarationProvenance(snap)]),
         );

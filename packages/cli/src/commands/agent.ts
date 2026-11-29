@@ -2024,6 +2024,9 @@ export function buildServeOptions(
     port: parsed.port ?? cfg.port,
     tokenHash: cfg.tokenHash,
     ...managedExecutionOptions(cfg),
+    ...(cfg.unmanagedPeerInventory === true && cfg.nodeName !== undefined
+      ? { nodeName: cfg.nodeName, unmanagedPeerInventory: true }
+      : {}),
     ...buildPeerColdGatewayOptions(cfg, join(parsed.dir, "agent.yaml"), parsed.noAuth, env),
     // Named operator bearer tokens (#218), re-read on every request, so
     // 'agent token add' / 'revoke' apply without a restart.

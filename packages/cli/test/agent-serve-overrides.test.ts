@@ -120,6 +120,28 @@ describe("agent serve bind/port overrides (#209)", () => {
   });
 });
 
+test("agent serve uses the configured identity for the literal unmanaged inventory opt-in", () => {
+  const dir = freshDir("serve-unmanaged-inventory-");
+  const cfg = seedConfig(dir, "127.0.0.1", 0);
+  const path = join(dir, "agent.yaml");
+  const options = (unmanagedPeerInventory: unknown): StartAgentOptions => {
+    writeFileSync(
+      path,
+      JSON.stringify({ ...cfg, nodeName: "unmanaged-node", unmanagedPeerInventory }),
+    );
+    return buildServeOptions(
+      serveFlags([`--dir=${dir}`]),
+      agentConfig.loadAgentConfig(path),
+      idleWiring,
+      "tunnel-name",
+    );
+  };
+  expect(options(true)).toMatchObject({ nodeName: "unmanaged-node", unmanagedPeerInventory: true });
+  for (const value of [false, "true", undefined]) {
+    expect(options(value)).not.toHaveProperty("unmanagedPeerInventory");
+  }
+});
+
 describe("agent serve peer cold owner credentials", () => {
   test("the V1 bindings load from agent.yaml and reach the owner-only mount", () => {
     const dir = freshDir("serve-peer-cold-owner-");

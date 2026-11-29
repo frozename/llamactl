@@ -524,7 +524,7 @@ async function assertPeerToolTurns(
 }
 
 test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
-  "an authenticated HTTPS gateway uses the scoped peer chat protocol for cold and warm turns",
+  "an authenticated HTTPS gateway routes cold and warm chat past an unmanaged peer",
   async () => {
     const dir = mkdtempSync(join(tmpdir(), "llamactl-counted-peer-chat-"));
     const engine = await fixtureEngine(dir);
@@ -598,7 +598,11 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
       const child = Bun.spawn(
         [process.execPath, join(import.meta.dir, "peer-counted-chat-gateway-fixture.ts")],
         {
-          env: { ...process.env, ...fixtureEnv(gatewayDir, engine.port) },
+          env: {
+            ...process.env,
+            ...fixtureEnv(gatewayDir, engine.port),
+            LLAMACTL_NODE_NAME: "fixture-unmanaged-peer",
+          },
           stdin: new Blob([JSON.stringify(input)]),
           stdout: "ignore",
           stderr: "inherit",

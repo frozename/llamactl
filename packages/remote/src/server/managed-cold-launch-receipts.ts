@@ -70,6 +70,13 @@ function persistReceipt(path: string, body: string): void {
   }
 }
 
+export function coldLaunchReceiptPath(
+  resolved: ReturnType<typeof resolveEnv>,
+  workload: string,
+): string {
+  return join(workloadRuntimeDir(resolved, { name: workload }), "cold-launch-receipt.json");
+}
+
 export async function openColdLaunchReceipts(
   resolved: ReturnType<typeof resolveEnv>,
   ownerNodeId: string,
@@ -83,8 +90,7 @@ export async function openColdLaunchReceipts(
   ) => (() => Promise<string | undefined>) | undefined;
 }> {
   const verified = new Map<string, { proof: ResidentProof; body: string }>();
-  const pathOf = (workload: string): string =>
-    join(workloadRuntimeDir(resolved, { name: workload }), "cold-launch-receipt.json");
+  const pathOf = (workload: string): string => coldLaunchReceiptPath(resolved, workload);
   const current = (workload: string, proof: ResidentProof): boolean => {
     const generation = readGeneration(workload, proof.effectiveSpecDigest);
     return (

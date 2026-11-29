@@ -635,10 +635,28 @@ export type DeclaredModelEntryV1 = z.infer<typeof DeclaredModelEntryV1Schema>;
 
 export const PEER_DECLARATION_PROVENANCE_HEADER = "x-llamactl-declaration-provenance";
 export const PEER_DECLARATION_INVENTORY_HEADER = "x-llamactl-declaration-inventory";
+export const UNMANAGED_PEER_INVENTORY_HEADER = "x-llamactl-unmanaged-peer-inventory";
+
+const peerNodeId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
+const UnmanagedPeerInventorySchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  nodeId: peerNodeId,
+  routeAliases: z.array(z.string().min(1).max(512)).max(1024),
+});
+
+export type UnmanagedPeerInventory = z.infer<typeof UnmanagedPeerInventorySchema>;
+
+export function readUnmanagedPeerInventory(
+  value: unknown,
+  nodeId: string,
+): UnmanagedPeerInventory | undefined {
+  const parsed = UnmanagedPeerInventorySchema.safeParse(value);
+  return parsed.success && parsed.data.nodeId === nodeId ? parsed.data : undefined;
+}
 
 const PeerEmptyDeclarationInventorySchema = z.strictObject({
   schemaVersion: z.literal(2),
-  ownerNodeId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+  ownerNodeId: peerNodeId,
   complete: z.literal(true),
   entries: z.tuple([]),
 });
@@ -670,7 +688,7 @@ const PeerDeclarationEntryV1Schema = z
     id: peerModelId,
     workload: z.string().regex(/^[a-z0-9][-a-z0-9]{0,62}$/),
     kind: z.enum(["ModelRun", "ModelHost"]),
-    ownerNodeId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+    ownerNodeId: peerNodeId,
     state: DeclaredModelStateSchema,
     artifactRevision: publishedDigest,
     policyRevision: publishedDigest,

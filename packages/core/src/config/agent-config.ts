@@ -344,6 +344,7 @@ export const AgentConfigSchema = z.object({
    */
   workerRpc: z.unknown().optional(),
   managedPeerColdGateway: z.unknown().optional(),
+  unmanagedPeerInventory: z.boolean().optional().catch(undefined),
   executionAdmission: ExecutionAdmissionSchema.optional(),
   managedColdModelRuns: ManagedColdModelRunsSchema.optional(),
   managedPeerColdCredentials: managedPeerColdCredentials.optional(),

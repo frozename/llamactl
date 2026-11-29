@@ -6,6 +6,7 @@ import type { QualificationStage } from "./routing/capabilities.js";
 import type {
   PeerDeclarationProvenanceV1,
   PeerEmptyDeclarationInventory,
+  UnmanagedPeerInventory,
 } from "./routing/catalog.js";
 import type { ResolvedEnv } from "./types.js";
 
@@ -35,7 +36,7 @@ import {
   renameSync,
   writeFileSync,
 } from "./safe-fs.js";
-import { readServerState } from "./server.js";
+import { readServerState, type ServerState } from "./server.js";
 
 export interface WorkloadKey {
   name: string;
@@ -87,6 +88,7 @@ export interface PeerSnapshot {
   /** Explicit negotiated evidence, independent of legacy workload cache revisions. */
   declaredProvenance?: PeerDeclarationProvenanceV1;
   declaredInventory?: PeerEmptyDeclarationInventory;
+  unmanagedPeerInventory?: UnmanagedPeerInventory;
   declarationIdentity?: string;
   /** Retained denial evidence. It cannot create a route or authorize activation. */
   declaredDenials?: { aliases: ReadonlySet<string>; saturated: boolean };
@@ -447,6 +449,10 @@ function aliasesFromExtraArgs(extraArgs: readonly string[] | undefined): string[
   return out;
 }
 
+export function modelRunRouteAliases(state: Pick<ServerState, "rel" | "extraArgs">): string[] {
+  return [...new Set([state.rel, ...aliasesFromExtraArgs(state.extraArgs)].filter(Boolean))];
+}
+
 /**
  * Routes for a trusted ModelHost in this workload dir, or null when the
  * state sidecar no longer describes the recorded pid (caller falls through
@@ -503,24 +509,16 @@ function modelRunRoutesForDir(
   // server reports its alias (not the rel) on /v1/models, so peer snapshots
   // and clients that use the alias must resolve to a real route rather than
   // falling through to the node's default endpoint (wrong model).
-  const models = [state.rel, ...aliasesFromExtraArgs(state.extraArgs)];
-  const seen = new Set<string>();
-  const out: LocalRoute[] = [];
-  for (const model of models) {
-    if (!model || seen.has(model)) continue;
-    seen.add(model);
-    out.push({
-      workload: name,
-      model,
-      host: state.host,
-      port: Number(state.port),
-      engine: "llamacpp",
-      kind: "ModelRun",
-      pid: runPid,
-      ...(state.readiness !== undefined ? { readiness: state.readiness } : {}),
-    });
-  }
-  return out;
+  return modelRunRouteAliases(state).map((model) => ({
+    workload: name,
+    model,
+    host: state.host,
+    port: Number(state.port),
+    engine: "llamacpp",
+    kind: "ModelRun",
+    pid: runPid,
+    ...(state.readiness !== undefined ? { readiness: state.readiness } : {}),
+  }));
 }
 
 interface DirPidRecords {

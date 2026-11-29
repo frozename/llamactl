@@ -19,6 +19,7 @@ export interface FleetSnapshotRouteOptions {
   now?: () => Date;
   /** The owner can explicitly publish a v2 empty inventory after verifying complete absence. */
   declaredProvenance?: { ownerNodeId: string; read: () => unknown };
+  unmanagedPeerInventory?: () => routingCatalog.UnmanagedPeerInventory | undefined;
 }
 
 /** #306: one workload of the minimal snapshot served when the journal has no entry. */
@@ -53,6 +54,7 @@ export function readFleetSnapshot(
   if (snapshot !== null) {
     Reflect.deleteProperty(snapshot, "declaredProvenance");
     Reflect.deleteProperty(snapshot, "declaredInventory");
+    Reflect.deleteProperty(snapshot, "unmanagedPeerInventory");
   }
   return snapshot;
 }
@@ -251,7 +253,14 @@ export function handleFleetSnapshotRoute(
   const declaration = includeLocal
     ? readPublishedDeclaration(req, opts.declaredProvenance)
     : undefined;
-  if (snapshot === null && declaration === undefined) {
+  const unmanagedPeerInventory =
+    includeLocal &&
+    declaration === undefined &&
+    req.headers.get(routingCatalog.UNMANAGED_PEER_INVENTORY_HEADER) === "1"
+      ? opts.unmanagedPeerInventory?.()
+      : undefined;
+  const evidence = declaration ?? (unmanagedPeerInventory && { unmanagedPeerInventory });
+  if (snapshot === null && evidence === undefined) {
     return new Response(null, { status: 204 });
   }
   const body = snapshot ?? {
@@ -259,7 +268,7 @@ export function handleFleetSnapshotRoute(
     ts: (opts.now?.() ?? new Date()).toISOString(),
     workloads: [],
   };
-  return declaration === undefined
+  return evidence === undefined
     ? Response.json(body)
-    : Response.json({ ...body, ...declaration }, { headers: { "cache-control": "no-store" } });
+    : Response.json({ ...body, ...evidence }, { headers: { "cache-control": "no-store" } });
 }

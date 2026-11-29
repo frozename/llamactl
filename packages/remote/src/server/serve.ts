@@ -152,6 +152,7 @@ import { handleRagChatCompletions } from "./rag-chat-endpoint.js";
 import { handleRegister, type RegisterHandlerOptions } from "./register.js";
 import { loadCert } from "./tls.js";
 import { handleTunnelRelay } from "./tunnel-relay.js";
+import { prepareUnmanagedPeerInventory } from "./unmanaged-peer-inventory.js";
 
 export interface StartAgentOptions {
   bindHost?: string; // default '127.0.0.1'
@@ -230,6 +231,7 @@ export interface StartAgentOptions {
   declaredModels?: boolean;
   /** Authoritative owner evidence for negotiated peer GETs. Missing data publishes no proof. */
   peerDeclarationProvenance?: () => unknown;
+  unmanagedPeerInventory?: boolean;
   /**
    * Override paths for the /register handler. Production leaves this
    * unset so the handler uses ~/.llamactl/bootstrap-tokens and
@@ -622,6 +624,7 @@ type ServingAgentOptions = StartAgentOptions & {
   trustedColdOwner?: ColdEngineForwarder | undefined;
   peerCold?: ReturnType<typeof preparePeerColdHandler>;
   peerColdGateway?: UnifiedProxy | undefined;
+  readUnmanagedPeerInventory?: ReturnType<typeof prepareUnmanagedPeerInventory>;
 };
 
 async function handleOpenAIRoute(
@@ -818,9 +821,11 @@ function inspectCapturedRequest(req: Request, pathname: string, opts: StartAgent
   return REQUEST_ID.test(id) ? captureResponse(id) : new Response(null, { status: 404 });
 }
 
-function fleetSnapshotOptions(opts: StartAgentOptions): FleetSnapshotRouteOptions {
+function fleetSnapshotOptions(opts: ServingAgentOptions): FleetSnapshotRouteOptions {
   const snapshot: FleetSnapshotRouteOptions = {};
   if (opts.fleetJournalPath !== undefined) snapshot.journalPath = opts.fleetJournalPath;
+  if (opts.readUnmanagedPeerInventory !== undefined)
+    snapshot.unmanagedPeerInventory = opts.readUnmanagedPeerInventory;
   if (opts.noAuth !== true && opts.peerDeclarationProvenance !== undefined) {
     snapshot.declaredProvenance = {
       ownerNodeId: opts.nodeName ?? process.env["LLAMACTL_NODE_NAME"] ?? "agent",
@@ -2081,6 +2086,7 @@ function coldServingOptions(
   return {
     ...opts,
     trustedColdOwner: cold?.forward,
+    readUnmanagedPeerInventory: prepareUnmanagedPeerInventory(opts),
     peerCold: preparePeerColdHandler(opts, nodeName, cold),
     peerColdGateway: gateway === undefined ? undefined : createPeerColdGateway(gateway, nodeName),
   };

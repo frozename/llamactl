@@ -32,8 +32,12 @@ export function selectPeerColdOwner(
     const declarations = snapshot.declaredProvenance?.entries.filter((entry) => entry.id === model);
     const candidate = declarations?.[0];
     if (candidate === undefined) {
+      const nonOwner = snapshot.unmanagedPeerInventory;
+      const noDeclaration =
+        snapshot.declaredInventory?.ownerNodeId === peer.id ||
+        (nonOwner?.nodeId === peer.id && !nonOwner.routeAliases.includes(model));
       if (
-        snapshot.declaredInventory?.ownerNodeId !== peer.id ||
+        !noDeclaration ||
         routes.length > 0 ||
         snapshot.declaredDenials?.aliases.has(model) === true
       )
