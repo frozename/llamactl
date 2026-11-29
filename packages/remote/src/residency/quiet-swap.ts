@@ -5,6 +5,7 @@ export const QUIET_SWAP_PENDING = "SwapIoWindowPending";
 const MAX_GAP_MS = 5_000;
 
 type Reading = NonNullable<ManagedCapacitySample["swapIo"]> & {
+  source: ManagedCapacitySample["source"];
   observedAtMs: number;
   swapUsedBytes: number;
 };
@@ -13,6 +14,7 @@ function swapReading(sample: ManagedCapacitySample, nowMs: number): Reading | un
   const { swapIo, swapUsedBytes, observedAtMs } = sample;
   if (
     swapIo === undefined ||
+    (sample.source === "darwin-vm" && !swapIo.bootSessionId) ||
     swapUsedBytes === null ||
     ![swapIo.inPages, swapIo.outPages, swapUsedBytes].every(
       (count) => Number.isSafeInteger(count) && count >= 0,
@@ -23,7 +25,7 @@ function swapReading(sample: ManagedCapacitySample, nowMs: number): Reading | un
     nowMs - observedAtMs > MAX_GAP_MS
   )
     return undefined;
-  return { ...swapIo, observedAtMs, swapUsedBytes };
+  return { ...swapIo, source: sample.source, observedAtMs, swapUsedBytes };
 }
 
 export class QuietSwapWindow {
@@ -41,7 +43,9 @@ export class QuietSwapWindow {
     if (
       reading === undefined ||
       (last !== undefined &&
-        (reading.monotonicAtMs <= last.monotonicAtMs ||
+        (reading.source !== last.source ||
+          reading.bootSessionId !== last.bootSessionId ||
+          reading.monotonicAtMs <= last.monotonicAtMs ||
           reading.observedAtMs < last.observedAtMs ||
           reading.inPages < last.inPages ||
           reading.outPages < last.outPages))

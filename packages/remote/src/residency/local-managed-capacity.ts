@@ -15,10 +15,12 @@ export interface LocalManagedCapacityDeps {
   monotonicMs?: () => number;
   readFile?: (path: string) => string;
   exec?: (file: string, args: string[]) => string;
+  execBytes?: (file: string, args: string[]) => Uint8Array;
 }
 
 type ReadFile = NonNullable<LocalManagedCapacityDeps["readFile"]>;
 type Exec = NonNullable<LocalManagedCapacityDeps["exec"]>;
+type ExecBytes = NonNullable<LocalManagedCapacityDeps["execBytes"]>;
 type Measurements = Omit<ManagedCapacitySample, "observedAtMs">;
 
 const cgroupRoot = "/sys/fs/cgroup";
@@ -221,21 +223,74 @@ function darwinSwapUsed(raw: string): number | null {
   return Number.isSafeInteger(bytes) ? bytes : null;
 }
 
+function darwinRawSwapUsed(exec: ExecBytes): number | null {
+  let bytes: Uint8Array;
+  try {
+    bytes = exec("/usr/sbin/sysctl", ["-b", "vm.swapusage"]);
+  } catch {
+    return null;
+  }
+  // xsw_usage uses native 64-bit counters. Darwin's supported targets are little-endian.
+  if (bytes.byteLength !== 32) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const total = view.getBigUint64(0, true);
+  const available = view.getBigUint64(8, true);
+  const used = view.getBigUint64(16, true);
+  return used + available === total && used <= BigInt(Number.MAX_SAFE_INTEGER)
+    ? Number(used)
+    : null;
+}
+
+function darwinSwapPages(raw: string, label: "Swapins:" | "Swapouts:"): number | null {
+  const [line, duplicate] = raw.split("\n").filter((line) => line.startsWith(label));
+  return line === undefined || duplicate !== undefined
+    ? null
+    : unsigned(/^[ \t]*(\d+)\.[ \t]*$/.exec(line.slice(label.length))?.[1]);
+}
+
+function darwinSwapIo(
+  vmStat: string,
+  bootSessionId: string,
+  monotonicMs: () => number,
+): ManagedCapacitySample["swapIo"] {
+  if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(bootSessionId)) return undefined;
+  const inPages = darwinSwapPages(vmStat, "Swapins:");
+  const outPages = darwinSwapPages(vmStat, "Swapouts:");
+  return inPages === null || outPages === null
+    ? undefined
+    : { monotonicAtMs: monotonicMs(), inPages, outPages, bootSessionId };
+}
+
 function darwinAvailable(raw: string): number | null {
   const pageSize = unsigned(/\bpage size of (\d+) bytes\b/.exec(raw)?.[1]);
   const freePages = unsigned(/^Pages free:[ \t]+(\d+)\.[ \t]*$/m.exec(raw)?.[1]);
   return pageSize === 0 ? null : scaled(freePages, pageSize);
 }
 
-function darwinMeasurements(exec: Exec): Measurements {
+function darwinMeasurements(deps: LocalManagedCapacityDeps): Measurements {
+  const exec = deps.exec ?? defaultExec;
   const sysctl = (key: string): string => readSafely(() => exec("/usr/sbin/sysctl", ["-n", key]));
+  const physicalBytes = unsigned(sysctl("hw.memsize"));
+  const pressure = darwinPressure(sysctl("kern.memorystatus_vm_pressure_level"));
+  const includeSwapIo = deps.includeSwapIo === true;
+  const swapUsedBytes = includeSwapIo
+    ? darwinRawSwapUsed(deps.execBytes ?? defaultExecBytes)
+    : darwinSwapUsed(sysctl("vm.swapusage"));
+  const bootSessionId = includeSwapIo ? sysctl("kern.bootsessionuuid").trim().toLowerCase() : "";
+  const vmStat = readSafely(() => exec("/usr/bin/vm_stat", []));
+  const swapIo = darwinSwapIo(
+    vmStat,
+    bootSessionId,
+    deps.monotonicMs ?? ((): number => performance.now()),
+  );
   return {
     source: "darwin-vm",
-    physicalBytes: unsigned(sysctl("hw.memsize")),
+    physicalBytes,
     // The free-page floor avoids assuming that cached or compressed pages are reclaimable.
-    availableBytes: darwinAvailable(readSafely(() => exec("/usr/bin/vm_stat", []))),
-    pressure: darwinPressure(sysctl("kern.memorystatus_vm_pressure_level")),
-    swapUsedBytes: darwinSwapUsed(sysctl("vm.swapusage")),
+    availableBytes: darwinAvailable(vmStat),
+    pressure,
+    swapUsedBytes,
+    ...(swapIo === undefined ? {} : { swapIo }),
     scope: hostScope,
   };
 }
@@ -247,11 +302,17 @@ const defaultExec: Exec = (file, args) =>
     stdio: ["ignore", "pipe", "ignore"],
     timeout: 750,
   });
+const defaultExecBytes: ExecBytes = (file, args) =>
+  execFileSync(file, args, {
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 750,
+    maxBuffer: 1024,
+  });
 
 function readMeasurements(deps: LocalManagedCapacityDeps): Measurements {
   const platform = deps.platform ?? process.platform;
   if (platform === "linux") return linuxMeasurements(deps.readFile ?? defaultRead, deps);
-  if (platform === "darwin") return darwinMeasurements(deps.exec ?? defaultExec);
+  if (platform === "darwin") return darwinMeasurements(deps);
   return {
     source: "unsupported",
     physicalBytes: null,

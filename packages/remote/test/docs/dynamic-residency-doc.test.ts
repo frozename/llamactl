@@ -250,6 +250,7 @@ describe("docs/dynamic-residency.md (#285)", () => {
     const KNOB_STATUS = {
       safetyMarginRatio: "enforced",
       maxQuietSwapMiB: "enforced",
+      maxQuietDarwinSwapMiB: "enforced",
       minResidencySeconds: "enforced",
       switchCooldownSeconds: "enforced",
       idleEvictSeconds: "operator-only",

@@ -835,7 +835,7 @@ test("a granted launch rechecks at the engine boundary and an unstarted refusal 
   );
 });
 
-function setQuietSwapLimit(runtimeDir: string, limit: number): void {
+function setQuietSwapLimit(runtimeDir: string, limit: number, field = "maxQuietSwapMiB"): void {
   writeFileSync(
     join(runtimeDir, "..", `${node}.yaml`),
     `apiVersion: llamactl/v1
@@ -843,10 +843,81 @@ kind: NodeRun
 metadata: { name: ${node} }
 spec:
   node: ${node}
-  residency: { maxQuietSwapMiB: ${String(limit)} }
+  residency: { ${field}: ${String(limit)} }
 `,
   );
 }
+
+test("Darwin requires a separate bounded quiet swap opt-in and one verified boot", async () => {
+  const bootId = "01234567-89ab-cdef-0123-456789abcdef";
+  let bootSessionId: string | undefined = bootId;
+  let monotonicAtMs = 0;
+  let outPages = 27;
+  let usedBytes = 3 * GiB - 1;
+  let pressure: ManagedCapacitySample["pressure"] = "normal";
+  let availableGiB = 56;
+  const macField = "maxQuietDarwinSwapMiB";
+  await withCapacityOwner(
+    () => ({
+      ...localCapacity(availableGiB),
+      source: "darwin-vm",
+      pressure,
+      swapUsedBytes: usedBytes,
+      swapIo: {
+        monotonicAtMs: (monotonicAtMs += 0.01),
+        inPages: 19,
+        outPages,
+        ...(bootSessionId === undefined ? {} : { bootSessionId }),
+      },
+    }),
+    async ({ verifyActivation, admission }, request, runtimeDir) => {
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapUsed");
+      usedBytes = 1;
+      setQuietSwapLimit(runtimeDir, 64);
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapUsed");
+      usedBytes = 3 * GiB - 1;
+      setQuietSwapLimit(runtimeDir, 3073, macField);
+      expect(verifyActivation()).toBe("ManagedCapacity: NodeBudgetUnknown");
+      setQuietSwapLimit(runtimeDir, 3072, macField);
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapIoWindowPending");
+      monotonicAtMs += 1_000;
+      expect(verifyActivation()).toBeUndefined();
+      const launch = mock(() => Promise.resolve({ ran: false as const, detail: "reached launch" }));
+      const signal = new AbortController().signal;
+      availableGiB = 20;
+      expect(await admission.run(request, signal, launch)).toEqual({
+        ran: false,
+        detail: "ManagedCapacity: InsufficientHeadroom",
+      });
+      expect(launch).not.toHaveBeenCalled();
+      availableGiB = 56;
+      expect(await admission.run(request, signal, launch)).toEqual({
+        ran: false,
+        detail: "reached launch",
+      });
+      expect(launch).toHaveBeenCalledTimes(1);
+      outPages++;
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapIoActive");
+      usedBytes++;
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapUsedGrew");
+      pressure = "warning";
+      expect(verifyActivation()).toBe("ManagedCapacity: MemoryPressure");
+      pressure = "normal";
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapIoWindowPending");
+      monotonicAtMs += 1_000;
+      expect(verifyActivation()).toBeUndefined();
+      bootSessionId = "abcdef01-2345-6789-abcd-ef0123456789";
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapIoUnknown");
+      bootSessionId = undefined;
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapIoUnknown");
+      bootSessionId = bootId;
+      usedBytes++;
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapUsed");
+      setQuietSwapLimit(runtimeDir, 0, macField);
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapUsed");
+    },
+  );
+});
 
 test("the owner requires explicit bounded quiet swap and rechecks the policy on every gate", async () => {
   let monotonicAtMs = 0;
@@ -862,6 +933,8 @@ test("the owner requires explicit bounded quiet swap and rechecks the policy on 
       };
     },
     async ({ verifyActivation, refreshQuietSwapProof, admission }, request, runtimeDir) => {
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapUsed");
+      setQuietSwapLimit(runtimeDir, 3072, "maxQuietDarwinSwapMiB");
       expect(verifyActivation()).toBe("ManagedCapacity: SwapUsed");
       setQuietSwapLimit(runtimeDir, 65);
       expect(verifyActivation()).toBe("ManagedCapacity: NodeBudgetUnknown");

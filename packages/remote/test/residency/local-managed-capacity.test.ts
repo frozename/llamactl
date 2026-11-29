@@ -257,6 +257,53 @@ test("Darwin uses exact page units and pressure flags without assuming swap or r
   expect(readLocalManagedCapacity(deps).availableBytes).toBeNull();
 });
 
+test("Darwin quiet proof uses raw occupied bytes and boot-bound vm_stat counters", () => {
+  const bootSessionId = "01234567-89ab-cdef-0123-456789abcdef";
+  const xswUsage = Buffer.alloc(32);
+  xswUsage.writeBigUInt64LE(BigInt(4 * GiB), 0);
+  xswUsage.writeBigUInt64LE(BigInt(GiB - 1), 8);
+  xswUsage.writeBigUInt64LE(BigInt(3 * GiB + 1), 16);
+  xswUsage.writeUInt32LE(16_384, 24);
+  const output: Record<string, string> = {
+    "hw.memsize": String(32 * GiB),
+    "kern.memorystatus_vm_pressure_level": "1",
+    "kern.bootsessionuuid": bootSessionId.toUpperCase(),
+    "vm.swapusage": "used = 3072.00M\n",
+    vm_stat:
+      "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 1048576.\nSwapins: 19.\nSwapouts: 27.\n",
+  };
+  const deps: LocalManagedCapacityDeps = {
+    platform: "darwin",
+    includeSwapIo: true,
+    nowMs: () => NOW,
+    monotonicMs: () => 12.5,
+    exec: (_file, args) => output[args.at(-1) ?? "vm_stat"] ?? "",
+    execBytes: () => xswUsage,
+  };
+  const sample = readLocalManagedCapacity(deps);
+  expect(sample).toMatchObject({
+    pressure: "normal",
+    availableBytes: 16 * GiB,
+    swapUsedBytes: 3 * GiB + 1,
+    swapIo: { bootSessionId, monotonicAtMs: 12.5, inPages: 19, outPages: 27 },
+  });
+  expect(projectManagedCapacity(sample, { nowMs: NOW, maxSwapUsedGiB: 3 })).toEqual({
+    ok: false,
+    reason: "SwapUsed",
+  });
+  const original = output["vm_stat"];
+  output["vm_stat"] = `${original ?? ""}Swapouts: 27.\n`;
+  expect(readLocalManagedCapacity(deps).swapIo).toBeUndefined();
+  output["vm_stat"] = original ?? "";
+  output["kern.bootsessionuuid"] = "invalid";
+  expect(readLocalManagedCapacity(deps).swapIo).toBeUndefined();
+  xswUsage.writeBigUInt64LE(BigInt(4 * GiB), 16);
+  expect(readLocalManagedCapacity(deps).swapUsedBytes).toBeNull();
+  expect(
+    readLocalManagedCapacity({ ...deps, execBytes: () => new Uint8Array(24) }).swapUsedBytes,
+  ).toBeNull();
+});
+
 test("a moving cgroup or missing finite usage cannot be used as launch headroom", () => {
   const leaf = `${CGROUP}/workload`;
   const fixture = linuxFixture({

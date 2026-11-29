@@ -22,7 +22,7 @@ export interface ManagedCapacitySample {
   scope: ManagedCapacityScope;
   pressure: ManagedMemoryPressure;
   swapUsedBytes: number | null;
-  swapIo?: { monotonicAtMs: number; inPages: number; outPages: number };
+  swapIo?: { monotonicAtMs: number; inPages: number; outPages: number; bootSessionId?: string };
 }
 
 export interface ManagedCapacityOptions {

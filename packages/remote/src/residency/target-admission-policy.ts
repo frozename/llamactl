@@ -214,8 +214,15 @@ function ceilingWithoutHeadroom(
   return Math.min(host, scope, configured ?? host);
 }
 
-function quietSwapLimit(nodeRun: OwnerNodeRun): number {
-  return nodeRun?.spec.residency?.maxQuietSwapMiB ?? 0;
+function quietSwapLimit(nodeRun: OwnerNodeRun, source: ManagedCapacitySample["source"]): number {
+  const policy = nodeRun?.spec.residency;
+  if (source === "linux-procfs") return policy?.maxQuietSwapMiB ?? 0;
+  if (source === "darwin-vm") return policy?.maxQuietDarwinSwapMiB ?? 0;
+  return 0;
+}
+
+function quietSwapEnabled(nodeRun: OwnerNodeRun): boolean {
+  return quietSwapLimit(nodeRun, "linux-procfs") > 0 || quietSwapLimit(nodeRun, "darwin-vm") > 0;
 }
 
 function capacityPolicyKey(nodeRun: OwnerNodeRun): string {
@@ -223,7 +230,8 @@ function capacityPolicyKey(nodeRun: OwnerNodeRun): string {
     nodeRun?.spec.node,
     nodeRun?.spec.budget?.memoryGiB,
     nodeRun?.spec.residency?.safetyMarginRatio,
-    quietSwapLimit(nodeRun),
+    quietSwapLimit(nodeRun, "linux-procfs"),
+    quietSwapLimit(nodeRun, "darwin-vm"),
   ]);
 }
 
@@ -243,7 +251,7 @@ function createPhysicalMeasurement(
     measure: () => measure(readNodeRun()),
     refreshQuietSwapProof(): void {
       const nodeRun = readNodeRun();
-      if (quietSwapLimit(nodeRun) === 0) quiet.clear();
+      if (!quietSwapEnabled(nodeRun)) quiet.clear();
       else measure(nodeRun);
     },
   };
@@ -289,25 +297,18 @@ function physicalCapacity(
     return capacityRefusal(reason);
   };
   if (nodeRun === undefined) return invalidate("NodeBudgetUnknown");
-  const swapLimitMiB = quietSwapLimit(nodeRun);
-  const sample = readDesired(() => opts.readCapacity?.(swapLimitMiB > 0));
+  const sample = readDesired(() => opts.readCapacity?.(quietSwapEnabled(nodeRun)));
   if (sample === undefined) return invalidate("CapacityUnknown");
-  const watchSwap = swapLimitMiB > 0 && sample.source === "linux-procfs";
+  const swapLimitMiB = quietSwapLimit(nodeRun, sample.source);
   const configured = nodeRun?.spec.budget?.memoryGiB;
   const ratio = nodeRun?.spec.residency?.safetyMarginRatio ?? MEMORY_BUDGET_HEADROOM_RATIO;
   const now = opts.nowMs ?? Date.now;
-  const projected = projectOwnerLimits(
-    sample,
-    now(),
-    ratio,
-    configured,
-    watchSwap ? swapLimitMiB : 0,
-  );
+  const projected = projectOwnerLimits(sample, now(), ratio, configured, swapLimitMiB);
   if ("reason" in projected) {
     const { reason, ...limits } = projected;
     return { ...limits, ...invalidate(reason) };
   }
-  if (watchSwap) {
+  if (swapLimitMiB > 0) {
     if (!policyStillCurrent()) return invalidate("SwapPolicyChanged");
     const refusal = quiet.check(sample, now());
     if (refusal !== undefined) return capacityRefusal(refusal);
