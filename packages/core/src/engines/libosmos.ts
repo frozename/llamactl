@@ -9,12 +9,15 @@
 // osmos-api binds IPv4 via inet_pton, and llamactl's state validator and
 // bind gate accept no other IPv4 loopback. Asset flags (--picks, --dspark)
 // must name existing paths inside the models dir (or absolute paths), and a
-// flag token is never taken as a flag value. A declared readiness may only add
-// conditions to the built-in GET /health 200 {"status":"ok"} gate, never
-// replace it with an earlier or weaker signal. The hosted model rel must stay
-// lexically inside the models dir and is refused at validateSpec, so apply and
-// start refuse an escaping rel before the manifest is saved or a prior host is
-// reaped; existence is still checked at launch.
+// flag token is never taken as a flag value. --budget takes a plain positive
+// decimal GiB value or "auto", with no hex, exponent, sign, leading zero or
+// surrounding whitespace, the same strictness as the integer flags. A declared
+// readiness may only add conditions to the built-in GET /health 200
+// {"status":"ok"} gate, never replace it with an earlier or weaker signal.
+// The hosted model rel must stay lexically inside the models dir and is
+// refused at validateSpec, so apply and start refuse an escaping rel before
+// the manifest is saved or a prior host is reaped; existence is still checked
+// at launch.
 
 import { basename, isAbsolute, join, normalize, resolve, sep } from "node:path";
 
@@ -43,6 +46,7 @@ const OS_FLAGS = new Set([
 const OS_FLAG_PREFIX = "--";
 const OS_ID_PREFIX = "osmos-";
 const INT_FLAG_RE = /^[1-9]\d*$/;
+const BUDGET_GIB_RE = /^(?:0|[1-9]\d*)(?:\.\d+)?$/;
 const INT_MAX = 10_000_000;
 const PACK_MAX_BYTES = 63;
 const OS_READINESS: ModelHostReadiness = {
@@ -195,9 +199,9 @@ function osIntError(flag: string, value: string): string | null {
 function budgetError(value: string | undefined): string | null {
   if (value === undefined || value === "auto") return null;
   const gib = Number(value);
-  return Number.isFinite(gib) && gib > 0
+  return BUDGET_GIB_RE.test(value) && Number.isFinite(gib) && gib > 0
     ? null
-    : '--budget value must be a positive number or "auto"';
+    : '--budget value must be a positive decimal number of GiB (e.g. 80 or 80.5) or "auto"';
 }
 
 function assetFlagError(flag: string, value: string | undefined): string | null {
@@ -305,6 +309,8 @@ function resolveModelFile(modelsDir: string, rel: string): string {
   return fullPath;
 }
 
+// Only canonical decimals reach here: validateOsValues gated --budget, so
+// Number() cannot widen "0x50" or "1e2" into osmos.json.
 function budgetKey(args: ParsedOsArgs): [string, number] | null {
   if (args.budget === undefined || args.budget === "auto") return null;
   const gib = Number(args.budget);

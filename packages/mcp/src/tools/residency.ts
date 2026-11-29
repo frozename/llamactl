@@ -24,6 +24,7 @@ export function registerResidencyTools(server: McpServer): void {
   registerCalibrationKey(server);
   registerResidencyStatus(server);
   registerResidencyPlan(server);
+  registerResidencyProfiles(server);
   registerResidencyEvictIdle(server);
   registerResidencyApplyProfile(server);
   registerResidencyCancelOperation(server);
@@ -184,6 +185,32 @@ async function managedProfile(
           },
     };
   }
+}
+
+// #284 (DF-11): the read-only projection of the residencyProfiles query. The
+// input is `{ node }` only, so it can never switch a profile or touch a workload.
+function registerResidencyProfiles(server: McpServer): void {
+  server.registerTool(
+    "llamactl.residency.profiles",
+    {
+      title: "Node residency profiles",
+      description:
+        "Read-only. Mirrors the remote residencyProfiles query: lists the residency profiles (valid --to targets for llamactl.residency.plan / applyProfile) declared on `node`'s ModelRun and ModelHost manifests via llamactl.io/residency-profiles, each with its member workloads (kind, protected, disabled), plus pinned unannotated workloads and duplicate workload ids. It parses manifests only: it never reads the residency store, never probes processes and never starts, stops or loads a workload.",
+      inputSchema: {
+        node: z
+          .string()
+          .min(1)
+          .describe(
+            "Name of the node whose ModelRun/ModelHost manifests declare the residency profiles.",
+          ),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (input) => {
+      const caller = router.createCaller({});
+      return toTextContent(await caller.residencyProfiles({ node: input.node }));
+    },
+  );
 }
 
 // #519: the read-only projection of residencyEvictIdle's dry run. The input is

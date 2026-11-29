@@ -21,6 +21,14 @@ import { z } from "zod";
 
 import { buildPinnedLinks, type PinnedFetchFactory } from "../client/links.js";
 import { type AppRouter, router as baseRouter } from "../router.js";
+import {
+  frameBytes,
+  resolveStreamLimits,
+  type StreamLimits,
+  streamLimitsFor,
+  type StreamLimitsPolicy,
+  TUNNEL_STREAM_OVERFLOW,
+} from "../tunnel/messages.js";
 
 type LocalCaller = Record<string, (input: unknown) => unknown>;
 type SubscriptionHandle = { unsubscribe: () => void };
@@ -379,30 +387,83 @@ async function* runLocalSubscription(
  * Remote half of `wrapSubscription`: bridge the tRPC client's
  * callback subscription into an async generator, honoring client
  * disconnects.
+ *
+ * The stream is bounded: one event is capped at `limits.maxFrameBytes`
+ * and the backlog of serialized events at `limits.maxQueuedBytes`. Past
+ * either cap the generator yields what is already queued, throws a
+ * `stream-overflow` error naming the cap, and unsubscribes the remote
+ * stream — never dropping silently (Part of #367).
+ *
+ * A client signal that is already aborted ends the stream before the
+ * remote subscription is opened, because an abort listener never fires
+ * on an already-aborted signal (Part of #367).
  */
 async function* runRemoteSubscription(
   client: RemoteClient,
   path: string,
   input: unknown,
   clientSignal: AbortSignal | undefined,
+  limits: StreamLimits,
 ): AsyncGenerator<unknown, void> {
-  const queue: unknown[] = [];
-  const state = { done: false };
+  if (clientSignal?.aborted) return;
+  const queue: { value: unknown; bytes: number }[] = [];
+  const state = { done: false, overflowed: false };
   let err: unknown = null;
+  let queuedBytes = 0;
   let wake: (() => void) | null = null;
+  // Initialised to undefined so the assignment below is a reassignment:
+  // a `let sub` with no initializer would have to be `const`, and a
+  // callback that fires before `subscribe()` returns would then read it
+  // in its temporal dead zone.
+  let sub: { unsubscribe(): void } | undefined = undefined;
   const drain = (): void => {
     const w = wake;
     wake = null;
     w?.();
   };
+  const cancelQuietly = (): void => {
+    try {
+      sub?.unsubscribe();
+    } catch {
+      // best effort
+    }
+  };
+  // Never drop silently: the consumer still gets what was queued, then
+  // the typed terminal, and the remote stops producing.
+  const overflow = (message: string): void => {
+    state.overflowed = true;
+    err = Object.assign(new Error(message), { code: TUNNEL_STREAM_OVERFLOW });
+    state.done = true;
+    cancelQuietly();
+    drain();
+  };
 
-  const sub = remoteProcedure(client, path).subscribe(input, {
+  sub = remoteProcedure(client, path).subscribe(input, {
     onData: (ev: unknown) => {
-      queue.push(ev);
+      if (state.done) return;
+      // `JSON.stringify` is typed `string` but answers `undefined` for an
+      // `undefined` event; count it as empty instead of throwing here.
+      const serialized: unknown = JSON.stringify(ev);
+      const bytes = frameBytes(typeof serialized === "string" ? serialized : "");
+      if (bytes > limits.maxFrameBytes) {
+        overflow(
+          `a ${String(bytes)}-byte event exceeds the ${String(limits.maxFrameBytes)}-byte frame cap`,
+        );
+        return;
+      }
+      // An in-frame event arriving into an empty queue is always admitted.
+      if (queue.length > 0 && queuedBytes + bytes > limits.maxQueuedBytes) {
+        overflow(
+          `a slow consumer let ${String(queuedBytes + bytes)} bytes queue past the ${String(limits.maxQueuedBytes)}-byte cap`,
+        );
+        return;
+      }
+      queue.push({ value: ev, bytes });
+      queuedBytes += bytes;
       drain();
     },
     onError: (e: unknown) => {
-      err = e;
+      if (!state.overflowed) err = e;
       state.done = true;
       drain();
     },
@@ -411,13 +472,11 @@ async function* runRemoteSubscription(
       drain();
     },
   });
+  // Covers an overflow delivered synchronously, before `sub` was assigned.
+  if (state.overflowed) cancelQuietly();
 
   const onClientAbort = (): void => {
-    try {
-      sub.unsubscribe();
-    } catch {
-      // best effort
-    }
+    cancelQuietly();
     state.done = true;
     drain();
   };
@@ -426,8 +485,11 @@ async function* runRemoteSubscription(
   try {
     for (;;) {
       if (queue.length > 0) {
-        const next = queue.shift();
-        yield next;
+        const entry = queue.shift();
+        if (entry) {
+          queuedBytes -= entry.bytes;
+          yield entry.value;
+        }
         continue;
       }
       if (state.done) break;
@@ -439,11 +501,7 @@ async function* runRemoteSubscription(
     if (err) throw new Error(formatUnknownError(err));
   } finally {
     clientSignal?.removeEventListener("abort", onClientAbort);
-    try {
-      sub.unsubscribe();
-    } catch {
-      // best effort
-    }
+    cancelQuietly();
   }
 }
 
@@ -452,6 +510,7 @@ interface DispatchDeps {
   nodeFromCtx: (ctx: { node?: string | null }) => string | null;
   onUnresolvable: OnUnresolvable;
   localCallerFactory: (signal?: AbortSignal) => LocalCaller;
+  streamLimits: StreamLimitsPolicy;
 }
 
 function resolveTargetForCall(
@@ -518,7 +577,13 @@ function wrapSubscription(path: string, deps: DispatchDeps): AnyProcedure {
       return;
     }
     const client = getDispatchClient(target, deps.fetchFactory);
-    yield* runRemoteSubscription(client, path, opts.input, opts.signal);
+    yield* runRemoteSubscription(
+      client,
+      path,
+      opts.input,
+      opts.signal,
+      resolveStreamLimits(deps.streamLimits, path),
+    );
   }) as AnyProcedure;
 }
 
@@ -567,6 +632,13 @@ export interface BuildDispatchRouterOptions {
   nodeFromCtx: (ctx: { node?: string | null }) => string | null;
   onUnresolvable: OnUnresolvable;
   localCallerFactory?: (signal?: AbortSignal) => Record<string, (input: unknown) => unknown>;
+  /**
+   * Per-stream caps for forwarded remote subscriptions: one event at most
+   * `maxFrameBytes`, and a backlog at most `maxQueuedBytes` of serialized
+   * events. Defaults to `streamLimitsFor`, the same caps as the tunnel
+   * (Part of #367).
+   */
+  streamLimits?: StreamLimitsPolicy;
 }
 
 /**
@@ -602,6 +674,7 @@ export function buildDispatchRouter(opts: BuildDispatchRouterOptions): DispatchR
     nodeFromCtx: opts.nodeFromCtx,
     onUnresolvable: opts.onUnresolvable,
     localCallerFactory: opts.localCallerFactory ?? defaultLocalCallerFactory,
+    streamLimits: opts.streamLimits ?? streamLimitsFor,
   };
   const procs: CreateRouterOptions = {};
   const source = (

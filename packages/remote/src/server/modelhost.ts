@@ -1709,6 +1709,12 @@ function scopedLaunchFallback(
 // still redirects e.g. oMLX's .omlx) and otherwise fall back to the resolved
 // runtime dir, never to a bare resolveEnv() inside the engine: an injected
 // runtimeDir (tests, scoped agents) must reroot their boot writes too.
+//
+// libosmos takes its models root from resolveEnv too (LLAMA_CPP_ROOT,
+// DEV_STORAGE or the test-profile default), the same root admission and the
+// catalog 'installed' check use. Without it, an agent env without
+// LLAMA_CPP_MODELS fails every libosmos start in prepareLaunch. Other engines
+// keep the raw env value.
 function modelHostBootEnv(
   env: NodeJS.ProcessEnv,
   resolved: ReturnType<typeof resolveEnv>,
@@ -1718,7 +1724,8 @@ function modelHostBootEnv(
   return {
     ...omitUndefined({
       LLAMACTL_MODELS_DIR: env["LLAMACTL_MODELS_DIR"],
-      LLAMA_CPP_MODELS: env["LLAMA_CPP_MODELS"],
+      LLAMA_CPP_MODELS:
+        spec.engine === "libosmos" ? resolved.LLAMA_CPP_MODELS : env["LLAMA_CPP_MODELS"],
       LLAMACTL_RUNTIME_DIR:
         spec.engine === "kapitsa" || spec.engine === "libosmos"
           ? resolved.LOCAL_AI_RUNTIME_DIR

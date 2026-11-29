@@ -185,6 +185,7 @@ export const OPS_CHAT_TOOLS = [
   },
   { name: "llamactl.residency.evictIdle", tier: "read", surfaces: OPS_CHAT_AND_MCP_SURFACES },
   { name: "llamactl.residency.plan", tier: "read", surfaces: OPS_CHAT_AND_MCP_SURFACES },
+  { name: "llamactl.residency.profiles", tier: "read", surfaces: OPS_CHAT_AND_MCP_SURFACES },
   { name: "llamactl.residency.status", tier: "read", surfaces: OPS_CHAT_AND_MCP_SURFACES },
   { name: "llamactl.server.status", tier: "read", surfaces: OPS_CHAT_AND_MCP_SURFACES },
   {
@@ -363,6 +364,9 @@ async function executeReadTool(
         to: requireString(args, "to"),
         ...(typeof args["from"] === "string" && args["from"] !== "" ? { from: args["from"] } : {}),
       });
+    // #284 (DF-11): read-only projection of residencyProfiles; forwards only node.
+    case "llamactl.residency.profiles":
+      return await caller.residencyProfiles({ node: requireString(args, "node") });
     case "llamactl.promotions.list":
       return await caller.promotions();
     case "llamactl.workload.list":

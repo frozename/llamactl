@@ -365,12 +365,13 @@ Environment:
                               LLAMACTL_CHAT_ADMISSION_MAX_EXECUTIONS is
                               valid; an invalid value falls back to 16.
   LLAMACTL_ENGINE_SCOPE       "off" keeps agent-launched engines on direct
-                              spawns; any other value (or unset) lets a Linux
-                              agent launch each engine in its own transient
-                              systemd user scope. "require" makes that scope
-                              mandatory: a launch that cannot establish one
-                              fails instead of falling back to a direct
-                              spawn. Non-Linux hosts always spawn directly.
+                              spawns; "on" or unset lets a Linux agent launch
+                              each engine in its own transient systemd user
+                              scope. "require" makes that scope mandatory: a
+                              launch that cannot establish one fails instead
+                              of falling back to a direct spawn. Any other
+                              value is treated as on, with a startup warning.
+                              Non-Linux hosts always spawn directly.
   LLAMACTL_AGENT_RUNTIME_ROLE Per-role runtime identity (env fallback for
                               --runtime-role).
   LLAMACTL_AGENT_MEMORY_BUDGET_BYTES
@@ -1814,6 +1815,8 @@ export function validateServeWiring(
     ((m: string): void => {
       process.stderr.write(m);
     });
+  const scopeWarn = engineScopeConfigWarning(env);
+  if (scopeWarn !== null) warn(scopeWarn);
   const bearers = resolveServeBearers(
     parsed,
     env,
@@ -1860,6 +1863,20 @@ function engineScopeOption(env: Readonly<Record<string, string | undefined>>): {
 } {
   const optIn = engineScopeOptIn(env);
   return optIn === false ? {} : { engineScope: optIn };
+}
+
+/**
+ * #806 require mode: a near-miss such as "required" silently drops require
+ * mode, so this mirrors engineScopeOptIn's exact comparisons — no trim, no
+ * case folding — and only reports what the opt-in quietly ignored.
+ */
+function engineScopeConfigWarning(
+  env: Readonly<Record<string, string | undefined>>,
+): string | null {
+  const value = env["LLAMACTL_ENGINE_SCOPE"];
+  const quiet: readonly string[] = ["", "on", "off", "require"];
+  if (value === undefined || quiet.includes(value)) return null;
+  return `warning: LLAMACTL_ENGINE_SCOPE=${JSON.stringify(value)} is not "off", "on" or "require"; treating it as on, so a Linux engine launch that cannot establish a systemd scope falls back to a direct spawn inside the agent cgroup\n`;
 }
 
 /** #520: LLAMACTL_RESIDENCY_SESSION_IDLE_MS (milliseconds) as a spreadable option. */

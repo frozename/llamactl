@@ -43,6 +43,9 @@ import {
  * - A row left `loading` because the post-dep refence was refused (a switch
  *   began mid-dep) is reconciled by that switch or by boot recovery, not here;
  *   the post-walk rides the stolen-fence rejection and logs `not recorded`.
+ * - A row recorded in a group whose start now carries no declared group is
+ *   still adopted and keeps its old group: fail closed, it over-reserves the
+ *   group until the row is next stopped.
  *
  * `exclusiveGroupLaunchRefusal` is the read-only, unfenced sandbox-launch
  * refusal (#517) that `llamactl eval run` and `llamactl admit measure` consult
@@ -275,9 +278,53 @@ async function releaseReadyRow<T extends DepResult>(
   }
 }
 
+// The peer an adopted re-start must not step over: the first corroborated
+// occupant of the start's declared-exclusive group, sorted by model the way
+// core's `evaluateExclusiveEntry` and `exclusiveGroupLaunchRefusal` pick one.
+// An undeclared or non-exclusive group has nothing to refuse. A store that
+// cannot be listed fails closed with `{ unavailable }`, unlike `occupyingPeers`:
+// that set only seeds the walk's plan-time occupancy and the walked transition
+// still runs core's exclusive-group check against the store, but an adopt runs
+// no store transition, so this listing is the only exclusive check it gets
+// (the same reason `unrecordedOrFail` and `exclusiveGroupLaunchRefusal`
+// refuse a grouped start when the store is unavailable).
+function exclusiveAdoptPeer<T extends DepResult>(
+  store: Store,
+  workload: string,
+  env: DepEnv<T>,
+  opts: DirectLifecycleOpts,
+): { peer?: ResidencyStateRecord } | { unavailable: string } {
+  const group = env.lifecycleGroup;
+  if (group === undefined) {
+    return {};
+  }
+  if (env.groups.find((declared) => declared.name === group)?.exclusive !== true) {
+    return {};
+  }
+  let rows: ResidencyStateRecord[];
+  try {
+    rows = store.listResidencyStates();
+  } catch (error) {
+    return { unavailable: messageOf(error) };
+  }
+  const peer = rows
+    .filter((row) => isCorroboratedOccupant(row, workload, group, opts))
+    .sort((a, b) => {
+      if (a.model < b.model) {
+        return -1;
+      }
+      return a.model > b.model ? 1 : 0;
+    })[0];
+  return peer === undefined ? {} : { peer };
+}
+
 // Adopts a `ready` row for an already-running host (start only): run the dep
 // with no walk, keep the row if the host is still up, else release it to
-// failed. Returns null when there is nothing to adopt.
+// failed. An adopted re-start still refuses while a corroborated peer occupies
+// a declared-exclusive group, and a row whose recorded group differs from the
+// start's declared group is re-walked rather than adopted, because the dep may
+// relaunch a different target under the same key (#517). Returns null when
+// there is nothing to adopt.
 async function adoptReadyStart<T extends DepResult>(
   workload: string,
   opts: DirectLifecycleOpts,
@@ -288,6 +335,26 @@ async function adoptReadyStart<T extends DepResult>(
   const own = getState(store, workload);
   if (own?.state !== "ready" || !isRunningSafe(opts, workload)) {
     return null;
+  }
+  const group = env.lifecycleGroup;
+  if (group !== undefined) {
+    const adoptCheck = exclusiveAdoptPeer(store, workload, env, opts);
+    if ("unavailable" in adoptCheck) {
+      return {
+        ran: false,
+        detail: `residency lifecycle refused ${workload}: store unavailable (${adoptCheck.unavailable})`,
+      };
+    }
+    const peer = adoptCheck.peer;
+    if (peer !== undefined) {
+      return {
+        ran: false,
+        detail: `residency lifecycle refused ${workload} start: ExclusiveGroupOccupied: exclusive group ${group} is held by ${peer.model} in state ${peer.state}`,
+      };
+    }
+    if (own.group !== group) {
+      return null;
+    }
   }
   const result = await env.dep(workload);
   if (result.ok || isRunningSafe(opts, workload)) {
