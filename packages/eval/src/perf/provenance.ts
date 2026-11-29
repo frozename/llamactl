@@ -39,7 +39,11 @@ export interface ProvenanceInput {
 
 const DIGEST_RE = /^[0-9a-f]{64}$/;
 const ENGINE_VERSION_RE = /version:?\s+(\S+)(?:\s+\(([0-9a-f]{7,40})\))?/i;
-const HF_SNAPSHOT_RE = /\/snapshots\/([0-9a-f]{40,})\//;
+// Captures the whole snapshot segment; HF_COMMIT_RE decides whether it is a
+// revision, so an over-long hash becomes a named reason instead of a silent
+// truncated match.
+const HF_SNAPSHOT_RE = /\/snapshots\/([^/]+)\//;
+const HF_COMMIT_RE = /^[0-9a-f]{40}$/;
 const VERSION_TIMEOUT_MS = 5000;
 
 interface Draft {
@@ -190,6 +194,15 @@ function collectHfRevision(input: ProvenanceInput, gguf: string | null, draft: D
     draft.hf_revision = derived;
     return;
   }
+  const segment = hfSnapshotSegment(gguf);
+  if (segment !== null) {
+    draft.unavailable.hf_revision = reasonFor(
+      input,
+      "hf_revision",
+      `gguf path snapshot directory '${segment}' is not a 40-character lowercase hex HF commit`,
+    );
+    return;
+  }
   draft.unavailable.hf_revision = reasonFor(
     input,
     "hf_revision",
@@ -280,9 +293,14 @@ export function parseEngineVersionOutput(text: string): EngineVersionInfo {
   return { version: match[1] ?? null, commit: match[2] ?? null };
 }
 
-export function hfRevisionFromPath(path: string): string | null {
+export function hfSnapshotSegment(path: string): string | null {
   const match = HF_SNAPSHOT_RE.exec(path);
   return match?.[1] ?? null;
+}
+
+export function hfRevisionFromPath(path: string): string | null {
+  const segment = hfSnapshotSegment(path);
+  return segment !== null && HF_COMMIT_RE.test(segment) ? segment : null;
 }
 
 export interface ProvenanceSpawnResult {
