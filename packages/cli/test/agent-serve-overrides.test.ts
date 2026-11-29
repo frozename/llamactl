@@ -247,4 +247,22 @@ describe("agent serve declared-models opt-in (#280)", () => {
     process.env[DECLARED_MODELS_ENV] = "1";
     expect(declaredModelsOption()).toBe(true);
   });
+
+  test("loads the explicit managed cold declaration scope only with declarations enabled", () => {
+    const dir = freshDir("serve-declared-scope-");
+    const path = join(dir, "agent.yaml");
+    const cfg = seedConfig(dir, "127.0.0.1", 7843);
+    writeFileSync(path, JSON.stringify({ ...cfg, declaredModelScope: "managed-cold-workloads" }));
+    const loaded = agentConfig.loadAgentConfig(path);
+    const parsed = serveFlags([`--dir=${dir}`]);
+    process.env[DECLARED_MODELS_ENV] = "0";
+    expect(buildServeOptions(parsed, loaded, idleWiring, "test-node")).not.toHaveProperty(
+      "declaredModelScope",
+    );
+    process.env[DECLARED_MODELS_ENV] = "1";
+    expect(buildServeOptions(parsed, loaded, idleWiring, "test-node")).toMatchObject({
+      declaredModels: true,
+      declaredModelScope: "managed-cold-workloads",
+    });
+  });
 });

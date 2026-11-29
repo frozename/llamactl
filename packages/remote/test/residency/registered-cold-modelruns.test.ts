@@ -1,4 +1,5 @@
 import { routingCatalog } from "@llamactl/core";
+import { writeModelHostState } from "@llamactl/core/engines/state";
 import { findTcpListenerPid } from "@llamactl/core/probe";
 import { getResidencyLeaseRegistry } from "@llamactl/core/residency/leases";
 import { listLocalRoutes } from "@llamactl/core/workloadRuntime";
@@ -11,6 +12,8 @@ import type { RunningAgent, StartAgentOptions } from "../../src/server/serve.js"
 
 import { __setSharedUnifiedProxyForTests, createProxy } from "../../src/proxy/create-proxy.js";
 import { peerColdBodyDigest } from "../../src/residency/peer-cold.js";
+import { openLocalAdmissionRuntime } from "../../src/residency/process-generation.js";
+import { managedAdmissionStorePath } from "../../src/residency/target-admission-policy.js";
 import {
   existsSync,
   mkdirSync,
@@ -26,6 +29,7 @@ import {
   startManagedAgentServer,
 } from "../../src/server/start-managed-agent.js";
 import { generateSelfSignedCert } from "../../src/server/tls.js";
+import { parseModelHost, saveModelHost } from "../../src/workload/modelhost-store.js";
 import { parseNodeRun, saveNodeRun } from "../../src/workload/noderun-store.js";
 import { reconcileOnce } from "../../src/workload/reconciler.js";
 import {
@@ -828,6 +832,153 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
       expect((await fetch(url, { tls, headers })).status).toBe(204);
     } finally {
       await running?.stop();
+      for (const [key, value] of previous) {
+        if (value === undefined) Reflect.deleteProperty(process.env, key);
+        else process.env[key] = value;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
+  "scoped declarations preserve an unrelated warm route and fence cold alias collisions",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "llamactl-declared-scope-"));
+    const engine = await fixtureEngine(dir);
+    const env = fixtureEnv(dir, engine.port);
+    const previous = Object.keys(env).map((key) => [key, process.env[key]] as const);
+    Object.assign(process.env, env);
+    const incumbent = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const request: unknown = await req.json();
+        return Response.json({ incumbent: true, request });
+      },
+    });
+    const warmAlias = "fixture-warm-incumbent.gguf";
+    const workloads = join(dir, "workloads");
+    const models = join(dir, "models");
+    const saveDisabledClaim = (rel: string): void => {
+      saveModelHost(
+        parseModelHost(`
+apiVersion: llamactl/v1
+kind: ModelHost
+metadata: { name: disabled-legacy }
+spec:
+  engine: llamacpp
+  node: local
+  enabled: false
+  binary: ${JSON.stringify(engine.binary)}
+  endpoint: { host: 127.0.0.1, port: ${String(incumbent.port)} }
+  hostedModels: [{ rel: ${rel} }]
+`),
+        workloads,
+      );
+    };
+    let running: RunningAgent | undefined;
+    try {
+      const bytes = Buffer.alloc(48 * 1024, 42);
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      mkdirSync(models);
+      writeFileSync(join(models, REL), bytes);
+      fixtureWorkloads(workloads, engine);
+      saveDisabledClaim(warmAlias);
+      const cert = await generateSelfSignedCert({ dir, commonName: "127.0.0.1" });
+      const options = fixtureOptions(engine.port, cert, sha256, bytes.length);
+      const [coldGroup] = options.executionAdmission!;
+      const warmWorkload = "warm-incumbent";
+      writeModelHostState(
+        {
+          kind: "ModelHost",
+          engine: "llamacpp",
+          pid: process.pid,
+          host: "127.0.0.1",
+          port: incumbent.port!,
+          modelAliases: [warmAlias],
+          startedAt: new Date().toISOString(),
+          slotSavePath: null,
+        },
+        { name: warmWorkload },
+      );
+      const prior = await openLocalAdmissionRuntime({
+        storePath: managedAdmissionStorePath(join(dir, "runtime")),
+        budgetGiB: () => 24,
+        readPidFile: (workload) => (workload === warmWorkload ? process.pid : undefined),
+      });
+      try {
+        const claim = prior.authority.admit({
+          runtimeKey: warmWorkload,
+          specDigest: "fixture-warm-generation",
+          kind: "ModelHost",
+          allocationGiB: 4,
+        });
+        if (claim.kind !== "admitted") throw new Error("incumbent was not admitted");
+        const generation = prior.capture(process.pid);
+        if (generation === undefined) throw new Error("incumbent generation was not verified");
+        expect(prior.authority.recordGeneration(claim.claimId, claim.fenceToken, generation)).toBe(
+          true,
+        );
+        expect(prior.authority.completeReady(claim.claimId, claim.fenceToken)).toBe(true);
+      } finally {
+        prior.authority.close();
+      }
+      const scoped = {
+        ...options,
+        declaredModelScope: "managed-cold-workloads" as const,
+        executionAdmission: [
+          { ...coldGroup!, backgroundPorts: [1] },
+          {
+            ...coldGroup!,
+            name: "protected-incumbent",
+            foregroundPorts: [incumbent.port!],
+            backgroundPorts: [2],
+            maxContextTokens: undefined,
+            maxCompletionTokens: undefined,
+          },
+        ],
+      };
+      running = await startManagedAgentServer(scoped, NODE, verifiedCapacity);
+      const tls = { ca: cert.certPem };
+      const headers = { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
+      const snapshot = (): Promise<Response> =>
+        fetch(`${running!.url}/v1/fleet/snapshot?include=local-routes`, {
+          tls,
+          headers: { ...headers, "x-llamactl-declaration-provenance": "1" },
+        });
+      const chat = (model: string): Promise<Response> =>
+        fetch(`${running!.url}/v1/chat/completions`, {
+          method: "POST",
+          tls,
+          headers,
+          body: JSON.stringify({ model, messages: [{ role: "user", content: "ready" }] }),
+        });
+      expect(await (await snapshot()).json()).toMatchObject({
+        workloads: [{ name: "warm-incumbent", models: [warmAlias], reachable: true }],
+        declaredProvenance: {
+          entries: [{ id: REL, workload: "enabled", ownerNodeId: NODE, state: "cold" }],
+        },
+      });
+      const warm = await chat(warmAlias);
+      const warmBody: unknown = await warm.json();
+      expect({ status: warm.status, body: warmBody }).toMatchObject({
+        status: 200,
+        body: { incumbent: true, request: { model: warmAlias } },
+      });
+      expect(getResidencyLeaseRegistry()?.beginDrain("warm-incumbent").ok).toBe(true);
+      expect((await chat(warmAlias)).status).toBe(503);
+      saveDisabledClaim(REL);
+      expect(await (await snapshot()).json()).not.toHaveProperty("declaredProvenance");
+      const collided = await chat(REL);
+      expect(collided.status).toBe(503);
+      expect(await collided.json()).toMatchObject({
+        error: { code: "model_unavailable", reason: "alias-collision" },
+      });
+      expect(existsSync(engine.starts)).toBe(false);
+    } finally {
+      await running?.stop();
+      await incumbent.stop(true);
       for (const [key, value] of previous) {
         if (value === undefined) Reflect.deleteProperty(process.env, key);
         else process.env[key] = value;

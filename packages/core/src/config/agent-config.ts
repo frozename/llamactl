@@ -346,6 +346,7 @@ export const AgentConfigSchema = z.object({
   managedPeerColdGateway: z.unknown().optional(),
   unmanagedPeerInventory: z.boolean().optional().catch(undefined),
   executionAdmission: ExecutionAdmissionSchema.optional(),
+  declaredModelScope: z.literal("managed-cold-workloads").optional(),
   managedColdModelRuns: ManagedColdModelRunsSchema.optional(),
   managedPeerColdCredentials: managedPeerColdCredentials.optional(),
   /** Central's relay-only credentials; opaque here for the same reason. */

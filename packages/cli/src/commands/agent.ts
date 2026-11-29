@@ -2010,6 +2010,16 @@ function managedExecutionOptions(
   };
 }
 
+function declaredModelOptions(
+  cfg: ReturnType<typeof agentConfigMod.loadAgentConfig>,
+): Pick<Parameters<typeof startAgentServer>[0], "declaredModels" | "declaredModelScope"> {
+  if (process.env["LLAMACTL_DECLARED_MODELS"] !== "1") return {};
+  return {
+    declaredModels: true,
+    ...(cfg.declaredModelScope === undefined ? {} : { declaredModelScope: cfg.declaredModelScope }),
+  };
+}
+
 export function buildServeOptions(
   parsed: ServeFlags,
   cfg: ReturnType<typeof agentConfigMod.loadAgentConfig>,
@@ -2041,9 +2051,7 @@ export function buildServeOptions(
     // Publish cluster peers' fleet snapshots so peer models route through this
     // proxy with prefix-cache. No-op when listPeers() is empty (single-node).
     peerSnapshotPoll: true,
-    // Opt-in, off by default, so the static production fleet stays inert
-    // (#280 DF-07); only the exact string '1' enables it.
-    ...(process.env["LLAMACTL_DECLARED_MODELS"] === "1" ? { declaredModels: true } : {}),
+    ...declaredModelOptions(cfg),
     // Undefined → journal.ts resolves the default path (honors
     // $LLAMACTL_TUNNEL_JOURNAL and $DEV_STORAGE).
     ...(parsed.tunnelJournal ? { tunnelJournalPath: parsed.tunnelJournal } : {}),

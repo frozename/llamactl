@@ -1,4 +1,5 @@
 import type {
+  AgentConfig,
   AgentWorkerRpc,
   AgentWorkerRpcRelay,
   ExecutionAdmissionConfig,
@@ -229,6 +230,7 @@ export interface StartAgentOptions {
    * bump the dir mtime.
    */
   declaredModels?: boolean;
+  declaredModelScope?: NonNullable<AgentConfig["declaredModelScope"]>;
   /** Authoritative owner evidence for negotiated peer GETs. Missing data publishes no proof. */
   peerDeclarationProvenance?: () => unknown;
   unmanagedPeerInventory?: boolean;
@@ -1341,6 +1343,10 @@ function maybeStartPeerSnapshotPoller(opts: StartAgentOptions): (() => void) | n
 
 function maybeRegisterDeclaredModels(opts: StartAgentOptions): (() => void) | null {
   if (!opts.declaredModels) return null;
+  const scopedWorkloads =
+    opts.declaredModelScope === "managed-cold-workloads"
+      ? new Set(opts.managedColdModelRuns?.map(({ workload }) => workload))
+      : undefined;
   // Project with LOCAL_NODE_ID, not the agent's nodeName: agent-local
   // manifests carry spec.node 'local' (router.ts:144, reconciler.ts:480),
   // while nodeName defaults to LLAMACTL_NODE_NAME or 'agent'. No `dir`:
@@ -1362,7 +1368,7 @@ function maybeRegisterDeclaredModels(opts: StartAgentOptions): (() => void) | nu
   openaiProxy.setDeclaredModelSource(
     () => {
       const routes = listLocalRoutes(resolveEnv());
-      return listDeclaredModels({
+      const declarations = listDeclaredModels({
         nodeName: LOCAL_NODE_ID,
         liveModelIds: new Set(routes.map((route) => route.model)),
         liveRoutes: routes.map((route) => ({
@@ -1373,6 +1379,12 @@ function maybeRegisterDeclaredModels(opts: StartAgentOptions): (() => void) | nu
         warmingModelIds: openaiProxy.servingWarmingModelIds(),
         withdrawnWorkloads: openaiProxy.servingWithdrawnWorkloads(),
       });
+      // A declaration outside the scope can still make a scoped alias ambiguous.
+      return scopedWorkloads === undefined
+        ? declarations
+        : declarations.filter(
+            ({ kind, workload }) => kind === "ModelRun" && scopedWorkloads.has(workload),
+          );
     },
     { signature: () => declaredManifestSignature({ workloadPhase }) },
   );
@@ -1799,6 +1811,18 @@ async function finalFlushWindow(
   }
 }
 
+function verifyDeclaredModelScope(opts: StartAgentOptions): void {
+  if (
+    opts.declaredModels === true &&
+    opts.declaredModelScope === "managed-cold-workloads" &&
+    (opts.managedLaunchAdmission?.runOwnedLifecycle === undefined ||
+      opts.residencyLeases !== true ||
+      opts.managedColdModelRuns === undefined)
+  ) {
+    throw new Error("ManagedColdDeclarationScopeRequired");
+  }
+}
+
 function verifyManagedEngineTransportAdmission(opts: StartAgentOptions): void {
   if (
     opts.selectManagedEngineReadiness !== undefined &&
@@ -1840,6 +1864,7 @@ function seedBearerLastUsedGauges(opts: StartAgentOptions): void {
  */
 export function startAgentServer(opts: StartAgentOptions): RunningAgent {
   verifyManagedEngineTransportAdmission(opts);
+  verifyDeclaredModelScope(opts);
   if (opts.managedOwnerActivity !== undefined && opts.workerRpc !== undefined)
     throw new Error("ManagedOwnerActivityIngressUnsupported");
   if (
