@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import * as workloadMod from "../src/commands/workload.js";
-import { resetGlobals } from "../src/dispatcher.js";
+import { extractGlobalFlags, resetGlobals, setGlobals } from "../src/dispatcher.js";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "../src/safe-fs.js";
 
 const ROUTER_ENV_KEYS = [
@@ -474,6 +474,53 @@ describe("llamactl residency profiles", () => {
     expect(rec.nodes).toEqual(["gpu1"]);
   });
 
+  test("profiles takes the node from the global llamactl --node <n> residency profiles form", async () => {
+    // Kills: dropping the getGlobals().nodeName fallback.
+    const { run } = await loadResidency();
+    const rec = setupResidency({
+      "residencyProfiles.query": (): Promise<unknown> => Promise.resolve(CANNED),
+    });
+    const { globals, rest } = extractGlobalFlags(["--node", "gpu2", "residency", "profiles"]);
+    expect(rest).toEqual(["residency", "profiles"]);
+    setGlobals(globals);
+
+    const globalOnly = await withCapturedIo(() => run(rest.slice(1), rec.deps));
+    expect(globalOnly.result).toBe(0);
+    expect(globalOnly.stderr).toBe("");
+    expect(rec.nodes).toEqual(["gpu2"]);
+    expect(rec.inputs).toEqual([{ node: "gpu2" }]);
+
+    rec.calls.length = 0;
+    rec.inputs.length = 0;
+    rec.nodes.length = 0;
+
+    const localFlag = await withCapturedIo(() =>
+      run(["profiles", "--node", "gpu3", "--json"], rec.deps),
+    );
+    expect(localFlag.result).toBe(0);
+    expect(rec.nodes).toEqual(["gpu3"]);
+    expect(rec.inputs).toEqual([{ node: "gpu3" }]);
+  });
+
+  test("profiles exits 1 with the deadline message when the node does not answer", async () => {
+    // Kills: dropping withNodeQueryDeadline so a hung node blocks the CLI forever.
+    const { run } = await loadResidency();
+    workloadMod.__setWorkloadTestSeams({ nodeQueryTimeoutMs: 25 });
+    const rec = setupResidency({
+      "residencyProfiles.query": (): Promise<unknown> => new Promise<unknown>(() => undefined),
+    });
+
+    const {
+      result: code,
+      stdout,
+      stderr,
+    } = await withCapturedIo(() => run(["profiles", "--node", "gpu1"], rec.deps));
+
+    expect(code).toBe(1);
+    expect(stdout).toBe("");
+    expect(stderr).toContain("residency profiles: node 'gpu1' did not answer within 25 ms");
+  });
+
   test("profiles surfaces a rejecting query as exit 1", async () => {
     // Kills: swallowing a transport error into an exit-0 profile listing.
     const { run } = await loadResidency();
@@ -501,7 +548,9 @@ describe("llamactl residency profiles", () => {
 
     expect(code).toBe(0);
     expect(stderr).toBe("");
-    expect(stdout).toContain("profiles --node <name>");
+    expect(stdout).toContain(
+      "  profiles --node <name> [--json]   Read-only listing of declared residency profiles",
+    );
     expect(rec.calls).toEqual([]);
     expect(rec.nodes).toEqual([]);
   });
