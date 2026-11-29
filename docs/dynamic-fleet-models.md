@@ -743,6 +743,45 @@ model <m> workload <w>` when a baseline cell's run_id and model match
 The command opens the matrix db read-only and never writes the overrides
 file, the db, or any state — it is strictly read-only.
 
+### Reading the qualification flag in bench show, history and compare
+
+`llamactl bench show <target>` reads the target rel's effective stage through
+`catalogQualificationStages` (`packages/core/src/workloadRuntime.ts`): the catalog row's
+`qualification.stage`, overlaid first by the `applied` rows and then by the `pin` rows of
+the qualification overrides file. When that stage is `experimental` or `degraded`, the
+command prints a final `qualification=<stage>` line after
+`launch_args=`. Both records carry it: the tuned record and the
+`legacy` fallback record (`runShow`, `packages/cli/src/commands/bench.ts`).
+
+`llamactl bench history [target]` appends ` | qualification=<stage>` to the current and legacy rows whose
+rel is flagged, so a row that would otherwise print unchanged ends with the stage
+(`collectHistoryLines`, `packages/cli/src/commands/bench.ts`).
+
+`llamactl bench compare [class] [scope]` appends ` qualification=<stage>` after
+`model=<rel>`, on the tuned rows and on the rows listed under
+`missing_benchmarks:` (`qualificationSuffix`, `packages/cli/src/commands/bench.ts`). The
+order is unchanged: tuned rows still sort by `gen_tps`, then by prompt tokens per
+second, and the stage never takes part in the sort. The `vision=` continuation line
+under a tuned row carries no flag of its own.
+
+`qualificationFlag` passes through only the two stages that `/v1/models` acts on
+(`experimental` is served only on an exact model pin, and `degraded` is demoted behind
+healthy candidates); any other stage, or a rel with no stage, prints the unflagged line.
+`benchCompare` (`packages/core/src/bench/compare.ts`) carries every stage on
+`qualificationStage`, including a pinned `validated`, so the filtering to the two
+flagged stages happens in the CLI, not in core.
+
+The stage is the current one, not the stage at record time: a rel pinned
+`experimental` after it was benched is flagged on its older rows, and lifting that pin
+unflags them. The flag is a signal only. Which record is shown, the history filter, the
+20-row tail, the compare order and the exit code are all unchanged, and no bench file is
+rewritten.
+
+These three views are local: they read this node's bench TSVs
+(`llama-bench-profiles.tsv`, `llama-bench-history.tsv`, and for the vision rows
+`bench-vision.tsv`) and this node's qualification overrides file. Unlike `bench preset` and `bench vision`, they never dispatch to
+`--node`, so the stage they print is the one on the machine the command ran on.
+
 ### Demotion
 
 The optional `demotion` block on the promotion policy carries the floors
@@ -1674,6 +1713,25 @@ slot count; pass --slots <n> to measure c2/c4`. With a known count below
 a level, that level is recorded `unavailable` as `engine slots <n> <
 concurrency <level>` (`runConcurrencyLevel`,
 `packages/eval/src/perf/runner.ts`).
+
+Every stream in a burst must produce tokens. A stream's count is its
+`usage.completion_tokens`, or its count of content deltas when the
+engine sends no usage or no finite `completion_tokens` in it, and 0 for
+a response with no body
+(`readEventStream`, `packages/eval/src/perf/client.ts`). When any stream
+in a c1, c2 or c4 burst ends cleanly with zero or non-finite completion
+tokens, the whole level is recorded `unavailable` as `<empty> of <level>
+concurrent streams produced no completion tokens`
+(`runConcurrencyLevel`, `packages/eval/src/perf/runner.ts`). The empty
+streams are never averaged into the level's throughput: an empty stream
+is a broken serving path, not slow throughput, so one empty stream makes
+c2 or c4 `unavailable` rather than recording a low `c2_tps` or `c4_tps`.
+The other levels and the decode metrics are still recorded. A burst
+whose streams all produced tokens, but whose total tokens over elapsed
+seconds is not a positive finite number (zero or negative elapsed
+time), records `no measurable throughput`. These cases, the
+content-delta fallback and the body-less response are pinned in
+`packages/eval/test/perf/runner-concurrency-empty-stream.test.ts`.
 
 Without a declared count — that is, without `--slots`, scheduled suite
 runs set no slot count: the agent gateway forwards only `/v1/*`, so the
