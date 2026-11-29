@@ -1,11 +1,15 @@
-// #557 S5: residency-group start guard. The two disabled z13 libosmos
-// arms share the exclusive `llamactl.io/residency-group: z13-large-gpu`
-// label, so only one may hold the group's memory at a time. These cases
-// pin the guard contract against REAL spawns of the fake osmos-api: a
-// peer recorded as Running, Starting, or Unknown must refuse a same-group
-// start with { ok:false, pid:null, residencyConflict } and must not
-// persist its manifest. R1/R2/R4 fail by assertion at base; R3/G1/G2 are
-// non-regression pins that stay green. Every test owns a fresh mkdtemp
+// #557 S5 / #517 DF-03: residency-group start guard. The two disabled z13
+// libosmos arms share the exclusive `llamactl.io/residency-group:
+// z13-large-gpu` label, so only one may hold the group's memory at a time.
+// These cases pin the guard contract against REAL spawns of the fake
+// osmos-api: a peer recorded as Running, Starting, or Unknown must refuse a
+// same-group start with { ok:false, pid:null, residencyConflict } and must
+// not persist its manifest. R1/R2/R4 cover the labelled refusal states;
+// R3/G1 plus the unlabelled-uncatalogued G2/G3 cases are non-regression
+// pins, with G1 also proving a label wins over B's catalogued rel. #517's
+// RED cases are CG1-CG4 (catalog-derived candidate/peer membership, the
+// default builtin lookup, and label normalization); PG1/PG2 stay green for
+// catalog lookup failure and blank labels. Every test owns a fresh mkdtemp
 // root and stops both host keys in finally so a RED failure cannot leave
 // Running sidecars behind.
 
@@ -176,6 +180,8 @@ function startManifest(
   };
 }
 
+type CatalogGroupOf = (rel: string) => string | undefined;
+
 function startHost(
   ctx: TestRoot,
   template: LoadedModelHostTemplate,
@@ -184,9 +190,10 @@ function startHost(
     identity?: PidIdentityDeps;
     probeReady?: StartModelHostOptions["probeReady"];
     residencyGroup?: string | null;
+    catalogGroupOf?: CatalogGroupOf;
   },
 ): Promise<StartModelHostResult> {
-  return startModelHost({
+  const options: StartModelHostOptions = {
     key: { name: template.manifest.metadata.name },
     runtimeDir: ctx.runtimeDir,
     workloadsDir: ctx.workloadsDir,
@@ -198,7 +205,9 @@ function startHost(
     }),
     ...(extra?.identity !== undefined ? { identity: extra.identity } : {}),
     ...(extra?.probeReady !== undefined ? { probeReady: extra.probeReady } : {}),
-  });
+    ...(extra?.catalogGroupOf !== undefined ? { catalogGroupOf: extra.catalogGroupOf } : {}),
+  };
+  return startModelHost(options);
 }
 
 function residencyConflict(result: StartModelHostResult): unknown {
@@ -378,7 +387,7 @@ test("G1: a different residency group does not conflict", async () => {
   }
 }, 60_000);
 
-test("G2: an unlabelled host does not conflict with a labelled peer", async () => {
+test("G2: an unlabelled uncatalogued host does not conflict with a labelled peer", async () => {
   const arms = armTemplates();
   const root = newRoot();
   try {
@@ -388,7 +397,10 @@ test("G2: an unlabelled host does not conflict with a labelled peer", async () =
     expect(resultA.ok).toBe(true);
     recordPid(resultA);
 
-    const resultB = await startHost(ctx, arms.b, ctx.portB, { residencyGroup: null });
+    const resultB = await startHost(ctx, arms.b, ctx.portB, {
+      residencyGroup: null,
+      catalogGroupOf: () => undefined,
+    });
     recordPid(resultB);
     expect(resultB.ok).toBe(true);
   } finally {
@@ -397,7 +409,7 @@ test("G2: an unlabelled host does not conflict with a labelled peer", async () =
   }
 }, 60_000);
 
-test("G2 reverse: a labelled host is not blocked by an unlabelled peer", async () => {
+test("G2 reverse: a labelled host is not blocked by an unlabelled uncatalogued peer", async () => {
   const arms = armTemplates();
   const root = newRoot();
   try {
@@ -407,7 +419,9 @@ test("G2 reverse: a labelled host is not blocked by an unlabelled peer", async (
     expect(resultA.ok).toBe(true);
     recordPid(resultA);
 
-    const resultB = await startHost(ctx, arms.b, ctx.portB);
+    const resultB = await startHost(ctx, arms.b, ctx.portB, {
+      catalogGroupOf: () => undefined,
+    });
     recordPid(resultB);
     expect(resultB.ok).toBe(true);
   } finally {
@@ -416,7 +430,7 @@ test("G2 reverse: a labelled host is not blocked by an unlabelled peer", async (
   }
 }, 60_000);
 
-test("G3: two unlabelled hosts do not conflict — second start succeeds when peer is Running", async () => {
+test("G3: two unlabelled uncatalogued hosts do not conflict — second start succeeds when peer is Running", async () => {
   const arms = armTemplates();
   const root = newRoot();
   try {
@@ -426,10 +440,251 @@ test("G3: two unlabelled hosts do not conflict — second start succeeds when pe
     expect(resultA.ok).toBe(true);
     recordPid(resultA);
 
-    const resultB = await startHost(ctx, arms.b, ctx.portB, { residencyGroup: null });
+    const resultB = await startHost(ctx, arms.b, ctx.portB, {
+      residencyGroup: null,
+      catalogGroupOf: () => undefined,
+    });
     recordPid(resultB);
     expect(resultB.ok).toBe(true);
     expect(residencyConflict(resultB)).toBeUndefined();
+  } finally {
+    await stopBoth(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("CG1: catalog-derived candidate group refuses an unlabelled start against a labelled Running peer", async () => {
+  const arms = armTemplates();
+  const root = newRoot();
+  try {
+    const ctx = await setupRoot(root, arms);
+
+    const resultA = await startHost(ctx, arms.a, ctx.portA);
+    expect(resultA.ok).toBe(true);
+    recordPid(resultA);
+
+    const resultB = await startHost(ctx, arms.b, ctx.portB, {
+      residencyGroup: null,
+      catalogGroupOf: () => GROUP,
+    });
+    recordPid(resultB);
+
+    expect(resultB.ok).toBe(false);
+    expect(resultB.pid).toBeNull();
+    expect(resultB.error).toContain(NAME_A);
+    expect(resultB.error).toContain(GROUP);
+    expect(residencyConflict(resultB)).toEqual({
+      group: GROUP,
+      host: NAME_A,
+      state: "Running",
+    });
+    expect(existsSync(modelHostPath(NAME_B, ctx.workloadsDir))).toBe(false);
+  } finally {
+    await stopBoth(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("CG2: catalog-derived peer group refuses a labelled start", async () => {
+  const arms = armTemplates();
+  const root = newRoot();
+  try {
+    const ctx = await setupRoot(root, arms);
+    const relA = arms.a.manifest.spec.hostedModels[0]?.rel;
+
+    const resultA = await startHost(ctx, arms.a, ctx.portA, {
+      residencyGroup: null,
+      catalogGroupOf: () => undefined,
+    });
+    expect(resultA.ok).toBe(true);
+    recordPid(resultA);
+
+    const resultB = await startHost(ctx, arms.b, ctx.portB, {
+      catalogGroupOf: (rel) => (rel === relA ? GROUP : undefined),
+    });
+    recordPid(resultB);
+
+    expect(resultB.ok).toBe(false);
+    expect(resultB.pid).toBeNull();
+    expect(residencyConflict(resultB)).toEqual({
+      group: GROUP,
+      host: NAME_A,
+      state: "Running",
+    });
+    expect(existsSync(modelHostPath(NAME_B, ctx.workloadsDir))).toBe(false);
+  } finally {
+    await stopBoth(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("CG3: builtin catalog group refuses an unlabelled start without injection", async () => {
+  const arms = armTemplates();
+  const root = newRoot();
+  const previousCatalogFile = process.env["LOCAL_AI_CUSTOM_CATALOG_FILE"];
+  process.env["LOCAL_AI_CUSTOM_CATALOG_FILE"] = join(root, "missing-custom-catalog.tsv");
+  try {
+    const ctx = await setupRoot(root, arms);
+
+    const resultA = await startHost(ctx, arms.a, ctx.portA);
+    expect(resultA.ok).toBe(true);
+    recordPid(resultA);
+
+    const resultB = await startHost(ctx, arms.b, ctx.portB, { residencyGroup: null });
+    recordPid(resultB);
+
+    expect(resultB.ok).toBe(false);
+    expect(resultB.pid).toBeNull();
+    expect(residencyConflict(resultB)).toEqual({
+      group: GROUP,
+      host: NAME_A,
+      state: "Running",
+    });
+    expect(existsSync(modelHostPath(NAME_B, ctx.workloadsDir))).toBe(false);
+  } finally {
+    if (previousCatalogFile === undefined) {
+      Reflect.deleteProperty(process.env, "LOCAL_AI_CUSTOM_CATALOG_FILE");
+    } else {
+      process.env["LOCAL_AI_CUSTOM_CATALOG_FILE"] = previousCatalogFile;
+    }
+    await stopBoth(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("CG4: residency-group labels are normalized before conflict comparison", async () => {
+  const arms = armTemplates();
+  const root = newRoot();
+  try {
+    const ctx = await setupRoot(root, arms);
+
+    const resultA = await startHost(ctx, arms.a, ctx.portA);
+    expect(resultA.ok).toBe(true);
+    recordPid(resultA);
+
+    const resultB = await startHost(ctx, arms.b, ctx.portB, {
+      residencyGroup: `  ${GROUP}\t`,
+    });
+    recordPid(resultB);
+
+    expect(resultB.ok).toBe(false);
+    expect(resultB.pid).toBeNull();
+    expect(residencyConflict(resultB)).toEqual({
+      group: GROUP,
+      host: NAME_A,
+      state: "Running",
+    });
+    expect(existsSync(modelHostPath(NAME_B, ctx.workloadsDir))).toBe(false);
+  } finally {
+    await stopBoth(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("PG1: catalog lookup failure leaves an unlabelled host outside any group", async () => {
+  const arms = armTemplates();
+  const root = newRoot();
+  try {
+    const ctx = await setupRoot(root, arms);
+
+    const resultA = await startHost(ctx, arms.a, ctx.portA);
+    expect(resultA.ok).toBe(true);
+    recordPid(resultA);
+
+    const resultB = await startHost(ctx, arms.b, ctx.portB, {
+      residencyGroup: null,
+      catalogGroupOf: () => {
+        throw new Error("catalog down");
+      },
+    });
+    recordPid(resultB);
+
+    expect(resultB.ok).toBe(true);
+    expect(residencyConflict(resultB)).toBeUndefined();
+  } finally {
+    await stopBoth(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("PG2: a blank residency-group label is no group when the catalog has none", async () => {
+  const arms = armTemplates();
+  const root = newRoot();
+  try {
+    const ctx = await setupRoot(root, arms);
+
+    const resultA = await startHost(ctx, arms.a, ctx.portA);
+    expect(resultA.ok).toBe(true);
+    recordPid(resultA);
+
+    const resultB = await startHost(ctx, arms.b, ctx.portB, {
+      residencyGroup: "   ",
+      catalogGroupOf: () => undefined,
+    });
+    recordPid(resultB);
+
+    expect(resultB.ok).toBe(true);
+    expect(residencyConflict(resultB)).toBeUndefined();
+  } finally {
+    await stopBoth(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("PG3: a blank catalog residencyGroup leaves unlabelled hosts outside any group", async () => {
+  const arms = armTemplates();
+  const root = newRoot();
+  try {
+    const ctx = await setupRoot(root, arms);
+
+    // Both hosts resolve the same blank catalog value: unnormalized, they
+    // would share group "   " and the second start would be refused.
+    const resultA = await startHost(ctx, arms.a, ctx.portA, {
+      residencyGroup: null,
+      catalogGroupOf: () => "   ",
+    });
+    expect(resultA.ok).toBe(true);
+    recordPid(resultA);
+
+    const resultB = await startHost(ctx, arms.b, ctx.portB, {
+      residencyGroup: null,
+      catalogGroupOf: () => "   ",
+    });
+    recordPid(resultB);
+
+    expect(resultB.ok).toBe(true);
+    expect(residencyConflict(resultB)).toBeUndefined();
+  } finally {
+    await stopBoth(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("CG5: a padded catalog residencyGroup is trimmed before conflict comparison", async () => {
+  const arms = armTemplates();
+  const root = newRoot();
+  try {
+    const ctx = await setupRoot(root, arms);
+
+    const resultA = await startHost(ctx, arms.a, ctx.portA);
+    expect(resultA.ok).toBe(true);
+    recordPid(resultA);
+
+    const resultB = await startHost(ctx, arms.b, ctx.portB, {
+      residencyGroup: null,
+      catalogGroupOf: () => ` ${GROUP} `,
+    });
+    recordPid(resultB);
+
+    expect(resultB.ok).toBe(false);
+    expect(resultB.pid).toBeNull();
+    expect(resultB.error).toContain(NAME_A);
+    expect(residencyConflict(resultB)).toEqual({
+      group: GROUP,
+      host: NAME_A,
+      state: "Running",
+    });
+    expect(existsSync(modelHostPath(NAME_B, ctx.workloadsDir))).toBe(false);
   } finally {
     await stopBoth(root);
     rmSync(root, { recursive: true, force: true });
