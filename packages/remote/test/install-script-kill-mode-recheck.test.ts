@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "../src/safe-fs.js";
 import { generateInstallScript } from "../src/server/install-script.js";
@@ -135,11 +136,29 @@ EOF
     if [ "$FAKE_JOIN" = "1" ]; then
       printf '7777\\n' >> "$FAKE_CGROUP_ROOT/user.slice/x/llamactl-agent.service/cgroup.procs"
     fi
+    if [ "\${FAKE_REMOVE_SYSTEMCTL:-0}" = "1" ]; then
+      rm -f "$FAKE_BIN/systemctl"
+    fi
     printf '200'
     ;;
 esac
 `,
   );
+}
+
+// The tools the install script and its shims run besides the shims themselves.
+// The systemctl-removal test links only these into its fake bin and runs with
+// that dir as the whole PATH, so a host systemctl (/usr/bin/systemctl on a
+// Linux runner) cannot stand in for the one the shim removed.
+const ISOLATED_TOOLS = ["mkdir", "cat", "chmod", "dirname", "rm"];
+
+function linkIsolatedTools(fakeBin: string): void {
+  for (const tool of ISOLATED_TOOLS) {
+    const source = ["/bin", "/usr/bin"].map((dir) => join(dir, tool)).find((p) => existsSync(p));
+    if (source === undefined)
+      throw new Error(`isolated PATH: ${tool} not found in /bin or /usr/bin`);
+    symlinkSync(source, join(fakeBin, tool));
+  }
 }
 
 function renderMixedInstallScript(cgroupRoot: string): string {
@@ -160,6 +179,11 @@ function readIfExists(path: string): string {
 interface RunInstallScriptOptions {
   fakeShowFirst?: "ok" | "fail";
   fakeShowSecond?: "ok" | "fail" | "notfound" | "nocg";
+  /** The /register shim deletes the fake systemctl, and PATH is the fake bin
+   *  alone, so the re-check finds no systemctl at all. */
+  removeSystemctlDuringRegister?: boolean;
+  /** A KM_SEEN value already in the script's environment. */
+  inheritedKmSeen?: string;
 }
 
 function runInstallScript(
@@ -171,6 +195,7 @@ function runInstallScript(
   curlLog: string;
   systemctlLog: string;
   unitPath: string;
+  systemctlPresent: boolean;
 } {
   const cgroupRoot = makeTempDir("llamactl-install-cgroup-");
   const fakeBin = makeTempDir("llamactl-install-bin-");
@@ -180,14 +205,19 @@ function runInstallScript(
   mkdirSync(cgroupDir, { recursive: true });
   writeFileSync(join(cgroupDir, "cgroup.procs"), "4242\n");
   writeShims(fakeBin);
+  const isolated = options.removeSystemctlDuringRegister === true;
+  if (isolated) linkIsolatedTools(fakeBin);
 
   const systemctlLogPath = join(cgroupRoot, "systemctl.log");
   const curlLogPath = join(cgroupRoot, "curl.log");
   const showCountPath = join(cgroupRoot, "systemctl-show-count");
   const script = renderMixedInstallScript(cgroupRoot);
-  const proc = Bun.spawnSync(["sh", "-c", script], {
+  const proc = Bun.spawnSync(["/bin/sh", "-c", script], {
     env: {
-      PATH: `${fakeBin}:/usr/bin:/bin`,
+      PATH: isolated ? fakeBin : `${fakeBin}:/usr/bin:/bin`,
+      FAKE_BIN: fakeBin,
+      FAKE_REMOVE_SYSTEMCTL: isolated ? "1" : "0",
+      ...(options.inheritedKmSeen !== undefined ? { KM_SEEN: options.inheritedKmSeen } : {}),
       HOME: home,
       LLAMACTL_INSTALL_DIR: installDir,
       LLAMACTL_AGENT_HOST: "127.0.0.1",
@@ -210,6 +240,7 @@ function runInstallScript(
     curlLog: readIfExists(curlLogPath),
     systemctlLog: readIfExists(systemctlLogPath),
     unitPath: join(home, ".config", "systemd", "user", UNIT_NAME),
+    systemctlPresent: existsSync(join(fakeBin, "systemctl")),
   };
 }
 
@@ -330,5 +361,32 @@ describe("install script KillMode=mixed cgroup re-check (#806)", () => {
     expect(explicitProcess).toBe(implicitProcess);
     expect(implicitProcess).not.toContain("could not re-read");
     expect(implicitProcess).not.toContain("LLAMACTL_KM_");
+  });
+
+  test("R9: systemctl gone by the re-check refuses a unit the first check saw", () => {
+    const result = runInstallScript(false, { removeSystemctlDuringRegister: true });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.systemctlPresent).toBe(false);
+    expect(result.systemctlLog.match(/show/g)?.length).toBe(1);
+    expect(result.stderr).toContain("refusing KillMode=mixed");
+    expect(result.stderr).toContain("could not re-read llamactl-agent.service");
+    expect(existsSync(result.unitPath)).toBe(false);
+    expect(result.systemctlLog).not.toContain("daemon-reload");
+    expect(result.systemctlLog).not.toContain("enable");
+    expect(result.curlLog).toContain("/register");
+  });
+
+  test("R10: an inherited KM_SEEN=1 does not refuse a unit neither check saw", () => {
+    const result = runInstallScript(false, {
+      fakeShowFirst: "fail",
+      fakeShowSecond: "fail",
+      inheritedKmSeen: "1",
+    });
+
+    expect(result.stderr).not.toContain("refusing KillMode=mixed");
+    expect(result.exitCode).toBe(0);
+    expect(existsSync(result.unitPath)).toBe(true);
+    expect(readIfExists(result.unitPath)).toContain("KillMode=mixed");
   });
 });

@@ -171,7 +171,8 @@ ${pad}exit 1
  * loaded at the first check must stay readable — a failed show, a not-found
  * unit, an empty ControlGroup or a systemctl that went away all refuse instead
  * of installing mixed on an unconfirmed cgroup. The first check keeps its
- * pass-through for a unit it never saw, and initialises the flag it hands over.
+ * pass-through for a unit it never saw, and resets the flag it hands over to 0
+ * so a value inherited from the environment cannot leak into the re-check.
  *
  * Safe under `set -eu`: every variable is assigned before use and every
  * command that can fail is guarded. Exits 1 on a refusal, otherwise falls
@@ -188,8 +189,10 @@ export function renderSystemdKillModeGuard(opts: {
   const cgroupRoot = rejectShellBreakout(opts.cgroupRoot ?? DEFAULT_CGROUP_ROOT, "cgroupRoot");
   const recheck = opts.recheck ?? false;
   // The re-check reads the flag the first check left in the same shell, so it
-  // must not clobber it; the default keeps the fragment safe under `set -u`.
-  const seenInit = recheck ? "" : `${SEEN_FLAG}=\${${SEEN_FLAG}:-0}\n`;
+  // must not clobber it. The first check resets it outright: a KM_SEEN=1
+  // inherited from the caller's environment must not turn a unit neither check
+  // saw into a refusal.
+  const seenInit = recheck ? "" : `${SEEN_FLAG}=0\n`;
   const unloadedBranch = recheck ? couldNotReReadBranch("  elif", "    ") : "";
   const missingSystemctlBranch = recheck ? couldNotReReadBranch("elif", "  ") : "";
   return `# #806 phase 4: KillMode=mixed kills every process in the unit's cgroup.
