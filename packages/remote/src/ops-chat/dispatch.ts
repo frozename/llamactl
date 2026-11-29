@@ -842,7 +842,7 @@ function residencyCancelRefusal(
  * #284 (DF-11): dispatch failure detector for the residency applyProfile.
  * The procedure writes `ok: false` for refusals (with a `refusal` record)
  * and for failed/cancelled/replayed-failure reports (no `refusal` —
- * `buildReport` in residency/profile-transition.ts writes those with no
+ * the transition executor's `buildReport` writes those with no
  * `refusal`). Dispatch turns both into failed dispatches while keeping the
  * payload in `result`.
  */
