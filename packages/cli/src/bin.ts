@@ -150,6 +150,8 @@ Declarative workloads (Kubernetes-style):
   llamactl residency load <workload> --node <name>     Preview a managed load
   llamactl residency unload <workload> --node <name>   Preview a managed unload
       --to <profile> [--from <profile>] [--json]  (victims, replacements, budget; never mutates)
+  llamactl residency profiles --node <name>   Read-only declared residency profiles
+      [--json]                                (--to targets, members; never mutates)
   llamactl qualification <list|status|propose|apply|unapply|pin|unpin|freeze|unfreeze>  Node-local qualification overrides and proposals
   llamactl enable <workload>                  Flip spec.enabled=true and
                                               re-apply the manifest.

@@ -974,7 +974,7 @@ describe("docs/dynamic-residency.md (#285)", () => {
       "runDirectResidencyStart(",
       "serverMod.startServer(opts)",
       "serverStartOptions(input, signal,",
-      "directModelRunStartOpts(input.workload, input.target),",
+      "directModelRunStartOpts(input.workload, input.target, input.labels),",
     ]);
     const serverStop = enclosingBody(routerSrc, "serverStop: t.procedure");
     expectPins(flat(serverStop), "ModelRun stop call site", [

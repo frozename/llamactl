@@ -1754,13 +1754,14 @@ async function runGetNodeRuns(json: boolean): Promise<number> {
 }
 
 async function runDescribeNodeRun(name: string, json: boolean): Promise<number> {
-  let manifest: noderunSchema.NodeRun;
-  try {
-    manifest = noderunStore.loadNodeRunByName(name);
-  } catch (err) {
-    process.stderr.write(`describe: ${(err as Error).message}\n`);
+  const found = noderunStore.findNodeRun(name);
+  if (found === null) {
+    process.stderr.write(
+      `describe: NodeRun ${name} not found in ${noderunStore.defaultNodeRunsDir()} (no valid NodeRun manifest has metadata.name ${name})\n`,
+    );
     return 1;
   }
+  const manifest: noderunSchema.NodeRun = found;
   const effectivePolicy = effectiveResidencyPolicy(manifest.spec.residency);
   const knobScopeWarning = noderunSchema.nodeRunKnobScopeMismatch(manifest);
   let liveInfra: unknown = null;

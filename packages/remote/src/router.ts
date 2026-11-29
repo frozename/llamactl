@@ -394,7 +394,8 @@ function localCallerProxy(
  * subscription. Every `emit(ev)` becomes a yielded value; the generator
  * completes when `runner` resolves and throws when it rejects. Client
  * disconnects (`clientSignal.aborted`) propagate into `runner`'s signal
- * so in-flight work cancels cleanly.
+ * so in-flight work cancels cleanly. A pre-aborted client signal aborts
+ * the runner's signal immediately (#367).
  */
 async function* bridgeEventStream<T>(
   clientSignal: AbortSignal | undefined,
@@ -404,8 +405,11 @@ async function* bridgeEventStream<T>(
   const onClientAbort = (): void => {
     controller.abort();
   };
-  clientSignal?.addEventListener("abort", onClientAbort);
-  if (clientSignal?.aborted === true) onClientAbort();
+  if (clientSignal?.aborted) {
+    controller.abort();
+  } else {
+    clientSignal?.addEventListener("abort", onClientAbort);
+  }
 
   const queue: T[] = [];
   const state: { finished: boolean; err: Error | null } = { finished: false, err: null };
@@ -446,6 +450,100 @@ async function* bridgeEventStream<T>(
     clientSignal?.removeEventListener("abort", onClientAbort);
     controller.abort();
     await run.catch(() => undefined);
+  }
+}
+
+/**
+ * Handle the live-path for compositeStatus: subscribe to the bus,
+ * emit events, and resolve when a terminal `done` arrives or the
+ * bridge signal aborts. The `subSignal` is the bridge's runner
+ * signal — aborting it (via iterator return or pre-aborted client)
+ * detaches the bus listener and resolves the promise (#367).
+ */
+async function handleLivePath(
+  emit: (evt: CompositeApplyEvent) => void,
+  subSignal: AbortSignal,
+  bus: { subscribe: (name: string, listener: (e: CompositeApplyEvent) => void) => () => void },
+  name: string,
+): Promise<void> {
+  await new Promise<void>((resolve) => {
+    const state = { settled: false };
+    // `bus.subscribe` replays the buffer synchronously, so a buffered
+    // `done` can call `finish` before `subscribe` has returned the
+    // unsubscribe handle. Defer the release until the handle exists.
+    let unsub: (() => void) | null = null;
+    const finish = (): void => {
+      if (state.settled) return;
+      state.settled = true;
+      subSignal.removeEventListener("abort", finish);
+      unsub?.();
+      resolve();
+    };
+    const handle = bus.subscribe(name, (e: CompositeApplyEvent): void => {
+      emit(e);
+      if (e.type === "done") {
+        finish();
+      }
+    });
+    if (state.settled) {
+      handle();
+      return;
+    }
+    unsub = handle;
+    subSignal.addEventListener("abort", finish);
+    // The signal may have aborted while the caller awaited the bus
+    // import; an abort that already fired never reaches the listener.
+    if (subSignal.aborted) {
+      finish();
+    }
+  });
+}
+
+/**
+ * Emit the persisted status of a composite as a one-shot stream.
+ * Used as the fallback when no live run exists. Throws NOT_FOUND
+ * when the composite manifest itself is missing.
+ */
+async function emitPersistedStatus(
+  emit: (evt: CompositeApplyEvent) => void,
+  name: string,
+): Promise<void> {
+  const { loadComposite } = await import("./composite/store.js");
+  const manifest = loadComposite(name);
+  if (!manifest) {
+    throw new TRPCError({
+      code: "NOT_FOUND",
+      message: `composite '${name}' not found`,
+    });
+  }
+  const status = manifest.status;
+  if (status) {
+    emit({ type: "phase", phase: status.phase });
+    for (const c of status.components) {
+      emit({ type: "component-start", ref: c.ref });
+      if (c.state === "Ready") {
+        emit({
+          type: "component-ready",
+          ref: c.ref,
+          ...(c.message !== undefined && { message: c.message }),
+        });
+      } else if (c.state === "Failed") {
+        emit({
+          type: "component-failed",
+          ref: c.ref,
+          message: c.message ?? "component failed",
+        });
+      }
+    }
+    emit({
+      type: "done",
+      ok: status.phase === "Ready",
+    });
+  } else {
+    // Manifest exists but was never applied — emit a pending
+    // phase so the UI can render an empty state cleanly.
+    emit({ type: "phase", phase: "Pending" });
+    emit({ type: "done", ok: false });
   }
 }
 
@@ -1096,16 +1194,22 @@ function catalogTargetGroup(target: string): string | undefined {
   }
 }
 
-// Start-side ModelRun opts (#517): the stored ModelRun's residency-group label
-// wins, even one naming an undeclared group; an unlabelled or unstored ModelRun
-// falls back to the catalog group of its start target, the order the
-// admit-measure gate uses.
+// Start-side ModelRun opts (#517), in precedence order: (1) the trimmed,
+// non-blank residency-group label on the serverStart input; (2) the stored
+// ModelRun's label; (3) the catalog group of the start target, the order the
+// admit-measure gate uses. A control-plane apply never stores the ModelRun on
+// the agent, so without (1) an applied run's group would fall through to the
+// catalog even when its manifest declares one. An inline label still wins when
+// it names an undeclared group, exactly as a stored one does.
 function directModelRunStartOpts(
   workload: string,
   target: string,
+  labels?: Readonly<Record<string, string>>,
   pinnedRel?: string,
 ): DirectLifecycleOpts {
-  const opts = directModelRunOpts(workload);
+  const stored = directModelRunOpts(workload);
+  const inline = labels !== undefined ? residencyGroupLabelOf(labels) : undefined;
+  const opts = inline !== undefined ? { ...stored, group: inline } : stored;
   if (opts.group !== undefined) return opts;
   return {
     ...opts,
@@ -1338,7 +1442,7 @@ export async function runModelRunStart(
     return await runDirectResidencyStart(
       input.workload,
       () => serverMod.startServer(opts),
-      directModelRunStartOpts(input.workload, input.target),
+      directModelRunStartOpts(input.workload, input.target, input.labels),
     );
   }
   if (signal.aborted) return { ran: false, detail: "LaunchCanceled" };
@@ -1348,7 +1452,13 @@ export async function runModelRunStart(
   if (cold !== undefined && prepared.effectiveSpecDigest !== cold.effectiveSpecDigest) {
     return { ran: false, detail: "ColdPlanChanged" };
   }
-  const lifecycle = directModelRunStartOpts(input.workload, input.target, prepared.launch.rel);
+  // Managed launches use the stored group and the pinned target validated by the owner.
+  const lifecycle = directModelRunStartOpts(
+    input.workload,
+    input.target,
+    undefined,
+    prepared.launch.rel,
+  );
   const request = {
     kind: "ModelRun" as const,
     runtimeKey: input.workload,
@@ -2387,6 +2497,10 @@ export const ServerStartInputSchema = z.object({
   skipTuned: z.boolean().optional(),
   restart: z.boolean().optional(),
   readiness: ModelHostReadinessSchema.optional(),
+  // #517: the ModelRun manifest's labels, so an agent that never stored the
+  // run can still read its residency group. An older agent strips the key, and
+  // serverStartOptions never forwards labels to startServer.
+  labels: z.record(z.string(), z.string()).optional(),
 });
 
 function parseWorkloadInput(yaml: string): unknown {
@@ -6302,70 +6416,20 @@ export const router = t.router({
     .input(z.object({ name: z.string().min(1) }))
     .subscription(({ input, signal }) => {
       const clientSignal = signal ?? new AbortController().signal;
-      return bridgeEventStream<CompositeApplyEvent>(clientSignal, async (emit) => {
+      return bridgeEventStream<CompositeApplyEvent>(clientSignal, async (emit, subSignal) => {
+        // Listening on the bridge signal releases the bus listener when
+        // the consumer stops iterating or its client was already aborted
+        // (#367).
+        if (subSignal.aborted) {
+          return;
+        }
         const { compositeEvents } = await import("./composite/event-bus.js");
         const runBus = compositeEvents.currentRun(input.name);
         if (runBus && !runBus.done) {
-          // Live path — replay the buffer + attach for future events.
-          // The returned Promise resolves on the terminal `done` event
-          // or when the client disconnects, whichever lands first.
-          await new Promise<void>((resolve) => {
-            let settled = false;
-            const finish = (): void => {
-              if (settled) return;
-              settled = true;
-              clientSignal.removeEventListener("abort", finish);
-              unsub();
-              resolve();
-            };
-            const unsub = compositeEvents.subscribe(input.name, (e) => {
-              emit(e);
-              if (e.type === "done") {
-                finish();
-              }
-            });
-            clientSignal.addEventListener("abort", finish);
-          });
+          await handleLivePath(emit, subSignal, compositeEvents, input.name);
           return;
         }
-        // Fall back to the persisted-status synthesis path.
-        const { loadComposite } = await import("./composite/store.js");
-        const manifest = loadComposite(input.name);
-        if (!manifest) {
-          throw new TRPCError({
-            code: "NOT_FOUND",
-            message: `composite '${input.name}' not found`,
-          });
-        }
-        const status = manifest.status;
-        if (status) {
-          emit({ type: "phase", phase: status.phase });
-          for (const c of status.components) {
-            emit({ type: "component-start", ref: c.ref });
-            if (c.state === "Ready") {
-              emit({
-                type: "component-ready",
-                ref: c.ref,
-                ...(c.message !== undefined && { message: c.message }),
-              });
-            } else if (c.state === "Failed") {
-              emit({
-                type: "component-failed",
-                ref: c.ref,
-                message: c.message ?? "component failed",
-              });
-            }
-          }
-          emit({
-            type: "done",
-            ok: status.phase === "Ready",
-          });
-        } else {
-          // Manifest exists but was never applied — emit a pending
-          // phase so the UI can render an empty state cleanly.
-          emit({ type: "phase", phase: "Pending" });
-          emit({ type: "done", ok: false });
-        }
+        await emitPersistedStatus(emit, input.name);
       });
     }),
 

@@ -173,6 +173,9 @@ export interface WorkloadClient {
         binary?: string;
         timeoutSeconds?: number;
         readiness?: ModelHostReadiness;
+        // #517: the manifest's metadata.labels, so an agent that never stored
+        // the ModelRun can read its residency group off the wire input.
+        labels?: Record<string, string>;
       },
       callbacks: SubscribeCallbacks,
     ): Unsubscribable;
@@ -3285,6 +3288,10 @@ export function modelRunStartInvocation(
     ...(manifest.spec.binary ? { binary: manifest.spec.binary } : {}),
     timeoutSeconds: manifest.spec.timeoutSeconds,
     ...(readiness !== undefined ? { readiness } : {}),
+    // A coordinator can launch on an agent that has no stored manifest.
+    ...(Object.keys(manifest.metadata.labels).length > 0
+      ? { labels: { ...manifest.metadata.labels } }
+      : {}),
   };
 }
 
