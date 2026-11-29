@@ -64,8 +64,9 @@ export type ForceUnloadResult =
     };
 
 // The refusal details are hoisted so previewForceUnload below cannot drift
-// from what forceUnloadWorkload actually reports.
-const UNAVAILABLE_DETAIL = "no residency lease registry installed; nothing to fence";
+// from what forceUnloadWorkload actually reports. The Unavailable detail stays
+// inline in both functions because the runbook doc test pins it inside the
+// forceUnloadWorkload body; the preview test pins the two as equal.
 const DRAIN_IN_PROGRESS_DETAIL = "a drain is already in progress; retry after it settles";
 const ALREADY_UNLOADED_DETAIL = "workload is already unloaded at this epoch";
 
@@ -179,7 +180,7 @@ export async function forceUnloadWorkload(
       ok: false,
       reason: "Unavailable",
       workload,
-      detail: UNAVAILABLE_DETAIL,
+      detail: "no residency lease registry installed; nothing to fence",
     };
   }
 
@@ -318,7 +319,7 @@ export function previewForceUnload(opts: ForceUnloadPreviewOptions): ForceUnload
       dryRun: true,
       reason: "Unavailable",
       workload,
-      detail: UNAVAILABLE_DETAIL,
+      detail: "no residency lease registry installed; nothing to fence",
     };
   }
 

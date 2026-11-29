@@ -122,6 +122,36 @@ describe("previewForceUnload", () => {
     expect(stop).toHaveBeenCalledTimes(0);
   });
 
+  test("null registry and null kind reports Unavailable before UnknownWorkload", async () => {
+    const m = await load();
+    const stop = mock(() => Promise.resolve({ stopped: true }));
+    const real = await m.forceUnloadWorkload({
+      workload: "w",
+      reason: "r",
+      kind: null,
+      registry: null,
+      stop,
+      sessions: null,
+    });
+
+    const preview = m.previewForceUnload({
+      workload: "w",
+      reason: "r",
+      kind: null,
+      registry: null,
+      sessions: null,
+    });
+
+    expect(real).toEqual({
+      ok: false,
+      reason: "Unavailable",
+      workload: "w",
+      detail: "no residency lease registry installed; nothing to fence",
+    });
+    expect(preview).toEqual({ ...real, dryRun: true });
+    expect(stop).toHaveBeenCalledTimes(0);
+  });
+
   test("null kind mirrors the real UnknownWorkload refusal", async () => {
     const m = await load();
     const registry = createResidencyLeases();
