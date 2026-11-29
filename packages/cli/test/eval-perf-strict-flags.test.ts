@@ -263,3 +263,26 @@ test("explicit empty --flags stays a declared empty list (guard: empty inline va
   const provenance = recordField(runOpts(harness.calls[0]), "provenance");
   expect(provenance["flags"]).toEqual([]);
 });
+
+test("a separate value starting with a single - is consumed as the --run-id value (kills: refusing any '-' token as the next flag)", async () => {
+  const harness = installSeams();
+
+  const { result, stdout } = await captureProcessStreams(() =>
+    runEval(base(["--db", join(tmp, "perf.sqlite"), "--run-id", "-r1"])),
+  );
+
+  expect(result).toBe(0);
+  expect(harness.calls).toHaveLength(1);
+  expect(runOpts(harness.calls[0])["run_id"]).toBe("-r1");
+  expect(stdout).toContain("run_id: -r1\n");
+});
+
+test("a separate --pid -5 reaches positive-integer validation, not missing value (kills: refusing any '-' token as the next flag)", async () => {
+  const harness = installSeams();
+
+  await expectParseRefusal(
+    baseWithDb(["--pid", "-5"]),
+    "--pid must be a positive integer",
+    harness,
+  );
+});
