@@ -9,6 +9,7 @@ import { openaiProxy, routingCapabilities } from "@llamactl/core";
 import { resolveToken } from "@llamactl/core/config/kubeconfig";
 import { listPeers, type PeerNode } from "@llamactl/core/config/peers";
 import { callViaTunnelRelay } from "@llamactl/core/tunnel-relay";
+import { readBoundedText } from "@llamactl/fleet-supervisor/peer-fetch";
 
 import { makePinnedFetch } from "../client/links.js";
 
@@ -112,41 +113,6 @@ function resolveTunnelRelayToken(peer: PeerNode): string {
   throw new Error(`peer ${peer.id} has tunnelPreferred=true but no tunnel relay bearer set`);
 }
 
-// #367: decode a peer response body under a hard byte cap. A peer that streams
-// more than the cap throws mid-read, and the reader is cancelled so Bun stops
-// transferring the rest of the body.
-async function readBoundedJson(res: Response, maxBytes: number): Promise<unknown> {
-  const declared = Number(res.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    throw new Error(`peer snapshot declares ${String(declared)} bytes, cap is ${String(maxBytes)}`);
-  }
-  if (res.body === null) throw new Error("peer snapshot response has no body");
-
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  let done = false;
-  try {
-    for (;;) {
-      const chunk = await reader.read();
-      if (chunk.done) {
-        done = true;
-        break;
-      }
-      total += chunk.value.byteLength;
-      if (total > maxBytes) {
-        throw new Error(`peer snapshot exceeded ${String(maxBytes)} bytes`);
-      }
-      chunks.push(chunk.value);
-    }
-  } finally {
-    // A stream that ran to completion must not be cancelled; anything else (over
-    // cap, error, abort) must release the connection for the next tick.
-    if (!done) await reader.cancel().catch(() => undefined);
-  }
-  return JSON.parse(new TextDecoder().decode(Buffer.concat(chunks)));
-}
-
 async function readPeerSnapshotDirectWithTimeout(
   peer: PeerNode,
   timeoutMs: number,
@@ -174,7 +140,9 @@ async function readPeerSnapshotDirectWithTimeout(
       return null;
     }
     return (await Promise.race([
-      readBoundedJson(res, PEER_SNAPSHOT_MAX_BODY_BYTES),
+      readBoundedText(res, PEER_SNAPSHOT_MAX_BODY_BYTES, "peer snapshot").then((text): unknown =>
+        JSON.parse(text),
+      ),
       new Promise<never>((_, reject) => {
         if (controller.signal.aborted) {
           reject(new Error("peer snapshot fetch timed out"));
