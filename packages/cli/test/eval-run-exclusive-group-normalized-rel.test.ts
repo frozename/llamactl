@@ -275,3 +275,83 @@ describe("#517 eval run normalized-rel exclusive-group refusal", () => {
     expect(existsSync(join(devStorage, "eval"))).toBe(false);
   }, 20_000);
 });
+
+describe("#517 eval run normalized-rel fallbacks keep the raw lookup", () => {
+  // Kills: dropping the `if (!models) return model;` branch — with the
+  // variable unset the spelling would resolve against the cwd, normalise to
+  // the canonical rel, and fire the gate. The pre-fix raw lookup misses the
+  // catalog row, so the gate stays unfired and the run proceeds to
+  // ensureEvalRoot and then modelPathForRel's "LLAMA_CPP_MODELS is not set".
+  test("F1: LLAMA_CPP_MODELS unset leaves a ./ spelling ungated (raw lookup)", async () => {
+    await assertEvalPortFree();
+    seedReady("qwen-prod");
+    Reflect.deleteProperty(process.env, "LLAMA_CPP_MODELS");
+    const { result, stderr } = await captureProcessStreams(() =>
+      runEval(["run", `./${GLM_REL}`]).catch((error: unknown) => `threw: ${String(error)}`),
+    );
+    expect(result).toBe("threw: Error: LLAMA_CPP_MODELS is not set");
+    expect(stderr).not.toContain("residency lifecycle refused");
+    expect(existsSync(markerPath)).toBe(false);
+    expect(existsSync(join(devStorage, "eval"))).toBe(true);
+  }, 20_000);
+
+  // Pins the unset-variable raw lookup still matching a canonical rel, as
+  // at the base: the gate fires under the raw id before ensureEvalRoot.
+  test("F2: LLAMA_CPP_MODELS unset still refuses the canonical rel under the raw id", async () => {
+    await assertEvalPortFree();
+    seedReady("qwen-prod");
+    Reflect.deleteProperty(process.env, "LLAMA_CPP_MODELS");
+    const { result, stderr } = await captureProcessStreams(() =>
+      runEval(["run", GLM_REL]).catch((error: unknown) => `threw: ${String(error)}`),
+    );
+    expect(result).toBe(1);
+    expect(stderr).toContain(
+      `eval run: residency lifecycle refused ${GLM_REL} downloaded -> loading: ExclusiveGroupOccupied: exclusive group z13-large-gpu is held by qwen-prod in state ready\n`,
+    );
+    expect(existsSync(markerPath)).toBe(false);
+    expect(existsSync(join(devStorage, "eval"))).toBe(false);
+  }, 20_000);
+
+  // A spelling that escapes the models root names no catalog row under the
+  // raw lookup, so the gate stays unfired and the run reaches the
+  // missing-model check for the path it would actually launch.
+  test("F3: a spelling that escapes the root leaves the gate unfired", async () => {
+    await assertEvalPortFree();
+    seedReady("qwen-prod");
+    const spelling = `../elsewhere/${GLM_REL}`;
+    const { result, stderr } = await captureProcessStreams(() =>
+      runEval(["run", spelling]).catch((error: unknown) => `threw: ${String(error)}`),
+    );
+    expect(result).toBe(1);
+    expect(stderr).not.toContain("residency lifecycle refused");
+    expect(stderr).toContain(`missing model: ${join(modelsDir, spelling)}\n`);
+    expect(existsSync(markerPath)).toBe(false);
+    expect(existsSync(join(devStorage, "eval"))).toBe(true);
+  }, 20_000);
+
+  // Kills: dropping the escape guard — the escaping spelling would be
+  // replaced by its normalised "../elsewhere/x.gguf", which no row names,
+  // so the gate would miss the raw row and the run would go on to the
+  // missing-model check. With the guard the raw id is kept, the custom row
+  // keyed on that exact spelling is found, and the refusal names it.
+  test("F4: an escaping spelling with a raw catalog row is refused under the raw id", async () => {
+    await assertEvalPortFree();
+    seedReady("qwen-prod");
+    const spelling = "../elsewhere//escape.gguf";
+    const catalogFile = join(tmp, "custom-catalog.tsv");
+    writeFileSync(
+      catalogFile,
+      `escape-raw\tEscape Raw\tcustom\tcustom\tcustom\t${spelling}\tlocal/escape\tgguf\t{"residencyGroup":"${GROUP}"}\n`,
+    );
+    Object.assign(process.env, { LOCAL_AI_CUSTOM_CATALOG_FILE: catalogFile });
+    const { result, stderr } = await captureProcessStreams(() =>
+      runEval(["run", spelling]).catch((error: unknown) => `threw: ${String(error)}`),
+    );
+    expect(result).toBe(1);
+    expect(stderr).toContain(
+      `eval run: residency lifecycle refused ${spelling} downloaded -> loading: ExclusiveGroupOccupied: exclusive group z13-large-gpu is held by qwen-prod in state ready\n`,
+    );
+    expect(existsSync(markerPath)).toBe(false);
+    expect(existsSync(join(devStorage, "eval"))).toBe(false);
+  }, 20_000);
+});
