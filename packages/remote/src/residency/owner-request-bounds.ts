@@ -1,5 +1,7 @@
 import type { LocalEngineRequest } from "@llamactl/core/residency/engine-forwarder";
 
+import { countedChatKind, type CountedChatKind } from "./counted-chat-shape.js";
+
 export type OwnerRequestBounds = {
   maxQueuedBytes: number;
   maxCompletionTokens?: number | undefined;
@@ -22,48 +24,6 @@ const PRETOKENIZED_FIELDS = new Set([
   ...COMPLETION_FIELDS,
   ...SINGLE_COMPLETION_FIELDS,
 ]);
-
-const COUNTED_CHAT_FIELDS = new Set([
-  "model",
-  "messages",
-  "stream",
-  "stream_options",
-  "max_tokens",
-  "max_completion_tokens",
-  "n",
-]);
-
-function plainMessage(value: unknown): boolean {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const message = value as Record<string, unknown>;
-  return (
-    Object.keys(message).length === 2 &&
-    (message["role"] === "system" ||
-      message["role"] === "user" ||
-      message["role"] === "assistant") &&
-    typeof message["content"] === "string"
-  );
-}
-
-export function isCountedChatShape(body: Record<string, unknown>): boolean {
-  const messages = body["messages"];
-  const stream = body["stream"];
-  const options = body["stream_options"];
-  return (
-    Object.keys(body).every((field) => COUNTED_CHAT_FIELDS.has(field)) &&
-    Array.isArray(messages) &&
-    messages.length > 0 &&
-    messages.every(plainMessage) &&
-    (stream === undefined || typeof stream === "boolean") &&
-    (options === undefined ||
-      (stream === true &&
-        typeof options === "object" &&
-        options !== null &&
-        Object.keys(options).length === 1 &&
-        "include_usage" in options &&
-        typeof options.include_usage === "boolean"))
-  );
-}
 
 function parseObject(text: string): Record<string, unknown> | null {
   try {
@@ -118,7 +78,7 @@ export function boundOwnerRequest(
   request: LocalEngineRequest,
   limits: OwnerRequestBounds,
   expectedModel?: string,
-  countedChat = false,
+  countedChat?: CountedChatKind,
 ): BoundRequest {
   if (request.body === null) return { code: "InvalidRequest" };
   const bytes = Buffer.byteLength(request.body);
@@ -145,11 +105,13 @@ export function boundOwnerRequest(
 function generationShapeError(
   body: Record<string, unknown>,
   pathname: string,
-  countedChat: boolean,
+  countedChat: CountedChatKind | undefined,
   limits: OwnerRequestBounds,
 ): "InvalidRequest" | "ContextUnverified" | undefined {
-  if (countedChat) {
-    return pathname === "/v1/chat/completions" && isCountedChatShape(body)
+  if (countedChat !== undefined) {
+    const kind = countedChatKind(body);
+    return pathname === "/v1/chat/completions" &&
+      (kind === "text" || (kind !== undefined && kind === countedChat))
       ? undefined
       : "InvalidRequest";
   }
@@ -167,7 +129,7 @@ function boundGeneration(
   bytes: number,
   limits: OwnerRequestBounds,
   expectedModel: string | undefined,
-  countedChat: boolean,
+  countedChat: CountedChatKind | undefined,
 ): BoundRequest {
   const body = parseObject(text);
   if (body === null || (expectedModel !== undefined && body["model"] !== expectedModel)) {
@@ -181,7 +143,7 @@ function boundGeneration(
     return { code: "ContextLimitExceeded" };
   }
   const promptTokens =
-    limits.maxContextTokens === undefined || countedChat
+    limits.maxContextTokens === undefined || countedChat !== undefined
       ? 0
       : promptTokenCount(request, pathname, body);
   if (promptTokens === undefined) return { code: "ContextUnverified" };

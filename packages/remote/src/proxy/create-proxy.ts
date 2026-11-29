@@ -36,7 +36,7 @@ import type { NodeRun } from "../workload/noderun-schema.js";
 
 import { acquireWorkerRpcExecutor } from "../inference/client.js";
 import { createLegacyLocalExecutor } from "../inference/legacy-local-executor.js";
-import { isCountedChatShape } from "../residency/owner-request-bounds.js";
+import { countedChatKind } from "../residency/counted-chat-shape.js";
 import { PEER_COLD_MAX_BODY_BYTES, readPeerText } from "../residency/peer-cold.js";
 import { dispatchPinnedPeerCold } from "./peer-cold-client.js";
 import { selectPeerColdOwner } from "./peer-cold-selection.js";
@@ -95,7 +95,7 @@ export interface UnifiedProxyOptions {
       current: () => boolean;
       localNodeId: string;
     };
-    countedChat?: readonly Readonly<{ ownerNodeId: string; model: string }>[];
+    countedChat?: readonly Readonly<{ ownerNodeId: string; model: string; functionTools?: true }>[];
   };
   advertisements?: readonly routingCatalog.RouteAdvertisementV1[];
   nodeId?: string;
@@ -725,6 +725,25 @@ function matchesWarmPeerChat(
   );
 }
 
+function peerDispatchBody(
+  raw: string,
+  counted: boolean,
+  allowTools: boolean,
+): { body: Readonly<Record<string, unknown>>; functionTools?: true } | Response | undefined {
+  const body: unknown = JSON.parse(raw);
+  if (!isRecord(body) || Object.hasOwn(body, "x_omlx_request_handle")) return undefined;
+  if (!counted) return { body };
+  const kind = countedChatKind(body);
+  if (kind === undefined) {
+    return Response.json(
+      { error: { type: "invalid_request_error", code: "peer_chat_shape" } },
+      { status: 400 },
+    );
+  }
+  if (kind === "text") return { body };
+  return allowTools ? { body, functionTools: true } : undefined;
+}
+
 function createPeerColdDispatch(
   opts: UnifiedProxyOptions,
   nodeId: string,
@@ -792,23 +811,19 @@ function createPeerColdDispatch(
     )
       return unavailable();
     const credential = policy.credentialFor(owner.id);
-    const body = JSON.parse(bodyText) as unknown;
-    if (credential === undefined || !isRecord(body) || Object.hasOwn(body, "x_omlx_request_handle"))
-      return unavailable();
-    if (counted && !isCountedChatShape(body)) {
-      return Promise.resolve(
-        Response.json(
-          { error: { type: "invalid_request_error", code: "peer_chat_shape" } },
-          { status: 400 },
-        ),
-      );
-    }
+    const allowTools = chat.some(
+      (entry) =>
+        entry.model === model && entry.ownerNodeId === owner.id && entry.functionTools === true,
+    );
+    const payload = peerDispatchBody(bodyText, counted, allowTools);
+    if (credential === undefined || payload === undefined) return unavailable();
+    if (payload instanceof Response) return Promise.resolve(payload);
     return dispatchPinnedPeerCold({
       node: peerColdNode(owner),
       serviceCredential: credential,
       declaration: offer,
       path,
-      body,
+      ...payload,
       deadlineMs: ctx.deadline,
       signal: ctx.req.signal,
       stillSelected: async () =>

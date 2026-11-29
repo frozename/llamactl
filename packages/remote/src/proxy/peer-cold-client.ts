@@ -21,6 +21,7 @@ interface PeerColdClientInput {
   declaration: Declaration;
   path: ColdEngineDispatch["path"];
   body: Readonly<Record<string, unknown>>;
+  functionTools?: true;
   deadlineMs: number;
   signal: AbortSignal;
   stillSelected: () => Promise<boolean>;
@@ -81,6 +82,18 @@ async function settlePeerReply(
   return new Response(body, { status: response.status, headers });
 }
 
+function chatResolveOptions(input: PeerColdClientInput): {
+  deploymentEpoch?: string;
+  functionTools?: true;
+} {
+  if (input.path !== "/v1/chat/completions") return {};
+  const epoch = input.declaration.state === "ready" ? input.declaration.deploymentEpoch : undefined;
+  return {
+    ...(epoch === undefined ? {} : { deploymentEpoch: epoch }),
+    ...(input.functionTools === true ? { functionTools: true } : {}),
+  };
+}
+
 export async function dispatchPinnedPeerCold(input: PeerColdClientInput): Promise<Response> {
   let submitted = false;
   try {
@@ -123,9 +136,7 @@ export async function dispatchPinnedPeerCold(input: PeerColdClientInput): Promis
       artifactRevision: input.declaration.artifactRevision,
       policyRevision: input.declaration.policyRevision,
       bodyDigest: peerColdBodyDigest(encodedBody),
-      ...(version === 2 && input.declaration.state === "ready"
-        ? { deploymentEpoch: input.declaration.deploymentEpoch }
-        : {}),
+      ...chatResolveOptions(input),
       budgetMs,
       path: input.path,
     });

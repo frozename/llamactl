@@ -6,7 +6,7 @@ import { z } from "zod";
 import type { ColdOwnerAdmission } from "./cold-owner-admission.js";
 
 import { extractBearer, namedBearerFor, type NamedBearerToken } from "../server/auth.js";
-import { isCountedChatShape } from "./owner-request-bounds.js";
+import { countedChatKind } from "./counted-chat-shape.js";
 
 export const PEER_COLD_ROUTE = "/_llamactl/peer-cold/v1";
 export const PEER_CHAT_ROUTE = "/_llamactl/peer-cold/v2";
@@ -39,6 +39,7 @@ const resolveChatSchema = resolveSchema.extend({
     .string()
     .regex(/^[a-f0-9]{64}$/u)
     .optional(),
+  functionTools: z.literal(true).optional(),
 });
 const executeChatSchema = z.strictObject({
   receipt: z.uuid(),
@@ -64,6 +65,7 @@ type Declaration = ColdEngineDispatch["declaration"];
 export interface PeerColdCredential extends NamedBearerToken {
   models: readonly string[];
   chatModels?: readonly string[];
+  toolChatModels?: readonly string[];
 }
 
 interface PeerColdOptions {
@@ -212,6 +214,7 @@ class PeerColdReceipts {
     model: string,
     digest: string,
     version: ResolveInput["version"],
+    functionTools: boolean,
     now: number,
   ): { row: Receipt; dispatch: BoundDispatch } | undefined {
     const row = this.byId.get(id);
@@ -221,6 +224,7 @@ class PeerColdReceipts {
       row.dispatch === undefined ||
       row.input.model !== model ||
       row.input.version !== version ||
+      (row.input.version === 2 && (row.input.functionTools === true) !== functionTools) ||
       row.input.bodyDigest !== digest
     )
       return undefined;
@@ -258,15 +262,10 @@ function resolvePeerDispatch(
   if (input.version === 1) return opts.bind(entry, revision);
   const ready = entry.state === "ready";
   if (ready !== (input.deploymentEpoch !== undefined)) return undefined;
-  return opts.bind(
-    entry,
-    revision,
-    input.deploymentEpoch === undefined
-      ? {}
-      : {
-          deploymentEpoch: input.deploymentEpoch,
-        },
-  );
+  return opts.bind(entry, revision, {
+    ...(input.deploymentEpoch === undefined ? {} : { deploymentEpoch: input.deploymentEpoch }),
+    ...(input.functionTools === true ? { functionTools: true } : {}),
+  });
 }
 
 function sendEngine(
@@ -284,6 +283,16 @@ function sendEngine(
   });
 }
 
+function authorizedChatScope(
+  credential: PeerColdCredential,
+  chat: z.output<typeof resolveChatSchema>,
+): boolean {
+  return (
+    credential.chatModels?.includes(chat.model) === true &&
+    (chat.functionTools !== true || credential.toolChatModels?.includes(chat.model) === true)
+  );
+}
+
 function readAuthorizedResolve(
   input: unknown,
   opts: PeerColdOptions,
@@ -296,7 +305,7 @@ function readAuthorizedResolve(
   if (
     owner !== opts.nodeName ||
     !credential.models.includes(model) ||
-    (version === 2 && credential.chatModels?.includes(model) !== true)
+    (parsed.data.version === 2 && !authorizedChatScope(credential, parsed.data))
   ) {
     return refuse(403, "peer_model_scope");
   }
@@ -306,7 +315,7 @@ function readAuthorizedResolve(
 function readExecution(
   input: unknown,
   version: ResolveInput["version"],
-): { receipt: string; model: string; body: string } | Response {
+): { receipt: string; model: string; body: string; functionTools: boolean } | Response {
   const parsed = (version === 1 ? executeSchema : executeChatSchema).safeParse(input);
   if (!parsed.success) return refuse(400, "peer_request_invalid");
   const raw = "completion" in parsed.data ? parsed.data.completion : parsed.data.body;
@@ -317,13 +326,17 @@ function readExecution(
     return refuse(400, "peer_completion_invalid");
   }
   const content = completionSchema.safeParse(body);
-  if (
-    !content.success ||
-    (version === 2 && (!isCountedChatShape(content.data) || JSON.stringify(body) !== raw))
-  ) {
+  if (!content.success) return refuse(400, "peer_completion_invalid");
+  const kind = version === 2 ? countedChatKind(content.data) : undefined;
+  if (version === 2 && (kind === undefined || JSON.stringify(body) !== raw)) {
     return refuse(400, "peer_completion_invalid");
   }
-  return { receipt: parsed.data.receipt, model: content.data.model, body: raw };
+  return {
+    receipt: parsed.data.receipt,
+    model: content.data.model,
+    body: raw,
+    functionTools: kind === "function-tools",
+  };
 }
 
 async function executeReceipt(
@@ -342,6 +355,7 @@ async function executeReceipt(
     parsed.model,
     peerColdBodyDigest(parsed.body),
     version,
+    parsed.functionTools,
     now,
   );
   if (used === undefined) return refuse(409, "peer_receipt_unavailable");
@@ -368,6 +382,14 @@ async function executeReceipt(
   }
 }
 
+function validChatScope(credential: PeerColdCredential): boolean {
+  return (
+    credential.chatModels?.some((model) => !credential.models.includes(model)) !== true &&
+    credential.toolChatModels?.some((model) => credential.chatModels?.includes(model) !== true) !==
+      true
+  );
+}
+
 function scopedCredentials(
   credentials: readonly PeerColdCredential[],
 ): Map<string, PeerColdCredential> {
@@ -378,7 +400,7 @@ function scopedCredentials(
       !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(supplied.name) ||
       !/^[a-f0-9]{64}$/.test(supplied.tokenHash) ||
       supplied.models.length === 0 ||
-      supplied.chatModels?.some((model) => !supplied.models.includes(model)) === true ||
+      !validChatScope(supplied) ||
       out.has(supplied.name) ||
       hashes.has(supplied.tokenHash)
     ) {
@@ -389,6 +411,9 @@ function scopedCredentials(
       ...supplied,
       models: [...supplied.models],
       ...(supplied.chatModels === undefined ? {} : { chatModels: [...supplied.chatModels] }),
+      ...(supplied.toolChatModels === undefined
+        ? {}
+        : { toolChatModels: [...supplied.toolChatModels] }),
     });
   }
   return out;

@@ -29,7 +29,7 @@ const gateway = createProxy({
   peerCold: {
     models: [fixture.model],
     credentialFor: () => fixture.peerCredential,
-    countedChat: [{ ownerNodeId: fixture.peer.id, model: fixture.model }],
+    countedChat: [{ ownerNodeId: fixture.peer.id, model: fixture.model, functionTools: true }],
   },
 });
 const server = Bun.serve({

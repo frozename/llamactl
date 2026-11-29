@@ -18,6 +18,7 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 
+import type { CountedChatKind } from "./counted-chat-shape.js";
 import type { InferenceHolds } from "./inference-holds.js";
 import type { OwnerActivity } from "./owner-activity.js";
 
@@ -82,9 +83,13 @@ export interface OwnerAdmission {
   preflightCold: (
     request: LocalEngineRequest,
     model: string,
-    countedChat?: boolean,
+    countedChat?: CountedChatKind,
   ) => OwnerPreflight | undefined;
-  forwardCountedChat: (dispatch: LocalEngineDispatch, count: CountChatInput) => Promise<Response>;
+  forwardCountedChat: (
+    dispatch: LocalEngineDispatch,
+    count: CountChatInput,
+    kind: CountedChatKind,
+  ) => Promise<Response>;
   acquire: (request: LocalEngineRequest) => OwnerReservation | undefined;
   forward: LocalEngineForwarder;
   stop: () => void;
@@ -453,7 +458,7 @@ function preflightMatched(
   request: LocalEngineRequest,
   noAuth: boolean,
   expectedModel?: string,
-  countedChat = false,
+  countedChat?: CountedChatKind,
 ): OwnerPreflight {
   const id = "owner-preflight";
   if (group.unconfirmed.signal.aborted) return { refusal: new EngineGroupFencedError() };
@@ -484,16 +489,9 @@ function acquireMatched(
   priority: RequestPriority,
   request: LocalEngineRequest,
   noAuth: boolean,
-  count?: CountChatInput,
+  count?: { execute: CountChatInput; kind: CountedChatKind },
 ): OwnerReservation {
-  const preflight = preflightMatched(
-    group,
-    priority,
-    request,
-    noAuth,
-    undefined,
-    count !== undefined,
-  );
+  const preflight = preflightMatched(group, priority, request, noAuth, undefined, count?.kind);
   if ("refusal" in preflight) return preflight;
   const context = group.bounds.maxContextTokens;
   if (count !== undefined && (context === undefined || preflight.body === undefined)) {
@@ -502,7 +500,7 @@ function acquireMatched(
   const countedChat =
     count !== undefined && context !== undefined && preflight.body !== undefined
       ? {
-          count,
+          count: count.execute,
           body: preflight.body,
           completionTokens: preflight.request.maxCompletionTokens,
           maxContextTokens: context,
@@ -568,7 +566,7 @@ function preflightBoundedColdGroup(
   request: LocalEngineRequest,
   model: string,
   noAuth: boolean,
-  countedChat: boolean | undefined,
+  countedChat: CountedChatKind | undefined,
 ): OwnerPreflight | undefined {
   if (match === undefined) return undefined;
   const { maxCompletionTokens, maxContextTokens } = match.group.bounds;
@@ -646,7 +644,7 @@ export function createOwnerAdmission(
   };
   const acquire = (
     request: LocalEngineRequest,
-    count?: CountChatInput,
+    count?: { execute: CountChatInput; kind: CountedChatKind },
   ): OwnerReservation | undefined => {
     const match = matchTarget(request.target);
     if (match !== undefined) {
@@ -666,8 +664,8 @@ export function createOwnerAdmission(
         options.noAuth === true,
         countedChat,
       ),
-    forwardCountedChat: (dispatch, count) =>
-      forwardReservation(acquire(dispatch, count), dispatch) ??
+    forwardCountedChat: (dispatch, execute, kind) =>
+      forwardReservation(acquire(dispatch, { execute, kind }), dispatch) ??
       Promise.resolve(unconfiguredTarget()),
     forward: (dispatch) => forwardReservation(acquire(dispatch), dispatch),
     stop: (): void => {

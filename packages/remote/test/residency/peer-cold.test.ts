@@ -167,6 +167,46 @@ test("counted-chat receipts require a dedicated scope and exact version, path an
   expect(sends).toBe(1);
 });
 
+test("text chat scope cannot authorize tools or consume a tool body through a text receipt", async () => {
+  const body = JSON.stringify({
+    model: declared.id,
+    messages: [{ role: "user", content: "fixture tool" }],
+    tools: [{ type: "function", function: { name: "fixture", parameters: { type: "object" } } }],
+    max_tokens: 2,
+  });
+  const path = "/v1/chat/completions";
+  const textResolve = {
+    ...resolveInput,
+    version: 2,
+    path,
+    bodyDigest: peerColdBodyDigest(body),
+  };
+  let sends = 0;
+  const handle = createPeerColdHandler({
+    nodeName: "worker-a",
+    credentials: [
+      {
+        name: "gateway-chat",
+        tokenHash: hashToken(token),
+        models: [declared.id],
+        chatModels: [declared.id],
+      },
+    ],
+    readDeclarations: () => [declared],
+    bind: () => (): Promise<Response> => {
+      sends++;
+      return Promise.resolve(new Response(null, { status: 204 }));
+    },
+  });
+  const toolResolve = { ...textResolve, functionTools: true };
+  expect((await handle(request("resolve", toolResolve, token, 2))).status).toBe(403);
+  const accepted = await handle(request("resolve", textResolve, token, 2));
+  expect(accepted.status).toBe(200);
+  const { receipt } = (await accepted.json()) as { receipt: string };
+  expect((await handle(request("execute", { receipt, path, body }, token, 2))).status).toBe(409);
+  expect(sends).toBe(0);
+});
+
 test("an accepted peer execution with an incomplete non-stream response is unknown and never retried", async () => {
   const dir = mkdtempSync(join(tmpdir(), "llamactl-peer-reply-loss-"));
   let server: Bun.Server<undefined> | undefined;

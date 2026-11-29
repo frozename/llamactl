@@ -28,6 +28,7 @@ export interface LocalModelRunColdPlan<Launch> {
   contextTokens: number;
   endpoint: Endpoint;
   chatInputTokens?: TrustedColdPin["chatInputTokens"];
+  functionTools?: true;
 }
 
 export interface LocalModelRunResidentProof {
@@ -152,7 +153,8 @@ function samePin(a: Readonly<TrustedColdPin>, b: Readonly<TrustedColdPin>): bool
     a.policyRevision === b.policyRevision &&
     a.endpoint === b.endpoint &&
     a.pretokenizedCompletion === b.pretokenizedCompletion &&
-    a.chatInputTokens === b.chatInputTokens
+    a.chatInputTokens === b.chatInputTokens &&
+    a.functionTools === b.functionTools
   );
 }
 
@@ -251,6 +253,7 @@ function compile<Launch>(
         endpoint,
         pretokenizedCompletion: true,
         ...(plan.chatInputTokens === undefined ? {} : { chatInputTokens: plan.chatInputTokens }),
+        ...(plan.functionTools === true ? { functionTools: true } : {}),
       }),
     };
   } catch {

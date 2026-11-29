@@ -32,6 +32,7 @@ export function preparePeerColdHandler(
     ...entry,
     models: [...entry.models],
     ...(entry.chatModels === undefined ? {} : { chatModels: [...entry.chatModels] }),
+    ...(entry.toolChatModels === undefined ? {} : { toolChatModels: [...entry.toolChatModels] }),
   }));
   if (credentials === undefined || credentials.length === 0) return undefined;
   if (

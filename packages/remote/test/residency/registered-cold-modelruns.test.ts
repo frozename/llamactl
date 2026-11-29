@@ -87,6 +87,22 @@ async function fixtureEngine(
           }
           return Response.json({object:"response.input_tokens",input_tokens:content === "over" ? 128 : 4});
         }
+        const generated = JSON.parse(body);
+        if (generated.tools) {
+          const finished = generated.messages.some((message) => message.role === "tool");
+          const message = finished
+            ? {role: "assistant", content: "fixture tool result"}
+            : {role: "assistant", content: null, reasoning_content: "fixture reasoning", tool_calls:[{
+                id:"call_fixture", type:"function", function:{name:"search_fixture",arguments:"{}"},
+              }]};
+          if (generated.stream === true) {
+            const chunk = JSON.stringify({choices:[{delta:message}],usage:{prompt_tokens:4}});
+            return new Response("data: " + chunk + "\\n\\ndata: [DONE]\\n\\n", {
+              headers: {"content-type": "text/event-stream"},
+            });
+          }
+          return Response.json({choices:[{message}],usage:{prompt_tokens:4}});
+        }
         return Response.json({fixture:"chat",usage:{prompt_tokens:4}});
       }});
     let listener = listen();
@@ -260,7 +276,11 @@ test
           NODE,
           verifiedCapacity,
         );
-      const chat = (content: string, completionTokens = 3): Promise<Response> => {
+      const chat = (
+        content: string,
+        completionTokens = 3,
+        extra: Record<string, unknown> = {},
+      ): Promise<Response> => {
         if (running === undefined) throw new Error("expected running fixture owner");
         return fetch(`${running.url}/v1/chat/completions`, {
           method: "POST",
@@ -270,6 +290,7 @@ test
             model: REL,
             messages: [{ role: "user", content }],
             max_completion_tokens: completionTokens,
+            ...extra,
           }),
         });
       };
@@ -282,6 +303,15 @@ test
       expect(existsSync(engine.starts)).toBe(false);
       await running.stop();
       running = await boot(chatInputTokens.binarySha256);
+      expect(
+        (
+          await chat("tool opt-in absent", 3, {
+            tools: [
+              { type: "function", function: { name: "fixture", parameters: { type: "object" } } },
+            ],
+          })
+        ).status,
+      ).toBe(400);
       expect((await chat("no launch", 9)).status).toBe(400);
       expect(existsSync(engine.starts)).toBe(false);
 
@@ -389,6 +419,110 @@ async function assertStalePeerChatEpoch(
   expect((await send("execute", { receipt, path, body })).status).toBe(503);
 }
 
+async function readFixtureToolDelta(response: Response): Promise<Record<string, unknown>> {
+  expect(response.status).toBe(200);
+  expect(response.headers.get("content-type")).toContain("text/event-stream");
+  const event = (await response.text()).split("\n\n")[0];
+  if (event?.startsWith("data: ") !== true) throw new Error("expected fixture tool SSE");
+  const decoded = JSON.parse(event.slice("data: ".length)) as {
+    choices: [{ delta: Record<string, unknown> }];
+    usage: { prompt_tokens: number };
+  };
+  expect(decoded.usage.prompt_tokens).toBe(4);
+  return decoded.choices[0].delta;
+}
+
+async function assertPeerToolTurns(
+  send: (body: Record<string, unknown>) => Promise<Response>,
+): Promise<object[]> {
+  const tool = {
+    type: "function",
+    function: {
+      name: "search_fixture",
+      description: "Search the fixture",
+      parameters: {
+        type: "object",
+        properties: { query: { type: "string", description: "Search query" } },
+        required: ["query"],
+        additionalProperties: false,
+      },
+    },
+  };
+  const user = { role: "user", content: "peer tools" };
+  const first = {
+    model: REL,
+    messages: [user],
+    tools: [tool],
+    tool_choice: "auto",
+    temperature: 0.2,
+    stream: true,
+    stream_options: { include_usage: true },
+  };
+  const call = await readFixtureToolDelta(await send({ ...first, max_completion_tokens: 3 }));
+  expect(call).toEqual({
+    role: "assistant",
+    content: null,
+    reasoning_content: "fixture reasoning",
+    tool_calls: [
+      {
+        id: "call_fixture",
+        type: "function",
+        function: { name: "search_fixture", arguments: "{}" },
+      },
+    ],
+  });
+  const result = { role: "tool", tool_call_id: "call_fixture", content: "fixture result" };
+  const next = { ...first, messages: [user, call, result] };
+  const continuation = await readFixtureToolDelta(
+    await send({ ...next, max_completion_tokens: 3 }),
+  );
+  expect(continuation.content).toBe("fixture tool result");
+  for (const malformed of [
+    { ...first, max_tokens: 0 },
+    { ...first, max_tokens: 9 },
+    { ...first, n: 2, max_tokens: 3 },
+    {
+      ...first,
+      tools: [
+        {
+          ...tool,
+          function: {
+            ...tool.function,
+            parameters: {
+              type: "object",
+              properties: { query: { $ref: "https://fixture.invalid/schema" } },
+            },
+          },
+        },
+      ],
+      max_tokens: 3,
+    },
+    { ...first, tools: [{ type: "web_search" }], max_tokens: 3 },
+    { ...first, tool_choice: { type: "function", function: { name: "unlisted" } }, max_tokens: 3 },
+    { ...next, messages: [user, call, { ...result, tool_call_id: "unmatched" }], max_tokens: 3 },
+    { ...next, stream: false, max_tokens: 3 },
+    { ...first, temperature: 3, max_tokens: 3 },
+    {
+      ...next,
+      messages: [user, { ...call, reasoning_content: { data: "encoded" } }, result],
+      max_tokens: 3,
+    },
+    {
+      ...next,
+      messages: [user, { ...call, reasoning_content: "x".repeat(65_537) }, result],
+      max_tokens: 3,
+    },
+  ]) {
+    expect((await send(malformed)).status).toBe(400);
+  }
+  return [first, next].flatMap((body) =>
+    ["/v1/chat/completions/input_tokens", "/v1/chat/completions"].map((path) => ({
+      path,
+      body: JSON.stringify({ ...body, max_tokens: 3 }),
+    })),
+  );
+}
+
 test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
   "an authenticated HTTPS gateway uses the scoped peer chat protocol for cold and warm turns",
   async () => {
@@ -422,6 +556,7 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
                 binarySha256: createHash("sha256").update(binary).digest("hex"),
                 maxBinaryBytes: binary.length,
                 ingress: "peer",
+                functionTools: true,
               },
             },
           ],
@@ -431,6 +566,7 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
               tokenHash: hashToken(peerCredential),
               models: [REL],
               chatModels: [REL],
+              toolChatModels: [REL],
             },
           ],
         },
@@ -492,6 +628,14 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
             max_tokens: 3,
           }),
         });
+      const toolCalls = await assertPeerToolTurns((body) =>
+        fetch(`${gatewayUrl}/v1/chat/completions`, {
+          method: "POST",
+          tls: { ca: gatewayCert.certPem },
+          headers: { authorization: `Bearer ${gatewayToken}`, "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+      );
       for (const content of ["peer cold", "peer warm"]) {
         const response = await request(gatewayUrl, gatewayCert.certPem, gatewayToken, content);
         expect(response.status).toBe(200);
@@ -517,6 +661,7 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
         body: JSON.stringify({ model: REL, messages: [{ role: "user", content }], max_tokens: 3 }),
       });
       expect(calls).toEqual([
+        ...toolCalls,
         expected("peer cold", "/v1/chat/completions/input_tokens"),
         expected("peer cold", "/v1/chat/completions"),
         expected("peer warm", "/v1/chat/completions/input_tokens"),

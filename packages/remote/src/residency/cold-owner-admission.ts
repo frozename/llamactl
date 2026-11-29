@@ -13,6 +13,7 @@ import {
 } from "@llamactl/core/residency/queue-policy";
 import { randomUUID } from "node:crypto";
 
+import type { CountedChatKind } from "./counted-chat-shape.js";
 import type { OwnerAdmission } from "./owner-admission.js";
 
 import { admissionErrorResponse } from "../server/chat-admission.js";
@@ -23,7 +24,7 @@ import {
 } from "./request-admission.js";
 
 type DeclaredModelEntryV1 = ColdEngineDispatch["declaration"];
-type BoundPeerChat = Readonly<{ deploymentEpoch?: string }>;
+type BoundPeerChat = Readonly<{ deploymentEpoch?: string; functionTools?: true }>;
 type PeerPin = { key: string; chat?: BoundPeerChat };
 type ColdRevision = Pick<TrustedColdPin, "artifactRevision" | "policyRevision">;
 type BoundColdDispatch = (request: Omit<ColdEngineDispatch, "declaration">) => Promise<Response>;
@@ -39,6 +40,7 @@ export interface TrustedColdPin {
   endpoint: string;
   pretokenizedCompletion?: true;
   chatInputTokens?: "local" | "peer";
+  functionTools?: true;
 }
 
 export interface ReadyColdDeployment {
@@ -104,7 +106,22 @@ function pinKey(pin: Readonly<TrustedColdPin>): string {
     pin.endpoint,
     pin.pretokenizedCompletion === true,
     pin.chatInputTokens,
+    pin.functionTools === true,
   ]);
+}
+
+function countedChatScope(
+  path: ColdEngineDispatch["path"],
+  pin: TrustedColdPin,
+  peer: PeerPin | undefined,
+): CountedChatKind | undefined {
+  if (path !== "/v1/chat/completions") return undefined;
+  if (peer !== undefined) {
+    if (peer.chat === undefined) return undefined;
+    return peer.chat.functionTools === true ? "function-tools" : "text";
+  }
+  if (pin.chatInputTokens !== "local") return undefined;
+  return pin.functionTools === true ? "function-tools" : "text";
 }
 
 function buildTarget(
@@ -280,7 +297,7 @@ class ColdOwnerAdmissionImpl implements ColdOwnerAdmission {
     request: LocalEngineRequest,
     dispatch: ColdEngineDispatch,
     queued: Omit<AdmissionRequest, "model" | "requestId">,
-    countedChat: boolean,
+    countedChat: CountedChatKind | undefined,
     expectedEpoch: string | undefined,
   ): Promise<Response> {
     batch.waiters++;
@@ -314,10 +331,12 @@ class ColdOwnerAdmissionImpl implements ColdOwnerAdmission {
       stillOwnsTarget: () => dispatch.stillOwnsTarget?.() !== false && this.stillOwns(batch, proof),
       send: (signal, body, transport) => dispatch.send(request.target, signal, body, transport),
     };
-    if (countedChat) {
+    if (countedChat !== undefined) {
       const target = new URL("/v1/chat/completions/input_tokens", request.target).href;
-      return await this.opts.warm.forwardCountedChat(granted, (signal, body, transport) =>
-        dispatch.send(target, signal, body, transport),
+      return await this.opts.warm.forwardCountedChat(
+        granted,
+        (signal, body, transport) => dispatch.send(target, signal, body, transport),
+        countedChat,
       );
     }
     return await (this.opts.warm.forward(granted) ?? ownerRefusal("cold_owner_unavailable"));
@@ -346,9 +365,7 @@ class ColdOwnerAdmissionImpl implements ColdOwnerAdmission {
     if (pin === undefined) return ownerRefusal("cold_owner_unavailable");
     const target = buildTarget(pin, dispatch.path);
     if (target === undefined) return ownerRefusal("cold_owner_unavailable");
-    const countedChat =
-      dispatch.path === "/v1/chat/completions" &&
-      (peer === undefined ? pin.chatInputTokens === "local" : peer.chat !== undefined);
+    const countedChat = countedChatScope(dispatch.path, pin, peer);
 
     const request: LocalEngineRequest = {
       target,
@@ -402,7 +419,13 @@ class ColdOwnerAdmissionImpl implements ColdOwnerAdmission {
       pin.policyRevision !== revision.policyRevision
     )
       return undefined;
-    if (chat !== undefined && pin.chatInputTokens !== "peer") return undefined;
+    if (
+      chat !== undefined &&
+      (pin.chatInputTokens !== "peer" ||
+        (chat.functionTools === true && pin.functionTools !== true))
+    ) {
+      return undefined;
+    }
     const peer = { key: pinKey(pin), ...(chat === undefined ? {} : { chat }) };
     const expectedPath = chat === undefined ? "/v1/completions" : "/v1/chat/completions";
     return (request) =>

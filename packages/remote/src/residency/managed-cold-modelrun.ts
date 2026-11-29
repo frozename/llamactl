@@ -26,7 +26,7 @@ export interface ManagedColdModelRunProofs {
   readArtifactReceipt(rel: string, workload: string): ColdModelArtifactReceipt | undefined;
   readChatCount?: (
     workload: string,
-  ) => { generationDigest: string; ingress: "local" | "peer" } | undefined;
+  ) => { generationDigest: string; ingress: "local" | "peer"; functionTools?: true } | undefined;
   /** Fresh revision of the target operator's launch policy, bound to its durable state. */
   readTargetPolicyRevision(): string | undefined;
   readResident: (workload: string) => Readonly<LocalModelRunResidentProof> | undefined;
@@ -169,7 +169,10 @@ function compileColdPlan(
     endpoint: { host: serving.host, port: serving.port },
     contextTokens: serving.contextTokens,
     ...(chat?.generationDigest === launch.artifacts.binary.generationDigest
-      ? { chatInputTokens: chat.ingress }
+      ? {
+          chatInputTokens: chat.ingress,
+          ...(chat.functionTools === true ? { functionTools: true } : {}),
+        }
       : {}),
   };
 }

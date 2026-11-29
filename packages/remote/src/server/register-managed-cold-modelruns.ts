@@ -53,7 +53,7 @@ function readPolicyRevision(nodeName: string, workloadsDir: string): string | un
 
 type ColdConfig = NonNullable<StartAgentOptions["managedColdModelRuns"]>[number];
 type ColdArtifact = ColdModelArtifactReceipt & {
-  chatCount?: { generationDigest: string; ingress: "local" | "peer" };
+  chatCount?: { generationDigest: string; ingress: "local" | "peer"; functionTools?: true };
 };
 
 async function stageChatCountReceipt(
@@ -68,7 +68,13 @@ async function stageChatCountReceipt(
     sha256: chat.binarySha256,
     maxBytes: chat.maxBinaryBytes,
   }))
-    ? { chatCount: { generationDigest, ingress: chat.ingress ?? "local" } }
+    ? {
+        chatCount: {
+          generationDigest,
+          ingress: chat.ingress ?? "local",
+          ...(chat.functionTools === true ? { functionTools: true } : {}),
+        },
+      }
     : {};
 }
 
