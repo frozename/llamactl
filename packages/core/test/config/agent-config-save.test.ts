@@ -4,6 +4,8 @@ import { join } from "node:path";
 
 import {
   type AgentConfig,
+  AgentConfigSchema,
+  bearerTokensReader,
   loadAgentConfig,
   saveAgentConfig,
 } from "../../src/config/agent-config.js";
@@ -37,6 +39,60 @@ const CONFIG: AgentConfig = {
   tokenHash: "a".repeat(64),
   fingerprint: `sha256:${"b".repeat(64)}`,
 };
+
+const PEER_COLD_BINDING = {
+  name: "gateway-1",
+  tokenHash: "c".repeat(64),
+  models: ["qualified/model.gguf"],
+};
+
+describe("managed peer cold credential config", () => {
+  test("a normal config save preserves the exact V1 binding", () => {
+    const config = AgentConfigSchema.parse({
+      ...CONFIG,
+      managedPeerColdCredentials: [PEER_COLD_BINDING],
+    });
+    saveAgentConfig(config, cfgPath);
+    expect(loadAgentConfig(cfgPath).managedPeerColdCredentials).toEqual([PEER_COLD_BINDING]);
+  });
+
+  test.each([
+    ["plaintext token field", [{ ...PEER_COLD_BINDING, token: "fixture-token" }]],
+    ["V2 scope field", [{ ...PEER_COLD_BINDING, chatModels: ["other"] }]],
+    ["missing credential name", [{ ...PEER_COLD_BINDING, name: "" }]],
+    ["invalid digest", [{ ...PEER_COLD_BINDING, tokenHash: "invalid" }]],
+    ["empty model scope", [{ ...PEER_COLD_BINDING, models: [] }]],
+    ["blank model ID", [{ ...PEER_COLD_BINDING, models: [" "] }]],
+    ["wildcard", [{ ...PEER_COLD_BINDING, models: ["qualified/*"] }]],
+    ["duplicate model IDs", [{ ...PEER_COLD_BINDING, models: ["model", "model"] }]],
+    ["duplicate credential hash", [PEER_COLD_BINDING, { ...PEER_COLD_BINDING, name: "gateway-2" }]],
+    [
+      "duplicate credential name",
+      [PEER_COLD_BINDING, { ...PEER_COLD_BINDING, tokenHash: "d".repeat(64) }],
+    ],
+  ])("rejects V1 binding config with %s", (_name, bindings) => {
+    writeFileSync(cfgPath, JSON.stringify({ ...CONFIG, managedPeerColdCredentials: bindings }));
+    expect(() => loadAgentConfig(cfgPath)).toThrow(/managedPeerColdCredentials/);
+  });
+
+  test("an invalid peer edit leaves named bearer reads working on a running agent", () => {
+    const operator = {
+      name: "operator",
+      tokenHash: "e".repeat(64),
+      createdAt: "2026-11-29T00:00:00Z",
+    };
+    const runningConfig = { ...CONFIG, bearerTokens: [operator] };
+    saveAgentConfig(runningConfig, cfgPath);
+    const readBearers = bearerTokensReader(cfgPath);
+    expect(readBearers()).toEqual([operator]);
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({ ...runningConfig, managedPeerColdCredentials: [{ models: [] }] }),
+    );
+    expect(() => loadAgentConfig(cfgPath)).toThrow(/managedPeerColdCredentials/);
+    expect(readBearers()).toEqual([operator]);
+  });
+});
 
 let tmp = "";
 let cfgPath = "";

@@ -1964,12 +1964,18 @@ function runtimeIdentitySpread(
 
 function managedExecutionOptions(
   cfg: ReturnType<typeof agentConfigMod.loadAgentConfig>,
-): Pick<Parameters<typeof startAgentServer>[0], "executionAdmission" | "managedColdModelRuns"> {
+): Pick<
+  Parameters<typeof startAgentServer>[0],
+  "executionAdmission" | "managedColdModelRuns" | "managedPeerColdCredentials"
+> {
   return {
     ...(cfg.executionAdmission === undefined ? {} : { executionAdmission: cfg.executionAdmission }),
     ...(cfg.managedColdModelRuns === undefined
       ? {}
       : { managedColdModelRuns: cfg.managedColdModelRuns }),
+    ...(cfg.managedPeerColdCredentials === undefined
+      ? {}
+      : { managedPeerColdCredentials: cfg.managedPeerColdCredentials }),
   };
 }
 

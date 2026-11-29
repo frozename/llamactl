@@ -219,6 +219,32 @@ export const ManagedColdModelRunsSchema = z
   });
 export type ManagedColdModelRuns = z.infer<typeof ManagedColdModelRunsSchema>;
 
+const peerColdModelId = z
+  .string()
+  .min(1)
+  .max(512)
+  .refine((id) => id.trim() === id && !id.includes("*"), { message: "expected an exact model ID" });
+
+const managedPeerColdCredentials = z
+  .array(
+    z.strictObject({
+      name: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+      tokenHash: z.string().regex(SHA256_HEX),
+      models: z
+        .array(peerColdModelId)
+        .min(1)
+        .refine((models) => new Set(models).size === models.length, {
+          message: "peer cold model IDs must be unique within a binding",
+        }),
+    }),
+  )
+  .refine((entries) => new Set(entries.map(({ name }) => name)).size === entries.length, {
+    message: "peer cold credential names must be unique",
+  })
+  .refine((entries) => new Set(entries.map(({ tokenHash }) => tokenHash)).size === entries.length, {
+    message: "peer cold credential hashes must be unique",
+  });
+
 export const AgentConfigSchema = z.object({
   apiVersion: z.literal("llamactl/v1"),
   kind: z.literal("AgentConfig"),
@@ -250,6 +276,7 @@ export const AgentConfigSchema = z.object({
   workerRpc: z.unknown().optional(),
   executionAdmission: ExecutionAdmissionSchema.optional(),
   managedColdModelRuns: ManagedColdModelRunsSchema.optional(),
+  managedPeerColdCredentials: managedPeerColdCredentials.optional(),
   /** Central's relay-only credentials; opaque here for the same reason. */
   workerRpcRelay: z.unknown().optional(),
   /**
@@ -262,6 +289,9 @@ export const AgentConfigSchema = z.object({
 });
 
 export type AgentConfig = z.infer<typeof AgentConfigSchema>;
+
+// An invalid edit to the startup-only peer block must not revoke live operator or Worker RPC tokens.
+const LiveCredentialConfigSchema = AgentConfigSchema.omit({ managedPeerColdCredentials: true });
 
 /** The blocks only their readers validate; a re-save keeps their source text. */
 const OPAQUE_BLOCKS = ["workerRpc", "workerRpcRelay", "bearerTokens"] as const;
@@ -470,7 +500,7 @@ function agentYamlBlockReader<T>(
     if (next === stamp) return value;
     stamp = next;
     try {
-      value = select(AgentConfigSchema.parse(parseYaml(readFileSync(path, "utf8"))));
+      value = select(LiveCredentialConfigSchema.parse(parseYaml(readFileSync(path, "utf8"))));
     } catch {
       value = undefined;
     }
