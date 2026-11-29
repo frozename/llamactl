@@ -1,4 +1,5 @@
 // Part of #284 (DF-11): residency profile readout group projection
+import { catalog } from "@llamactl/core";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +13,7 @@ import { buildResidencyProfiles } from "../../src/residency/profiles.js";
 import { router } from "../../src/router.js";
 import { existsSync, mkdtempSync, rmSync } from "../../src/safe-fs.js";
 import { ModelHostManifestSchema } from "../../src/workload/modelhost-schema.js";
+import { saveModelHost } from "../../src/workload/modelhost-store.js";
 import { ModelRunSchema } from "../../src/workload/schema.js";
 import { saveWorkload } from "../../src/workload/store.js";
 
@@ -19,6 +21,9 @@ const NODE = "gpu1";
 const GROUP = "z13-large-gpu";
 const PROFILES_ANNOTATION = "llamactl.io/residency-profiles";
 const GROUP_LABEL = "llamactl.io/residency-group";
+// A builtin catalog row in packages/core/src/catalog.ts declaring residencyGroup GROUP.
+const CATALOG_GROUP_REL =
+  "GLM-5.3-Flash-AJ-GGUF/AJ-IQ2_XXS/GLM-5.3-Flash-AJ-IQ2_XXS-00001-of-00002.gguf";
 
 type ProfileWorkloadKind = "ModelRun" | "ModelHost";
 
@@ -62,6 +67,7 @@ interface ManifestOptions {
   node?: string;
   profiles?: string;
   label?: string;
+  rel?: string;
 }
 
 function runManifest(name: string, options: ManifestOptions = {}): ModelRun {
@@ -100,7 +106,7 @@ function hostManifest(name: string, options: ManifestOptions = {}): ModelHostMan
       enabled: true,
       binary: "/x/engine",
       endpoint: { host: "127.0.0.1", port: 8100 },
-      hostedModels: [{ rel: "org/repo/m.gguf" }],
+      hostedModels: [{ rel: options.rel ?? "org/repo/m.gguf" }],
     },
   });
 }
@@ -308,6 +314,23 @@ describe("residencyProfiles group projection", () => {
       disabled: false,
       group: GROUP,
     });
+    expect(existsSync(storePath)).toBe(false);
+  });
+
+  test("G6: the router resolves an unlabelled ModelHost's group from the builtin catalog", async () => {
+    expect(
+      catalog.BUILTIN_CATALOG.find((entry) => entry.rel === CATALOG_GROUP_REL)?.residencyGroup,
+    ).toBe(GROUP);
+    saveModelHost(
+      hostManifest("mh-catalog", { node: "local", rel: CATALOG_GROUP_REL }),
+      workloadsDir,
+    );
+    const caller = router.createCaller({}) as unknown as {
+      residencyProfiles: (input: { node: string }) => Promise<ResidencyProfilesReadout>;
+    };
+
+    const result = await caller.residencyProfiles({ node: "local" });
+    expect(result.pinned).toEqual([{ workload: "mh-catalog", kind: "ModelHost", group: GROUP }]);
     expect(existsSync(storePath)).toBe(false);
   });
 });
