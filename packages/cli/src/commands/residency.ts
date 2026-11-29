@@ -860,6 +860,24 @@ function validateApplyProfileArgs(parsed: ApplyProfileMutableFlags): { node: str
   return { node: resolved };
 }
 
+// #284 (DF-11): extract non-empty string ids that may be null or absent.
+function nonEmptyId(v: unknown): string | null {
+  return typeof v === "string" && v.length > 0 ? v : null;
+}
+
+// #284 (DF-11): build the operation-id suffix for apply-profile failure output.
+function applyProfileIdSuffix(result: ResidencyApplyProfileView, line: string): string {
+  const parts: string[] = [];
+  const opId = nonEmptyId(result.operationId);
+  if (opId !== null) parts.push(`; operation: ${opId}`);
+  const flightId =
+    nonEmptyId(result.inFlightOperationId) ??
+    ("busy" in result ? (result.busy as { operationId?: unknown } | undefined)?.operationId : null);
+  const nid = nonEmptyId(flightId);
+  if (nid !== null && !line.includes(nid)) parts.push(`; in flight: ${nid}`);
+  return parts.join("");
+}
+
 // A wet switch that failed on a session-bound victim carries the refusal in the
 // failed step's detail rather than a top-level refusal; surface that line. A
 // refusal, when present, always takes precedence over a failed step detail.
@@ -867,7 +885,8 @@ function applyProfileFailureLine(result: ResidencyApplyProfileView): string {
   if (result.refusal === undefined) {
     for (const step of result.steps) {
       if (step.status === "failed" && step.detail !== undefined) {
-        return `residency apply-profile: ${result.outcome}: ${step.action} ${step.workload}: ${step.detail}\n`;
+        const line = `residency apply-profile: ${result.outcome}: ${step.action} ${step.workload}: ${step.detail}`;
+        return line + applyProfileIdSuffix(result, line) + "\n";
       }
     }
   }
@@ -878,7 +897,17 @@ function applyProfileFailureLine(result: ResidencyApplyProfileView): string {
     workloads !== undefined && workloads.length > 0 ? `; workloads: ${workloads.join(", ")}` : "";
   const retry = formatRefusalRetry(result.refusal?.retryAfterMs);
   const retryText = retry === null ? "" : `; retry in ${retry}`;
-  return `residency apply-profile: ${reason}: ${detail}${workloadText}${retryText}\n`;
+  const head =
+    detail === "" && result.refusal === undefined
+      ? "residency apply-profile: " + reason
+      : "residency apply-profile: " + reason + ": " + detail;
+  return (
+    head +
+    workloadText +
+    retryText +
+    applyProfileIdSuffix(result, head + workloadText + retryText) +
+    "\n"
+  );
 }
 
 async function runResidencyApplyProfile(args: string[], deps: ResidencyDeps): Promise<number> {
