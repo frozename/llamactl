@@ -7,7 +7,7 @@ import type { TunnelReq, TunnelRes } from "../src/tunnel/messages.js";
 
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "../src/safe-fs.js";
 import { generateToken } from "../src/server/auth.js";
-import { handleTunnelRelay } from "../src/server/tunnel-relay.js";
+import { handleTunnelRelay, TUNNEL_RELAY_MAX_BODY_BYTES } from "../src/server/tunnel-relay.js";
 import { TUNNEL_MAX_FRAME_BYTES } from "../src/tunnel/messages.js";
 
 // RED pin for #367: the relay must bound request bodies before JSON
@@ -115,6 +115,54 @@ function streamedBodyRequest(rawUrl: string, totalBytes: number): { req: Request
   return { req: new Request(url.href, init), url };
 }
 
+/**
+ * A request whose content-length header is set explicitly (Bun's Request
+ * only derives one for non-stream bodies) over a stream that records
+ * whether it was ever pulled. highWaterMark 0 keeps the stream from
+ * pre-pulling before a reader asks.
+ */
+function declaredLengthRequest(
+  rawUrl: string,
+  declaredBytes: number,
+  actualBytes: number,
+): { req: Request; url: URL; pulls: () => number } {
+  const url = new URL(rawUrl);
+  const bytes = new TextEncoder().encode(paddedBody(actualBytes));
+  const chunkBytes = 1024 * 1024;
+  let offset = 0;
+  let pullCount = 0;
+  const body = new ReadableStream<Uint8Array>(
+    {
+      pull(controller): void {
+        pullCount += 1;
+        if (offset >= bytes.length) {
+          controller.close();
+          return;
+        }
+        const end = Math.min(offset + chunkBytes, bytes.length);
+        controller.enqueue(bytes.slice(offset, end));
+        offset = end;
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  const init = {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "content-length": String(declaredBytes),
+      authorization: `Bearer ${operator.token}`,
+    },
+    body,
+    duplex: "half",
+  } as RequestInit;
+  const req = new Request(url.href, init);
+  if (req.headers.get("content-length") !== String(declaredBytes)) {
+    throw new Error("Request did not keep the explicit content-length header");
+  }
+  return { req, url, pulls: () => pullCount };
+}
+
 const OVERSIZED_BODY = paddedBody(TUNNEL_MAX_FRAME_BYTES + 1);
 const BOUNDARY_BODY = paddedBody(TUNNEL_MAX_FRAME_BYTES);
 
@@ -146,6 +194,44 @@ describe("handleTunnelRelay body bound", () => {
       journalPathFor("streamed-over-cap"),
     );
     expect(res.status).toBe(413);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("a declared content-length over the cap is 413 before the body is ever read", async () => {
+    const { calls, server } = stubTunnel();
+    const { req, url, pulls } = declaredLengthRequest(
+      "http://agent.test/tunnel-relay/node-a",
+      TUNNEL_RELAY_MAX_BODY_BYTES + 1,
+      1024,
+    );
+    const res = await handleTunnelRelay(
+      req,
+      url,
+      server,
+      operator.hash,
+      journalPathFor("declared-over-cap"),
+    );
+    expect(res.status).toBe(413);
+    expect(pulls()).toBe(0);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("a declared content-length at the cap with a stream past it is refused by the streaming bound", async () => {
+    const { calls, server } = stubTunnel();
+    const { req, url, pulls } = declaredLengthRequest(
+      "http://agent.test/tunnel-relay/node-a",
+      TUNNEL_RELAY_MAX_BODY_BYTES,
+      TUNNEL_RELAY_MAX_BODY_BYTES + 1024 * 1024,
+    );
+    const res = await handleTunnelRelay(
+      req,
+      url,
+      server,
+      operator.hash,
+      journalPathFor("declared-under-stream-over"),
+    );
+    expect(res.status).toBe(413);
+    expect(pulls()).toBeGreaterThan(0);
     expect(calls).toHaveLength(0);
   });
 
