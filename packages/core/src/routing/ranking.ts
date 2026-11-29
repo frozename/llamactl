@@ -26,6 +26,15 @@
  * is neither charged nor rewarded; without it the resident set speaks for
  * every candidate.
  *
+ * Part of #519: signal callbacks and weights are operator/node inputs at the
+ * routing boundary, so a non-finite or negative value counts as absent: a bad
+ * load/drain estimate falls back to the default or to no cost, a NaN or
+ * -Infinity cooldown instant charges nothing, a +Infinity cooldown charges
+ * UNBOUNDED_COOLDOWN_COST_MS (it is cooled down, not invalid) and a bad
+ * weight uses the default. A score is
+ * therefore always finite and the comparator stays a total order. Finite
+ * inputs produce byte-identical scores and order.
+ *
  * Part of #518: operational availability (lifecycle draining/unloading/
  * failed) orders candidates but never changes eligibility. The optional
  * signals.operationalState callback folds a node-local lifecycle state into
@@ -102,6 +111,10 @@ function residencyKnownFor(ad: RouteAdvertisementV1, signals: RankingSignals): b
   return signals.resident !== undefined && (signals.residencyKnown?.(ad) ?? true);
 }
 
+function finiteNonNegative(value: number | undefined): number | undefined {
+  return value !== undefined && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
 function loadCostMs(
   ad: RouteAdvertisementV1,
   signals: RankingSignals,
@@ -109,18 +122,43 @@ function loadCostMs(
   policy: ResidencyPolicy,
 ): number {
   if (!residencyKnownFor(ad, signals) || isResident(ad, signals)) return 0;
-  return (signals.expectedLoadMs?.(ad) ?? weights.defaultExpectedLoadMs) + policy.coldLoadPenaltyMs;
+  const load = finiteNonNegative(signals.expectedLoadMs?.(ad)) ?? weights.defaultExpectedLoadMs;
+  return load + policy.coldLoadPenaltyMs;
 }
 
 function drainCostMs(ad: RouteAdvertisementV1, signals: RankingSignals): number {
   if (!residencyKnownFor(ad, signals) || isResident(ad, signals)) return 0;
-  return signals.drainMs?.(ad) ?? 0;
+  return finiteNonNegative(signals.drainMs?.(ad)) ?? 0;
 }
+
+/**
+ * Cost charged for an unbounded cooldown (cooldownUntil = +Infinity). An
+ * unbounded cooldown is a real "cooled down until further notice", not a bad
+ * input, so it must rank behind every available peer in its tier rather than
+ * like a fully available candidate. A finite cap keeps the score finite (and
+ * the comparator a total order); finite cooldowns are capped at the same
+ * value so +Infinity never ranks ahead of a finite cooldown. NaN and
+ * -Infinity remain invalid inputs and charge nothing.
+ */
+export const UNBOUNDED_COOLDOWN_COST_MS = Number.MAX_SAFE_INTEGER;
 
 function cooldownCostMs(ad: RouteAdvertisementV1, now: number, signals: RankingSignals): number {
   const until = signals.cooldownUntil?.(ad);
-  if (until === undefined) return 0;
-  return Math.max(0, until - now);
+  if (until === undefined || Number.isNaN(until) || !Number.isFinite(now)) return 0;
+  if (until === Number.POSITIVE_INFINITY) return UNBOUNDED_COOLDOWN_COST_MS;
+  if (!Number.isFinite(until)) return 0;
+  return Math.min(UNBOUNDED_COOLDOWN_COST_MS, Math.max(0, until - now));
+}
+
+const RANKING_WEIGHT_KEYS = Object.keys(DEFAULT_RANKING_WEIGHTS) as (keyof RankingWeights)[];
+
+function resolveRankingWeights(overrides?: Partial<RankingWeights>): RankingWeights {
+  const weights: RankingWeights = { ...DEFAULT_RANKING_WEIGHTS };
+  for (const key of RANKING_WEIGHT_KEYS) {
+    const value = finiteNonNegative(overrides?.[key]);
+    if (value !== undefined) weights[key] = value;
+  }
+  return weights;
 }
 
 function switchCostMs(
@@ -162,7 +200,7 @@ export function rankRouteCandidates(
   candidates: readonly RouteCandidate[],
   opts: RankingOptions,
 ): RankedCandidate[] {
-  const weights: RankingWeights = { ...DEFAULT_RANKING_WEIGHTS, ...opts.weights };
+  const weights: RankingWeights = resolveRankingWeights(opts.weights);
   const signals: RankingSignals = opts.signals ?? {};
   const policy = resolveResidencyPolicy(opts.policy ?? null);
   const ranked: RankedCandidate[] = candidates.map(
