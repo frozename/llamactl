@@ -20,6 +20,15 @@ import { parseToolJson } from "../types.js";
  *
  * Output: a single aggregated object (returned as the final step's
  * `result`) that downstream agents can consume directly.
+ *
+ * Routing quality (#518): an installed+benched rel whose catalog
+ * qualification stage is `experimental` (served only on an exact model
+ * pin, never a default) or `degraded` (still served but ranked behind
+ * healthy routes) carries `qualificationStage` on its
+ * `installedAndBenched` entry; every other stage stays silent. The
+ * promotions and bench.compare step results count experimental and
+ * degraded rows. The stage comes from the tools — the runbook does no
+ * stage lookup of its own.
  */
 
 const ParamsSchema = z.object({}).default({});
@@ -36,6 +45,8 @@ interface PromotionRow {
   preset: string;
   rel: string;
   updated_at?: string;
+  /** Routing stage from the catalog qualification with pin/applied overrides (#518). */
+  qualificationStage?: unknown;
 }
 
 interface WorkloadRow {
@@ -63,12 +74,19 @@ interface BenchRow {
   class: string;
   installed: boolean;
   tuned: { gen_tps?: string } | null;
+  /** Routing stage from the catalog qualification with pin/applied overrides (#518). */
+  qualificationStage?: unknown;
+}
+
+/** Only these two stages change how a rel is routed; everything else is silent. */
+function routingFlag(stage: unknown): "experimental" | "degraded" | null {
+  return stage === "experimental" || stage === "degraded" ? stage : null;
 }
 
 export const auditFleet: Runbook<Params> = {
   name: "audit-fleet",
   description:
-    "Read-only fleet snapshot — nodes + promotions + workloads + local llama-server status + installed+benched model count. No mutations; safe to run on any cadence.",
+    "Read-only fleet snapshot — nodes + promotions + workloads + local llama-server status + installed+benched model count. Rels whose catalog qualification stage is experimental (served only on an exact model pin, never a default) or degraded (still served but ranked behind healthy routes) carry qualificationStage on their installedAndBenched entry, and the promotions and bench.compare steps count experimental and degraded rows; the stage comes from the tools, the runbook does no stage lookup of its own. No mutations; safe to run on any cadence.",
   paramsSchema: ParamsSchema,
   async execute(ctx) {
     const steps: RunbookStep[] = [];
@@ -89,10 +107,15 @@ export const auditFleet: Runbook<Params> = {
     const promotions = parseToolJson<PromotionRow[]>(
       await ctx.tools.callTool({ name: "llamactl.promotions.list", arguments: {} }),
     );
+    const promotionStages = promotions.map((r) => routingFlag(r.qualificationStage));
     steps.push({
       tool: "llamactl.promotions.list",
       dryRun: false,
-      result: { count: promotions.length },
+      result: {
+        count: promotions.length,
+        experimental: promotionStages.filter((stage) => stage === "experimental").length,
+        degraded: promotionStages.filter((stage) => stage === "degraded").length,
+      },
     });
 
     const workloads = parseToolJson<WorkloadListPayload>(
@@ -127,12 +150,15 @@ export const auditFleet: Runbook<Params> = {
     const installedAndBenched = bench.filter(
       (r) => r.installed && r.tuned && Number.parseFloat(r.tuned.gen_tps ?? "0") > 0,
     );
+    const benchStages = installedAndBenched.map((r) => routingFlag(r.qualificationStage));
     steps.push({
       tool: "llamactl.bench.compare",
       dryRun: false,
       result: {
         inspected: bench.length,
         installedAndBenched: installedAndBenched.length,
+        experimental: benchStages.filter((stage) => stage === "experimental").length,
+        degraded: benchStages.filter((stage) => stage === "degraded").length,
       },
     });
 
@@ -151,11 +177,15 @@ export const auditFleet: Runbook<Params> = {
         promotions,
         workloads: workloads.workloads,
         serverStatus,
-        installedAndBenched: installedAndBenched.map((r) => ({
-          rel: r.rel,
-          class: r.class,
-          genTps: r.tuned?.gen_tps ?? "0",
-        })),
+        installedAndBenched: installedAndBenched.map((r) => {
+          const flag = routingFlag(r.qualificationStage);
+          return {
+            rel: r.rel,
+            class: r.class,
+            genTps: r.tuned?.gen_tps ?? "0",
+            ...(flag !== null ? { qualificationStage: flag } : {}),
+          };
+        }),
       },
     };
   },
