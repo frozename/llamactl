@@ -125,7 +125,7 @@ KillMode=control-group or KillMode=mixed is accepted only when its cgroup holds
 only its main process, for example when engines run in their own systemd scopes
 (LLAMACTL_ENGINE_SCOPE). The hand-over refuses when other processes are in the
 cgroup or the cgroup cannot be read; set KillMode=process on the unit in that
-case.
+case. It also refuses a loaded systemd unit whose KillMode cannot be read.
 `;
 
 function flagValue(arg: string, prefix: string): string {
@@ -563,9 +563,13 @@ export async function waitForLockRelease(
  * scopes (#806), so they live outside the unit cgroup: a mixed or control-group
  * unit whose readable cgroup holds only its main process can be stopped safely.
  * The guard still refuses when other processes are present or the cgroup cannot
- * be read. lookupControllerUnit re-describes the unit inside stopLocalController
- * right before `systemctl stop`, so an engine that appears after the up-front
- * check is still caught.
+ * be read. A loaded systemd unit whose KillMode cannot be read at all is
+ * refused separately by lookupControllerUnit, mirroring 'llamactl update's
+ * killModeRecheck (#1035): this guard cannot be evaluated without a KillMode,
+ * so it stays silent for a null one and launchd jobs, which carry none, pass.
+ * lookupControllerUnit re-describes the unit inside stopLocalController right
+ * before `systemctl stop`, so an engine that appears after the up-front check
+ * is still caught.
  */
 export function handoverKillModeProblem(info: ServiceInfo): string | null {
   if (!killsChildren(info)) return null;
@@ -603,6 +607,15 @@ async function lookupControllerUnit(
   if (!info.loaded) {
     return {
       problem: `service ${name} is not loaded, so this command cannot stop the local controller (pid ${String(holder)}); stop it the way it was started`,
+    };
+  }
+  // Fail closed on an unreadable KillMode instead of letting killsChildren
+  // (null KillMode === safe) wave the unit through: a mixed or control-group
+  // unit whose `systemctl show` came back blank would take its cgroup's engines
+  // down. Gated on systemd because launchd's describe never sets killMode.
+  if (kind === "systemd" && info.killMode === null) {
+    return {
+      problem: `refusing to stop the local controller: ${info.name} is loaded but systemd reported no KillMode for it, so the hand-over cannot confirm that stopping it leaves its ModelHost engines running; re-run once 'systemctl --user show ${info.name} -p KillMode' answers, or set KillMode=process on the unit first`,
     };
   }
   const killMode = handoverKillModeProblem(info);

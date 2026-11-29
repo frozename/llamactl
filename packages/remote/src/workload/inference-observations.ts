@@ -62,6 +62,8 @@ export interface InferenceObservations {
 
 const MAX_LOG_BYTES = 256 * 1024;
 const MAX_RUNS = 50;
+// osmos-api's CONFIG_MAX is 1 << 20 and it refuses configs at or above it.
+const MAX_OSMOS_CONFIG_BYTES = 1 << 20;
 const KAPITSA_RUN =
   /^\[kapitsa\] chat: prompt (\d+) \(cached (\d+)\) in ([\d.]+) ms[^\n]*?, (\d+) tokens in [\d.]+ ms \(([\d.]+) tok\/s\), ([a-z_]+)/;
 const GUFO_RUN =
@@ -182,6 +184,46 @@ async function readKapitsaCapacity(endpoint: URL, model: string): Promise<ModelC
   }
 }
 
+// Not strict: osmos.json also carries pack, model and the other keys the adapter wrote.
+const OsmosConfig = z.object({
+  max_context: z.number().int().min(1).max(10_000_000),
+  parallel: z.number().int().min(1).max(10_000_000).optional(),
+});
+
+// osmos-api exposes no /slots or /metrics endpoint, so capacity comes from the
+// osmos.json the libosmos adapter wrote at prepareLaunch and the running
+// osmos-api booted from. Each --parallel lane is bounded by the full
+// max_context (osmos tools/serve/multi.c) and parallel defaults to 1
+// (tools/api/config.c).
+async function readLibosmosCapacity(
+  runtimeRoot: string,
+  directory: string,
+): Promise<ModelCapacity | null> {
+  try {
+    const [root, dir] = await Promise.all([realpath(runtimeRoot), realpath(directory)]);
+    const relativeDir = relative(root, dir);
+    if (relativeDir.startsWith("..") || isAbsolute(relativeDir)) return null;
+    const file = await open(
+      join(dir, ".osmos", "osmos.json"),
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size >= MAX_OSMOS_CONFIG_BYTES) return null;
+      const buffer = Buffer.alloc(stat.size);
+      const { bytesRead } = await file.read(buffer, 0, stat.size, 0);
+      const parsed = OsmosConfig.safeParse(JSON.parse(buffer.toString("utf8", 0, bytesRead)));
+      return parsed.success
+        ? { slots: parsed.data.parallel ?? 1, context: parsed.data.max_context }
+        : null;
+    } finally {
+      await file.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
 const probeFetch = ((input, init) =>
   fetch(input, { ...init, redirect: "error" })) as typeof globalThis.fetch;
 
@@ -194,15 +236,17 @@ async function observeHttpWorkload(
     route.host.includes(":") && !route.host.startsWith("[") ? `[${route.host}]` : route.host;
   const endpoint = new URL(`http://${host}:${String(route.port)}`);
   const options = { timeoutMs: 1200, fetch: probeFetch };
-  const [slots, metrics, runs, kapitsaCapacity] = await Promise.all([
+  const [slots, metrics, runs, kapitsaCapacity, libosmosCapacity] = await Promise.all([
     readSlotProgress(endpoint.origin, options),
     readEngineMetrics(endpoint.origin, options),
     route.kind === "ModelHost" ? readRecentRuns(workloadRuntimeRoot(env), dir) : null,
     route.engine === "kapitsa" ? readKapitsaCapacity(endpoint, route.model) : null,
+    route.engine === "libosmos" ? readLibosmosCapacity(workloadRuntimeRoot(env), dir) : null,
   ]);
   const contexts = new Set(slots.slots.map((slot) => slot.context));
   const capacity =
     kapitsaCapacity ??
+    libosmosCapacity ??
     (slots.available
       ? {
           slots: slots.slots.length,
