@@ -393,6 +393,10 @@ async function* runLocalSubscription(
  * either cap the generator yields what is already queued, throws a
  * `stream-overflow` error naming the cap, and unsubscribes the remote
  * stream — never dropping silently (Part of #367).
+ *
+ * A client signal that is already aborted ends the stream before the
+ * remote subscription is opened, because an abort listener never fires
+ * on an already-aborted signal (Part of #367).
  */
 async function* runRemoteSubscription(
   client: RemoteClient,
@@ -401,6 +405,7 @@ async function* runRemoteSubscription(
   clientSignal: AbortSignal | undefined,
   limits: StreamLimits,
 ): AsyncGenerator<unknown, void> {
+  if (clientSignal?.aborted) return;
   const queue: { value: unknown; bytes: number }[] = [];
   const state = { done: false, overflowed: false };
   let err: unknown = null;

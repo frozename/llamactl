@@ -13,9 +13,12 @@
  *      (launchd/systemd templates, sub-slice 5).
  *
  * `?killMode=mixed` (also `generateInstallScript({ killMode })`) is opt-in
- * (#806 phase 4): it renders the systemd unit with KillMode=mixed and prepends
- * a cgroup guard so a host that still has an engine in the agent cgroup exits
- * before anything is written or registered. Without it the script keeps the
+ * (#806 phase 4): it renders the systemd unit with KillMode=mixed and runs
+ * a cgroup guard before the download and again before the unit write — an
+ * engine can join the agent cgroup while the binary downloads and the node
+ * registers. A refusal exits the script: at the first check nothing has been
+ * written or registered, at the second the node stays registered and the
+ * existing unit keeps its KillMode. Without mixed the script keeps the
  * KillMode=process unit and renders byte-identically to before.
  *
  * Tests exercise `generateInstallScript` as a pure function; the
@@ -42,18 +45,40 @@ export interface GenerateInstallScriptOptions {
   nodeName: string;
   /** systemd KillMode for the rendered unit. #806 phase 4: mixed is safe only
    *  while every engine runs in its own systemd scope; the rendered script
-   *  guards the cgroup before it writes anything. Defaults to process. */
+   *  guards the cgroup before the download and again before the unit write.
+   *  Defaults to process. */
   killMode?: "process" | "mixed";
+  /** cgroup mount root, forwarded to the KillMode=mixed guard. Internal / test
+   *  seam — handleInstallScript never reads it from the query string.
+   *  Defaults to /sys/fs/cgroup. */
+  cgroupRoot?: string;
 }
 
 const SYSTEMD_UNIT_NAME = "llamactl-agent.service";
 
-/** The mixed-mode guard block, leading blank line included so the default
- *  (process) render keeps its exact pre-#806 bytes. */
-function killModeGuardBlock(killMode: "process" | "mixed"): string {
+/** The preinstall mixed-mode guard block, leading blank line included so the
+ *  default (process) render keeps its exact pre-#806 bytes. */
+function killModeGuardBlock(killMode: "process" | "mixed", cgroupRoot?: string): string {
   if (killMode !== "mixed") return "";
-  const guard = renderSystemdKillModeGuard({ unitName: SYSTEMD_UNIT_NAME });
+  const guard = renderSystemdKillModeGuard({
+    unitName: SYSTEMD_UNIT_NAME,
+    ...(cgroupRoot !== undefined ? { cgroupRoot } : {}),
+  });
   return `\nif [ "$(uname -s)" = "Linux" ]; then\n${guard}\nfi`;
+}
+
+/** The same mixed-mode guard re-emitted inside the Linux) case, right before
+ *  the unit write (#806). Empty for process, whose render stays byte-identical;
+ *  a refusal there leaves the node registered and the existing unit untouched. */
+function killModeRecheckBlock(killMode: "process" | "mixed", cgroupRoot?: string): string {
+  if (killMode !== "mixed") return "";
+  const guard = renderSystemdKillModeGuard({
+    unitName: SYSTEMD_UNIT_NAME,
+    ...(cgroupRoot !== undefined ? { cgroupRoot } : {}),
+  });
+  return `\n# Re-check the cgroup guard right before the unit write: an engine can
+# join the agent cgroup during the download, init and register steps.
+${guard}`;
 }
 
 function sanitizeSingleLine(value: string): string {
@@ -114,7 +139,7 @@ case "$(uname -sm)" in
   "Linux x86_64") PLATFORM="linux-x64" ;;
   "Linux aarch64") PLATFORM="linux-arm64" ;;
   *) echo "llamactl install-agent: unsupported platform: $(uname -sm)" >&2; exit 1 ;;
-esac${killModeGuardBlock(killMode)}
+esac${killModeGuardBlock(killMode, opts.cgroupRoot)}
 
 AGENT_BIN="$INSTALL_DIR/bin/llamactl-agent"
 echo "llamactl install-agent: downloading agent binary to $AGENT_BIN"
@@ -167,7 +192,7 @@ ${launchdTemplate}__LLAMACTL_PLIST_EOF__
     ;;
   Linux)
     UNIT_PATH="$HOME/.config/systemd/user/llamactl-agent.service"
-    mkdir -p "$(dirname "$UNIT_PATH")"
+    mkdir -p "$(dirname "$UNIT_PATH")"${killModeRecheckBlock(killMode, opts.cgroupRoot)}
     cat > "$UNIT_PATH" <<'__LLAMACTL_UNIT_EOF__'
 ${systemdTemplate}__LLAMACTL_UNIT_EOF__
     sed -i \\
