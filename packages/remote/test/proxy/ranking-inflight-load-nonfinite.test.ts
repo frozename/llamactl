@@ -99,52 +99,47 @@ function rankAlone(
   })[0];
 }
 
-describe("#519 non-finite in-flight load timestamps", () => {
-  test("N1: a NaN in-flight timestamp emits no expectedLoadMs override", () => {
-    const { signals } = inputsFor([lifecycleRow("w-nan", "loading", null, Number.NaN)]);
-    expect(signals.expectedLoadMs?.(wiringAd("w-nan", 0))).toBeUndefined();
-  });
+const IN_FLIGHT_STATES: readonly ResidencyStateRecord["state"][] = ["loading", "warming"];
 
-  test("N2: a NaN in-flight timestamp keeps the default switch cost and a finite score", () => {
-    const row = lifecycleRow("w-nan", "loading", null, Number.NaN);
-    const { signals } = inputsFor([row]);
-    const cat = routingCatalog.buildRouteCatalog({
-      routes: [],
-      nodeId: "local",
-      now: NOW,
-      advertisements: [wiringAd("w-nan", 0)],
+for (const state of IN_FLIGHT_STATES) {
+  describe(`#519 non-finite in-flight load timestamps (${state} row)`, () => {
+    test("N1: a NaN in-flight timestamp emits no expectedLoadMs override", () => {
+      const { signals } = inputsFor([lifecycleRow("w-nan", state, null, Number.NaN)]);
+      expect(signals.expectedLoadMs?.(wiringAd("w-nan", 0))).toBeUndefined();
     });
-    const candidates = routingCatalog.catalogCandidatesFor(cat, MODEL);
-    expect(candidates).toHaveLength(1);
-    const ranked = routingRanking.rankRouteCandidates(candidates, {
-      now: NOW,
-      signals,
-      policy: { coldLoadPenaltyMs: 1000 },
+
+    test("N2: a NaN in-flight timestamp keeps the default switch cost and a finite score", () => {
+      const ranked = rankAlone(lifecycleRow("w-nan", state, null, Number.NaN));
+      expect(Number.isFinite(ranked?.score ?? Number.NaN)).toBe(true);
+      expect(ranked?.switchCostMs ?? Number.NaN).toBe(D + 1000);
     });
-    expect(Number.isFinite(ranked[0]?.score ?? Number.NaN)).toBe(true);
-    expect(ranked[0]?.switchCostMs ?? Number.NaN).toBe(D + 1000);
-  });
 
-  test("N3: a NaN row does not disturb a finite in-flight sibling", () => {
-    const { signals } = inputsFor([
-      lifecycleRow("w-nan", "warming", null, Number.NaN),
-      lifecycleRow("w-ok", "loading", null, NOW - 10_000),
-    ]);
-    expect(signals.expectedLoadMs?.(wiringAd("w-ok", 1))).toBe(D - 10_000);
-  });
-
-  test("N4: the readout omits a NaN in-flight row and keeps the finite sibling", () => {
-    const readout = residencyRankingReadout({
-      residency: { coldLoadPenaltyMs: 1000 },
-      lifecycle: [
-        lifecycleRow("w-nan", "loading", null, Number.NaN),
+    test("N3: a NaN row does not disturb a finite in-flight sibling", () => {
+      const { signals } = inputsFor([
+        lifecycleRow("w-nan", state, null, Number.NaN),
         lifecycleRow("w-ok", "loading", null, NOW - 10_000),
-      ],
-      nowMs: NOW,
+      ]);
+      expect(signals.expectedLoadMs?.(wiringAd("w-nan", 0))).toBeUndefined();
+      expect(signals.expectedLoadMs?.(wiringAd("w-ok", 1))).toBe(D - 10_000);
     });
-    expect(readout?.loadCredited).toEqual([{ model: "w-ok", expectedReadyAtMs: NOW - 10_000 + D }]);
-  });
 
+    test("N4: the readout omits a NaN in-flight row and keeps the finite sibling", () => {
+      const readout = residencyRankingReadout({
+        residency: { coldLoadPenaltyMs: 1000 },
+        lifecycle: [
+          lifecycleRow("w-nan", state, null, Number.NaN),
+          lifecycleRow("w-ok", "loading", null, NOW - 10_000),
+        ],
+        nowMs: NOW,
+      });
+      expect(readout?.loadCredited).toEqual([
+        { model: "w-ok", expectedReadyAtMs: NOW - 10_000 + D },
+      ]);
+    });
+  });
+}
+
+describe("#519 non-finite in-flight load timestamps", () => {
   test("N5: infinite timestamps keep finite costs and no readout credit", () => {
     for (const [workload, updatedAtMs] of [
       ["w-pinf", Number.POSITIVE_INFINITY],
