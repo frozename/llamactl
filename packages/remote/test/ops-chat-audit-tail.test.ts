@@ -111,6 +111,13 @@ describe("ops-chat audit tail", () => {
     expect(tools(readOpsChatAudit({ limit: 3, path }).entries).sort()).toEqual(["a", "b"]);
   });
 
+  test("case 6b: whitespace-only lines do not use up a limit slot", () => {
+    const a = JSON.stringify(entry("a"));
+    const b = JSON.stringify(entry("b"));
+    writeFileSync(path, `${a}\n   \t \n${b}\n`, "utf8");
+    expect(tools(readOpsChatAudit({ limit: 2, path }).entries)).toEqual(["b", "a"]);
+  });
+
   test("case 7: hashes arguments to the first 16 hex chars of the sha256 digest", () => {
     expect(hashArguments({ node: "node-a", command: "restart", tries: 2 })).toBe(RESTART_HASH);
   });
