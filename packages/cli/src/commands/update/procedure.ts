@@ -4,8 +4,11 @@
 // switch and started only after `bun install`. The heavy-job lock is taken
 // before the stop and held until the start, so nothing waits on it while the
 // controller is down. The agent never reloads itself; it is restarted last,
-// once managed hosts are idle. Rollback is the same procedure pointed at the
-// previous ref, and whatever fails, the controller is started again at the end.
+// once managed hosts are idle. The KillMode/cgroup guard is re-read from fresh
+// unit state right before every stop and restart, so a model engine that joined
+// a unit's cgroup after the preflight still blocks it. Rollback is the same
+// procedure pointed at the previous ref, and whatever fails, the controller is
+// started again at the end.
 // `--agent-only` runs the same procedure for a worker node whose controller is
 // handed to a central one: the controller is neither stopped, started nor
 // awaited (it is null in the context and the `agentOnly` opt-in drops those
@@ -16,6 +19,7 @@ import type { ServiceInfo, ServiceManager } from "./services.js";
 
 import { type BranchMode, describeMode, type GitFn, resolveCommit, switchTo } from "./git.js";
 import { agentHealthy, hostBaseUrl, hostIdle, hostReady, negotiateOutcome } from "./probes.js";
+import { unitKillModeProblems } from "./services.js";
 
 export type DeployStep =
   | { kind: "await-controller" }
@@ -319,9 +323,31 @@ function releaseLock(ctx: DeployContext): StepOutcome {
   return ok(`released ${lock.path}`);
 }
 
+/**
+ * The KillMode/cgroup guard re-read from fresh unit state. A model engine can
+ * join a unit's cgroup after the preflight (while the heavy-job lock is waited
+ * on, say), so the preflight answer is not trusted at stop time. Only systemd
+ * units have a KillMode. A unit that was loaded at preflight but now reads as
+ * unloaded or without a KillMode (a transient `systemctl show` failure, say)
+ * fails closed: the guard cannot be evaluated, so the stop is refused. A unit
+ * that was not loaded at preflight has nothing to stop and is left alone.
+ */
+async function killModeRecheck(ctx: DeployContext, unit: ServiceInfo): Promise<string | null> {
+  if (ctx.manager.kind !== "systemd") return null;
+  const fresh = await ctx.manager.describe(unit.role, unit.name, unit.explicit);
+  if (unit.loaded && (!fresh.loaded || fresh.killMode === null)) {
+    return `could not re-read ${unit.name} from systemd (it was loaded at preflight), so its KillMode/cgroup guard cannot be checked`;
+  }
+  if (!fresh.loaded) return null;
+  return unitKillModeProblems(fresh, ctx.snapshot, ctx.deps.readFile)[0] ?? null;
+}
+
+/** Stops the controller, re-checking first that the stop cannot kill an engine. */
 async function stopController(ctx: DeployContext): Promise<StepOutcome> {
   const controller = ctx.controller;
   if (controller === null) return fail("no controller in agent-only mode");
+  const problem = await killModeRecheck(ctx, controller);
+  if (problem !== null) return fail(`refusing to stop ${controller.name}: ${problem}`);
   const r = await ctx.manager.stop(controller);
   const stopped = await pollUntil(
     ctx,
@@ -643,7 +669,10 @@ async function waitIdle(ctx: DeployContext, seconds: number): Promise<StepOutcom
   }
 }
 
+/** Restarts the agent, re-checking first that the restart cannot kill an engine. */
 async function restartAgent(ctx: DeployContext): Promise<StepOutcome> {
+  const problem = await killModeRecheck(ctx, ctx.agent);
+  if (problem !== null) return fail(`refusing to restart ${ctx.agent.name}: ${problem}`);
   const r = await ctx.manager.restart(ctx.agent);
   if (r.code !== 0) {
     return fail(
