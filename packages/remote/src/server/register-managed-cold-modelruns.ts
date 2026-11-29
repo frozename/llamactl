@@ -1,6 +1,5 @@
 import { openaiProxy, type routingCatalog } from "@llamactl/core";
 import { resolveEnv } from "@llamactl/core/env";
-import { findTcpListenerPid } from "@llamactl/core/probe";
 import { getResidencyLeaseRegistry } from "@llamactl/core/residency/leases";
 import { listLocalRoutes } from "@llamactl/core/workloadRuntime";
 import { createHash } from "node:crypto";
@@ -10,7 +9,6 @@ import type {
   LocalModelRunReadyRoute,
   LocalModelRunResidentProof,
 } from "../residency/local-modelrun-cold-owner.js";
-import type { openNodeManagedAdmission } from "../residency/target-admission-policy.js";
 import type { StartAgentOptions } from "./serve.js";
 
 import {
@@ -25,10 +23,12 @@ import { LOCAL_NODE_ID } from "../workload/modelhost-schema.js";
 import { loadNodeRunByName } from "../workload/noderun-store.js";
 import { defaultWorkloadsDir, loadWorkloadByName } from "../workload/store.js";
 import { boundedColdExecutionGroups, type ManagedColdOwnerFactory } from "./cold-owner-mount.js";
+import {
+  openColdLaunchReceipts,
+  type ReadColdResidentGeneration,
+} from "./managed-cold-launch-receipts.js";
 
-type GenerationReader = Awaited<
-  ReturnType<typeof openNodeManagedAdmission>
->["readColdResidentGeneration"];
+type ReadResident = (workload: string) => Readonly<LocalModelRunResidentProof> | undefined;
 type Provenance = routingCatalog.PeerDeclarationProvenanceV1;
 
 interface ColdRegistration {
@@ -89,42 +89,11 @@ async function stageReceipts(
   return staged;
 }
 
-function liveReceipts(readGeneration: GenerationReader): {
-  readResident: (workload: string) => Readonly<LocalModelRunResidentProof> | undefined;
-  recordReady: (
-    workload: string,
-    proof: Readonly<Omit<LocalModelRunResidentProof, "runtimeGeneration">>,
-  ) => Promise<void>;
-} {
-  const committed = new Map<string, Readonly<LocalModelRunResidentProof>>();
-  return {
-    readResident(workload): Readonly<LocalModelRunResidentProof> | undefined {
-      const receipt = committed.get(workload);
-      if (receipt === undefined) return undefined;
-      const generation = readGeneration(workload, receipt.effectiveSpecDigest);
-      return generation?.pid === receipt.pid &&
-        generation.runtimeGeneration === receipt.runtimeGeneration
-        ? receipt
-        : undefined;
-    },
-    async recordReady(workload, proof): Promise<void> {
-      const listenerPid = await findTcpListenerPid(proof.endpoint.host, proof.endpoint.port);
-      if (listenerPid !== proof.pid) return;
-      const generation = readGeneration(workload, proof.effectiveSpecDigest);
-      if (generation?.pid !== proof.pid) return;
-      committed.set(
-        workload,
-        Object.freeze({ ...proof, runtimeGeneration: generation.runtimeGeneration }),
-      );
-    },
-  };
-}
-
 function peerEntry(
   nodeName: string,
   entry: routingCatalog.DeclaredModelEntryV1,
   owner: TrustedColdOwner,
-  readResident: ReturnType<typeof liveReceipts>["readResident"],
+  readResident: ReadResident,
 ): Provenance["entries"][number] | undefined {
   if (entry.state !== "cold" && entry.state !== "ready") return undefined;
   const pin = owner.pin(entry);
@@ -148,7 +117,7 @@ function peerEntry(
 function readPeerProof(
   nodeName: string,
   owner: TrustedColdOwner | undefined,
-  readResident: ReturnType<typeof liveReceipts>["readResident"],
+  readResident: ReadResident,
 ): Provenance | undefined {
   if (owner === undefined) return undefined;
   const entries = openaiProxy
@@ -161,7 +130,7 @@ function readPeerProof(
 export async function registerManagedColdModelRuns(
   opts: StartAgentOptions,
   nodeName: string,
-  readGeneration: GenerationReader,
+  readGeneration: ReadColdResidentGeneration,
 ): Promise<ColdRegistration | undefined> {
   if (
     !opts.managedColdModelRuns?.length ||
@@ -177,9 +146,15 @@ export async function registerManagedColdModelRuns(
   if (readPolicyRevision(nodeName, workloadsDir) === undefined) return undefined;
   const staged = await stageReceipts(opts.managedColdModelRuns, workloadsDir, execution);
   if (staged.size === 0) return undefined;
-  const { readResident, recordReady } = liveReceipts(readGeneration);
+  const resolved = resolveEnv();
+  const { readResident, prepareLaunchReceipt } = await openColdLaunchReceipts(
+    resolved,
+    nodeName,
+    staged.keys(),
+    readGeneration,
+  );
   const readReadyRoutes = (model: string): LocalModelRunReadyRoute[] =>
-    listLocalRoutes(resolveEnv())
+    listLocalRoutes(resolved)
       .filter((route) => route.model === model)
       .map((route) => {
         const proof = readResident(route.workload);
@@ -201,7 +176,7 @@ export async function registerManagedColdModelRuns(
     readTargetPolicyRevision: () => readPolicyRevision(nodeName, workloadsDir),
     readResident,
     readReadyRoutes,
-    recordLaunchReady: recordReady,
+    prepareLaunchReceipt,
   });
   let owner: TrustedColdOwner | undefined;
   return {

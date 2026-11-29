@@ -1323,10 +1323,15 @@ export async function runModelRunStart(
   signal: AbortSignal,
   emit: (event: serverMod.ServerEvent) => void,
   managed: ManagedLaunchAdmission | undefined,
-  cold?: { effectiveSpecDigest: string; stillCurrent: () => boolean },
+  cold?: {
+    effectiveSpecDigest: string;
+    stillCurrent: () => boolean;
+    onReady?: (pid: number) => void;
+  },
 ): Promise<DirectLifecycleOutcome<serverMod.StartServerResult>> {
   const opts = serverStartOptions(input, signal, (event) => {
     if (managed === undefined || event.type !== "ready") emit(event);
+    else cold?.onReady?.(event.pid);
   });
   if (managed === undefined) {
     if (cold !== undefined) return { ran: false, detail: "ManagedOwnerRequired" };

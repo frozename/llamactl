@@ -27,6 +27,7 @@ export const {
   createWriteStream,
   existsSync,
   fstatSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,

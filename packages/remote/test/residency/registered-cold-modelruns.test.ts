@@ -1,9 +1,10 @@
+import { findTcpListenerPid } from "@llamactl/core/probe";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { RunningAgent } from "../../src/server/serve.js";
+import type { RunningAgent, StartAgentOptions } from "../../src/server/serve.js";
 
 import {
   existsSync,
@@ -28,6 +29,7 @@ import {
   saveWorkload,
   workloadPath,
 } from "../../src/workload/store.js";
+import { killQuiet, waitFor } from "../fixtures/engine-survival-helpers.js";
 
 const NODE = "registered-owner";
 const REL = "fixture.gguf";
@@ -61,12 +63,17 @@ async function fixtureEngine(
   const program = `
     import { appendFileSync } from "node:fs";
     appendFileSync(${JSON.stringify(starts)}, "start\\n");
-    const listener = Bun.serve({hostname:"127.0.0.1", port:${String(port)},
+    const listen = () => Bun.serve({hostname:"127.0.0.1", port:${String(port)},
       fetch: (req) => new URL(req.url).pathname === "/v1/completions"
         ? Response.json({fixture:"managed-owner"})
         : new Response("ok")});
-    process.on("SIGTERM", () => { listener.stop(true); process.exit(0); });
-    setTimeout(() => process.exit(0), 10000);
+    let listener = listen();
+    process.on("SIGUSR2", async () => {
+      if (listener === null) listener = listen();
+      else { await listener.stop(true); listener = null; }
+    });
+    process.on("SIGTERM", () => { listener?.stop(true); process.exit(0); });
+    setTimeout(() => process.exit(0), 30000);
   `;
   const binary = join(dir, "fixture-llama-server");
   writeFileSync(
@@ -113,6 +120,52 @@ spec:
   }
 }
 
+function fixtureEnv(dir: string, port: number): Record<string, string> {
+  return {
+    DEV_STORAGE: dir,
+    LOCAL_AI_RUNTIME_DIR: join(dir, "runtime"),
+    LLAMACTL_WORKLOADS_DIR: join(dir, "workloads"),
+    LLAMACTL_CONFIG: join(dir, "kubeconfig.yaml"),
+    LLAMACTL_RESIDENCY_STORE: join(dir, "operations.sqlite"),
+    LLAMA_CPP_MODELS: join(dir, "models"),
+    LLAMA_CPP_HOST: "127.0.0.1",
+    LLAMA_CPP_PORT: String(port),
+    LLAMA_CPP_CACHE: join(dir, "cache"),
+    LLAMA_CPP_LOGS: join(dir, "logs"),
+    LLAMA_CPP_USE_TUNED_ARGS: "false",
+  };
+}
+
+function fixtureOptions(
+  port: number,
+  cert: { certPath: string; keyPath: string },
+  sha256: string,
+  maxArtifactBytes: number,
+): StartAgentOptions {
+  return {
+    tokenHash: hashToken(TOKEN),
+    tls: { certPath: cert.certPath, keyPath: cert.keyPath },
+    advertiseMdns: false,
+    declaredModels: true,
+    executionAdmission: [
+      {
+        name: "device",
+        foregroundPorts: [port],
+        backgroundPorts: [port === 65535 ? port - 1 : port + 1],
+        foregroundConcurrency: 1,
+        maxQueued: 4,
+        maxQueuedBytes: 4096,
+        maxPerPrincipal: 4,
+        maxQueueWaitMs: 2000,
+        starvationBoundMs: 2000,
+        maxContextTokens: 128,
+        maxCompletionTokens: 8,
+      },
+    ],
+    managedColdModelRuns: [{ workload: "enabled", sha256, maxArtifactBytes }],
+  };
+}
+
 test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
   "managed boot stages only configured artifacts and publishes owner-bound cold proof",
   async () => {
@@ -123,19 +176,7 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
     const modelPath = join(models, REL);
     const bytes = Buffer.alloc(48 * 1024, 42);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
-    const env = {
-      DEV_STORAGE: dir,
-      LOCAL_AI_RUNTIME_DIR: join(dir, "runtime"),
-      LLAMACTL_WORKLOADS_DIR: workloadsDir,
-      LLAMACTL_CONFIG: join(dir, "kubeconfig.yaml"),
-      LLAMACTL_RESIDENCY_STORE: join(dir, "operations.sqlite"),
-      LLAMA_CPP_MODELS: models,
-      LLAMA_CPP_HOST: "127.0.0.1",
-      LLAMA_CPP_PORT: String(engine.port),
-      LLAMA_CPP_CACHE: join(dir, "cache"),
-      LLAMA_CPP_LOGS: join(dir, "logs"),
-      LLAMA_CPP_USE_TUNED_ARGS: "false",
-    };
+    const env = fixtureEnv(dir, engine.port);
     const previous = Object.keys(env).map((key) => [key, process.env[key]] as const);
     Object.assign(process.env, env);
     let running: RunningAgent | undefined;
@@ -146,28 +187,7 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
       writeFileSync(join(models, "unlisted.gguf"), bytes);
       const cert = await generateSelfSignedCert({ dir, commonName: "127.0.0.1" });
       running = await startManagedAgentServer(
-        {
-          tokenHash: hashToken(TOKEN),
-          tls: { certPath: cert.certPath, keyPath: cert.keyPath },
-          advertiseMdns: false,
-          declaredModels: true,
-          executionAdmission: [
-            {
-              name: "device",
-              foregroundPorts: [engine.port],
-              backgroundPorts: [engine.port === 65535 ? engine.port - 1 : engine.port + 1],
-              foregroundConcurrency: 1,
-              maxQueued: 4,
-              maxQueuedBytes: 4096,
-              maxPerPrincipal: 4,
-              maxQueueWaitMs: 2000,
-              starvationBoundMs: 2000,
-              maxContextTokens: 128,
-              maxCompletionTokens: 8,
-            },
-          ],
-          managedColdModelRuns: [{ workload: "enabled", sha256, maxArtifactBytes: bytes.length }],
-        },
+        fixtureOptions(engine.port, cert, sha256, bytes.length),
         NODE,
         verifiedCapacity,
       );
@@ -291,6 +311,174 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
       rmSync(dir, { recursive: true, force: true });
     }
   },
+);
+
+test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
+  "a new owner process republishes only the original cold-ready proof for the surviving engine",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "llamactl-restart-cold-"));
+    const engine = await fixtureEngine(dir);
+    const env = fixtureEnv(dir, engine.port);
+    const models = join(dir, "models");
+    const workloads = join(dir, "workloads");
+    const bytes = Buffer.alloc(48 * 1024, 42);
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const cert = await generateSelfSignedCert({ dir, commonName: "127.0.0.1" });
+    const opts = fixtureOptions(engine.port, cert, sha256, bytes.length);
+    const tls = { ca: cert.certPem };
+    const headers = {
+      authorization: `Bearer ${TOKEN}`,
+      "x-llamactl-declaration-provenance": "1",
+    };
+    const owner = join(import.meta.dir, "../../src/server/start-managed-agent.ts");
+    const program = `
+      import { writeFileSync } from "node:fs";
+      import { startManagedAgentServer } from ${JSON.stringify(owner)};
+      const { opts, node, capacity, result } = JSON.parse(process.argv.at(-1));
+      const { url } = await startManagedAgentServer(opts, node, {
+        nowMs: () => capacity.observedAtMs,
+        readCapacity: () => capacity,
+        onCapacityAudit: () => undefined,
+      });
+      writeFileSync(result, url);
+    `;
+    let child: ReturnType<typeof Bun.spawn> | undefined;
+    let pid: number | null = null;
+    let bootCount = 0;
+    async function boot(): Promise<string> {
+      const result = join(dir, `started-${String(++bootCount)}`);
+      const inputs = { opts, node: NODE, capacity: verifiedCapacity.readCapacity?.(), result };
+      const spawn = Bun.spawn([process.execPath, "-e", program, JSON.stringify(inputs)], {
+        env: { ...process.env, ...env },
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "inherit",
+      });
+      child = spawn;
+      await waitFor(
+        () => existsSync(result) || spawn.exitCode !== null,
+        "managed owner to bind its TLS port",
+        5000,
+      );
+      expect(spawn.exitCode).toBeNull();
+      return readFileSync(result, "utf8");
+    }
+    async function exitOwner(): Promise<void> {
+      if (child === undefined) return;
+      child.kill("SIGKILL");
+      await child.exited;
+      child = undefined;
+    }
+    async function snapshot(url: string): Promise<unknown> {
+      const response = await fetch(`${url}/v1/fleet/snapshot?include=local-routes`, {
+        tls,
+        headers,
+      });
+      expect(response.status).toBe(200);
+      return await response.json();
+    }
+    async function infer(url: string): Promise<unknown> {
+      const response = await fetch(`${url}/v1/completions`, {
+        tls,
+        method: "POST",
+        headers: { ...headers, "content-type": "application/json" },
+        body: JSON.stringify({ model: REL, prompt: [1, 2], max_tokens: 3 }),
+      });
+      expect(response.status).toBe(200);
+      return await response.json();
+    }
+
+    try {
+      mkdirSync(models);
+      writeFileSync(join(models, REL), bytes);
+      fixtureWorkloads(workloads, engine);
+      const first = await boot();
+      expect(await infer(first)).toEqual({ fixture: "managed-owner" });
+      pid = await findTcpListenerPid("127.0.0.1", engine.port);
+      if (pid === null) throw new Error("fixture engine never acquired its endpoint");
+      const initial = await snapshot(first);
+      expect(initial).toMatchObject({
+        declaredProvenance: {
+          schemaVersion: 1,
+          entries: [{ id: REL, workload: "enabled", ownerNodeId: NODE, state: "ready" }],
+        },
+      });
+      expect(JSON.stringify(initial)).toMatch(/"deploymentEpoch":"[0-9a-f]{64}"/);
+      const expected = (initial as { declaredProvenance: unknown }).declaredProvenance;
+      const firstOwner = child?.pid;
+      await exitOwner();
+      expect(await findTcpListenerPid("127.0.0.1", engine.port)).toBe(pid);
+      const second = await boot();
+      expect(child?.pid).not.toBe(firstOwner);
+      expect(await snapshot(second)).toMatchObject({ declaredProvenance: expected });
+      expect(await infer(second)).toEqual({ fixture: "managed-owner" });
+
+      const receipt = join(dir, "runtime", "workloads", "enabled", "cold-launch-receipt.json");
+      const original = readFileSync(receipt, "utf8");
+      const stored: unknown = JSON.parse(original);
+      if (typeof stored !== "object" || stored === null) throw new Error("expected launch receipt");
+      const assertUnproven = async (url: string): Promise<void> => {
+        const result = await snapshot(url);
+        expect(result).toMatchObject({ workloads: [{ name: "enabled", reachable: true }] });
+        expect(result).not.toHaveProperty("declaredProvenance");
+      };
+
+      await exitOwner();
+      renameSync(receipt, receipt + ".interrupted.tmp");
+      const third = await boot();
+      await assertUnproven(third);
+      expect(await infer(third)).toEqual({ fixture: "managed-owner" });
+      await assertUnproven(third);
+      await exitOwner();
+      for (const diff of [{ pid: 1 }, { runtimeGeneration: "0".repeat(64) }]) {
+        writeFileSync(receipt, JSON.stringify({ ...stored, ...diff }));
+        await assertUnproven(await boot());
+        await exitOwner();
+      }
+
+      renameSync(receipt + ".interrupted.tmp", receipt);
+      savePolicy(workloads, 25);
+      await assertUnproven(await boot());
+      await exitOwner();
+      savePolicy(workloads, 24);
+
+      process.kill(pid, "SIGUSR2");
+      await waitFor(
+        async () => (await findTcpListenerPid("127.0.0.1", engine.port)) === null,
+        "fixture engine to release its TCP listener",
+        3000,
+      );
+      const replacement = Bun.serve({
+        hostname: "127.0.0.1",
+        port: engine.port,
+        fetch: () => new Response("wrong engine"),
+      });
+      try {
+        expect(await findTcpListenerPid("127.0.0.1", engine.port)).toBe(process.pid);
+        await assertUnproven(await boot());
+        await exitOwner();
+      } finally {
+        await replacement.stop(true);
+      }
+      process.kill(pid, "SIGUSR2");
+      await waitFor(
+        async () => (await findTcpListenerPid("127.0.0.1", engine.port)) === pid,
+        "fixture engine to restore its TCP listener",
+        3000,
+      );
+      const modelPath = join(models, REL);
+      writeFileSync(modelPath + ".replacement", bytes);
+      renameSync(modelPath + ".replacement", modelPath);
+      await assertUnproven(await boot());
+      expect(await findTcpListenerPid("127.0.0.1", engine.port)).toBe(pid);
+      expect(readFileSync(engine.starts, "utf8")).toBe("start\n");
+    } finally {
+      await exitOwner();
+      if (pid !== null) killQuiet(pid);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+  25_000,
 );
 
 test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(

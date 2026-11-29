@@ -28,10 +28,11 @@ export interface ManagedColdModelRunProofs {
   readTargetPolicyRevision(): string | undefined;
   readResident: (workload: string) => Readonly<LocalModelRunResidentProof> | undefined;
   readReadyRoutes: (model: string) => readonly Readonly<LocalModelRunReadyRoute>[];
-  recordLaunchReady?: (
+  /** Pin the committed generation during readiness publication. Persist only after launch succeeds. */
+  prepareLaunchReceipt?: (
     workload: string,
     proof: Readonly<Omit<LocalModelRunResidentProof, "runtimeGeneration">>,
-  ) => void | Promise<void>;
+  ) => (() => Promise<string | undefined>) | undefined;
 }
 
 type Invocation = ReturnType<typeof ServerStartInputSchema.parse>;
@@ -180,23 +181,28 @@ export function createManagedColdModelRunFactory(
       readReadyRoutes: proofs.readReadyRoutes,
       compile: (manifest) => compileColdPlan(manifest, proofs, executionGroups),
       async launchManaged(plan, { pin, signal, stillCurrent }) {
+        let persistReceipt: (() => Promise<string | undefined>) | undefined;
         const outcome = await runModelRunStart(plan.launch, signal, () => undefined, managed, {
           effectiveSpecDigest: plan.effectiveSpecDigest,
           stillCurrent,
+          onReady(pid) {
+            persistReceipt = proofs.prepareLaunchReceipt?.(pin.workload, {
+              pid,
+              effectiveSpecDigest: plan.effectiveSpecDigest,
+              artifactRevision: plan.artifactRevision,
+              policyRevision: plan.policyRevision,
+              contextTokens: plan.contextTokens,
+              endpoint: plan.endpoint,
+            });
+          },
         });
         if (!outcome.ran)
           return { kind: outcome.detail === "ManagedReadyUnverified" ? "uncertain" : "refused" };
         if (!outcome.result.ok || outcome.result.pid === null) return { kind: "uncertain" };
-        await proofs.recordLaunchReady?.(pin.workload, {
-          pid: outcome.result.pid,
-          effectiveSpecDigest: plan.effectiveSpecDigest,
-          artifactRevision: plan.artifactRevision,
-          policyRevision: plan.policyRevision,
-          contextTokens: plan.contextTokens,
-          endpoint: plan.endpoint,
-        });
+        const recorded = await persistReceipt?.();
         const committed = proofs.readResident(pin.workload);
-        return committed?.pid === outcome.result.pid
+        return committed?.pid === outcome.result.pid &&
+          (proofs.prepareLaunchReceipt === undefined || committed.runtimeGeneration === recorded)
           ? { kind: "ready", runtimeGeneration: committed.runtimeGeneration }
           : { kind: "uncertain" };
       },
