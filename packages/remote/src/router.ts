@@ -392,21 +392,35 @@ async function handleLivePath(
   name: string,
 ): Promise<void> {
   await new Promise<void>((resolve) => {
-    let settled = false;
+    const state = { settled: false };
+    // `bus.subscribe` replays the buffer synchronously, so a buffered
+    // `done` can call `finish` before `subscribe` has returned the
+    // unsubscribe handle. Defer the release until the handle exists.
+    let unsub: (() => void) | null = null;
     const finish = (): void => {
-      if (settled) return;
-      settled = true;
+      if (state.settled) return;
+      state.settled = true;
       subSignal.removeEventListener("abort", finish);
-      unsub();
+      unsub?.();
       resolve();
     };
-    const unsub = bus.subscribe(name, (e: CompositeApplyEvent): void => {
+    const handle = bus.subscribe(name, (e: CompositeApplyEvent): void => {
       emit(e);
       if (e.type === "done") {
         finish();
       }
     });
+    if (state.settled) {
+      handle();
+      return;
+    }
+    unsub = handle;
     subSignal.addEventListener("abort", finish);
+    // The signal may have aborted while the caller awaited the bus
+    // import; an abort that already fired never reaches the listener.
+    if (subSignal.aborted) {
+      finish();
+    }
   });
 }
 

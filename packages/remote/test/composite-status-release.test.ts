@@ -137,4 +137,44 @@ describe("compositeStatus listener release", () => {
       compositeEvents.endRun("rel-c");
     }
   }, 3_000);
+
+  test("an abort landing right after the first next() still releases the listener", async () => {
+    const ac = new AbortController();
+    try {
+      compositeEvents.startRun("race");
+      const caller = router.createCaller({}, { signal: ac.signal });
+      const iterable = (await caller.compositeStatus({
+        name: "race",
+      })) as AsyncIterable<CompositeApplyEvent>;
+      const it = iterable[Symbol.asyncIterator]();
+      const pending = it.next();
+      ac.abort();
+      expect(await settle(pending)).toBe("settled");
+      expect(subscribeCalls).toBe(1);
+      expect(unsubCalls).toBe(1);
+    } finally {
+      compositeEvents.emit("race", { type: "done", ok: true });
+      compositeEvents.endRun("race");
+    }
+  }, 3_000);
+
+  test("a done already in the replay buffer of a live run ends the stream and detaches", async () => {
+    const done: CompositeApplyEvent = { type: "done", ok: true };
+    try {
+      compositeEvents.startRun("replay-done");
+      compositeEvents.emit("replay-done", done);
+      const caller = router.createCaller({});
+      const iterable = (await caller.compositeStatus({
+        name: "replay-done",
+      })) as AsyncIterable<CompositeApplyEvent>;
+      const it = iterable[Symbol.asyncIterator]();
+      const first = await it.next();
+      expect(first.value).toEqual(done);
+      expect(await settle(it.return!(undefined))).toBe("settled");
+      expect(subscribeCalls).toBe(1);
+      expect(unsubCalls).toBe(1);
+    } finally {
+      compositeEvents.endRun("replay-done");
+    }
+  }, 3_000);
 });
