@@ -1,5 +1,7 @@
 import type { ModelHostReadiness } from "@llamactl/core/engines/types";
+import type { BigIntStats } from "node:fs";
 
+import { server } from "@llamactl/core";
 import { deriveOmlxCacheIdentity } from "@llamactl/core/engines/omlx-cache-identity";
 import {
   OMLX_MODEL_SETTINGS_FILE,
@@ -12,6 +14,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 
 import type { ConnectOmlxOwnerSocket } from "../residency/omlx-owner-socket.js";
+import type { OmlxCheckpointFile } from "./omlx-checkpoint-cache.js";
 
 import {
   createOmlxNativeClient,
@@ -110,11 +113,14 @@ function readSettings(path: string): Record<string, unknown> {
   return input === undefined ? {} : object(JSON.parse(input));
 }
 
+type ArtifactFile = (path: string, stat: BigIntStats, depth: number) => void;
+
 function addGeneration(
   path: string,
   hash: ReturnType<typeof createHash>,
   remaining: { count: number },
   depth: number,
+  onFile?: ArtifactFile,
 ): void {
   if (--remaining.count < 0 || depth > MAX_DEPTH) {
     throw new Error("oMLX cache inputs exceed the fingerprint limit");
@@ -126,22 +132,23 @@ function addGeneration(
     hash.update(JSON.stringify(identity));
     for (const entry of readdirSync(path).sort()) {
       if (entry !== "__pycache__" && !entry.endsWith(".pyc")) {
-        addGeneration(join(path, entry), hash, remaining, depth + 1);
+        addGeneration(join(path, entry), hash, remaining, depth + 1, onFile);
       }
     }
   } else if (info.isFile()) {
     hash.update(
       JSON.stringify([...identity, String(info.size), String(info.mtimeNs), String(info.ctimeNs)]),
     );
+    onFile?.(path, info, depth);
   } else {
     throw new Error("oMLX cache inputs must be regular files or directories");
   }
 }
 
-function digestGeneration(paths: readonly string[]): string {
+function digestGeneration(paths: readonly string[], onFile?: ArtifactFile): string {
   const hash = createHash("sha256");
   const remaining = { count: MAX_FILES };
-  for (const path of paths) addGeneration(path, hash, remaining, 0);
+  for (const path of paths) addGeneration(path, hash, remaining, 0, onFile);
   return hash.digest("hex");
 }
 
@@ -225,12 +232,12 @@ function argvValue(args: readonly string[], flag: string): string {
   return value;
 }
 
-function digestModelArtifact(modelDir: string, modelId: string): string {
+function digestModelArtifact(modelDir: string, modelId: string, onFile?: ArtifactFile): string {
   const names = readdirSync(modelDir);
   if (names.length !== 1 || names[0] !== modelId) {
     throw new Error("oMLX cache requires a single discoverable model");
   }
-  return digestGeneration([join(modelDir, modelId)]);
+  return digestGeneration([join(modelDir, modelId)], onFile);
 }
 
 function effectiveCacheSettings(global: Record<string, unknown>): Record<string, unknown> {
@@ -596,10 +603,12 @@ export function prepareOmlxOwnerLaunch(
   launch: OmlxCacheLaunch,
   env: NodeJS.ProcessEnv,
   modelRel: string,
+  reclaimCheckpointCache = false,
 ): ReturnType<typeof prepareOmlxNativeAuth> & {
   modelId: string;
   modelPath: string;
   artifactRevision: string;
+  checkpointFiles: readonly OmlxCheckpointFile[];
   verifyLaunchInputs(): boolean;
 } {
   const base = argvValue(launch.args, "--base-path");
@@ -607,13 +616,34 @@ export function prepareOmlxOwnerLaunch(
   const modelId = basename(modelRel);
   const modelPath = join(modelDir, modelId);
   const settings = readExclusiveNativeModelSettings(base, modelId);
-  const artifactRevision = digestModelArtifact(modelDir, modelId);
+  const checkpointFiles: OmlxCheckpointFile[] = [];
+  const artifactRevision = digestModelArtifact(
+    modelDir,
+    modelId,
+    reclaimCheckpointCache && process.platform === "darwin"
+      ? (path, stat, depth): void => {
+          if (depth !== 1 || !path.endsWith(".safetensors")) return;
+          try {
+            // The staged model root is a trusted symlink. Each shard must be a regular leaf.
+            if (!lstatSync(path).isFile()) return;
+            checkpointFiles.push({
+              path,
+              generation: server.modelRunArtifactGenerationDigest(stat),
+              bytes: stat.size,
+            });
+          } catch {
+            // Checkpoint reclamation is advisory to the verified launch.
+          }
+        }
+      : undefined,
+  );
   const auth = prepareOmlxNativeAuth(base, env);
   return {
     ...auth,
     modelId,
     modelPath,
     artifactRevision,
+    checkpointFiles,
     verifyLaunchInputs(): boolean {
       try {
         return (

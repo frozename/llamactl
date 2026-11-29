@@ -106,6 +106,7 @@ import {
   prepareOmlxCacheLaunch,
   prepareOmlxOwnerLaunch,
 } from "./omlx-cache-launch.js";
+import { prepareOmlxCheckpointReclaim } from "./omlx-checkpoint-cache.js";
 import { currentNativeOmlxOwner } from "./omlx-native-owner.js";
 
 /**
@@ -1853,7 +1854,12 @@ function prepareOwnedOmlxBoot(
   if (owner === undefined || bind === undefined || model === undefined) {
     throw new Error("ManagedNativeOmlxOwnerUnavailable");
   }
-  const auth = prepareOmlxOwnerLaunch(launch, childEnv, model.rel);
+  const auth = prepareOmlxOwnerLaunch(
+    launch,
+    childEnv,
+    model.rel,
+    manifest.spec.omlxReclaimCheckpointCache,
+  );
   owner.protect(workload);
   return { auth, bind, owner };
 }
@@ -1908,7 +1914,24 @@ async function awaitOwnedOmlxReadiness(
   });
   if (!bootReady) throw new Error("ManagedNativeOmlxReadinessUnverified");
   const specHash = computeModelHostSpecHash(specForHash(manifest.spec));
+  const reclaim =
+    manifest.spec.omlxReclaimCheckpointCache === true
+      ? await prepareOmlxCheckpointReclaim(opts.key.name, auth.checkpointFiles)
+      : undefined;
   return (): void => {
+    const current = (): boolean => {
+      const state = readModelHostState(opts.key, resolved);
+      return (
+        state?.pid === pid &&
+        state.requiresOwnerTransport === true &&
+        state.specHash === specHash &&
+        state.host === endpoint.host &&
+        state.port === endpoint.port &&
+        auth.verify() &&
+        ticket.processCurrent()
+      );
+    };
+    const reclaimCurrent = (): boolean => current() && auth.verifyLaunchInputs();
     owner.register({
       apiKey: auth.apiKey,
       binding,
@@ -1917,19 +1940,16 @@ async function awaitOwnedOmlxReadiness(
       runtime: ticket.runtime,
       specHash,
       verifyLaunchInputs: () => auth.verifyLaunchInputs(),
-      current(): boolean {
-        const state = readModelHostState(opts.key, resolved);
-        return (
-          state?.pid === pid &&
-          state.requiresOwnerTransport === true &&
-          state.specHash === specHash &&
-          state.host === endpoint.host &&
-          state.port === endpoint.port &&
-          auth.verify() &&
-          ticket.processCurrent()
-        );
-      },
+      current,
+      ...(reclaim === undefined
+        ? {}
+        : {
+            reclaimCheckpointCache: (): void => {
+              reclaim("resume", reclaimCurrent);
+            },
+          }),
     });
+    reclaim?.("boot", reclaimCurrent);
   };
 }
 

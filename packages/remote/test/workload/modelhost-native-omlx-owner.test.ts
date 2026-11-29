@@ -7,7 +7,7 @@ import {
 } from "@llamactl/core/engines/state";
 import { resolveEnv } from "@llamactl/core/env";
 import { getResidencyLeaseRegistry } from "@llamactl/core/residency/leases";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 
@@ -16,7 +16,14 @@ import type { RunningAgent } from "../../src/server/serve.js";
 import { envForTemp, makeTempRuntime } from "../../../core/test/helpers.js";
 import { currentWorkerRpcHost } from "../../src/inference/procedures.js";
 import { enterManagedOperatorAction } from "../../src/residency/managed-operator-control.js";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "../../src/safe-fs.js";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "../../src/safe-fs.js";
 import { hashToken } from "../../src/server/auth.js";
 import { startModelHost, stopModelHost } from "../../src/server/modelhost.js";
 import { startManagedAgentServer } from "../../src/server/start-managed-agent.js";
@@ -495,6 +502,54 @@ async function checkNativeStartRefusal(opts: {
   return true;
 }
 
+function checkpointReclaimWitness(options: {
+  parkCycle: boolean;
+  stopRace: boolean;
+  changeArtifact: boolean;
+}): {
+  spec: { omlxReclaimCheckpointCache?: true };
+  addAlias(directory: string): void;
+  verifySkipped(): void;
+  verifyBoot(): void;
+  verifyCycle(directory: string): void;
+  restore(): void;
+} {
+  const { parkCycle, stopRace, changeArtifact } = options;
+  const enabled = process.platform === "darwin" && ((parkCycle && !stopRace) || changeArtifact);
+  const logs = enabled ? spyOn(process.stderr, "write") : undefined;
+  const events = (): unknown[] =>
+    (logs?.mock.calls ?? []).flatMap(([text]) => {
+      const line = String(text);
+      return line.startsWith('{"event":"omlx_checkpoint_cache_reclaim",')
+        ? [JSON.parse(line) as unknown]
+        : [];
+    });
+  const boot = { phase: "boot", status: "completed", files: 1, bytes: 12 };
+  return {
+    spec: enabled ? { omlxReclaimCheckpointCache: true } : {},
+    addAlias(directory): void {
+      if (enabled) symlinkSync("weights.safetensors", join(directory, "alias.safetensors"));
+    },
+    verifySkipped(): void {
+      expect(events()).toEqual([]);
+    },
+    verifyBoot(): void {
+      if (enabled) expect(events()).toEqual([expect.objectContaining(boot)]);
+    },
+    verifyCycle(directory): void {
+      if (!enabled) return;
+      expect(events()).toEqual([
+        expect.objectContaining(boot),
+        expect.objectContaining({ ...boot, phase: "resume" }),
+      ]);
+      expect(readFileSync(join(directory, "weights.safetensors"), "utf8")).toBe("fake weights");
+    },
+    restore(): void {
+      logs?.mockRestore();
+    },
+  };
+}
+
 test.each([
   {
     name: "publishes only after authenticated load and rejects a replacement listener",
@@ -577,11 +632,13 @@ test.each([
     let bootWitness: string | undefined;
     let restoreScope: (() => void) | undefined;
     let swapUsedBytes = 0;
+    const reclaim = checkpointReclaimWitness({ parkCycle, stopRace, changeArtifact });
     try {
       const binary = makeEngine(temp.devStorage, changeArtifact);
       const directory = join(temp.modelsDir, model);
       mkdirSync(directory, { recursive: true });
       writeFileSync(join(directory, "weights.safetensors"), "fake weights");
+      reclaim.addAlias(directory);
       const reservation = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -603,6 +660,7 @@ test.each([
           resources: { expectedMemoryGiB: 8 },
           omlxCacheEpoch: 0,
           omlxNativeResidency: "v0.8.4",
+          ...reclaim.spec,
           readiness: { path: "/api/status", expectJson: { version: "0.8.4" } },
           timeoutSeconds: 8,
         },
@@ -679,8 +737,10 @@ test.each([
           state,
           results,
         })
-      )
+      ) {
+        reclaim.verifySkipped();
         return;
+      }
       expect(results).toEqual([expect.objectContaining({ ok: true })]);
       if (!state) throw new Error("private fixture route was not recorded");
       expect(existsSync(loadWitness)).toBe(true);
@@ -702,6 +762,7 @@ test.each([
       });
 
       if (parkCycle) {
+        reclaim.verifyBoot();
         await verifyNativeMaintenance(
           running,
           headers,
@@ -717,6 +778,7 @@ test.each([
             return running;
           },
         );
+        reclaim.verifyCycle(directory);
         return;
       }
       await verifyNativeWorker();
@@ -810,6 +872,7 @@ test.each([
         await replacement.stop(true);
       }
     } finally {
+      reclaim.restore();
       stopFixtureEngine(bootWitness);
       await running?.stop();
       restoreScope?.();

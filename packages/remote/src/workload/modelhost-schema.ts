@@ -230,8 +230,16 @@ function invalidOmlxCacheSlots(args: readonly string[]): boolean {
 function omlxCacheIssue(spec: {
   engine: string;
   omlxCacheEpoch?: number | undefined;
+  omlxNativeResidency?: "v0.8.4" | undefined;
+  omlxReclaimCheckpointCache?: boolean | undefined;
   extraArgs: readonly string[];
 }): { path: string[]; message: string } | undefined {
+  if (spec.omlxReclaimCheckpointCache === true && spec.omlxNativeResidency === undefined) {
+    return {
+      path: ["omlxReclaimCheckpointCache"],
+      message: "checkpoint cache reclaim requires native oMLX residency",
+    };
+  }
   if (spec.omlxCacheEpoch === undefined) return undefined;
   if (spec.engine !== "omlx") {
     return {
@@ -383,6 +391,7 @@ export const ModelHostSpecSchema = z
     apiKeyRef: z.string().min(1).optional(),
     omlxCacheEpoch: z.int().nonnegative().optional(),
     omlxNativeResidency: z.literal("v0.8.4").optional(),
+    omlxReclaimCheckpointCache: z.boolean().optional(),
   })
   .strict()
   .superRefine((spec, ctx) => {

@@ -39,6 +39,7 @@ export interface DurableOmlxParkingOptions {
   verifyExclusiveIngress: () => boolean;
   qualifiedResidualGiB: (receipt: OmlxNativeUnloadReceipt) => number | undefined;
   readLimits: () => NativeWakeLimits | undefined;
+  reclaimCheckpointCache?: () => void;
 }
 
 function sameClaim(current: ClaimRow | undefined, expected: ClaimRow): boolean {
@@ -338,8 +339,28 @@ class DurableOmlxParking {
     return true;
   }
 
+  #commitResume(
+    attempt: LoadAttempt,
+    held: Parked,
+    receipt: OmlxNativeLoadReceipt,
+    result: "loaded" | "already-loaded",
+  ): boolean {
+    if (
+      attempt.dispatched === undefined ||
+      receipt.modelId !== this.#binding.modelId ||
+      !isDeepStrictEqual(receipt.binding, this.#binding) ||
+      !this.#issuerCurrent() ||
+      !this.#ownsDrain(held.receipt, "unloaded") ||
+      this.opts.authority.transitionNative(this.#runtime, attempt.dispatched, { kind: "ready" }) ===
+        undefined
+    )
+      return false;
+    if (result === "loaded") this.opts.reclaimCheckpointCache?.();
+    return true;
+  }
+
   async #loadParked(held: Parked): Promise<NativeLoadResult> {
-    const { authority, registry } = this.opts;
+    const { registry } = this.opts;
     const client = this.#client;
     if (client.loadWithCommit === undefined || !this.#parkCurrent(held)) {
       this.#invalidate(held);
@@ -351,14 +372,7 @@ class DurableOmlxParking {
         workload: this.#runtime.workload,
         expectedLease: { registry, token: held.receipt.token, phase: "unloaded" },
         beforeDispatch: (receipt): boolean => this.#reserveLoad(attempt, held, receipt),
-        commitReady: ({ modelId, binding }) =>
-          attempt.dispatched !== undefined &&
-          modelId === this.#binding.modelId &&
-          isDeepStrictEqual(binding, this.#binding) &&
-          this.#issuerCurrent() &&
-          this.#ownsDrain(held.receipt, "unloaded") &&
-          authority.transitionNative(this.#runtime, attempt.dispatched, { kind: "ready" }) !==
-            undefined,
+        commitReady: (receipt, result) => this.#commitResume(attempt, held, receipt, result),
       });
       if (attempt.reserved === undefined && (lostParkedProof(result) || !this.#parkCurrent(held))) {
         this.#invalidate(held);

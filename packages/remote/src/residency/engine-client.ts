@@ -232,7 +232,7 @@ export type OmlxNativeLoadReceipt = Readonly<{
 
 type OmlxNativeLoadCommit = {
   workload: string;
-  commitReady(receipt: OmlxNativeLoadReceipt): boolean;
+  commitReady(receipt: OmlxNativeLoadReceipt, result: "loaded" | "already-loaded"): boolean;
   expectedLease?: OmlxNativeLoadLease;
   beforeDispatch?: (receipt: OmlxNativeLoadReceipt) => boolean;
 };
@@ -691,15 +691,15 @@ function loadCommitRefusal(
 function publishConfirmedLoad(
   ctx: ClientCtx,
   lease: OmlxNativeLoadLease,
-  modelId: string,
+  result: { modelId: string; kind: "loaded" | "already-loaded" },
   commit: OmlxNativeLoadCommit | undefined,
 ): boolean {
   if (!loadLeaseCurrent(lease)) return false;
   if (commit !== undefined) {
-    const receipt = Object.freeze({ modelId, binding: ctx.binding, lease });
+    const receipt = Object.freeze({ modelId: result.modelId, binding: ctx.binding, lease });
     if (
       !identityCurrent(ctx) ||
-      !confirmNativeProof(() => commit.commitReady(receipt)) ||
+      !confirmNativeProof(() => commit.commitReady(receipt, result.kind)) ||
       !identityCurrent(ctx) ||
       !loadLeaseCurrent(lease)
     ) {
@@ -740,7 +740,7 @@ async function runLoadWithLeases(
           loadLeaseCurrent(lease),
   );
   if (result.kind !== "loaded" && result.kind !== "already-loaded") return result;
-  return publishConfirmedLoad(ctx, lease, result.modelId, commit) ? result : unconfirmedLoad();
+  return publishConfirmedLoad(ctx, lease, result, commit) ? result : unconfirmedLoad();
 }
 
 async function confirmNativeUnload(

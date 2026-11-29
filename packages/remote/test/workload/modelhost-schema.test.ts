@@ -992,3 +992,18 @@ test("native oMLX residency pins private launch inputs and changes the runtime h
     ).toBe(false);
   }
 });
+
+test("checkpoint cache reclaim requires native oMLX and hashes only an explicit opt-in", () => {
+  const ordinary = { ...valid.spec, omlxCacheEpoch: 0 };
+  const native = { ...ordinary, omlxNativeResidency: "v0.8.4" };
+  const hash = (spec: Record<string, unknown>): string =>
+    computeModelHostSpecHash(specForHash(ModelHostManifestSchema.parse({ ...valid, spec }).spec));
+  expect(
+    ModelHostManifestSchema.safeParse({
+      ...valid,
+      spec: { ...ordinary, omlxReclaimCheckpointCache: true },
+    }).success,
+  ).toBe(false);
+  expect(hash({ ...native, omlxReclaimCheckpointCache: false })).toBe(hash(native));
+  expect(hash({ ...native, omlxReclaimCheckpointCache: true })).not.toBe(hash(native));
+});

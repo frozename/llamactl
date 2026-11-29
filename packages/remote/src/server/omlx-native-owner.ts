@@ -34,6 +34,7 @@ interface OmlxOwnerRegistration {
   runtime: NativeRuntimeGeneration;
   specHash: string;
   verifyLaunchInputs(): boolean;
+  reclaimCheckpointCache?: () => void;
 }
 
 interface RegisteredOmlxHost {
@@ -70,6 +71,9 @@ function registerParking(
       registration.current() &&
       registration.verifyLaunchInputs(),
     qualifiedResidualGiB: () => undefined,
+    ...(registration.reclaimCheckpointCache === undefined
+      ? {}
+      : { reclaimCheckpointCache: registration.reclaimCheckpointCache }),
   });
 }
 

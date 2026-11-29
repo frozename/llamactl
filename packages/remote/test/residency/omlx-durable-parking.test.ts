@@ -27,6 +27,7 @@ type Proof = {
   headroom: number;
   response: number;
   loadResponse: number;
+  loadAlreadyLoaded: boolean;
   ready: boolean;
   identityCurrent: boolean;
   changeIdentityOnStatus: boolean;
@@ -49,6 +50,7 @@ type Fixture = {
   registry: ReturnType<typeof createResidencyLeases>;
   parking: ReturnType<typeof createDurableOmlxParking>;
   posts: Post[];
+  reclaims: { state: string | undefined; lease: string }[];
   proof: Proof;
   claimId: string;
   path: string;
@@ -74,6 +76,18 @@ function modelStatusResponse(proof: Proof): Response {
   });
 }
 
+function nativeActionResponse(proof: Proof, action: string): Response {
+  const load = action === "load";
+  return Response.json(
+    {
+      status: "ok",
+      model_id: NAME,
+      ...(load && proof.loadAlreadyLoaded ? { message: "Already loaded" } : {}),
+    },
+    { status: load ? proof.loadResponse : proof.response },
+  );
+}
+
 async function setup({
   alternateClient = false,
   requireCreditProof = false,
@@ -92,6 +106,7 @@ async function setup({
     headroom: 24,
     response: 200,
     loadResponse: 200,
+    loadAlreadyLoaded: false,
     ready: true,
     identityCurrent: true,
     changeIdentityOnStatus: false,
@@ -131,6 +146,7 @@ async function setup({
     throw new Error("failed to establish resident fixture");
   }
   const posts: Post[] = [];
+  const reclaims: Fixture["reclaims"] = [];
   let statusReads = 0;
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -170,10 +186,7 @@ async function setup({
           lease: registry.snapshot(NAME).phase,
         });
         proof.loaded = action === "load";
-        return Response.json(
-          { status: "ok", model_id: NAME },
-          { status: action === "load" ? proof.loadResponse : proof.response },
-        );
+        return nativeActionResponse(proof, action);
       }
       return new Response(null, { status: 404 });
     },
@@ -246,6 +259,12 @@ async function setup({
       return proof.exclusive;
     },
     qualifiedResidualGiB: () => proof.residual,
+    reclaimCheckpointCache(): void {
+      reclaims.push({
+        state: authority.snapshot()[0]?.state,
+        lease: registry.snapshot(NAME).phase,
+      });
+    },
     readLimits: (): NativeWakeLimits | undefined => {
       const limits = projectManagedCapacity(
         {
@@ -267,6 +286,7 @@ async function setup({
     registry,
     parking,
     posts,
+    reclaims,
     proof,
     claimId: claim.claimId,
     path,
@@ -312,6 +332,17 @@ test("native oMLX holds the same durable charge before unload and reload dispatc
   expect(f.registry.snapshot(NAME).phase).toBe("open");
   expect(await f.parking.load()).toEqual({ kind: "already-loaded", modelId: NAME });
   expect(f.posts).toHaveLength(2);
+  expect(f.reclaims).toEqual([{ state: "resident", lease: "unloaded" }]);
+});
+
+test("checkpoint reclaim skips a resume response that reports already loaded", async () => {
+  await using f = await setup();
+  expect(await f.parking.unload()).toMatchObject({ kind: "parked" });
+  f.proof.loadAlreadyLoaded = true;
+  expect(await f.parking.load()).toEqual({ kind: "already-loaded", modelId: NAME });
+  expect(f.posts).toHaveLength(2);
+  expect(f.registry.snapshot(NAME).phase).toBe("open");
+  expect(f.reclaims).toEqual([]);
 });
 
 test("the owner verifies its exact parked receipt inside the allocation transaction", async () => {
