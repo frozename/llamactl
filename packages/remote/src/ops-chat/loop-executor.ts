@@ -34,6 +34,9 @@ import { appendJournalEvent } from "./sessions/journal.js";
  * emit a single `refusal` event and terminate. Phase 3 adds a
  * goal-pattern refusal heuristic that short-circuits before the
  * planner runs.
+ *
+ * A failed session start closes its event-bus channel so it is not
+ * retained or reported in-flight (#367).
  */
 
 export interface LoopExecutorOptions {
@@ -135,7 +138,9 @@ function buildTranscript(
 }
 
 /** Create the session record + journal/event-bus plumbing and wire
- *  the abort handler. The caller owns teardown in its `finally`. */
+ *  the abort handler. The caller owns teardown in its `finally`.
+ *  A failed start closes its channel so it is not retained or
+ *  reported in-flight (#367). */
 async function initSessionState(
   opts: LoopExecutorOptions,
   sessionId: string,
@@ -151,7 +156,12 @@ async function initSessionState(
     historyLen: opts.history?.length ?? 0,
     toolCount: opts.tools.length,
   };
-  await appendJournalEvent(sessionId, startEvent);
+  try {
+    await appendJournalEvent(sessionId, startEvent);
+  } catch (err) {
+    sessionEventBus.close(sessionId);
+    throw err;
+  }
   sessionEventBus.publish(sessionId, startEvent);
 
   const record: SessionRecord = {
