@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import {
   collectEvalProvenance,
   hfRevisionFromPath,
+  hfSnapshotSegment,
   type ProvenanceInput,
   type ProvenanceReaders,
 } from "../../src/perf/provenance.js";
@@ -85,5 +86,44 @@ describe("HF snapshot commit validation", () => {
     expect(p.hf_revision).toBeNull();
     hfRevisionReason(p);
     expect(p.gguf_sha256).toBe(GGUF_DIGEST);
+  });
+
+  test("an earlier non-HF snapshots directory does not shadow the HF commit", async () => {
+    const commit = "0123456789abcdef0123456789abcdef01234567";
+    const path = `/mnt/snapshots/daily/hf/hub/models--o--r/snapshots/${commit}/m.gguf`;
+
+    expect(hfRevisionFromPath(path)).toBe(commit);
+    expect(hfSnapshotSegment(path)).toBe(commit);
+
+    const p = await collectEvalProvenance(inputForSnapshot(commit, { gguf_path: path }), readers);
+    expect(p.hf_revision).toBe(commit);
+    expect(p.unavailable.hf_revision).toBeUndefined();
+  });
+
+  test("a non-hex segment under models--*/snapshots/ keeps the named reason", async () => {
+    const path = "/mnt/snapshots/daily/hf/hub/models--o--r/snapshots/main/m.gguf";
+
+    expect(hfRevisionFromPath(path)).toBeNull();
+    expect(hfSnapshotSegment(path)).toBe("main");
+
+    const p = await collectEvalProvenance(inputForSnapshot("main", { gguf_path: path }), readers);
+    expect(p.hf_revision).toBeNull();
+    const reason = hfRevisionReason(p);
+    expect(reason).toContain("'main'");
+    expect(reason).toContain("40-character lowercase hex");
+    expect(reason).not.toContain("daily");
+  });
+
+  test("a snapshots directory outside the HF cache shape stays plainly unavailable", async () => {
+    const path = "/mnt/snapshots/daily/m.gguf";
+
+    expect(hfRevisionFromPath(path)).toBeNull();
+    expect(hfSnapshotSegment(path)).toBeNull();
+
+    const p = await collectEvalProvenance(inputForSnapshot("x", { gguf_path: path }), readers);
+    expect(p.hf_revision).toBeNull();
+    const reason = hfRevisionReason(p);
+    expect(reason).toContain("not under an HF snapshots/<rev>/ directory");
+    expect(reason).not.toContain("daily");
   });
 });
