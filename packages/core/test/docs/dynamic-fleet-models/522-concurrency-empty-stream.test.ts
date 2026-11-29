@@ -1,0 +1,80 @@
+// Part of #522: concurrency empty-stream evidence
+
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+
+import { enclosingBody, flat, readOrEmpty, REPO, sectionBody } from "./helpers.js";
+
+const C = flat(sectionBody(/^### Concurrency slots for c2 and c4/) ?? "");
+
+describe("#522 concurrency empty-stream evidence", () => {
+  test("S1 source pin: runConcurrencyLevel refuses empty streams", () => {
+    const body = enclosingBody(
+      readOrEmpty(join(REPO, "packages/eval/src/perf/runner.ts")),
+      "async function runConcurrencyLevel(",
+    );
+
+    for (const needle of [
+      "concurrent streams produced no completion tokens",
+      "Number.isFinite(stream.completionTokens) && stream.completionTokens > 0",
+      "no measurable throughput",
+    ]) {
+      expect(body, needle).toContain(needle);
+    }
+  });
+
+  test("S2 source pin: readEventStream counts deltas when usage is zero", () => {
+    const body = enclosingBody(
+      readOrEmpty(join(REPO, "packages/eval/src/perf/client.ts")),
+      "async function readEventStream(",
+    );
+
+    for (const needle of [
+      'finiteNumber(usage?.["completion_tokens"]) ?? acc.deltaCount',
+      "completionTokens: 0",
+    ]) {
+      expect(body, needle).toContain(needle);
+    }
+  });
+
+  test("S3 path pin: empty-stream regression coverage exists", () => {
+    const src = readOrEmpty(
+      join(REPO, "packages/eval/test/perf/runner-concurrency-empty-stream.test.ts"),
+    );
+
+    expect(src).toContain("1 of 2 concurrent streams produced no completion tokens");
+  });
+
+  test("D1 doc pin: concurrency slots document empty-stream unavailability", () => {
+    for (const needle of [
+      "`<empty> of <level> concurrent streams produced no completion tokens`",
+      "the whole level is recorded `unavailable`",
+      "zero or non-finite completion tokens",
+      "a broken serving path, not slow throughput",
+      "`runConcurrencyLevel`",
+      "`packages/eval/src/perf/runner.ts`",
+    ]) {
+      expect(C, needle).toContain(needle);
+    }
+  });
+
+  test("D2 doc pin: concurrency slots document completion-token fallback", () => {
+    for (const needle of [
+      "`usage.completion_tokens`",
+      "count of content deltas",
+      "`readEventStream`",
+      "`packages/eval/src/perf/client.ts`",
+    ]) {
+      expect(C, needle).toContain(needle);
+    }
+  });
+
+  test("D3 doc pin: concurrency slots document throughput and regression evidence", () => {
+    for (const needle of [
+      "`no measurable throughput`",
+      "`packages/eval/test/perf/runner-concurrency-empty-stream.test.ts`",
+    ]) {
+      expect(C, needle).toContain(needle);
+    }
+  });
+});
