@@ -4,11 +4,7 @@ import type { PeerSnapshot } from "@llamactl/core/workloadRuntime";
 import { createProxy } from "../../src/proxy/create-proxy.js";
 import { mkdirSync, readFileSync, writeFileSync } from "../../src/safe-fs.js";
 import { hashToken } from "../../src/server/auth.js";
-import {
-  type PeerDeclarationHistory,
-  recordPeerDeclarationDenials,
-} from "../../src/server/peer-declaration-denials.js";
-import { __peerSnapshotInternals } from "../../src/server/peer-snapshot-poller.js";
+import { startPeerSnapshotPoller } from "../../src/server/peer-snapshot-poller.js";
 import { startAgentServer } from "../../src/server/serve.js";
 
 const fixture = (await Bun.stdin.json()) as {
@@ -45,12 +41,22 @@ const peers = [
   },
 ];
 const snapshots = new Map<string, PeerSnapshot>();
-const denials: PeerDeclarationHistory = new Map();
+const initial = Promise.withResolvers<undefined>();
+const poller = startPeerSnapshotPoller({
+  listPeersFn: () => peers,
+  publish(next) {
+    snapshots.clear();
+    for (const [id, snapshot] of next) snapshots.set(id, snapshot);
+    initial.resolve(undefined);
+  },
+});
+await initial.promise;
 const gateway = createProxy({
   env: { LLAMACTL_UNIFIED_PROXY: "1" },
   nodeId: "fixture-counted-gateway",
   peers,
   peerSnapshots: snapshots,
+  refreshPeerSnapshots: poller.refresh,
   peerCold: {
     models: [fixture.model],
     credentialFor: () => fixture.peerCredential,
@@ -65,18 +71,6 @@ const server = Bun.serve({
     if (req.headers.get("authorization") !== `Bearer ${fixture.clientToken}`) {
       return new Response(null, { status: 401 });
     }
-    const now = Date.now();
-    const polled = await Promise.all(
-      peers.map(async (peer) => ({
-        id: peer.id,
-        snapshot: await __peerSnapshotInternals.fetchPeerSnapshot(peer, now),
-      })),
-    );
-    snapshots.clear();
-    for (const { id, snapshot } of polled) {
-      if (snapshot !== null) snapshots.set(id, snapshot);
-    }
-    recordPeerDeclarationDenials(denials, peers, new Set(), snapshots);
     return await gateway.handleRequest(req);
   },
 });

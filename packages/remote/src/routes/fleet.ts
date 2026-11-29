@@ -121,7 +121,10 @@ function wantsLocalRoutes(req: Request): boolean {
   }
 }
 
-function localRoutesFallback(opts: FleetSnapshotRouteOptions): LocalRoutesSnapshot | null {
+function localRoutesFallback(
+  opts: FleetSnapshotRouteOptions,
+  acceptRoute?: (route: LocalRoute) => boolean,
+): LocalRoutesSnapshot | null {
   try {
     const resolved = resolveEnv();
     const routes = opts.localRoutes ? opts.localRoutes() : listLocalRoutes(resolved);
@@ -134,7 +137,11 @@ function localRoutesFallback(opts: FleetSnapshotRouteOptions): LocalRoutesSnapsh
           return null;
         }
       });
-    return buildLocalRoutesSnapshot(routes, revisionOf, opts.now ? opts.now() : new Date());
+    return buildLocalRoutesSnapshot(
+      acceptRoute === undefined ? routes : routes.filter(acceptRoute),
+      revisionOf,
+      opts.now ? opts.now() : new Date(),
+    );
   } catch {
     return null;
   }
@@ -244,6 +251,31 @@ function readPublishedDeclaration(
   return undefined;
 }
 
+function readyDeclarationWorkloads(
+  snapshot: FleetSnapshotEntry | LabeledFleetSnapshotEntry,
+  proof: routingCatalog.PeerDeclarationProvenanceV1,
+  opts: FleetSnapshotRouteOptions,
+): (LabeledFleetSnapshotEntry["workloads"][number] | LocalRoutesSnapshotWorkload)[] {
+  const ready = new Map(
+    proof.entries.filter((entry) => entry.state === "ready").map((entry) => [entry.id, entry]),
+  );
+  if (ready.size === 0) return snapshot.workloads;
+  const witnessed = localRoutesFallback(opts, ({ kind, model, workload }) => {
+    const entry = ready.get(model);
+    return entry?.workload === workload && entry.kind === kind;
+  })?.workloads;
+  if (witnessed === undefined) return snapshot.workloads;
+  const byName = new Map(witnessed.map((workload) => [workload.name, new Set(workload.models)]));
+  // Preserve journal aliases on other workloads so the poller can still reject collisions.
+  const retained = snapshot.workloads.flatMap((workload) => {
+    const aliases = byName.get(workload.name);
+    if (aliases === undefined || workload.kind === "ModelHost") return [workload];
+    const models = workload.models.filter((model) => !aliases.has(model));
+    return models.length === 0 ? [] : [{ ...workload, models }];
+  });
+  return [...retained, ...witnessed];
+}
+
 export function handleFleetSnapshotRoute(
   req: Request,
   opts: FleetSnapshotRouteOptions = {},
@@ -268,7 +300,15 @@ export function handleFleetSnapshotRoute(
     ts: (opts.now?.() ?? new Date()).toISOString(),
     workloads: [],
   };
-  return evidence === undefined
-    ? Response.json(body)
-    : Response.json({ ...body, ...evidence }, { headers: { "cache-control": "no-store" } });
+  if (evidence === undefined) return Response.json(body);
+  const workloads =
+    snapshot?.kind === "fleet-snapshot" &&
+    declaration !== undefined &&
+    "declaredProvenance" in declaration
+      ? readyDeclarationWorkloads(snapshot, declaration.declaredProvenance, opts)
+      : body.workloads;
+  return Response.json(
+    { ...body, workloads, ...evidence },
+    { headers: { "cache-control": "no-store" } },
+  );
 }

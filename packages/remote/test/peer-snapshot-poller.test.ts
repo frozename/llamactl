@@ -94,6 +94,43 @@ describe("startPeerSnapshotPoller", () => {
     ]);
   });
 
+  test("coalesces a requested refresh after an earlier tick and fences publication on stop", async () => {
+    const first = Promise.withResolvers<PeerSnapshot>();
+    const second = Promise.withResolvers<PeerSnapshot>();
+    const started = Promise.withResolvers<undefined>();
+    const publishes: Map<string, PeerSnapshot>[] = [];
+    let reads = 0;
+    const stop = startPeerSnapshotPoller({
+      intervalMs: 1_000_000,
+      listPeersFn: () => [peer("owner")],
+      fetchFn: () => {
+        reads += 1;
+        if (reads === 1) return first.promise;
+        started.resolve(undefined);
+        return second.promise;
+      },
+      publish: (snapshots) => {
+        publishes.push(snapshots);
+      },
+    });
+    const result = stop.refresh();
+    try {
+      expect(stop.refresh()).toBe(result);
+      expect(reads).toBe(1);
+      first.resolve({ workloads: [], pressure: "NORMAL", fetchedAt: 1 });
+      await started.promise;
+      expect(reads).toBe(2);
+      expect(publishes).toHaveLength(1);
+      stop();
+      second.resolve({ workloads: [], pressure: "NORMAL", fetchedAt: 2 });
+      expect(await result).toBe(false);
+      expect(publishes).toHaveLength(1);
+      expect(await stop.refresh()).toBe(false);
+    } finally {
+      stop();
+    }
+  });
+
   test("omits peers whose fetch returns null (unreachable / no snapshot)", async () => {
     const cap = capture();
     const stop = startPeerSnapshotPoller({

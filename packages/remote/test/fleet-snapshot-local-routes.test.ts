@@ -76,6 +76,67 @@ describe("GET /v1/fleet/snapshot include=local-routes fallback (#306)", () => {
     };
   }
 
+  test("ready owner proof pairs live rows with the journal without hiding conflicting claims", async () => {
+    const journalPath = join(dir, "journal.jsonl");
+    const journal = JSON.parse(snapshotLine(NOW.toISOString())) as Record<string, unknown>;
+    const stale = {
+      name: "current",
+      kind: "ModelRun",
+      models: ["served", "legacy"],
+      reachable: false,
+    };
+    const competing = { name: "competing", kind: "ModelRun", models: ["served"], reachable: true };
+    const ordinary = { ...journal, workloads: [stale, competing] };
+    writeFileSync(journalPath, JSON.stringify(ordinary) + "\n");
+    const options = {
+      ...opts(
+        [
+          route({ workload: "current", model: "served", kind: "ModelRun" }),
+          route({ workload: "current", model: "undeclared", kind: "ModelRun" }),
+        ],
+        journalPath,
+      ),
+      declaredProvenance: {
+        ownerNodeId: "local",
+        read: (): unknown => ({
+          schemaVersion: 1,
+          entries: [
+            {
+              id: "served",
+              workload: "current",
+              ownerNodeId: "local",
+              kind: "ModelRun",
+              state: "ready",
+              artifactRevision: `sha256:${"a".repeat(64)}`,
+              policyRevision: `sha256:${"b".repeat(64)}`,
+              deploymentEpoch: "e".repeat(64),
+            },
+          ],
+        }),
+      },
+    };
+    const unexpected = (await handleFleetSnapshotRoute(
+      new Request(WITH_PARAM),
+      options,
+    ).json()) as unknown;
+    expect(unexpected).toEqual(ordinary);
+    const negotiated = handleFleetSnapshotRoute(
+      new Request(WITH_PARAM, {
+        headers: { "x-llamactl-declaration-provenance": "1" },
+      }),
+      options,
+    );
+    expect(await negotiated.json()).toMatchObject({
+      kind: "fleet-snapshot",
+      workloads: [
+        { ...stale, models: ["legacy"] },
+        competing,
+        { name: "current", models: ["served"], reachable: true, endpoint: "http://127.0.0.1:8080" },
+      ],
+      declaredProvenance: { entries: [{ id: "served", state: "ready" }] },
+    });
+  });
+
   test("with include=local-routes and no journal entry, serves the node's local routes", async () => {
     const res = handleFleetSnapshotRoute(new Request(WITH_PARAM), opts(TWO_ALIASES));
     expect(res.status).toBe(200);

@@ -147,7 +147,7 @@ import {
   statusClass,
 } from "./metrics.js";
 import { preparePeerColdHandler } from "./peer-cold-mount.js";
-import { startPeerSnapshotPoller } from "./peer-snapshot-poller.js";
+import { type PeerSnapshotPoller, startPeerSnapshotPoller } from "./peer-snapshot-poller.js";
 import { defaultProcessMemoryReader, type ProcessMemoryReader } from "./process-memory.js";
 import { handleRagChatCompletions } from "./rag-chat-endpoint.js";
 import { handleRegister, type RegisterHandlerOptions } from "./register.js";
@@ -1327,7 +1327,7 @@ function warnNoAuthEnabled(allowPlainHttp: boolean): void {
   );
 }
 
-function maybeStartPeerSnapshotPoller(opts: StartAgentOptions): (() => void) | null {
+function maybeStartPeerSnapshotPoller(opts: StartAgentOptions): PeerSnapshotPoller | null {
   if (!opts.peerSnapshotPoll) return null;
   return startPeerSnapshotPoller({
     ...(opts.peerSnapshotPollIntervalMs ? { intervalMs: opts.peerSnapshotPollIntervalMs } : {}),
@@ -2083,11 +2083,13 @@ function ownerAdmissionPause(
 function createPeerColdGateway(
   gateway: NonNullable<StartAgentOptions["managedPeerColdGateway"]>,
   nodeName: string,
+  refreshPeerSnapshots: PeerSnapshotPoller["refresh"] | undefined,
 ): UnifiedProxy {
   const { inventoryCurrent, peerCold } = gateway;
   const peers = gateway.peers.filter((peer) => peer.id !== nodeName);
   return createSharedUnifiedProxy({
     env: { ...process.env, LLAMACTL_UNIFIED_PROXY: "1" },
+    ...(refreshPeerSnapshots === undefined ? {} : { refreshPeerSnapshots }),
     ...(inventoryCurrent === undefined
       ? { peers, peerCold }
       : {
@@ -2103,6 +2105,7 @@ function coldServingOptions(
   opts: StartAgentOptions,
   nodeName: string,
   cold: ReturnType<typeof prepareServingColdOwner>,
+  refreshPeerSnapshots: PeerSnapshotPoller["refresh"] | undefined,
 ): ServingAgentOptions {
   const gateway = opts.managedPeerColdGateway;
   if (gateway !== undefined && (opts.noAuth === true || opts.tls === undefined)) {
@@ -2113,7 +2116,10 @@ function coldServingOptions(
     trustedColdOwner: cold?.forward,
     readUnmanagedPeerInventory: prepareUnmanagedPeerInventory(opts),
     peerCold: preparePeerColdHandler(opts, nodeName, cold),
-    peerColdGateway: gateway === undefined ? undefined : createPeerColdGateway(gateway, nodeName),
+    peerColdGateway:
+      gateway === undefined
+        ? undefined
+        : createPeerColdGateway(gateway, nodeName, refreshPeerSnapshots),
   };
 }
 
@@ -2171,7 +2177,7 @@ function startAgentServerAfterHandlers(
     applyAgentRuntimeIdentity(opts);
 
     const baseFetchHandler = createAgentFetchHandler({
-      opts: coldServingOptions(opts, nodeName, cold),
+      opts: coldServingOptions(opts, nodeName, cold, stopPeerSnapshotPoller?.refresh),
       endpoint,
       tunnelServer,
       gate,

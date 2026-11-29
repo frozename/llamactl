@@ -86,6 +86,7 @@ export interface UnifiedProxyOptions {
   ) => Promise<BackendExecutor> | BackendExecutor;
   peers?: PeerNode[];
   peerSnapshots?: Map<string, PeerSnapshot>;
+  refreshPeerSnapshots?: () => Promise<boolean>;
   /** Dedicated service credentials. Programmatic opt-in uses an explicit complete peers set. */
   peerCold?: {
     models: readonly string[];
@@ -226,6 +227,12 @@ interface UnifiedDeps {
   catalogForGate: () => Promise<routingCatalog.RouteCatalog | null>;
   unroutedPeerAlias: (model: string) => PeerAliasEvidence;
   boundedColdGateway: boolean;
+  refreshCountedPeerProof: (
+    model: string,
+    ctx: BackendExecutionContext,
+    body: Record<string, unknown> | null,
+    exactPeerAlias: boolean,
+  ) => Promise<boolean> | undefined;
   tryPeerCold: (
     model: string,
     ctx: BackendExecutionContext,
@@ -638,6 +645,13 @@ async function handleUnifiedRequest(
   const bodyText = gate.bodyText ?? undefined;
   const refusal = openaiProxy.declaredRouteRejection(declaration, true, bodyText);
   if (refusal !== null) return refusal;
+  const refresh = deps.refreshCountedPeerProof(
+    gate.model,
+    ctx,
+    gate.body,
+    !isDefault && declaration === undefined,
+  );
+  if (refresh !== undefined && !(await refresh)) return peerColdUnavailable();
   return await gatedExecute(
     deps,
     gate.model,
@@ -744,6 +758,98 @@ function peerDispatchBody(
   return allowTools ? { body, functionTools: true } : undefined;
 }
 
+function peerColdUnavailable(): Response {
+  return Response.json(
+    { error: { type: "model_unavailable", code: "peer_cold_owner_unavailable" } },
+    { status: 503 },
+  );
+}
+
+function peerColdPeers(opts: UnifiedProxyOptions, nodeId: string): readonly PeerNode[] {
+  return (opts.peerCold?.inventory?.peers ?? opts.peers ?? []).filter(
+    (peer) => peer.id !== LOCAL_NODE_NAME && peer.id !== nodeId,
+  );
+}
+
+function peerColdOffer(
+  opts: UnifiedProxyOptions,
+  peers: readonly PeerNode[],
+  model: string,
+  now: number,
+  state: "cold" | "ready",
+): ReturnType<typeof selectPeerColdOwner> {
+  const inventory = opts.peerCold?.inventory;
+  if (inventory !== undefined && !inventory.current()) return undefined;
+  const snapshots = opts.peerSnapshots ?? publishedPeerSnapshots;
+  const selected =
+    inventory === undefined || !snapshots.has(inventory.localNodeId)
+      ? snapshots
+      : new Map([...snapshots].filter(([id]) => id !== inventory.localNodeId));
+  return selectPeerColdOwner(model, peers, selected, now, state);
+}
+
+async function waitForPeerProof(
+  refresh: () => Promise<boolean>,
+  signal: AbortSignal,
+  remainingMs: number,
+): Promise<boolean> {
+  if (signal.aborted || remainingMs <= 0) return false;
+  const wait = AbortSignal.any([signal, AbortSignal.timeout(Math.min(remainingMs, 16_000))]);
+  const aborted = Promise.withResolvers<boolean>();
+  const cancel = (): void => {
+    aborted.resolve(false);
+  };
+  wait.addEventListener("abort", cancel, { once: true });
+  try {
+    return await Promise.race([refresh(), aborted.promise]);
+  } finally {
+    wait.removeEventListener("abort", cancel);
+  }
+}
+
+function shouldRefreshCountedPeer(
+  req: Request,
+  body: Record<string, unknown> | null,
+  functionTools: true | undefined,
+): boolean {
+  const url = new URL(req.url);
+  if (
+    url.pathname !== "/v1/chat/completions" ||
+    req.method !== "POST" ||
+    url.search !== "" ||
+    req.headers.has(openaiProxy.SESSION_HEADER) ||
+    body === null
+  )
+    return false;
+  const kind = countedChatKind(body);
+  return kind === "text" || (kind === "function-tools" && functionTools === true);
+}
+
+function createCountedPeerRefresh(
+  opts: UnifiedProxyOptions,
+  nodeId: string,
+  now: () => number,
+): UnifiedDeps["refreshCountedPeerProof"] {
+  const refresh = opts.refreshPeerSnapshots;
+  const policy = opts.peerCold;
+  if (refresh === undefined || policy?.countedChat === undefined) return () => undefined;
+  const peers = peerColdPeers(opts, nodeId);
+  const aliases = new Map(policy.countedChat.map((entry) => [entry.model, { ...entry }]));
+  return (model, ctx, body, exactPeerAlias) => {
+    const entry = aliases.get(model);
+    if (
+      !exactPeerAlias ||
+      entry === undefined ||
+      !shouldRefreshCountedPeer(ctx.req, body, entry.functionTools)
+    )
+      return undefined;
+    const ready = peerColdOffer(opts, peers, model, now(), "ready");
+    if (ready?.ownerNodeId === entry.ownerNodeId) return undefined;
+    if (policy.credentialFor(entry.ownerNodeId) === undefined) return Promise.resolve(false);
+    return waitForPeerProof(refresh, ctx.req.signal, ctx.deadline - now());
+  };
+}
+
 function createPeerColdDispatch(
   opts: UnifiedProxyOptions,
   nodeId: string,
@@ -751,18 +857,10 @@ function createPeerColdDispatch(
 ): UnifiedDeps["tryPeerCold"] {
   const policy = opts.peerCold;
   if (policy === undefined) return () => undefined;
-  const peers = (policy.inventory?.peers ?? opts.peers ?? []).filter(
-    (peer) => peer.id !== LOCAL_NODE_NAME && peer.id !== nodeId,
-  );
+  const peers = peerColdPeers(opts, nodeId);
   const models = new Set(policy.models);
   const chat = (policy.countedChat ?? []).map((entry) => ({ ...entry }));
-  const unavailable = (): Promise<Response> =>
-    Promise.resolve(
-      Response.json(
-        { error: { type: "model_unavailable", code: "peer_cold_owner_unavailable" } },
-        { status: 503 },
-      ),
-    );
+  const unavailable = (): Promise<Response> => Promise.resolve(peerColdUnavailable());
   return (model, ctx, bodyText, canSubmit, confirmSelection, candidate) => {
     const url = new URL(ctx.req.url);
     const path = url.pathname;
@@ -786,20 +884,8 @@ function createPeerColdDispatch(
         ),
       );
     }
-    const selected = (): ReturnType<typeof selectPeerColdOwner> => {
-      const inventory = policy.inventory;
-      if (inventory !== undefined && !inventory.current()) return undefined;
-      const snapshots = opts.peerSnapshots ?? publishedPeerSnapshots;
-      return selectPeerColdOwner(
-        model,
-        peers,
-        inventory === undefined || !snapshots.has(inventory.localNodeId)
-          ? snapshots
-          : new Map([...snapshots].filter(([id]) => id !== inventory.localNodeId)),
-        now(),
-        candidate === undefined ? "cold" : "ready",
-      );
-    };
+    const selected = (): ReturnType<typeof selectPeerColdOwner> =>
+      peerColdOffer(opts, peers, model, now(), candidate === undefined ? "cold" : "ready");
     const offer = selected();
     const owner =
       offer === undefined ? undefined : peers.find((peer) => peer.id === offer.ownerNodeId);
@@ -973,6 +1059,7 @@ export function createProxy(opts: UnifiedProxyOptions = {}): UnifiedProxy {
     // The declarative policy gates only cold dispatch so it cannot impose its
     // body cap on requests that routed to an unrelated warm workload.
     boundedColdGateway: opts.peerCold !== undefined && opts.peerCold.inventory === undefined,
+    refreshCountedPeerProof: createCountedPeerRefresh(opts, nodeId, now),
     tryPeerCold: createPeerColdDispatch(opts, nodeId, now),
     ...(opts.resolveCredentials !== undefined
       ? { resolveCredentials: opts.resolveCredentials }

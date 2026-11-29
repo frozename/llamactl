@@ -548,9 +548,20 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
       fixtureWorkloads(join(dir, "workloads"), engine);
       const ownerCert = await generateSelfSignedCert({ dir, commonName: "127.0.0.1" });
       const binary = readFileSync(engine.binary);
+      const fleetJournalPath = join(dir, "fleet.jsonl");
+      writeFileSync(
+        fleetJournalPath,
+        JSON.stringify({
+          kind: "fleet-snapshot",
+          ts: new Date().toISOString(),
+          node: NODE,
+          workloads: [],
+        }) + "\n",
+      );
       running = await startManagedAgentServer(
         {
           ...fixtureOptions(engine.port, ownerCert, sha256, bytes.length),
+          fleetJournalPath,
           managedColdModelRuns: [
             {
               workload: "enabled",

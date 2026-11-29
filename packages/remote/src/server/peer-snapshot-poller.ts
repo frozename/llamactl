@@ -342,11 +342,13 @@ export interface PeerSnapshotPollerOptions {
   publish?: (snapshots: Map<string, PeerSnapshot>) => void;
 }
 
+export type PeerSnapshotPoller = (() => void) & { refresh: () => Promise<boolean> };
+
 /**
- * Start the poller. Runs one tick immediately, then every intervalMs. Returns a
- * stop function. A no-peer cluster publishes an empty map (local-only routing).
+ * Runs one tick immediately, then every intervalMs. A no-peer cluster
+ * publishes an empty map (local-only routing).
  */
-export function startPeerSnapshotPoller(opts: PeerSnapshotPollerOptions = {}): () => void {
+export function startPeerSnapshotPoller(opts: PeerSnapshotPollerOptions = {}): PeerSnapshotPoller {
   const intervalMs = opts.intervalMs ?? 15_000;
   const nowFn = opts.nowFn ?? ((): number => Date.now());
   // A synthesized empty config would turn a failed read into peer removal.
@@ -359,7 +361,8 @@ export function startPeerSnapshotPoller(opts: PeerSnapshotPollerOptions = {}): (
       fetchPeerSnapshot(peer, nowMs, peerSnapshotFetchTimeoutMs));
   const publish = opts.publish ?? openaiProxy.setPeerSnapshots;
   let stopped = false;
-  let inflight = false;
+  let inflight: Promise<boolean> | undefined;
+  let requested: Promise<boolean> | undefined;
   let lastPublished = new Map<string, PeerSnapshot>();
   const declarationHistory: PeerDeclarationHistory = new Map();
   const isStopped = (): boolean => stopped;
@@ -380,12 +383,10 @@ export function startPeerSnapshotPoller(opts: PeerSnapshotPollerOptions = {}): (
     }
   };
 
-  const tick = async (): Promise<void> => {
-    if (stopped || inflight) return;
-    inflight = true;
+  const tick = async (): Promise<boolean> => {
     try {
       const peers = discoverPeers();
-      if (peers === null) return;
+      if (peers === null) return false;
       const duplicates = duplicatePeerIds(peers);
       // Seed with the previous snapshot for each still-configured peer so a
       // single transient fetch failure (TLS keepalive, a 204 between supervisor
@@ -432,22 +433,41 @@ export function startPeerSnapshotPoller(opts: PeerSnapshotPollerOptions = {}): (
           );
         }
       }
+      return !isStopped();
     } catch {
       // Keep the previous published snapshots on a transient failure.
-    } finally {
-      inflight = false;
+      return false;
     }
   };
 
-  void tick();
-  const handle = setInterval(() => void tick(), intervalMs);
+  const poll = (): Promise<boolean> => {
+    if (stopped) return Promise.resolve(false);
+    return (inflight ??= tick().finally(() => {
+      inflight = undefined;
+    }));
+  };
+  const refreshAfterCurrentTick = async (): Promise<boolean> => {
+    // An earlier tick may have observed the owner before the engine settled.
+    if (inflight !== undefined) await inflight;
+    return await poll();
+  };
+  const refresh = (): Promise<boolean> =>
+    (requested ??= refreshAfterCurrentTick().finally(() => {
+      requested = undefined;
+    }));
+
+  void poll();
+  const handle = setInterval(() => void poll(), intervalMs);
   if (typeof (handle as { unref?: () => void }).unref === "function") {
     (handle as { unref: () => void }).unref();
   }
-  return () => {
-    stopped = true;
-    clearInterval(handle);
-  };
+  return Object.assign(
+    () => {
+      stopped = true;
+      clearInterval(handle);
+    },
+    { refresh },
+  );
 }
 
 export const __peerSnapshotInternals = {
