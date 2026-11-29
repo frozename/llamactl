@@ -33,7 +33,11 @@
  * UNBOUNDED_COOLDOWN_COST_MS (it is cooled down, not invalid) and a bad
  * weight uses the default. A score is
  * therefore always finite and the comparator stays a total order. Finite
- * inputs produce byte-identical scores and order.
+ * inputs produce byte-identical scores and order. A cold-load cost, a drain
+ * cost and the resident bonus are each capped at UNBOUNDED_COOLDOWN_COST_MS,
+ * so a finite but very large residentPreference or coldLoadPenaltyMs keeps the
+ * score finite and keeps qualification stage ordering among residents and
+ * among cold candidates.
  *
  * Part of #518: operational availability (lifecycle draining/unloading/
  * failed) orders candidates but never changes eligibility. The optional
@@ -115,6 +119,19 @@ function finiteNonNegative(value: number | undefined): number | undefined {
   return value !== undefined && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
+/**
+ * Cost charged for an unbounded cooldown (cooldownUntil = +Infinity). An
+ * unbounded cooldown is a real "cooled down until further notice", not a bad
+ * input, so it must rank behind every available peer in its tier rather than
+ * like a fully available candidate. A finite cap keeps the score finite (and
+ * the comparator a total order); finite cooldowns are capped at the same
+ * value so +Infinity never ranks ahead of a finite cooldown. NaN and
+ * -Infinity remain invalid inputs and charge nothing. The cold-load cost, the
+ * drain cost and the resident bonus are capped here too (#519), so a huge but
+ * finite policy knob saturates instead of overflowing the score to Infinity.
+ */
+export const UNBOUNDED_COOLDOWN_COST_MS = Number.MAX_SAFE_INTEGER;
+
 function loadCostMs(
   ad: RouteAdvertisementV1,
   signals: RankingSignals,
@@ -123,24 +140,14 @@ function loadCostMs(
 ): number {
   if (!residencyKnownFor(ad, signals) || isResident(ad, signals)) return 0;
   const load = finiteNonNegative(signals.expectedLoadMs?.(ad)) ?? weights.defaultExpectedLoadMs;
-  return load + policy.coldLoadPenaltyMs;
+  return Math.min(UNBOUNDED_COOLDOWN_COST_MS, load + policy.coldLoadPenaltyMs);
 }
 
 function drainCostMs(ad: RouteAdvertisementV1, signals: RankingSignals): number {
   if (!residencyKnownFor(ad, signals) || isResident(ad, signals)) return 0;
-  return finiteNonNegative(signals.drainMs?.(ad)) ?? 0;
+  const drain = finiteNonNegative(signals.drainMs?.(ad)) ?? 0;
+  return Math.min(UNBOUNDED_COOLDOWN_COST_MS, drain);
 }
-
-/**
- * Cost charged for an unbounded cooldown (cooldownUntil = +Infinity). An
- * unbounded cooldown is a real "cooled down until further notice", not a bad
- * input, so it must rank behind every available peer in its tier rather than
- * like a fully available candidate. A finite cap keeps the score finite (and
- * the comparator a total order); finite cooldowns are capped at the same
- * value so +Infinity never ranks ahead of a finite cooldown. NaN and
- * -Infinity remain invalid inputs and charge nothing.
- */
-export const UNBOUNDED_COOLDOWN_COST_MS = Number.MAX_SAFE_INTEGER;
 
 function cooldownCostMs(ad: RouteAdvertisementV1, now: number, signals: RankingSignals): number {
   const until = signals.cooldownUntil?.(ad);
@@ -211,7 +218,10 @@ export function rankRouteCandidates(
       const switchCost = switchCostMs(ad, opts.now, signals, weights, policy);
       const residentBonus =
         residencyKnownFor(ad, signals) && isResident(ad, signals)
-          ? policy.residentPreference * weights.msPerQualityPoint
+          ? Math.min(
+              UNBOUNDED_COOLDOWN_COST_MS,
+              policy.residentPreference * weights.msPerQualityPoint,
+            )
           : 0;
       return {
         candidate,
