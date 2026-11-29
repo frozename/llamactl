@@ -804,8 +804,9 @@ file.
 
 The MCP tool `llamactl.workload.list` (`packages/mcp/src/tools/reads.ts`) returns `count` and
 `workloads`: the ModelRun and ModelHost rows sorted by `name`. Each row passes through
-`withQualificationStage`, using the `catalogQualificationStages` map
-(`packages/core/src/workloadRuntime.ts`), which holds the catalog row's stage, overlaid by the
+`withQualificationStage` (`packages/mcp/src/tools/shared.ts`), using the
+`catalogQualificationStages` map (`packages/core/src/workloadRuntime.ts`), which holds the
+catalog row's stage, overlaid by the
 `applied` rows and then by the `pin` rows. A row whose rel is `experimental` or `degraded`
 gains `qualificationStage`. Every other row is returned as-is, so its JSON is byte-identical to
 before. A ModelRun's rel is its target value. A ModelHost row is keyed by `hostedModels[0]`,
