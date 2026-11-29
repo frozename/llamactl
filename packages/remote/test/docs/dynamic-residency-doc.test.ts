@@ -249,6 +249,7 @@ describe("docs/dynamic-residency.md (#285)", () => {
   test("case 7: NodeRun knobs table matches ResidencyPolicySchema", () => {
     const KNOB_STATUS = {
       safetyMarginRatio: "enforced",
+      maxQuietSwapMiB: "enforced",
       minResidencySeconds: "enforced",
       switchCooldownSeconds: "enforced",
       idleEvictSeconds: "operator-only",
