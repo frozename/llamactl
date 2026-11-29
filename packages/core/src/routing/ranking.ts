@@ -26,6 +26,23 @@
  * is neither charged nor rewarded; without it the resident set speaks for
  * every candidate.
  *
+ * Part of #519: signal callbacks and weights are operator/node inputs at the
+ * routing boundary, so a non-finite or negative value counts as absent: a bad
+ * load/drain estimate falls back to the default or to no cost, a NaN or
+ * -Infinity cooldown instant charges nothing, a +Infinity cooldown charges
+ * UNBOUNDED_COOLDOWN_COST_MS (it is cooled down, not invalid) and a bad
+ * weight uses the default. Finite inputs whose terms stay below
+ * RANKING_TERM_CAP_MS keep byte-identical scores and order. msPerQualityPoint, the cold-load cost, the
+ * drain cost, the cooldown cost and the resident bonus are each capped at
+ * RANKING_TERM_CAP_MS (2^48 ms), so a finite but very large weight or
+ * residency knob saturates instead of overflowing: a score is always finite
+ * and the comparator stays a total order. Every intermediate of a score is
+ * then below 2^51 in magnitude, where doubles are spaced at most 0.25 apart,
+ * so rounding moves a score by at most 0.375; whenever msPerQualityPoint is
+ * at least 1, candidates in the same tier with the same residency and switch
+ * cost inputs (saturated or not) still rank strictly by qualification stage,
+ * among residents and among cold candidates alike.
+ *
  * Part of #518: operational availability (lifecycle draining/unloading/
  * failed) orders candidates but never changes eligibility. The optional
  * signals.operationalState callback folds a node-local lifecycle state into
@@ -102,6 +119,30 @@ function residencyKnownFor(ad: RouteAdvertisementV1, signals: RankingSignals): b
   return signals.resident !== undefined && (signals.residencyKnown?.(ad) ?? true);
 }
 
+function finiteNonNegative(value: number | undefined): number | undefined {
+  return value !== undefined && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * Saturation bound for every ranking score term (#519): msPerQualityPoint, the
+ * cold-load cost, the drain cost, the cooldown cost and the resident bonus.
+ * 2^48 ms is roughly 8,900 years, so no real input reaches it, and it keeps
+ * every score intermediate below 2^51 in magnitude (see the module doc).
+ */
+export const RANKING_TERM_CAP_MS = 2 ** 48;
+
+/**
+ * Cost charged for an unbounded cooldown (cooldownUntil = +Infinity). An
+ * unbounded cooldown is a real "cooled down until further notice", not a bad
+ * input, so it must rank behind every available peer in its tier rather than
+ * like a fully available candidate. A finite cap keeps the score finite (and
+ * the comparator a total order); finite cooldowns are capped at the same
+ * value so +Infinity never ranks ahead of a finite cooldown. NaN and
+ * -Infinity remain invalid inputs and charge nothing. It equals
+ * RANKING_TERM_CAP_MS, the bound the other score terms saturate at (#519).
+ */
+export const UNBOUNDED_COOLDOWN_COST_MS = RANKING_TERM_CAP_MS;
+
 function loadCostMs(
   ad: RouteAdvertisementV1,
   signals: RankingSignals,
@@ -109,18 +150,34 @@ function loadCostMs(
   policy: ResidencyPolicy,
 ): number {
   if (!residencyKnownFor(ad, signals) || isResident(ad, signals)) return 0;
-  return (signals.expectedLoadMs?.(ad) ?? weights.defaultExpectedLoadMs) + policy.coldLoadPenaltyMs;
+  const load = finiteNonNegative(signals.expectedLoadMs?.(ad)) ?? weights.defaultExpectedLoadMs;
+  return Math.min(RANKING_TERM_CAP_MS, load + policy.coldLoadPenaltyMs);
 }
 
 function drainCostMs(ad: RouteAdvertisementV1, signals: RankingSignals): number {
   if (!residencyKnownFor(ad, signals) || isResident(ad, signals)) return 0;
-  return signals.drainMs?.(ad) ?? 0;
+  const drain = finiteNonNegative(signals.drainMs?.(ad)) ?? 0;
+  return Math.min(RANKING_TERM_CAP_MS, drain);
 }
 
 function cooldownCostMs(ad: RouteAdvertisementV1, now: number, signals: RankingSignals): number {
   const until = signals.cooldownUntil?.(ad);
-  if (until === undefined) return 0;
-  return Math.max(0, until - now);
+  if (until === undefined || Number.isNaN(until) || !Number.isFinite(now)) return 0;
+  if (until === Number.POSITIVE_INFINITY) return UNBOUNDED_COOLDOWN_COST_MS;
+  if (!Number.isFinite(until)) return 0;
+  return Math.min(RANKING_TERM_CAP_MS, Math.max(0, until - now));
+}
+
+const RANKING_WEIGHT_KEYS = Object.keys(DEFAULT_RANKING_WEIGHTS) as (keyof RankingWeights)[];
+
+function resolveRankingWeights(overrides?: Partial<RankingWeights>): RankingWeights {
+  const weights: RankingWeights = { ...DEFAULT_RANKING_WEIGHTS };
+  for (const key of RANKING_WEIGHT_KEYS) {
+    const value = finiteNonNegative(overrides?.[key]);
+    if (value !== undefined) weights[key] = value;
+  }
+  weights.msPerQualityPoint = Math.min(RANKING_TERM_CAP_MS, weights.msPerQualityPoint);
+  return weights;
 }
 
 function switchCostMs(
@@ -162,7 +219,7 @@ export function rankRouteCandidates(
   candidates: readonly RouteCandidate[],
   opts: RankingOptions,
 ): RankedCandidate[] {
-  const weights: RankingWeights = { ...DEFAULT_RANKING_WEIGHTS, ...opts.weights };
+  const weights: RankingWeights = resolveRankingWeights(opts.weights);
   const signals: RankingSignals = opts.signals ?? {};
   const policy = resolveResidencyPolicy(opts.policy ?? null);
   const ranked: RankedCandidate[] = candidates.map(
@@ -173,7 +230,7 @@ export function rankRouteCandidates(
       const switchCost = switchCostMs(ad, opts.now, signals, weights, policy);
       const residentBonus =
         residencyKnownFor(ad, signals) && isResident(ad, signals)
-          ? policy.residentPreference * weights.msPerQualityPoint
+          ? Math.min(RANKING_TERM_CAP_MS, policy.residentPreference * weights.msPerQualityPoint)
           : 0;
       return {
         candidate,

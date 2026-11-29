@@ -709,11 +709,13 @@ interface Snapshot {
 
 /**
  * Cached ranking-input source: policy() and signals() share one snapshot,
- * refreshed when `now() - loadedAt >= ttlMs`. The serving node name is
- * `env.LLAMACTL_NODE_NAME`; blank means no NodeRun is selected and
- * neither reader runs. The store is read only when the selected NodeRun's
- * spec.residency has a nonzero ranking knob. A throwing reader degrades
- * to a null policy and `{}` signals; values are never logged.
+ * refreshed when `now() - loadedAt >= ttlMs` and when `now()` is earlier than
+ * `loadedAt` (a backward clock step), so a stepped-back clock never freezes the
+ * NodeRun policy or the ranking signals past one ttl (Part of #519). The
+ * serving node name is `env.LLAMACTL_NODE_NAME`; blank means no NodeRun is
+ * selected and neither reader runs. The store is read only when the selected
+ * NodeRun's spec.residency has a nonzero ranking knob. A throwing reader
+ * degrades to a null policy and `{}` signals; values are never logged.
  */
 export function createResidencyRankingSource(input: {
   env: NodeJS.ProcessEnv;
@@ -759,7 +761,9 @@ export function createResidencyRankingSource(input: {
 
   function current(): Snapshot {
     const at = now();
-    if (snapshot !== null && at - snapshot.loadedAt < ttlMs) return snapshot;
+    if (snapshot !== null && at >= snapshot.loadedAt && at - snapshot.loadedAt < ttlMs) {
+      return snapshot;
+    }
     const inputs = readFresh();
     const fresh: Snapshot = {
       policy: inputs.policy === null ? null : toPartialResidencyPolicy(inputs.policy),

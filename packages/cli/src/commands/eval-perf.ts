@@ -92,7 +92,23 @@ const VALUED_FLAGS: ReadonlySet<string> = new Set([
 
 const BOOLEAN_FLAGS: ReadonlySet<string> = new Set(["--launch"]);
 
+// These valued flags have no later validation, so a blank value would be
+// stored rather than refused: a blank --db opens an anonymous temp store and a
+// blank --run-id stores a run no diff can address. The other valued flags
+// already refuse an empty value with their own message (--url/--model are required,
+// unknown engine, positive-integer pid/ctx/slots, unknown suite, the
+// hf-revision commit refusal) and `--flags=` stays an explicit empty
+// launch-flag list.
+const NON_BLANK_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "--binary",
+  "--db",
+  "--gguf",
+  "--quant",
+  "--run-id",
+]);
+
 type PerfParse = { values: Record<string, string>; launch: boolean } | { error: string };
+type ArgParse = { error: null; launch: boolean } | { error: string };
 
 function parsePerfArgv(argv: string[]): PerfParse {
   const values: Record<string, string> = {};
@@ -101,30 +117,46 @@ function parsePerfArgv(argv: string[]): PerfParse {
   let launch = false;
   while (arg !== undefined) {
     const result = parseSingleArg(arg, rest, values);
-    if (result.error !== null) return { error: result.error, launch: false };
-    launch = launch || result.launch;
+    if (result.error !== null) return { error: result.error };
+    if (result.launch) {
+      if (launch) return { error: "--launch given more than once" };
+      launch = true;
+    }
     arg = rest.shift();
   }
   return { values, launch };
 }
 
-function parseSingleArg(
-  arg: string,
-  rest: string[],
-  values: Record<string, string>,
-): { error: string | null; launch: boolean } {
-  if (!arg.startsWith("--")) return { error: `unexpected argument '${arg}'`, launch: false };
+function parseSingleArg(arg: string, rest: string[], values: Record<string, string>): ArgParse {
+  if (!arg.startsWith("--")) return { error: `unexpected argument '${arg}'` };
   const eq = arg.indexOf("=");
   const name = eq >= 0 ? arg.slice(0, eq) : arg;
   if (BOOLEAN_FLAGS.has(name)) {
-    if (eq >= 0) return { error: `--launch takes no value`, launch: false };
+    if (eq >= 0) return { error: `--launch takes no value` };
     return { error: null, launch: true };
   }
-  if (!VALUED_FLAGS.has(name)) return { error: `unknown flag '${arg}'`, launch: false };
-  const value = eq >= 0 ? arg.slice(eq + 1) : rest.shift();
-  if (value === undefined) return { error: `missing value for ${name}`, launch: false };
+  if (!VALUED_FLAGS.has(name)) return { error: `unknown flag '${arg}'` };
+  if (Object.hasOwn(values, name)) return { error: `${name} given more than once` };
+  const value = eq >= 0 ? arg.slice(eq + 1) : takeSeparateValue(rest);
+  if (value === null || isMissingValue(name, value)) {
+    return { error: `missing value for ${name}` };
+  }
   values[name] = value;
   return { error: null, launch: false };
+}
+
+// A separate token that starts with '--' is the next flag, not this flag's
+// value, so `--quant --launch` refuses instead of swallowing --launch. An
+// inline value may still start with '--' (`--flags=--ctx-size 4096`).
+function takeSeparateValue(rest: string[]): string | null {
+  const next = rest[0];
+  if (next === undefined || next.startsWith("--")) return null;
+  rest.shift();
+  return next;
+}
+
+function isMissingValue(name: string, value: string): boolean {
+  return NON_BLANK_VALUE_FLAGS.has(name) && value.trim() === "";
 }
 
 function fail(message: string): number {
