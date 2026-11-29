@@ -139,12 +139,39 @@ function rejectShellBreakout(value: string, label: string): string {
   return value;
 }
 
+const COULD_NOT_RE_READ_MESSAGE =
+  "llamactl install-agent: refusing KillMode=mixed: could not re-read $LLAMACTL_KM_UNIT from systemd " +
+  "(it was loaded at the first check), so its cgroup guard cannot be confirmed; reinstall with killMode=process";
+
+// The hand-off flag the first check leaves for the re-check, both rendered into
+// the same shell. It is deliberately unprefixed: nothing outside the script
+// reads it, and every LLAMACTL-prefixed token in src has to be enumerated by the
+// install-script env inventory.
+const SEEN_FLAG = "KM_SEEN";
+
+/** Fail-closed re-check branch, at the two indents the re-check needs (inside
+ *  the systemctl probe and where a missing systemctl falls out to). */
+function couldNotReReadBranch(head: string, pad: string): string {
+  return `${head} [ "\${${SEEN_FLAG}:-0}" = 1 ]; then
+${pad}echo "${COULD_NOT_RE_READ_MESSAGE}" >&2
+${pad}exit 1
+`;
+}
+
 /**
  * #806 phase 4: POSIX sh fragment mirroring `agent install-systemd`
  * --kill-mode=mixed's cgroup guard, for hosts wired up by the install script
  * instead of the CLI. Kills every process in the unit's cgroup, so it refuses
  * the install while anything other than the agent (typically an engine spawned
  * before engines moved into their own scopes) still sits in it.
+ *
+ * Both modes record in KM_SEEN whether the unit was loaded with a non-empty
+ * ControlGroup. `recheck: true` mirrors checkKillModeCgroupRecheck in
+ * `agent install-systemd`: same rule from fresh unit state, and a unit that was
+ * loaded at the first check must stay readable — a failed show, a not-found
+ * unit, an empty ControlGroup or a systemctl that went away all refuse instead
+ * of installing mixed on an unconfirmed cgroup. The first check keeps its
+ * pass-through for a unit it never saw, and initialises the flag it hands over.
  *
  * Safe under `set -eu`: every variable is assigned before use and every
  * command that can fail is guarded. Exits 1 on a refusal, otherwise falls
@@ -153,14 +180,23 @@ function rejectShellBreakout(value: string, label: string): string {
 export function renderSystemdKillModeGuard(opts: {
   unitName: string;
   cgroupRoot?: string;
+  /** Fail closed when a unit loaded at the first check cannot be re-read.
+   *  Defaults to false. */
+  recheck?: boolean;
 }): string {
   const unitName = rejectShellBreakout(opts.unitName, "unitName");
   const cgroupRoot = rejectShellBreakout(opts.cgroupRoot ?? DEFAULT_CGROUP_ROOT, "cgroupRoot");
+  const recheck = opts.recheck ?? false;
+  // The re-check reads the flag the first check left in the same shell, so it
+  // must not clobber it; the default keeps the fragment safe under `set -u`.
+  const seenInit = recheck ? "" : `${SEEN_FLAG}=\${${SEEN_FLAG}:-0}\n`;
+  const unloadedBranch = recheck ? couldNotReReadBranch("  elif", "    ") : "";
+  const missingSystemctlBranch = recheck ? couldNotReReadBranch("elif", "  ") : "";
   return `# #806 phase 4: KillMode=mixed kills every process in the unit's cgroup.
 # Refuse the install while anything other than the agent runs in there.
 LLAMACTL_KM_UNIT='${unitName}'
 LLAMACTL_KM_CGROUP_ROOT='${cgroupRoot}'
-if command -v systemctl >/dev/null 2>&1; then
+${seenInit}if command -v systemctl >/dev/null 2>&1; then
   LLAMACTL_KM_SHOW=$(systemctl --user show -p LoadState -p ActiveState -p MainPID -p ControlGroup "$LLAMACTL_KM_UNIT" 2>/dev/null) || LLAMACTL_KM_SHOW=""
   LLAMACTL_KM_LOAD=$(printf '%s\\n' "$LLAMACTL_KM_SHOW" | sed -n 's/^LoadState=//p')
   LLAMACTL_KM_MAIN=$(printf '%s\\n' "$LLAMACTL_KM_SHOW" | sed -n 's/^MainPID=//p')
@@ -169,6 +205,7 @@ if command -v systemctl >/dev/null 2>&1; then
     ''|*[!0-9]*) LLAMACTL_KM_MAIN=0 ;;
   esac
   if [ "$LLAMACTL_KM_LOAD" = "loaded" ] && [ -n "$LLAMACTL_KM_CG" ]; then
+    ${SEEN_FLAG}=1
     if ! LLAMACTL_KM_PROCS=$(cat "$LLAMACTL_KM_CGROUP_ROOT$LLAMACTL_KM_CG/cgroup.procs" 2>/dev/null); then
       echo "llamactl install-agent: refusing KillMode=mixed: cannot read $LLAMACTL_KM_UNIT's cgroup.procs ($LLAMACTL_KM_CG); reinstall with killMode=process" >&2
       exit 1
@@ -193,6 +230,6 @@ if command -v systemctl >/dev/null 2>&1; then
       echo "llamactl install-agent: refusing KillMode=mixed: $LLAMACTL_KM_UNIT has $LLAMACTL_KM_COUNT other process(es) in its cgroup (pid $LLAMACTL_KM_OTHERS): the restart would kill them; reinstall with killMode=process until no engine runs in the agent cgroup" >&2
       exit 1
     fi
-  fi
-fi`;
+${unloadedBranch}  fi
+${missingSystemctlBranch}fi`;
 }

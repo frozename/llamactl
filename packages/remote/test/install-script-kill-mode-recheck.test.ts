@@ -56,14 +56,57 @@ fi
 printf '%s\\n' "$*" >> "$FAKE_SYSTEMCTL_LOG"
 case "$*" in
   *show*)
-    printf '%s\\n' \\
-      "LoadState=loaded" \\
-      "ActiveState=active" \\
-      "MainPID=4242" \\
-      "ControlGroup=${CONTROL_GROUP}"
+    count=0
+    if [ -f "$FAKE_SHOW_COUNT" ]; then
+      count=$(cat "$FAKE_SHOW_COUNT")
+    fi
+    count=$((count + 1))
+    printf '%s\\n' "$count" > "$FAKE_SHOW_COUNT"
+    mode="\${FAKE_SHOW_FIRST:-ok}"
+    if [ "$count" -eq 2 ]; then
+      mode="\${FAKE_SHOW_SECOND:-ok}"
+    fi
+    case "$mode" in
+      fail)
+        exit 1
+        ;;
+      notfound)
+        printf '%s\\n' "LoadState=not-found"
+        ;;
+      nocg)
+        printf '%s\\n' \\
+          "LoadState=loaded" \\
+          "ControlGroup="
+        ;;
+      *)
+        printf '%s\\n' \\
+          "LoadState=loaded" \\
+          "ActiveState=active" \\
+          "MainPID=4242" \\
+          "ControlGroup=${CONTROL_GROUP}"
+        ;;
+    esac
     ;;
 esac
 exit 0
+`,
+  );
+
+  writeExecutable(
+    join(fakeBin, "sed"),
+    `#!/bin/sh
+real_sed=/usr/bin/sed
+if [ ! -x "$real_sed" ]; then
+  real_sed=/bin/sed
+fi
+if "$real_sed" --version >/dev/null 2>&1; then
+  exec "$real_sed" "$@"
+fi
+if [ "$1" = "-i" ]; then
+  shift
+  exec "$real_sed" -i '' "$@"
+fi
+exec "$real_sed" "$@"
 `,
   );
 
@@ -114,7 +157,15 @@ function readIfExists(path: string): string {
   return existsSync(path) ? readFileSync(path, "utf8") : "";
 }
 
-function runInstallScript(joinDuringRegister: boolean): {
+interface RunInstallScriptOptions {
+  fakeShowFirst?: "ok" | "fail";
+  fakeShowSecond?: "ok" | "fail" | "notfound" | "nocg";
+}
+
+function runInstallScript(
+  joinDuringRegister: boolean,
+  options: RunInstallScriptOptions = {},
+): {
   exitCode: number;
   stderr: string;
   curlLog: string;
@@ -132,6 +183,7 @@ function runInstallScript(joinDuringRegister: boolean): {
 
   const systemctlLogPath = join(cgroupRoot, "systemctl.log");
   const curlLogPath = join(cgroupRoot, "curl.log");
+  const showCountPath = join(cgroupRoot, "systemctl-show-count");
   const script = renderMixedInstallScript(cgroupRoot);
   const proc = Bun.spawnSync(["sh", "-c", script], {
     env: {
@@ -142,6 +194,9 @@ function runInstallScript(joinDuringRegister: boolean): {
       FAKE_SYSTEMCTL_LOG: systemctlLogPath,
       FAKE_CURL_LOG: curlLogPath,
       FAKE_CGROUP_ROOT: cgroupRoot,
+      FAKE_SHOW_COUNT: showCountPath,
+      FAKE_SHOW_FIRST: options.fakeShowFirst ?? "ok",
+      FAKE_SHOW_SECOND: options.fakeShowSecond ?? "ok",
       FAKE_JOIN: joinDuringRegister ? "1" : "0",
       USER: "tester",
     },
@@ -212,5 +267,68 @@ describe("install script KillMode=mixed cgroup re-check (#806)", () => {
     });
     expect(explicitProcess).not.toContain("refusing KillMode=mixed");
     expect(explicitProcess).toBe(implicitProcess);
+  });
+
+  test("R4: a systemctl failure on the re-check refuses the unit write", () => {
+    const result = runInstallScript(false, { fakeShowSecond: "fail" });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("refusing KillMode=mixed");
+    expect(result.stderr).toContain("could not re-read llamactl-agent.service");
+    expect(existsSync(result.unitPath)).toBe(false);
+    expect(result.systemctlLog).not.toContain("daemon-reload");
+    expect(result.systemctlLog).not.toContain("enable");
+    expect(result.curlLog).toContain("/register");
+  });
+
+  test("R5: a not-found unit on the re-check refuses the unit write", () => {
+    const result = runInstallScript(false, { fakeShowSecond: "notfound" });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("refusing KillMode=mixed");
+    expect(result.stderr).toContain("could not re-read llamactl-agent.service");
+    expect(existsSync(result.unitPath)).toBe(false);
+    expect(result.systemctlLog).not.toContain("daemon-reload");
+    expect(result.systemctlLog).not.toContain("enable");
+    expect(result.curlLog).toContain("/register");
+  });
+
+  test("R6: an empty control group on the re-check refuses the unit write", () => {
+    const result = runInstallScript(false, { fakeShowSecond: "nocg" });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("refusing KillMode=mixed");
+    expect(result.stderr).toContain("could not re-read llamactl-agent.service");
+    expect(existsSync(result.unitPath)).toBe(false);
+    expect(result.systemctlLog).not.toContain("daemon-reload");
+    expect(result.systemctlLog).not.toContain("enable");
+    expect(result.curlLog).toContain("/register");
+  });
+
+  test("R7: a unit missing from the first check still installs", () => {
+    const result = runInstallScript(false, { fakeShowFirst: "fail", fakeShowSecond: "fail" });
+
+    expect(result.exitCode).toBe(0);
+    expect(existsSync(result.unitPath)).toBe(true);
+    expect(readIfExists(result.unitPath)).toContain("KillMode=mixed");
+    expect(result.stderr).not.toContain("refusing KillMode=mixed");
+  });
+
+  test("R8: process mode carries no mixed re-check machinery", () => {
+    const implicitProcess = generateInstallScript({
+      token: "tok",
+      centralUrl: "http://central.test",
+      nodeName: "n1",
+    });
+    const explicitProcess = generateInstallScript({
+      token: "tok",
+      centralUrl: "http://central.test",
+      nodeName: "n1",
+      killMode: "process",
+    });
+
+    expect(explicitProcess).toBe(implicitProcess);
+    expect(implicitProcess).not.toContain("could not re-read");
+    expect(implicitProcess).not.toContain("LLAMACTL_KM_");
   });
 });
