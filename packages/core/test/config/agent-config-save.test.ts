@@ -56,9 +56,28 @@ describe("managed peer cold credential config", () => {
     expect(loadAgentConfig(cfgPath).managedPeerColdCredentials).toEqual([PEER_COLD_BINDING]);
   });
 
+  test("a normal config save preserves explicitly scoped V2 tool credentials", () => {
+    const binding = {
+      ...PEER_COLD_BINDING,
+      chatModels: PEER_COLD_BINDING.models,
+      toolChatModels: PEER_COLD_BINDING.models,
+    };
+    const config = AgentConfigSchema.parse({ ...CONFIG, managedPeerColdCredentials: [binding] });
+    saveAgentConfig(config, cfgPath);
+    expect(loadAgentConfig(cfgPath).managedPeerColdCredentials).toEqual([binding]);
+  });
+
   test.each([
     ["plaintext token field", [{ ...PEER_COLD_BINDING, token: "fixture-token" }]],
-    ["V2 scope field", [{ ...PEER_COLD_BINDING, chatModels: ["other"] }]],
+    ["chat alias outside the permitted models", [{ ...PEER_COLD_BINDING, chatModels: ["other"] }]],
+    [
+      "tool scope without chat scope",
+      [{ ...PEER_COLD_BINDING, toolChatModels: PEER_COLD_BINDING.models }],
+    ],
+    [
+      "duplicate chat scope",
+      [{ ...PEER_COLD_BINDING, chatModels: Array(2).fill(PEER_COLD_BINDING.models[0]) }],
+    ],
     ["missing credential name", [{ ...PEER_COLD_BINDING, name: "" }]],
     ["invalid digest", [{ ...PEER_COLD_BINDING, tokenHash: "invalid" }]],
     ["empty model scope", [{ ...PEER_COLD_BINDING, models: [] }]],

@@ -1979,7 +1979,17 @@ function managedExecutionOptions(
       : { managedColdModelRuns: cfg.managedColdModelRuns }),
     ...(cfg.managedPeerColdCredentials === undefined
       ? {}
-      : { managedPeerColdCredentials: cfg.managedPeerColdCredentials }),
+      : {
+          managedPeerColdCredentials: cfg.managedPeerColdCredentials.map(
+            ({ name, tokenHash, models, chatModels, toolChatModels }) => ({
+              name,
+              tokenHash,
+              models,
+              ...(chatModels === undefined ? {} : { chatModels }),
+              ...(toolChatModels === undefined ? {} : { toolChatModels }),
+            }),
+          ),
+        }),
   };
 }
 

@@ -210,3 +210,27 @@ test("agent serve notices inventory and gateway policy changes without dropping 
     expect(cold?.peerCold.credentialFor("worker-a")).toBeUndefined();
   });
 });
+
+test("agent serve requires a scoped owner for counted chat and separately opts in to tools", async () => {
+  await withGateway(({ options }) => {
+    const countedChat = [{ ownerNodeId: "worker-a", model, functionTools: true as const }];
+    const policy = { ...gateway, countedChat };
+
+    const config = options(policy).managedPeerColdGateway;
+    expect(config?.inventoryCurrent?.()).toBe(true);
+    expect(config?.peerCold.countedChat).toEqual(countedChat);
+    expect(options(gateway).managedPeerColdGateway?.peerCold.countedChat).toBeUndefined();
+
+    for (const invalid of [
+      [{ ownerNodeId: "missing-owner", model }],
+      [{ ownerNodeId: "worker-a", model: "fixture/different-model" }],
+      [...countedChat, { ownerNodeId: "worker-b", model }],
+      [{ ownerNodeId: "worker-a", model, functionTools: false }],
+    ]) {
+      expect(options({ ...gateway, countedChat: invalid }).managedPeerColdGateway).toBeUndefined();
+    }
+
+    expect(config?.inventoryCurrent?.()).toBe(false);
+    expect(config?.peerCold.credentialFor("worker-a")).toBeUndefined();
+  });
+});

@@ -476,7 +476,7 @@ async function assertPeerToolTurns(
   const continuation = await readFixtureToolDelta(
     await send({ ...next, max_completion_tokens: 3 }),
   );
-  expect(continuation.content).toBe("fixture tool result");
+  expect(continuation["content"]).toBe("fixture tool result");
   for (const malformed of [
     { ...first, max_tokens: 0 },
     { ...first, max_tokens: 9 },

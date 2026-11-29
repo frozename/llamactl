@@ -196,6 +196,15 @@ export function buildPeerColdGatewayOptions(
       inventoryCurrent: () => currentInventory() !== undefined,
       peerCold: {
         models: policy.models,
+        ...(policy.countedChat === undefined
+          ? {}
+          : {
+              countedChat: policy.countedChat.map(({ ownerNodeId, model, functionTools }) => ({
+                ownerNodeId,
+                model,
+                ...(functionTools === undefined ? {} : { functionTools }),
+              })),
+            }),
         credentialFor(ownerNodeId): string | undefined {
           const ref = refs.get(ownerNodeId);
           const expected = credentials?.get(ownerNodeId);

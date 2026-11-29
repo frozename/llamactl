@@ -233,18 +233,32 @@ const peerColdModelId = z
   .max(512)
   .refine((id) => id.trim() === id && !id.includes("*"), { message: "expected an exact model ID" });
 
+const peerColdCredentialModels = z
+  .array(peerColdModelId)
+  .min(1)
+  .refine((models) => new Set(models).size === models.length, {
+    message: "peer cold model IDs must be unique within a binding",
+  });
+
 const managedPeerColdCredentials = z
   .array(
-    z.strictObject({
-      name: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
-      tokenHash: z.string().regex(SHA256_HEX),
-      models: z
-        .array(peerColdModelId)
-        .min(1)
-        .refine((models) => new Set(models).size === models.length, {
-          message: "peer cold model IDs must be unique within a binding",
-        }),
-    }),
+    z
+      .strictObject({
+        name: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+        tokenHash: z.string().regex(SHA256_HEX),
+        models: peerColdCredentialModels,
+        chatModels: peerColdCredentialModels.optional(),
+        toolChatModels: peerColdCredentialModels.optional(),
+      })
+      .refine(
+        ({ models, chatModels, toolChatModels }) =>
+          chatModels?.some((model) => !models.includes(model)) !== true &&
+          toolChatModels?.some((model) => chatModels?.includes(model) !== true) !== true,
+        {
+          message:
+            "peer cold tool aliases must be in the chat scope and chat aliases in the model scope",
+        },
+      ),
   )
   .refine((entries) => new Set(entries.map(({ name }) => name)).size === entries.length, {
     message: "peer cold credential names must be unique",
@@ -269,6 +283,16 @@ export const PeerColdGatewayConfigSchema = z
         }),
       )
       .min(1),
+    countedChat: z
+      .array(
+        z.strictObject({
+          ownerNodeId: z.string(),
+          model: peerColdModelId,
+          functionTools: z.literal(true).optional(),
+        }),
+      )
+      .min(1)
+      .optional(),
   })
   .refine(
     ({ models, peers }) =>
@@ -276,6 +300,16 @@ export const PeerColdGatewayConfigSchema = z
       new Set(peers.map(({ node }) => node)).size === peers.length &&
       new Set(peers.map(({ credentialRef }) => credentialRef)).size === peers.length,
     { message: "peer cold gateway model IDs, nodes and credential refs must each be unique" },
+  )
+  .refine(
+    ({ models, peers, countedChat }) =>
+      countedChat === undefined ||
+      (new Set(countedChat.map(({ model }) => model)).size === countedChat.length &&
+        countedChat.every(
+          ({ ownerNodeId, model }) =>
+            models.includes(model) && peers.some(({ node }) => node === ownerNodeId),
+        )),
+    { message: "counted chat requires one declared owner per exact configured model ID" },
   );
 
 export type PeerColdGatewayConfig = z.infer<typeof PeerColdGatewayConfigSchema>;
