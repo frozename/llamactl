@@ -33,6 +33,7 @@ import {
 } from "@llamactl/fleet-supervisor/measured-memory";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
+import { createConnection } from "node:net";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 
@@ -54,10 +55,13 @@ import {
   measuredEnvelopeAdmissibility,
 } from "../workload/admission.js";
 import { modelRunStartInvocation, parseEvictTargets } from "../workload/apply.js";
+import { liveLockHolder } from "../workload/lock.js";
 import {
   modelHostExternalBindHost,
+  type ModelHostManifest,
   ModelHostManifestSchema,
 } from "../workload/modelhost-schema.js";
+import { saveModelHost } from "../workload/modelhost-store.js";
 import { loadNodeRunByName, nodeRunPath } from "../workload/noderun-store.js";
 import { ModelRunSchema } from "../workload/schema.js";
 import { defaultWorkloadsDir, loadWorkloadByNameAny, workloadPath } from "../workload/store.js";
@@ -83,7 +87,7 @@ import {
 } from "./managed-profile-selection.js";
 import { type LocalAdmissionRuntime, openLocalAdmissionRuntime } from "./process-generation.js";
 import { QUIET_SWAP_PENDING, QuietSwapWindow } from "./quiet-swap.js";
-import { defaultResidencyStorePath } from "./store.js";
+import { defaultResidencyStorePath, readResidencyStoreSnapshot } from "./store.js";
 
 export interface VerifiedNodeCapacity {
   nodeName: string;
@@ -598,11 +602,12 @@ function approveLaunch(
   request: ManagedLaunchRequest,
   workloadsDir: string,
   aliases: ReadonlySet<string>,
-  pending: DesiredManifest | undefined,
+  desired: DesiredApply | undefined,
   nodeName: string,
   compile: PlanCompiler,
 ): ApprovedPlan | PlanRefusal | undefined {
   if (request.effectiveSpecDigest === undefined) return undefined;
+  const pending = desired?.manifest;
   const manifest =
     pending?.metadata.name === request.runtimeKey
       ? pending
@@ -903,6 +908,152 @@ function stopWithInferenceFence(
   };
 }
 
+function loopbackRefused(host: "127.0.0.1" | "::1", port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = createConnection({ host, port });
+    const settle = (refused: boolean): void => {
+      socket.destroy();
+      resolve(refused);
+    };
+    socket.once("error", (error: NodeJS.ErrnoException) => {
+      settle(error.code === "ECONNREFUSED");
+    });
+    socket.once("connect", () => {
+      settle(false);
+    });
+    socket.setTimeout(500, () => {
+      settle(false);
+    });
+  });
+}
+
+function inactiveHostDesiredBytes(
+  name: string,
+  dir: string,
+  manifest: ModelHostManifest,
+): string | null {
+  const path = workloadPath(name, dir);
+  const entry = lstatSync(path, { throwIfNoEntry: false });
+  if (entry === undefined) return null;
+  if (!entry.isFile()) throw new Error("ManagedManifestConflict");
+  const bytes = readFileSync(path, "utf8");
+  const prior = loadWorkloadByNameAny(name, dir);
+  if (
+    prior.kind !== "ModelHost" ||
+    prior.metadata.name !== name ||
+    prior.spec.enabled ||
+    prior.spec.node !== manifest.spec.node ||
+    prior.spec.endpoint.host !== manifest.spec.endpoint.host ||
+    prior.spec.endpoint.port !== manifest.spec.endpoint.port
+  )
+    throw new Error("ManagedManifestConflict");
+  return bytes;
+}
+
+type DesiredApply = { manifest: DesiredManifest; inactiveHostBefore: string | null | undefined };
+
+function desiredApply(manifest: DesiredManifest, workloadsDir: string): DesiredApply {
+  const inactiveHostBefore =
+    manifest.kind === "ModelHost" && !manifest.spec.enabled
+      ? readDesired(() => inactiveHostDesiredBytes(manifest.metadata.name, workloadsDir, manifest))
+      : undefined;
+  return { manifest, inactiveHostBefore };
+}
+
+async function storeInactiveModelHost(
+  deps: {
+    opts: NodeManagedAdmissionOptions;
+    resolved: ReturnType<typeof resolveEnv>;
+    workloadsDir: string;
+    authority: AdmissionAuthority;
+    desired: AsyncLocalStorage<DesiredApply>;
+  },
+  workload: string,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const { opts, resolved, workloadsDir, authority, desired } = deps;
+  const apply = desired.getStore();
+  const manifest = apply?.manifest;
+  if (
+    apply?.inactiveHostBefore === undefined ||
+    manifest?.kind !== "ModelHost" ||
+    manifest.metadata.name !== workload
+  )
+    return undefined;
+  const name = manifest.metadata.name;
+  const { port } = manifest.spec.endpoint;
+  if (
+    modelHostExternalBindHost(manifest.spec) !== null ||
+    manifest.spec.extraArgs.some((arg) => /^(?:--port|-p)(?:=|$)/.test(arg))
+  )
+    return undefined;
+  const directory = workloadRuntimeDir(resolved, { name });
+  const provenInactive = (): boolean => {
+    const controller = liveLockHolder(workloadsDir);
+    if (
+      signal?.aborted === true ||
+      (controller !== null && controller !== process.pid) ||
+      opts.verifyJournalPair?.() !== undefined ||
+      (opts.inferenceHolds?.state(name) ?? "clear") !== "clear" ||
+      authority.snapshot().some((claim) => claim.runtimeKey === name) ||
+      !authority.isOperational() ||
+      lstatSync(directory, { throwIfNoEntry: false }) !== undefined
+    )
+      return false;
+    const history = readResidencyStoreSnapshot(defaultResidencyStorePath(), { busyTimeoutMs: 250 });
+    if (!history.present) return true;
+    return (
+      !("error" in history) &&
+      history.lifecycle !== undefined &&
+      history.lastSucceededAtMs !== undefined &&
+      !history.nonterminal.some((row) => row.model === name) &&
+      !history.lifecycle.some((row) => row.model === name) &&
+      !Object.hasOwn(history.lastSucceededAtMs, name)
+    );
+  };
+  try {
+    if (
+      !provenInactive() ||
+      inactiveHostDesiredBytes(name, workloadsDir, manifest) !== apply.inactiveHostBefore
+    )
+      return undefined;
+    const ports = await Promise.all([
+      loopbackRefused("127.0.0.1", port),
+      loopbackRefused("::1", port),
+    ]);
+    if (
+      !ports.every(Boolean) ||
+      !provenInactive() ||
+      inactiveHostDesiredBytes(name, workloadsDir, manifest) !== apply.inactiveHostBefore
+    )
+      return undefined;
+  } catch {
+    return undefined;
+  }
+  // Checking again and saving in the same turn keeps a pending launch or a
+  // changed desired manifest from interleaving with the no-op disable.
+  return saveModelHost(manifest, workloadsDir);
+}
+
+function managedDesiredStops(
+  opts: NodeManagedAdmissionOptions,
+  resolved: ReturnType<typeof resolveEnv>,
+  authority: AdmissionAuthority,
+  desired: AsyncLocalStorage<DesiredApply>,
+  workloadsDir: string,
+): Pick<ManagedLaunchAdmission, "prepareStopRelease" | "storeInactiveModelHost"> {
+  return {
+    prepareStopRelease: stopWithInferenceFence(authority, opts.inferenceHolds),
+    storeInactiveModelHost: storeInactiveModelHost.bind(null, {
+      opts,
+      resolved,
+      workloadsDir,
+      authority,
+      desired,
+    }),
+  };
+}
+
 type ColdResidentGeneration = { pid: number; runtimeGeneration: string };
 type ColdResidentReader = (
   workload: string,
@@ -1022,7 +1173,7 @@ export async function openNodeManagedAdmission(
   const workloadsDir = opts.workloadsDir ?? defaultWorkloadsDir();
   const aliases = new Set([opts.nodeName, ...(opts.aliases ?? [])]);
   const compile = planCompiler(opts.nodeName, opts.nowMs ?? Date.now);
-  const desired = new AsyncLocalStorage<DesiredManifest>();
+  const desired = new AsyncLocalStorage<DesiredApply>();
   const engineGate = new AsyncLocalStorage<ManagedEngineGate>();
   const measurement = createPhysicalMeasurement(opts, () =>
     ownerNodeRun(opts, workloadsDir, aliases),
@@ -1080,7 +1231,7 @@ export async function openNodeManagedAdmission(
   return {
     admission: {
       ...admission,
-      prepareStopRelease: stopWithInferenceFence(runtime.authority, opts.inferenceHolds),
+      ...managedDesiredStops(opts, resolved, authority, desired, workloadsDir),
       ...(physical === undefined
         ? {}
         : { run: launchWithPhysicalGate(admission, physical, engineGate) }),
@@ -1123,7 +1274,7 @@ export async function openNodeManagedAdmission(
         const inventoryError = manifest.spec.enabled ? inspectAllocation() : undefined;
         if (inventoryError !== undefined) throw new Error(inventoryError);
         const budget = checkManagedApply(manifest, runtime.authority, budgetGiB(), compile);
-        return await desired.run(manifest, () => apply(true, budget));
+        return await desired.run(desiredApply(manifest, workloadsDir), () => apply(true, budget));
       },
     },
     authority,

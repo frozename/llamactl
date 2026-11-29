@@ -2493,7 +2493,8 @@ async function applyAgentWorkload(
         const disabled = ownsNode && !result.manifest.spec.enabled;
         const action = disabled ? "stopped" : "started";
         const savedPath = disabled
-          ? modelHostStoreMod.saveModelHost(result.manifest, workloadsDir)
+          ? (result.inactiveManifestPath ??
+            modelHostStoreMod.saveModelHost(result.manifest, workloadsDir))
           : null;
         return {
           action,
@@ -3785,17 +3786,26 @@ export const router = t.router({
   }),
 
   modelHostStop: t.procedure.input(modelHostStopInput).mutation(
-    async ({ ctx, input, signal }): Promise<StopModelHostResult> =>
+    async ({
+      ctx,
+      input,
+      signal,
+    }): Promise<StopModelHostResult & { inactiveManifestPath?: string }> =>
       !ctx.ownerStopIntent && managedLocalRuntime()
         ? { ok: false, pid: null, error: "ManagedStopIntentRequired" }
-        : await fenceWorkloadStop<StopModelHostResult>({
+        : await fenceWorkloadStop<StopModelHostResult & { inactiveManifestPath?: string }>({
             workload: input.workload,
             ...(ctx.ownerStopWait === undefined ? {} : { wait: ctx.ownerStopWait }),
             stop: async () => {
               const managed = ctx.managedLaunchAdmission;
               const proof = managed?.prepareStopRelease?.(input.workload, "ModelHost");
               if (managed !== undefined && proof === undefined) {
-                return { ok: false, pid: null, error: "ManagedStopGenerationUnverified" };
+                const inactiveManifestPath = ctx.ownerStopIntent
+                  ? await managed.storeInactiveModelHost?.(input.workload, signal)
+                  : undefined;
+                return inactiveManifestPath === undefined
+                  ? { ok: false, pid: null, error: "ManagedStopGenerationUnverified" }
+                  : { ok: true, pid: null, inactiveManifestPath };
               }
               const outcome = await runDirectResidencyStop<StopModelHostResult>(
                 input.workload,

@@ -452,6 +452,7 @@ export type ApplyManifestOutcome =
       manifest: ModelHostManifest;
       pid: number | null;
       endpoint: string;
+      inactiveManifestPath?: string;
     }
   | { ok: false; error: string; reason?: AdmissionRefusalReason };
 
@@ -594,6 +595,7 @@ async function disableModelHost(
   client: WorkloadClient,
   resolved: ReturnType<typeof resolveEnv>,
 ): Promise<ApplyManifestOutcome> {
+  let inactiveManifestPath: string | undefined;
   try {
     const outcome = await client.modelHostStop.mutate({ workload: manifest.metadata.name });
     // A refused stop keeps the sidecar: deleting it here would orphan a
@@ -602,19 +604,28 @@ async function disableModelHost(
     if (refused !== null) {
       return { ok: false, error: `modelHostStop refused: ${refused}` };
     }
+    if (
+      typeof outcome === "object" &&
+      outcome !== null &&
+      "inactiveManifestPath" in outcome &&
+      typeof outcome.inactiveManifestPath === "string"
+    )
+      inactiveManifestPath = outcome.inactiveManifestPath;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return { ok: false, error: `modelHostStop failed: ${message}` };
   }
   // Idempotent cleanup: sweep any local sidecar (including pre-a6cab9e
   // leaks for remote workloads) before signaling disable.
-  removeModelHostState({ name: manifest.metadata.name }, resolved);
+  if (inactiveManifestPath === undefined)
+    removeModelHostState({ name: manifest.metadata.name }, resolved);
   return {
     ok: true,
     kind: "ModelHost",
     manifest,
     pid: null,
     endpoint: `http://${formatHostForUrl(manifest.spec.endpoint.host)}:${String(manifest.spec.endpoint.port)}`,
+    ...omitUndefined({ inactiveManifestPath }),
   };
 }
 

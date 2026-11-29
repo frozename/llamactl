@@ -77,6 +77,7 @@ export interface ManagedCalibrationReadout {
 
 export interface ManagedLaunchAdmission {
   prepareStopRelease?: AdmissionAuthority["prepareStopRelease"];
+  storeInactiveModelHost?: (workload: string, signal?: AbortSignal) => Promise<string | undefined>;
   runOwnedLifecycle?: <T>(run: () => T) => T;
   ownsNode?: (name: string) => boolean;
   ownerNodeId?: string;

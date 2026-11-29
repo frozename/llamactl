@@ -1264,6 +1264,170 @@ async function freshLoopbackPort(): Promise<number> {
   return port;
 }
 
+function disabledHostYaml(name: string, port: number): string {
+  return `
+apiVersion: llamactl/v1
+kind: ModelHost
+metadata: { name: ${name} }
+spec:
+  engine: llamacpp
+  node: fixture-owner
+  enabled: false
+  binary: /unused/llama-server
+  endpoint: { host: 127.0.0.1, port: ${String(port)} }
+  hostedModels: [{ rel: candidate.gguf }]
+`;
+}
+
+test("managed apply registers a new disabled ModelHost and can disable it again", async () => {
+  const name = "inactive-candidate";
+  const yaml = disabledHostYaml(name, await freshLoopbackPort());
+  const runtime = await openNodeManagedAdmission({ nodeName: "fixture-owner", workloadsDir: tmp });
+  const caller = router.createCaller({ managedLaunchAdmission: runtime.admission });
+  try {
+    expect(existsSync(modelHostPath(name, tmp))).toBe(false);
+    const applied = await caller.managedWorkloadApply({ yaml }).catch((error: unknown) => error);
+    expect(applied).toMatchObject({ action: "stopped", path: modelHostPath(name, tmp), name });
+    expect(loadModelHostByName(name, tmp).spec.enabled).toBe(false);
+    const disabled = await caller.managedWorkloadSetEnabled({ workload: name, enabled: false });
+    expect(disabled).toMatchObject({
+      action: "stopped",
+      status: { phase: "Stopped", serverPid: null },
+    });
+    expect(runtime.authority.snapshot()).toEqual([]);
+    expect(existsSync(join(runtimeRoot(), "workloads", name))).toBe(false);
+    const direct = router.createCaller({
+      managedLaunchAdmission: runtime.admission,
+      ownerStopIntent: true,
+    });
+    expect(await direct.modelHostStop({ workload: name })).toMatchObject({
+      ok: false,
+      error: "ManagedStopGenerationUnverified",
+    });
+  } finally {
+    runtime.authority.close();
+  }
+});
+
+function expectManagedStopUnverified(result: unknown): void {
+  expect(result).toBeInstanceOf(Error);
+  expect((result as Error).message).toContain("ManagedStopGenerationUnverified");
+}
+
+test.each(["modelhost.pid", "modelhost.state", "modelhost.starting"])(
+  "managed disabled registration preserves existing %s evidence",
+  async (record) => {
+    const name = "evidence-candidate";
+    const yaml = disabledHostYaml(name, await freshLoopbackPort());
+    const runtime = await openNodeManagedAdmission({
+      nodeName: "fixture-owner",
+      workloadsDir: tmp,
+    });
+    const caller = router.createCaller({ managedLaunchAdmission: runtime.admission });
+    const dir = join(runtimeRoot(), "workloads", name);
+    mkdirSync(dir, { recursive: true });
+    const existing = join(dir, record);
+    writeFileSync(existing, "unverified runtime evidence");
+    try {
+      const refused = await caller.managedWorkloadApply({ yaml }).catch((error: unknown) => error);
+      expectManagedStopUnverified(refused);
+      expect(existsSync(modelHostPath(name, tmp))).toBe(false);
+      expect(readFileSync(existing, "utf8")).toBe("unverified runtime evidence");
+    } finally {
+      runtime.authority.close();
+    }
+  },
+);
+
+test("managed disabled registration refuses an occupied endpoint with no HTTP response", async () => {
+  const name = "foreign-listener-candidate";
+  const listener = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      data(socket) {
+        socket.end();
+      },
+    },
+  });
+  const runtime = await openNodeManagedAdmission({ nodeName: "fixture-owner", workloadsDir: tmp });
+  try {
+    const caller = router.createCaller({ managedLaunchAdmission: runtime.admission });
+    const refused = await caller
+      .managedWorkloadApply({ yaml: disabledHostYaml(name, listener.port) })
+      .catch((error: unknown) => error);
+    expectManagedStopUnverified(refused);
+    expect(existsSync(modelHostPath(name, tmp))).toBe(false);
+  } finally {
+    listener.stop(true);
+    runtime.authority.close();
+  }
+});
+
+test("managed disabled registration refuses and retains an existing generationless claim", async () => {
+  const name = "pending-candidate";
+  const nodeName = "fixture-owner";
+  saveNodeRun(
+    parseNodeRun(`
+apiVersion: llamactl/v1
+kind: NodeRun
+metadata: { name: ${nodeName} }
+spec:
+  node: ${nodeName}
+  budget: { memoryGiB: 24 }
+`),
+    tmp,
+  );
+  const runtime = await openNodeManagedAdmission({ nodeName, workloadsDir: tmp });
+  try {
+    expect(
+      runtime.authority.admit({
+        runtimeKey: name,
+        kind: "ModelHost",
+        specDigest: "pending",
+        allocationGiB: 8,
+      }),
+    ).toMatchObject({ kind: "admitted" });
+    const caller = router.createCaller({ managedLaunchAdmission: runtime.admission });
+    const yaml = disabledHostYaml(name, await freshLoopbackPort());
+    const refused = await caller.managedWorkloadApply({ yaml }).catch((error: unknown) => error);
+    expectManagedStopUnverified(refused);
+    expect(existsSync(modelHostPath(name, tmp))).toBe(false);
+    expect(runtime.authority.snapshot()).toMatchObject([
+      { runtimeKey: name, state: "pending", generations: [] },
+    ]);
+  } finally {
+    runtime.authority.close();
+  }
+});
+
+test("managed disabled registration preserves a desired edit during the endpoint check", async () => {
+  const name = "desired-race-candidate";
+  const port = await freshLoopbackPort();
+  const path = modelHostPath(name, tmp);
+  const yaml = disabledHostYaml(name, port);
+  const changed = yaml.replace("candidate.gguf", "changed.gguf");
+  writeFileSync(path, yaml);
+  let inspected = 0;
+  const runtime = await openNodeManagedAdmission({
+    nodeName: "fixture-owner",
+    workloadsDir: tmp,
+    verifyJournalPair: () => {
+      if (++inspected === 2) writeFileSync(path, changed);
+      return undefined;
+    },
+  });
+  try {
+    const caller = router.createCaller({ managedLaunchAdmission: runtime.admission });
+    const refused = await caller.managedWorkloadApply({ yaml }).catch((error: unknown) => error);
+    expectManagedStopUnverified(refused);
+    expect(inspected).toBe(2);
+    expect(readFileSync(path, "utf8")).toBe(changed);
+  } finally {
+    runtime.authority.close();
+  }
+});
+
 function fixturePid(name: string): number | undefined {
   for (const file of ["llama-server.pid", "modelhost.pid"]) {
     const path = join(runtimeRoot(), "workloads", name, file);
