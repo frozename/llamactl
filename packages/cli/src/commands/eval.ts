@@ -24,7 +24,7 @@ import {
 } from "@llamactl/eval";
 import { defaultResidencyStorePath, exclusiveGroupLaunchRefusal } from "@llamactl/remote";
 import { Database } from "bun:sqlite";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { getGlobals } from "../dispatcher.js";
 import { required } from "../required.js";
@@ -274,6 +274,18 @@ function evalSandboxLaunchGroup(model: string, remoteUrl: string | null): string
   return remoteUrl ? undefined : catalog.findByRel(model)?.residencyGroup;
 }
 
+// #517: the gate keys on the rel the sandbox actually launches, so a spelling
+// that resolves back under the models root is matched against the catalog row
+// it names. A spelling that escapes the root keeps the pre-fix raw lookup.
+function evalSandboxLaunchRel(model: string): string {
+  const models = envValue("LLAMA_CPP_MODELS");
+  if (!models) return model;
+  const rel = relative(resolve(models), resolve(join(models, model)));
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+    ? rel
+    : model;
+}
+
 async function runEvalRun(args: string[]): Promise<number> {
   const model = args[0];
   if (!model) {
@@ -293,9 +305,10 @@ async function runEvalRun(args: string[]): Promise<number> {
     return 0;
   }
 
+  const gateRel = evalSandboxLaunchRel(model);
   const refusal = exclusiveGroupLaunchRefusal({
-    id: model,
-    group: evalSandboxLaunchGroup(model, parsed.remoteUrl),
+    id: gateRel,
+    group: evalSandboxLaunchGroup(gateRel, parsed.remoteUrl),
     storePath: defaultResidencyStorePath(),
   });
   if (refusal !== null) {

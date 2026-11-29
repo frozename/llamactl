@@ -653,12 +653,21 @@ function catalogTargetGroup(target: string): string | undefined {
   }
 }
 
-// Start-side ModelRun opts (#517): the stored ModelRun's residency-group label
-// wins, even one naming an undeclared group; an unlabelled or unstored ModelRun
-// falls back to the catalog group of its start target, the order the
-// admit-measure gate uses.
-function directModelRunStartOpts(workload: string, target: string): DirectLifecycleOpts {
-  const opts = directModelRunOpts(workload);
+// Start-side ModelRun opts (#517), in precedence order: (1) the trimmed,
+// non-blank residency-group label on the serverStart input; (2) the stored
+// ModelRun's label; (3) the catalog group of the start target, the order the
+// admit-measure gate uses. A control-plane apply never stores the ModelRun on
+// the agent, so without (1) an applied run's group would fall through to the
+// catalog even when its manifest declares one. An inline label still wins when
+// it names an undeclared group, exactly as a stored one does.
+function directModelRunStartOpts(
+  workload: string,
+  target: string,
+  labels?: Readonly<Record<string, string>>,
+): DirectLifecycleOpts {
+  const stored = directModelRunOpts(workload);
+  const inline = labels !== undefined ? residencyGroupLabelOf(labels) : undefined;
+  const opts = inline !== undefined ? { ...stored, group: inline } : stored;
   return opts.group !== undefined ? opts : { ...opts, group: catalogTargetGroup(target) };
 }
 
@@ -1811,6 +1820,10 @@ export const ServerStartInputSchema = z.object({
   skipTuned: z.boolean().optional(),
   restart: z.boolean().optional(),
   readiness: ModelHostReadinessSchema.optional(),
+  // #517: the ModelRun manifest's labels, so an agent that never stored the
+  // run can still read its residency group. An older agent strips the key, and
+  // serverStartOptions never forwards labels to startServer.
+  labels: z.record(z.string(), z.string()).optional(),
 });
 
 export const router = t.router({
@@ -3742,7 +3755,7 @@ export const router = t.router({
       const outcome = await runDirectResidencyStart<serverMod.StartServerResult>(
         input.workload,
         () => serverMod.startServer(serverStartOptions(input, sig, emit)),
-        directModelRunStartOpts(input.workload, input.target),
+        directModelRunStartOpts(input.workload, input.target, input.labels),
       );
       emit({
         type: "done",
