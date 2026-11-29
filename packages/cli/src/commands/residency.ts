@@ -10,7 +10,10 @@
 // dry-run profile switch: it routes one residencyPlan.query and renders budget
 // source, victims, replacements, protected workloads or a refusal reason; a
 // refusal is a successful dry-run answer and exits 0, never starting, stopping,
-// loading or writing the store.
+// loading or writing the store. profiles is the read-only manifest read-out of
+// the declared --to targets: it lists each residency profile's members (with
+// their protected/disabled flags), the pinned workloads and any duplicate
+// workload names on the node, without ever opening the store.
 // apply-profile is the dry-run-by-default profile switch (wired: it records an
 // operation and stops/starts workloads when run with --execute --yes).
 // cancel-operation requests an abort of one of those in-flight switches by
@@ -42,6 +45,7 @@ const USAGE = `Usage: llamactl residency <subcommand>
 Subcommands:
   status --node <name> [--json]   Read-only residency status: NodeRun policy, memory budget, the serving process's residency store, its per-model lifecycle rows and exclusive-group violations, its per-workload lease/drain state, its bound sessions (refs, idle-timeout expiry), the advisory idle-eviction window, and the read-only ranking read-out (resident preference, resident set and drain charges). Never wakes a model or mutates state.
   plan --node <name> --to <profile> [--from <profile>] [--json]   Read-only dry-run profile switch: budget source, victims, replacements, protected workloads or refusal. Never starts, stops, loads or writes the store.
+  profiles --node <name> [--json]   Read-only listing of declared residency profiles (the --to targets for plan/apply-profile), their members (protected/disabled), pinned workloads and duplicate names. Manifests only; never reads the store, wakes a model or mutates.
   apply-profile --node <name> --to <profile> [--from <profile>] [--json]   Dry-run by default: plan and report the profile switch without touching the store. Add --execute --yes to run the switch for real (stops and starts workloads, records an operation).
   cancel-operation <operationId> --yes [--node <name>] [--json]   Request an abort of an in-flight profile switch started by apply-profile --execute --yes in the process serving <node> (an agent serve process); it stops before its next step boundary. Process-local: a switch run in-process by a local-endpoint CLI invocation cannot be cancelled from another CLI invocation. Requires --yes.
   force-unload <workload> --reason <text> --yes [--node <name>] [--json]   Operator override of the stop fence: revoke active leases (audited as an operator override), then stop the workload. Destructive; requires --yes. Reports the released session ids when a session registry is installed.
@@ -52,6 +56,7 @@ Subcommands:
 Example:
   llamactl residency status --node <name> [--json]
   llamactl residency plan --node <name> --to <profile> [--json]
+  llamactl residency profiles --node <name> [--json]
   llamactl residency apply-profile --node <name> --to <profile> [--from <profile>] [--execute --yes]
   llamactl residency cancel-operation <operationId> --yes
   llamactl residency force-unload <workload> --reason <text> --yes
@@ -63,6 +68,8 @@ Example:
 export type ResidencyStatusView = Awaited<ReturnType<NodeClient["residencyStatus"]["query"]>>;
 
 export type ResidencyPlanView = Awaited<ReturnType<NodeClient["residencyPlan"]["query"]>>;
+
+export type ResidencyProfilesView = Awaited<ReturnType<NodeClient["residencyProfiles"]["query"]>>;
 
 export type ResidencyForceUnloadView = Awaited<
   ReturnType<NodeClient["residencyForceUnload"]["mutate"]>
@@ -698,6 +705,120 @@ function parsePlanArgs(args: string[]): PlanFlags {
     i += step.consumed;
   }
   return flags;
+}
+
+type ResidencyProfileMemberView = ResidencyProfilesView["profiles"][number]["workloads"][number];
+
+function formatProfileMember(member: ResidencyProfileMemberView): string {
+  const flags: string[] = [member.kind];
+  if (member.protected) flags.push("protected");
+  if (member.disabled) flags.push("disabled");
+  return `${member.workload} [${flags.join(", ")}]`;
+}
+
+function formatPinnedMember(member: ResidencyProfilesView["pinned"][number]): string {
+  return `${member.workload} [${member.kind}]`;
+}
+
+export function renderResidencyProfiles(view: ResidencyProfilesView): string {
+  const lines: string[] = [];
+  lines.push(renderResidencyPlanLabel("Node:", view.node));
+  lines.push(renderResidencyPlanLabel("Opted in:", view.optedIn ? "yes" : "no"));
+  if (view.profiles.length === 0) {
+    lines.push(renderResidencyPlanLabel("Profiles:", "(none)"));
+    lines.push(
+      renderResidencyPlanLabel(
+        "Hint:",
+        "no on-node workload carries the llamactl.io/residency-profiles annotation, so plan/apply-profile --to has no declared targets",
+      ),
+    );
+  } else {
+    for (const profile of view.profiles) {
+      lines.push(
+        renderResidencyPlanLabel(
+          `Profile ${profile.profile}:`,
+          profile.workloads.map((member) => formatProfileMember(member)).join(", "),
+        ),
+      );
+    }
+  }
+  lines.push(
+    renderResidencyPlanLabel(
+      "Pinned:",
+      view.pinned.length === 0
+        ? "(none)"
+        : view.pinned.map((member) => formatPinnedMember(member)).join(", "),
+    ),
+  );
+  if (view.duplicateIds.length > 0) {
+    lines.push(`Warning:    duplicate workload names on node: ${view.duplicateIds.join(", ")}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+type ProfilesFlags = { json: boolean; node: string | undefined } | { exit: number };
+
+function parseProfilesArgs(args: string[]): ProfilesFlags {
+  let json = false;
+  let node: string | undefined;
+  let i = 0;
+  while (i < args.length) {
+    const arg = required(args[i]);
+    if (arg === "--json") {
+      json = true;
+      i += 1;
+      continue;
+    }
+    if (arg === "-h" || arg === "--help") {
+      process.stdout.write(USAGE);
+      return { exit: 0 };
+    }
+    if (arg === "--node") {
+      const value = args[i + 1];
+      if (value === undefined) {
+        process.stderr.write("residency profiles: --node requires a value\n");
+        return { exit: 1 };
+      }
+      node = value;
+      i += 2;
+      continue;
+    }
+    if (arg.startsWith("--node=")) {
+      node = arg.slice("--node=".length);
+      i += 1;
+      continue;
+    }
+    process.stderr.write(`residency profiles: unknown argument ${arg}\n`);
+    return { exit: 1 };
+  }
+  return { json, node };
+}
+
+async function runResidencyProfiles(args: string[], deps: ResidencyDeps): Promise<number> {
+  const parsed = parseProfilesArgs(args);
+  if ("exit" in parsed) return parsed.exit;
+  const node = parsed.node ?? getGlobals().nodeName ?? "";
+  if (node === "") {
+    process.stderr.write(`residency profiles: --node <name> is required\n${USAGE}`);
+    return 1;
+  }
+  if (node === "all") {
+    process.stderr.write("residency profiles: --node all is not supported; name one node\n");
+    return 1;
+  }
+  try {
+    const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
+    const view = await withNodeQueryDeadline(node, () => client.residencyProfiles.query({ node }));
+    if (parsed.json) {
+      process.stdout.write(`${JSON.stringify(view, null, 2)}\n`);
+      return 0;
+    }
+    process.stdout.write(renderResidencyProfiles(view));
+    return 0;
+  } catch (err) {
+    process.stderr.write(`residency profiles: ${(err as Error).message}\n`);
+    return 1;
+  }
 }
 
 async function runResidencyPlan(args: string[], deps: ResidencyDeps): Promise<number> {
@@ -1678,6 +1799,9 @@ export async function runResidency(args: string[], deps: ResidencyDeps = {}): Pr
   }
   if (sub === "plan") {
     return await runResidencyPlan(rest, deps);
+  }
+  if (sub === "profiles") {
+    return await runResidencyProfiles(rest, deps);
   }
   if (sub === "apply-profile") {
     return await runResidencyApplyProfile(rest, deps);

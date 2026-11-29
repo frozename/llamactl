@@ -449,13 +449,21 @@ function warnIfLoopbackBind(deps: InstallLaunchdDeps, bind: string | undefined):
 // ActiveState: after a KillMode=process stop or crash the unit can be
 // inactive, activating or auto-restarting with MainPID=0 while engines
 // still sit in its cgroup.
-function checkKillModeCgroup(
+//
+// #806: the guard runs twice, because a model engine can join the cgroup
+// while the binary is being resolved (a release fetch or a bun build
+// --compile takes seconds) and the restart that follows daemon-reload then
+// runs under the new KillMode=mixed. The second check happens right before
+// the unit file is written and fails closed: a unit that was loaded at the
+// first check but cannot be re-read has an unconfirmed guard, so it is
+// refused.
+type KillModeUnitState = { loaded: false } | { loaded: true; cgroup: string; mainPid: number };
+
+function readKillModeUnit(
   deps: InstallLaunchdDeps,
   parsed: InstallSystemdFlags,
   targets: InstallSystemdTargets,
-): string | null {
-  if (parsed.killMode !== "mixed") return null;
-
+): KillModeUnitState {
   const res = deps.spawnSync(
     "systemctl",
     [
@@ -477,26 +485,79 @@ function checkKillModeCgroup(
   );
   const props = parseSystemctlShow(res.stdout);
   const cgroup = props["ControlGroup"];
-  if (res.status !== 0 || props["LoadState"] !== "loaded" || !cgroup) return null;
+  if (res.status !== 0 || props["LoadState"] !== "loaded" || !cgroup) {
+    return { loaded: false };
+  }
+  return { loaded: true, cgroup, mainPid: Number.parseInt(props["MainPID"] ?? "", 10) };
+}
 
-  const mainPid = Number.parseInt(props["MainPID"] ?? "", 10);
-  // Wrap readFile in try/catch; return null on failure (cgroup.procs unreadable).
-  const readFile = (p: string): string | null => {
+// Wrap readFile in try/catch; the caller fails closed on null (cgroup.procs
+// unreadable).
+function cgroupReadFile(deps: InstallLaunchdDeps): (path: string) => string | null {
+  return (path) => {
     try {
-      return deps.fs.readFileSync(p, "utf8");
+      return deps.fs.readFileSync(path, "utf8");
     } catch {
       return null;
     }
   };
+}
+
+/** The mixed-mode rule: an unreadable cgroup, or any pid that is not MainPID. */
+function cgroupGuardProblem(
+  unitName: string,
+  cgroup: string,
+  mainPid: number,
+  readFile: (path: string) => string | null,
+): string | null {
   const procs = readCgroupProcs(cgroup, readFile);
   if (procs === null) {
-    return `refusing --kill-mode=mixed: cannot read ${targets.unitName}'s cgroup.procs (${cgroup}); keep --kill-mode=process`;
+    return `refusing --kill-mode=mixed: cannot read ${unitName}'s cgroup.procs (${cgroup}); keep --kill-mode=process`;
   }
   const others = mainPid > 0 ? procs.filter((p) => p !== mainPid) : procs;
   if (others.length > 0) {
-    return `refusing --kill-mode=mixed: ${targets.unitName} has ${String(others.length)} other process(es) in its cgroup (pid ${others.join(", ")}): the restart would kill them; keep --kill-mode=process until no engine runs in the agent cgroup`;
+    return `refusing --kill-mode=mixed: ${unitName} has ${String(others.length)} other process(es) in its cgroup (pid ${others.join(", ")}): the restart would kill them; keep --kill-mode=process until no engine runs in the agent cgroup`;
   }
   return null;
+}
+
+/**
+ * First-pass cgroup guard. Reports whether the unit was loaded with a
+ * ControlGroup so the pre-write re-check knows a vanished unit is a
+ * failure rather than an absence.
+ */
+function checkKillModeCgroup(
+  deps: InstallLaunchdDeps,
+  parsed: InstallSystemdFlags,
+  targets: InstallSystemdTargets,
+): { problem: string | null; loaded: boolean } {
+  if (parsed.killMode !== "mixed") return { problem: null, loaded: false };
+  const unit = readKillModeUnit(deps, parsed, targets);
+  if (!unit.loaded) return { problem: null, loaded: false };
+  return {
+    problem: cgroupGuardProblem(targets.unitName, unit.cgroup, unit.mainPid, cgroupReadFile(deps)),
+    loaded: true,
+  };
+}
+
+/** Same rule from fresh unit state; a unit loaded at the first check must stay readable. */
+function checkKillModeCgroupRecheck(
+  deps: InstallLaunchdDeps,
+  parsed: InstallSystemdFlags,
+  targets: InstallSystemdTargets,
+  loadedAtFirstCheck: boolean,
+): string | null {
+  if (parsed.killMode !== "mixed") return null;
+  const unit = readKillModeUnit(deps, parsed, targets);
+  if (!unit.loaded) {
+    if (!loadedAtFirstCheck) return null;
+    return (
+      `refusing --kill-mode=mixed: could not re-read ${targets.unitName} from systemd ` +
+      "(it was loaded at the first check), so its cgroup guard cannot be confirmed; " +
+      "keep --kill-mode=process"
+    );
+  }
+  return cgroupGuardProblem(targets.unitName, unit.cgroup, unit.mainPid, cgroupReadFile(deps));
 }
 
 // #806 phase 4: systemd applies EnvironmentFile= after Environment=, so an
@@ -529,24 +590,31 @@ function checkKillModeEnvFiles(
   );
 }
 
+interface InstallGuardResult {
+  /** 1 when the guard refused, null when it passed. */
+  exitCode: number | null;
+  /** Whether the first check saw the unit loaded with a ControlGroup. */
+  unitLoaded: boolean;
+}
+
 /** Pre-install guard for --kill-mode=mixed: env-file scope check, then the cgroup check. */
 function checkInstallGuard(
   deps: InstallLaunchdDeps,
   parsed: InstallSystemdFlags,
   targets: InstallSystemdTargets,
-): number | null {
+): InstallGuardResult {
   const envProblem = checkKillModeEnvFiles(deps, parsed);
   if (envProblem !== null) {
     deps.stderr(`agent install-systemd: ${envProblem}\n`);
-    return 1;
+    return { exitCode: 1, unitLoaded: false };
   }
-  if (parsed.dryRun) return null;
-  const guardProblem = checkKillModeCgroup(deps, parsed, targets);
-  if (guardProblem !== null) {
-    deps.stderr(`agent install-systemd: ${guardProblem}\n`);
-    return 1;
+  if (parsed.dryRun) return { exitCode: null, unitLoaded: false };
+  const guard = checkKillModeCgroup(deps, parsed, targets);
+  if (guard.problem !== null) {
+    deps.stderr(`agent install-systemd: ${guard.problem}\n`);
+    return { exitCode: 1, unitLoaded: guard.loaded };
   }
-  return null;
+  return { exitCode: null, unitLoaded: guard.loaded };
 }
 
 // -----------------------------------------------------------------------------
@@ -815,8 +883,8 @@ export async function runAgentInstallSystemd(
     return 1;
   }
 
-  const guardCode = checkInstallGuard(deps, parsed, targets);
-  if (guardCode !== null) return guardCode;
+  const guard = checkInstallGuard(deps, parsed, targets);
+  if (guard.exitCode !== null) return guard.exitCode;
 
   const installedPath = await resolveBinaryOrReport(deps, parsed, targets.installPath);
   if (installedPath === null) return 1;
@@ -836,6 +904,14 @@ export async function runAgentInstallSystemd(
   if (parsed.dryRun) {
     printSystemdDryRunPlan(deps, parsed, unit, targets);
     return 0;
+  }
+
+  // Last point where a refusal is free: nothing has been written and no
+  // daemon-reload, enable or restart has run yet.
+  const recheckProblem = checkKillModeCgroupRecheck(deps, parsed, targets, guard.unitLoaded);
+  if (recheckProblem !== null) {
+    deps.stderr(`agent install-systemd: ${recheckProblem}\n`);
+    return 1;
   }
 
   const result = await executeSystemdInstall({ deps, parsed, targets, unit });
