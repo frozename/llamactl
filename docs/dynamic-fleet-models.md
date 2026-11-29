@@ -743,6 +743,45 @@ model <m> workload <w>` when a baseline cell's run_id and model match
 The command opens the matrix db read-only and never writes the overrides
 file, the db, or any state — it is strictly read-only.
 
+### Reading the qualification flag in bench show, history and compare
+
+`llamactl bench show <target>` reads the target rel's effective stage through
+`catalogQualificationStages` (`packages/core/src/workloadRuntime.ts`): the catalog row's
+`qualification.stage`, overlaid first by the `applied` rows and then by the `pin` rows of
+the qualification overrides file. When that stage is `experimental` or `degraded`, the
+command prints a final `qualification=<stage>` line after
+`launch_args=`. Both records carry it: the tuned record and the
+`legacy` fallback record (`runShow`, `packages/cli/src/commands/bench.ts`).
+
+`llamactl bench history [target]` appends ` | qualification=<stage>` to the current and legacy rows whose
+rel is flagged, so a row that would otherwise print unchanged ends with the stage
+(`collectHistoryLines`, `packages/cli/src/commands/bench.ts`).
+
+`llamactl bench compare [class] [scope]` appends ` qualification=<stage>` after
+`model=<rel>`, on the tuned rows and on the rows listed under
+`missing_benchmarks:` (`qualificationSuffix`, `packages/cli/src/commands/bench.ts`). The
+order is unchanged: tuned rows still sort by `gen_tps`, then by prompt tokens per
+second, and the stage never takes part in the sort. The `vision=` continuation line
+under a tuned row carries no flag of its own.
+
+`qualificationFlag` passes through only the two stages that `/v1/models` acts on
+(`experimental` is served only on an exact model pin, and `degraded` is demoted behind
+healthy candidates); any other stage, or a rel with no stage, prints the unflagged line.
+`benchCompare` (`packages/core/src/bench/compare.ts`) carries every stage on
+`qualificationStage`, including a pinned `validated`, so the filtering to the two
+flagged stages happens in the CLI, not in core.
+
+The stage is the current one, not the stage at record time: a rel pinned
+`experimental` after it was benched is flagged on its older rows, and lifting that pin
+unflags them. The flag is a signal only. Which record is shown, the history filter, the
+20-row tail, the compare order and the exit code are all unchanged, and no bench file is
+rewritten.
+
+These three views are local: they read this node's bench TSVs
+(`llama-bench-profiles.tsv`, `llama-bench-history.tsv`, and for the vision rows
+`bench-vision.tsv`) and this node's qualification overrides file. Unlike `bench preset` and `bench vision`, they never dispatch to
+`--node`, so the stage they print is the one on the machine the command ran on.
+
 ### Demotion
 
 The optional `demotion` block on the promotion policy carries the floors
@@ -1059,6 +1098,48 @@ gate's re-parse of the policy refuses it; and, for `apply` only,
 row or the write fails. Only the Zod refusal guarantees that nothing was
 written; an IO failure says nothing about the file.
 
+### Qualification flags in the MCP promotions and bench history tools
+
+Both tools read this machine's files and take no node argument (Part of
+#518). Both flag the same two stages, `experimental` and `degraded`, and
+the flag never changes routing.
+
+`llamactl.promotions.list` (`packages/mcp/src/tools/reads.ts`) returns the
+`preset-overrides.tsv` rows as JSON, in file order. The rows pass through
+`flagPromotionStages` (`packages/core/src/presets.ts`) with the
+`catalogQualificationStages` map (`packages/core/src/workloadRuntime.ts`),
+which holds the catalog row's stage, overlaid first by the `applied` rows
+and then by the `pin` rows. A row whose rel's stage is `experimental` or
+`degraded` carries `qualificationStage` with that stage. Every other stage,
+and a rel with no stage, gets a plain copy with no extra key, so its JSON
+is unchanged. An `experimental` promotion is inert, because `resolvePreset`
+skips it and reports it on `skippedExperimental`; a `degraded` one is still
+served, but demoted. The key is a signal for the consumer only and never
+changes resolution.
+
+`llamactl.bench.history` (`packages/mcp/src/tools/operator.ts`) returns
+`count`, `total`, `legacyCount` and `rows`. The rows are the current
+bench-history rows only, filtered by an exact `rel` match when `rel` is
+given, sorted newest `updated_at` first and cut to the first `limit` rows
+(default 50, max 500). `total` counts the filtered rows, before that cut.
+Legacy rows are counted on `legacyCount` and are never returned, so they
+are never flagged. A row whose rel's stage is `experimental` or `degraded`
+carries `qualificationStage`: an experimental rel is served only on an exact
+model pin, and a degraded one is demoted behind healthy candidates. The
+stage is the current one, not the stage at record time, so re-pinning a rel
+restages every row that names it.
+
+The Ops Chat tools of the same names do not carry the flag
+(`packages/remote/src/ops-chat/dispatch.ts`): `llamactl.promotions.list`
+maps to the router's `promotions` query and `llamactl.bench.history` maps
+to `benchHistory` (`packages/remote/src/router.ts`), and both procedures
+return the rows without `qualificationStage`. `benchHistory` also returns
+the legacy rows, each marked `kind: "legacy"`, sorts them oldest first and
+returns the last `limit` rows.
+
+Covered by `packages/mcp/test/promotions-list-qualification-tool.test.ts`
+and `packages/mcp/test/bench-history-qualification-tool.test.ts`.
+
 ## Exclusive-window runbook
 
 Manual procedure, before DF-06 / #279 automates the swap.
@@ -1364,6 +1445,22 @@ line per row (`formatPromotionsList`). With no rows it prints
 `No preset promotions recorded` and exits 1, so an empty promotion list
 is a non-zero exit by design.
 
+On the local node, `catalog promotions` also flags a row whose rel's
+routing stage is `experimental` or `degraded` (Part of #518): the line
+ends with ` qualification=experimental` or ` qualification=degraded`.
+The CLI passes the `catalogQualificationStages` map
+(`packages/core/src/workloadRuntime.ts`) to `formatPromotionsList`. The
+stage is the catalog row's `qualification.stage`, replaced by an
+`applied` row and then by a `pin` row in the qualification overrides
+file. An `experimental` promotion is inert, because `resolvePreset`
+skips it and reports it on `skippedExperimental`; a `degraded` one is
+still served, but demoted. Any other stage, or a rel with no stage,
+prints the unflagged line. The suffix is an operator signal only and
+never changes resolution. With `--node <name>` naming a remote node,
+the rows come from that node's `promotions` query
+(`packages/remote/src/router.ts`) and print without the suffix, because
+the stage map is node-local.
+
 The CLI has no `unpromote` verb. A row is removed by one of three levers:
 the `promoteDelete` procedure (`packages/remote/src/router.ts`), the MCP
 tool `llamactl.catalog.promoteDelete`
@@ -1535,6 +1632,49 @@ lifecycle refuses with "... run the server externally"
 `packages/eval/src/matrix/lifecycle.ts`). The `gufo-glm53-exp`
 template is a `ModelHost` with `engine: llamacpp`, not the `gufo` engine.
 
+### Flag refusals for eval perf
+
+Flags are given as `--flag value` or `--flag=value`. Every refusal below
+prints `eval perf: <message>` on stderr and exits 1 (`parsePerfArgv`,
+`parseSingleArg` and `fail`, `packages/cli/src/commands/eval-perf.ts`).
+
+An unknown flag refuses with `eval perf: unknown flag '<arg>'`, so a
+mistyped flag never starts a suite. A bare argument refuses with
+`eval perf: unexpected argument '<arg>'`; `eval perf` takes no positional
+input. Giving the boolean a value refuses with
+`eval perf: --launch takes no value`: `--launch=1` is a refusal, not a
+truthy value.
+
+A valued flag given twice refuses with
+`eval perf: <flag> given more than once`, and a repeated boolean refuses
+with `eval perf: --launch given more than once`, so a later flag never
+silently overrides an earlier one.
+
+A valued flag with no value refuses with
+`eval perf: missing value for <flag>`, and so does one whose next token
+starts with `--` (`takeSeparateValue`). For example, `--quant --launch`
+refuses instead of taking `--launch` as the quant label. To pass launch
+flags that start with `--`, use the inline form, e.g.
+`--flags=--ctx-size 4096`. A separate value that starts with a single `-`
+is still taken as the value: `--pid -5` reaches the positive-integer check
+and refuses with `--pid must be a positive integer`.
+
+A blank or whitespace-only value for `--binary`, `--db`, `--gguf`,
+`--quant` or `--run-id` (`NON_BLANK_VALUE_FLAGS`, `isMissingValue`) also
+refuses with `missing value for <flag>`, because nothing validates them
+later: a blank `--db` would open an anonymous temp store, and a blank
+`--run-id` would store a run that no perf diff can address. The other
+valued flags refuse an empty value with their own message. `--flags=`
+stays an explicit empty launch-flag list, recorded as `flags: []` rather
+than null.
+
+The argv is parsed first in `runEvalPerf`, so every refusal here happens
+before the engine is contacted and before a perf store is opened.
+
+Coverage: `packages/cli/test/eval-perf-strict-flags.test.ts`. `perf-diff`
+applies the same contract with its own `perf-diff:` prefix, see
+[Comparing perf runs for an arm](#comparing-perf-runs-for-an-arm).
+
 ### Scheduled perf suites for an arm
 
 A schedule is the recurring alternative to `eval perf` for an arm that is
@@ -1616,6 +1756,25 @@ slot count; pass --slots <n> to measure c2/c4`. With a known count below
 a level, that level is recorded `unavailable` as `engine slots <n> <
 concurrency <level>` (`runConcurrencyLevel`,
 `packages/eval/src/perf/runner.ts`).
+
+Every stream in a burst must produce tokens. A stream's count is its
+`usage.completion_tokens`, or its count of content deltas when the
+engine sends no usage or no finite `completion_tokens` in it, and 0 for
+a response with no body
+(`readEventStream`, `packages/eval/src/perf/client.ts`). When any stream
+in a c1, c2 or c4 burst ends cleanly with zero or non-finite completion
+tokens, the whole level is recorded `unavailable` as `<empty> of <level>
+concurrent streams produced no completion tokens`
+(`runConcurrencyLevel`, `packages/eval/src/perf/runner.ts`). The empty
+streams are never averaged into the level's throughput: an empty stream
+is a broken serving path, not slow throughput, so one empty stream makes
+c2 or c4 `unavailable` rather than recording a low `c2_tps` or `c4_tps`.
+The other levels and the decode metrics are still recorded. A burst
+whose streams all produced tokens, but whose total tokens over elapsed
+seconds is not a positive finite number (zero or negative elapsed
+time), records `no measurable throughput`. These cases, the
+content-delta fallback and the body-less response are pinned in
+`packages/eval/test/perf/runner-concurrency-empty-stream.test.ts`.
 
 Without a declared count — that is, without `--slots`, scheduled suite
 runs set no slot count: the agent gateway forwards only `/v1/*`, so the

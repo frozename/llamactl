@@ -133,6 +133,7 @@ const LAUNCHD_PRINT = [
 interface FakeSystemInput {
   platform?: NodeJS.Platform;
   killMode?: string;
+  killModes?: string[];
   cgroupProcs?: number[] | null;
   loaded?: boolean;
   holder?: number | null;
@@ -160,12 +161,25 @@ function failOr(code: number, message: string): ExecResult {
   return { code, stdout: "", stderr: code === 0 ? "" : message };
 }
 
+function killModeForShow(input: FakeSystemInput, index: number): string {
+  if (input.killModes === undefined) return input.killMode ?? "process";
+  const clamped = Math.min(index, input.killModes.length - 1);
+  return input.killModes[clamped] ?? input.killMode ?? "process";
+}
+
 /** The fake systemctl / launchctl reply for one verb. */
-function fakeExecResult(input: FakeSystemInput, verb: string, line: string): ExecResult {
+function fakeExecResult(
+  input: FakeSystemInput,
+  verb: string,
+  line: string,
+  nextShowIndex: () => number,
+): ExecResult {
   const loaded = input.loaded ?? true;
   switch (verb) {
     case "show":
-      return loaded ? ok(systemdShow(input.killMode ?? "process")) : ok("LoadState=not-found\n");
+      return loaded
+        ? ok(systemdShow(killModeForShow(input, nextShowIndex())))
+        : ok("LoadState=not-found\n");
     case "cat":
       return ok("[Service]\nStandardOutput=journal\n");
     case "print":
@@ -188,13 +202,19 @@ function fakeSystem(input: FakeSystemInput = {}): FakeSystem {
   const stderr: string[] = [];
   let holder = input.holder === undefined ? MAIN_PID : input.holder;
   let t = 0;
+  let showCalls = 0;
+  const nextShowIndex = (): number => {
+    const index = showCalls;
+    showCalls += 1;
+    return index;
+  };
   const procs = input.cgroupProcs === undefined ? [MAIN_PID] : input.cgroupProcs;
   const system: HandoverSystem = {
     exec: (argv): Promise<ExecResult> => {
       const line = argv.join(" ");
       execs.push(line);
       const verb = argv[0] === "systemctl" ? argv[2] : argv[1];
-      const result = fakeExecResult(input, verb ?? "", line);
+      const result = fakeExecResult(input, verb ?? "", line, nextShowIndex);
       if (result.code === 0 && (verb === "stop" || verb === "bootout")) {
         if (input.releaseOnStop !== false) holder = null;
       }
@@ -473,6 +493,57 @@ describe("handoverKillModeProblem", () => {
         plistPath: null,
       }),
     ).toBeNull();
+  });
+});
+
+describe("a loaded systemd controller unit whose KillMode cannot be read", () => {
+  test("checkLocalController refuses it and names KillMode=process as the remedy", async () => {
+    const fake = fakeSystem({ killMode: "", cgroupProcs: [MAIN_PID, ENGINE_PID] });
+
+    const problem = await checkLocalController(workloadsDir, OPTIONS, fake.system);
+
+    expect(problem).not.toBeNull();
+    expect(problem).toContain(UNIT);
+    expect(problem).toContain("KillMode");
+    expect(problem).toContain("KillMode=process");
+    expect(mutatingExecs(fake.execs)).toEqual([]);
+  });
+
+  test("stopLocalController refuses before systemctl stop or disable", async () => {
+    const fake = fakeSystem({ killMode: "" });
+
+    const result = await stopLocalController(workloadsDir, OPTIONS, fake.system);
+
+    expect(result.ok).toBe(false);
+    expect(result.detail).toContain(UNIT);
+    expect(result.detail).toContain("KillMode");
+    expect(mutatingExecs(fake.execs)).toEqual([]);
+  });
+
+  test("the production deps re-read KillMode immediately before stopping", async () => {
+    modelHostStore.saveModelHost(host("a"), workloadsDir);
+    const fake = fakeSystem({
+      killModes: ["process", ""],
+      central: adoptingCentral(),
+      engines: { a: { pid: ENGINE_PID, specHash: hashOf(host("a")) } },
+    });
+
+    const code = await runControllerHandover(
+      OPTIONS,
+      defaultHandoverDeps(workloadsDir, OPTIONS, fake.system),
+    );
+
+    expect(code).toBe(1);
+    expect(fake.stderr.join("\n")).toContain("KillMode");
+    expect(fake.stderr.join("\n")).toContain("still running");
+    expect(mutatingExecs(fake.execs)).toEqual([]);
+  });
+
+  test("launchd pin: jobs carry no KillMode, so the check passes and stop succeeds", async () => {
+    const fake = fakeSystem({ platform: "darwin" });
+
+    expect(await checkLocalController(workloadsDir, OPTIONS, fake.system)).toBeNull();
+    expect((await stopLocalController(workloadsDir, OPTIONS, fake.system)).ok).toBe(true);
   });
 });
 
