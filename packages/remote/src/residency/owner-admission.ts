@@ -24,6 +24,7 @@ import type { OwnerActivity } from "./owner-activity.js";
 
 import { bearerFromHeader } from "../server/auth.js";
 import { admissionErrorResponse } from "../server/chat-admission.js";
+import { cancelCountedPeerEngine } from "./counted-peer-cancellation.js";
 import { readChatInputTokens } from "./owner-chat-input-tokens.js";
 import { boundOwnerRequest, type OwnerRequestBounds } from "./owner-request-bounds.js";
 import {
@@ -138,12 +139,17 @@ function fence(group: ExecutionGroup): void {
   group.unconfirmed.abort();
 }
 
+type CancelEngineBody = (
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+) => Promise<boolean | undefined>;
+
 /** A disconnected client must not make a still-running engine slot available. */
 function bindEngineBody(
   response: Response,
   dispatch: LocalEngineDispatch,
   hard: AbortSignal,
   finish: (confirmed: boolean) => void,
+  cancelEngine?: CancelEngineBody,
 ): Response {
   if (response.body === null) {
     finish(!hard.aborted);
@@ -152,6 +158,8 @@ function bindEngineBody(
   const reader = response.body.getReader();
   const client = dispatch.clientSignal;
   let detached = false;
+  let receivedOutput = false;
+  let aborting = false;
   let settled = false;
   let reading = Promise.resolve();
   let output: ReadableStreamDefaultController<Uint8Array>;
@@ -166,25 +174,46 @@ function bindEngineBody(
   const read = async (): Promise<void> => {
     try {
       const chunk = await reader.read();
-      if (settled) return;
+      if (settled || aborting) return;
       if (chunk.done) {
         settle(!hard.aborted);
         if (!detached) output.close();
       } else if (!detached) {
+        receivedOutput ||= chunk.value.byteLength > 0;
         output.enqueue(chunk.value);
       }
     } catch (error) {
-      if (settled) return;
+      if (settled || aborting) return;
       settle(false);
       if (!detached) output.error(error);
     }
   };
-  const detach = (): void => {
-    if (detached || settled) return;
-    detached = true;
+  const drain = (): void => {
     void reading.then(async () => {
       while (!settled) await read();
     });
+  };
+  const detach = (): void => {
+    if (detached || settled) return;
+    detached = true;
+    if (cancelEngine === undefined || !receivedOutput) {
+      drain();
+      return;
+    }
+    aborting = true;
+    void cancelEngine(reader).then(
+      (confirmed) => {
+        if (confirmed !== undefined) {
+          settle(confirmed);
+          return;
+        }
+        aborting = false;
+        drain();
+      },
+      () => {
+        settle(false);
+      },
+    );
   };
   const clientAbort = (): void => {
     if (detached || settled) return;
@@ -307,6 +336,40 @@ function selectOwnerDial(
   return transport;
 }
 
+async function forwardEngineResponse(
+  dispatch: LocalEngineDispatch,
+  hard: AbortSignal,
+  finish: (confirmed: boolean) => void,
+  transport: typeof fetch | undefined,
+  body: string | undefined,
+): Promise<Response> {
+  const peerChat =
+    body !== undefined &&
+    dispatch.pretokenizedCompletion === true &&
+    "scope" in dispatch.principal &&
+    dispatch.principal.service === "peer-cold";
+  const abort = peerChat ? new AbortController() : undefined;
+  const signal = abort === undefined ? hard : AbortSignal.any([hard, abort.signal]);
+  const response = await dispatch.send(signal, body, transport);
+  const isEventStream =
+    response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ===
+    "text/event-stream";
+  const cancel: CancelEngineBody | undefined =
+    abort !== undefined && response.ok && isEventStream
+      ? async (reader): Promise<boolean | undefined> =>
+          await cancelCountedPeerEngine(
+            dispatch,
+            hard,
+            async (): Promise<void> => {
+              abort.abort();
+              await reader.cancel().catch(() => undefined);
+            },
+            transport,
+          )
+      : undefined;
+  return bindEngineBody(response, dispatch, hard, finish, cancel);
+}
+
 async function forwardGranted(
   group: ExecutionGroup,
   dispatch: LocalEngineDispatch,
@@ -386,8 +449,13 @@ async function forwardGranted(
           return refusal;
         }
       }
-      const response = await dispatch.send(engineSignal, countedChat?.body, transport);
-      return bindEngineBody(response, dispatch, engineSignal, complete);
+      return await forwardEngineResponse(
+        dispatch,
+        engineSignal,
+        complete,
+        transport,
+        countedChat?.body,
+      );
     } catch {
       complete(false);
       return fencedResponse();

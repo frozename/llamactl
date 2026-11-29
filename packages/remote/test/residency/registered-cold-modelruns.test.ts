@@ -7,6 +7,7 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { connect as connectTls } from "node:tls";
 
 import type { RunningAgent, StartAgentOptions } from "../../src/server/serve.js";
 
@@ -73,9 +74,16 @@ async function fixtureEngine(
   const program = `
     import { appendFileSync, existsSync } from "node:fs";
     appendFileSync(${JSON.stringify(starts)}, "start\\n");
+    let streaming = false;
+    let cancelled = false;
     const listen = () => Bun.serve({hostname:"127.0.0.1", port:${String(port)},
       async fetch(req) {
         const path = new URL(req.url).pathname;
+        if (path === "/slots") {
+          appendFileSync(${JSON.stringify(join(dir, "cancel-slot-probes"))}, "probe\\n");
+          if (cancelled && existsSync(${JSON.stringify(join(dir, "release-cancelled-slot"))})) streaming = false;
+          return Response.json([{ id: 0, is_processing: streaming }]);
+        }
         if (path === "/v1/completions") return Response.json({fixture:"managed-owner"});
         if (!path.startsWith("/v1/chat/completions")) return new Response("ok");
         const body = await req.text();
@@ -92,6 +100,28 @@ async function fixtureEngine(
           return Response.json({object:"response.input_tokens",input_tokens:content === "over" ? 128 : 4});
         }
         const generated = JSON.parse(body);
+        if (generated.messages[0].content === "cancel-stream") {
+          streaming = true;
+          cancelled = false;
+          let timer;
+          const cancel = () => {
+            if (cancelled || !streaming) return;
+            cancelled = true;
+            clearTimeout(timer);
+            appendFileSync(${JSON.stringify(join(dir, "engine-stream-cancelled"))}, "cancelled");
+          };
+          req.signal.addEventListener("abort", cancel, { once: true });
+          return new Response(new ReadableStream({
+            start(output) {
+              output.enqueue(new TextEncoder().encode("data: fixture cancel chunk\\n\\n"));
+              timer = setTimeout(() => {
+                streaming = false;
+                output.close();
+              }, 8000);
+            },
+            cancel,
+          }), {headers: { "content-type": "text/event-stream" }});
+        }
         if (generated.tools) {
           const finished = generated.messages.some((message) => message.role === "tool");
           const message = finished
@@ -527,6 +557,67 @@ async function assertPeerToolTurns(
   );
 }
 
+async function assertPeerStreamCancellation(
+  gateway: string,
+  ca: string,
+  bearer: string,
+  dir: string,
+): Promise<void> {
+  const socket = connectTls({ host: "127.0.0.1", port: Number(new URL(gateway).port), ca });
+  const first = Promise.withResolvers<boolean>();
+  const body = JSON.stringify({
+    model: REL,
+    messages: [{ role: "user", content: "cancel-stream" }],
+    max_tokens: 3,
+    stream: true,
+  });
+  let received = "";
+  socket.on("error", first.reject);
+  socket.on("close", () => {
+    first.resolve(false);
+  });
+  socket.on("data", (data: Buffer) => {
+    received += data.toString();
+    if (received.includes("data: fixture cancel chunk")) first.resolve(true);
+  });
+  try {
+    socket.write(
+      [
+        "POST /v1/chat/completions HTTP/1.1",
+        "Host: 127.0.0.1",
+        `Authorization: Bearer ${bearer}`,
+        "Content-Type: application/json",
+        `Content-Length: ${String(Buffer.byteLength(body))}`,
+        "",
+        body,
+      ].join("\r\n"),
+    );
+    expect(await first.promise).toBe(true);
+    expect(received).toContain("HTTP/1.1 200");
+    expect(getResidencyLeaseRegistry()?.snapshot("enabled").active).toHaveLength(1);
+  } finally {
+    socket.destroy();
+  }
+  await waitFor(
+    () => existsSync(join(dir, "engine-stream-cancelled")),
+    "engine socket cancellation",
+    2500,
+  );
+  const probes = join(dir, "cancel-slot-probes");
+  await waitFor(
+    () => existsSync(probes) && readFileSync(probes, "utf8").split("\n").length > 2,
+    "post-disconnect engine slot verification",
+    1500,
+  );
+  expect(getResidencyLeaseRegistry()?.snapshot("enabled").active).toHaveLength(1);
+  writeFileSync(join(dir, "release-cancelled-slot"), "");
+  await waitFor(
+    () => getResidencyLeaseRegistry()?.snapshot("enabled").active.length === 0,
+    "confirmed owner lease release",
+    2500,
+  );
+}
+
 test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
   "an authenticated HTTPS gateway routes cold and warm chat past an unmanaged peer",
   async () => {
@@ -687,6 +778,10 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
         expected("peer warm", "/v1/chat/completions"),
         expected("over", "/v1/chat/completions/input_tokens"),
       ]);
+      await assertPeerStreamCancellation(gatewayUrl, gatewayCert.certPem, gatewayToken, dir);
+      expect(
+        (await request(gatewayUrl, gatewayCert.certPem, gatewayToken, "after cancel")).status,
+      ).toBe(200);
     } finally {
       if (gateway !== undefined) {
         gateway.kill();
