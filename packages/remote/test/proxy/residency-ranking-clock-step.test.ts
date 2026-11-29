@@ -111,6 +111,28 @@ describe("createResidencyRankingSource clock steps (#519)", () => {
     expect(rig.counters).toEqual({ listNodeRuns: 2, readStore: 2 });
   });
 
+  test("a 1 ms backward clock step re-reads the NodeRun and the store", () => {
+    const rig = clockStepRig([nodeRun("n1", { coldLoadPenaltyMs: 120_000 })]);
+
+    rig.readBoth();
+    expect(rig.counters).toEqual({ listNodeRuns: 1, readStore: 1 });
+
+    rig.setClock(NOW - 1);
+    rig.source.policy();
+    expect(rig.counters).toEqual({ listNodeRuns: 2, readStore: 2 });
+  });
+
+  test("a backward clock step of ttl - 1 ms re-reads the NodeRun and the store", () => {
+    const rig = clockStepRig([nodeRun("n1", { coldLoadPenaltyMs: 120_000 })]);
+
+    rig.readBoth();
+    expect(rig.counters).toEqual({ listNodeRuns: 1, readStore: 1 });
+
+    rig.setClock(NOW - (TTL - 1));
+    rig.source.policy();
+    expect(rig.counters).toEqual({ listNodeRuns: 2, readStore: 2 });
+  });
+
   test("a knob edited before a backward step reaches ranking", () => {
     const rig = clockStepRig([nodeRun("n1", { coldLoadPenaltyMs: 120_000 })]);
 
