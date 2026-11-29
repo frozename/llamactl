@@ -309,3 +309,37 @@ export function formatPromotionsList(
     })
     .join("\n");
 }
+
+/** A promotion row with the routing stage attached, when there is one to show. */
+export type FlaggedPresetOverride = PresetOverride & {
+  qualificationStage?: "experimental" | "degraded";
+};
+
+/**
+ * Machine-facing twin of {@link formatPromotionsList}: copy the rows in
+ * input order, attaching `qualificationStage` to the ones the consumer
+ * has to interpret.
+ *
+ * Part of #518: the routing stage is the catalog stage overlaid by
+ * qualification `applied` and `pin` overrides. The caller supplies that
+ * map (`workloadRuntime.catalogQualificationStages`) instead of this
+ * module fetching it, so the row transform stays independent of the
+ * `workloadRuntime` cycle noted above. A row whose stage is
+ * `experimental` becomes inert, because
+ * `resolvePreset` skips it (`skippedExperimental`); a `degraded` row is
+ * still served, but demoted. Every other stage and an unmapped rel get a
+ * plain `{ ...row }` copy with no extra key, so its JSON stays
+ * byte-identical. The key is a signal for the consumer only; it never
+ * changes resolution.
+ */
+export function flagPromotionStages(
+  overrides: readonly PresetOverride[],
+  stages: ReadonlyMap<string, string>,
+): FlaggedPresetOverride[] {
+  return overrides.map((row) => {
+    const stage = stages.get(row.rel);
+    return stage === "experimental" || stage === "degraded"
+      ? { ...row, qualificationStage: stage }
+      : { ...row };
+  });
+}

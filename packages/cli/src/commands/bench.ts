@@ -1,6 +1,14 @@
 import type { ModelClass } from "@llamactl/core";
 
-import { bench, build, catalog, ctx, env as envMod, target as targetMod } from "@llamactl/core";
+import {
+  bench,
+  build,
+  catalog,
+  ctx,
+  env as envMod,
+  target as targetMod,
+  workloadRuntime,
+} from "@llamactl/core";
 import { defaultResidencyStorePath, exclusiveGroupLaunchRefusal } from "@llamactl/remote";
 
 import {
@@ -21,10 +29,21 @@ Subcommands:
                             target may be a named preset (best, vision, fast,
                             balanced, qwen, qwen27, etc.), a rel path, or
                             'current' (default) to use LOCAL_AI_SOURCE_MODEL.
+                            When the target rel's effective stage (catalog stage
+                            with qualification pin/applied overrides, #518) is
+                            experimental or degraded, a final
+                            'qualification=<stage>' line follows launch_args.
+                            The stage is the current one, not the stage at
+                            record time.
 
   history [target]          Print the 20 most recent bench-history rows.
                             target 'all' (default) shows every model; any
                             other value filters to that rel.
+                            When a row's rel has an effective stage (catalog
+                            stage with qualification pin/applied overrides,
+                            #518) of experimental or degraded, the row ends with
+                            '| qualification=<stage>'. The stage is the current
+                            one, not the stage at record time.
 
   compare [class] [scope]   Side-by-side view of tuned bench + vision rows for
                             every catalog entry. class and scope default to 'all'.
@@ -63,24 +82,36 @@ function printShow(opts: {
   prompt_ts: number | string;
   updated_at: string;
   launch_args: string;
+  qualification?: string | null;
 }): void {
-  const { machine, rel, mode, ctx, build, profile, gen_ts, prompt_ts, updated_at, launch_args } =
-    opts;
-  process.stdout.write(
-    [
-      `machine=${machine}`,
-      `model=${rel}`,
-      `mode=${mode}`,
-      `ctx=${ctx}`,
-      `build=${build}`,
-      `profile=${profile}`,
-      `gen_tps=${String(gen_ts)}`,
-      `prompt_tps=${String(prompt_ts)}`,
-      `updated_at=${updated_at}`,
-      `launch_args=${launch_args}`,
-      "",
-    ].join("\n"),
-  );
+  const {
+    machine,
+    rel,
+    mode,
+    ctx,
+    build,
+    profile,
+    gen_ts,
+    prompt_ts,
+    updated_at,
+    launch_args,
+    qualification,
+  } = opts;
+  const lines = [
+    `machine=${machine}`,
+    `model=${rel}`,
+    `mode=${mode}`,
+    `ctx=${ctx}`,
+    `build=${build}`,
+    `profile=${profile}`,
+    `gen_tps=${String(gen_ts)}`,
+    `prompt_tps=${String(prompt_ts)}`,
+    `updated_at=${updated_at}`,
+    `launch_args=${launch_args}`,
+  ];
+  if (qualification) lines.push(`qualification=${qualification}`);
+  lines.push("");
+  process.stdout.write(lines.join("\n"));
 }
 
 // eslint-disable-next-line @typescript-eslint/require-await -- Async signature mirrors the command or client interface.
@@ -98,6 +129,7 @@ async function runShow(args: string[]): Promise<number> {
   }
 
   const resolved = envMod.resolveEnv();
+  const stage = qualificationFlag(workloadRuntime.catalogQualificationStages(resolved).get(rel));
   const rows = bench.readBenchProfiles(bench.benchProfileFile(resolved));
   const mode = bench.defaultModeForRel(rel, resolved);
   const ctxValue = ctx.ctxForModel(rel, resolved);
@@ -123,6 +155,7 @@ async function runShow(args: string[]): Promise<number> {
       prompt_ts: row.prompt_ts,
       updated_at: row.updated_at,
       launch_args: bench.serverProfileArgs(row.profile),
+      qualification: stage,
     });
     return 0;
   }
@@ -140,6 +173,7 @@ async function runShow(args: string[]): Promise<number> {
       prompt_ts: legacy.prompt_ts,
       updated_at: legacy.updated_at,
       launch_args: bench.serverProfileArgs(legacy.profile),
+      qualification: stage,
     });
     return 0;
   }
@@ -158,6 +192,7 @@ async function runHistory(args: string[]): Promise<number> {
   const targetArg = args[0] ?? "all";
   const resolved = envMod.resolveEnv();
   const rows = bench.readBenchHistory(bench.benchHistoryFile(resolved));
+  const stages = workloadRuntime.catalogQualificationStages(resolved);
 
   let filterRel: string | null = null;
   if (targetArg !== "all" && targetArg !== "") {
@@ -169,7 +204,7 @@ async function runHistory(args: string[]): Promise<number> {
     filterRel = rel;
   }
 
-  const lines = collectHistoryLines(rows, filterRel);
+  const lines = collectHistoryLines(rows, filterRel, stages);
 
   if (lines.length === 0 && rows.current.length === 0 && rows.legacy.length === 0) {
     process.stdout.write("No benchmark history recorded yet\n");
@@ -193,20 +228,25 @@ type HistoryLine = { updated_at: string; text: string };
 function collectHistoryLines(
   rows: ReturnType<typeof bench.readBenchHistory>,
   filterRel: string | null,
+  stages: ReadonlyMap<string, string>,
 ): HistoryLine[] {
   const lines: HistoryLine[] = [];
+  const suffixFor = (rel: string): string => {
+    const stage = qualificationFlag(stages.get(rel));
+    return stage === null ? "" : ` | qualification=${stage}`;
+  };
   for (const r of rows.current) {
     if (filterRel && r.rel !== filterRel) continue;
     lines.push({
       updated_at: r.updated_at,
-      text: `${r.updated_at} | ${r.machine} | model=${r.rel} | mode=${r.mode} | ctx=${r.ctx} | build=${r.build} | profile=${r.profile} | gen_tps=${r.gen_ts} | prompt_tps=${r.prompt_ts} | launch_args=${r.launch_args}`,
+      text: `${r.updated_at} | ${r.machine} | model=${r.rel} | mode=${r.mode} | ctx=${r.ctx} | build=${r.build} | profile=${r.profile} | gen_tps=${r.gen_ts} | prompt_tps=${r.prompt_ts} | launch_args=${r.launch_args}${suffixFor(r.rel)}`,
     });
   }
   for (const r of rows.legacy) {
     if (filterRel && r.rel !== filterRel) continue;
     lines.push({
       updated_at: r.updated_at,
-      text: `${r.updated_at} | legacy | model=${r.rel} | profile=${r.profile} | gen_tps=${r.gen_ts} | prompt_tps=${r.prompt_ts} | launch_args=${r.launch_args}`,
+      text: `${r.updated_at} | legacy | model=${r.rel} | profile=${r.profile} | gen_tps=${r.gen_ts} | prompt_tps=${r.prompt_ts} | launch_args=${r.launch_args}${suffixFor(r.rel)}`,
     });
   }
   return lines;
@@ -241,13 +281,17 @@ function compareTunedRows(a: { tuned: Tuned }, b: { tuned: Tuned }): number {
 }
 
 /**
- * Suffix for the two routing-relevant stages (#518): /v1/models excludes an
- * experimental rel except on an exact pin and demotes a degraded one, so
- * compare surfaces exactly those two and leaves every other stage silent.
+ * The two routing-relevant stages (#518): /v1/models excludes an experimental
+ * rel except on an exact pin and demotes a degraded one, so every bench view
+ * surfaces exactly those two and leaves every other stage silent.
  */
+function qualificationFlag(stage: string | undefined): string | null {
+  return stage === "experimental" || stage === "degraded" ? stage : null;
+}
+
 function qualificationSuffix(row: bench.BenchCompareRow): string {
-  const stage = row.qualificationStage;
-  return stage === "experimental" || stage === "degraded" ? ` qualification=${stage}` : "";
+  const stage = qualificationFlag(row.qualificationStage);
+  return stage === null ? "" : ` qualification=${stage}`;
 }
 
 function printTunedCompareRow(row: bench.BenchCompareRow, tuned: Tuned): void {
