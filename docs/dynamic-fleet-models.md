@@ -782,6 +782,44 @@ These three views are local: they read this node's bench TSVs
 `bench-vision.tsv`) and this node's qualification overrides file. Unlike `bench preset` and `bench vision`, they never dispatch to
 `--node`, so the stage they print is the one on the machine the command ran on.
 
+### Reading the qualification flag in candidate test and workload.list
+
+`llamactl candidate test <hf-repo> [gguf-file] [profile]` ends its human summary with a
+`compare:` table. Each tuned row appends ` qualification=<stage>` after `model=<rel>`, but
+only when that rel's stage is `experimental` or `degraded` (`formatCandidateCompareTable`,
+`packages/cli/src/commands/candidate.ts`). The suffix comes from the same `qualificationSuffix`
+that `bench compare` uses (`packages/cli/src/commands/bench.ts`), so both tables flag the same
+two stages the same way. The table lists tuned rows only: the untuned rel rows that
+`bench compare` prints under `missing_benchmarks:` are left out here, so they carry no flag.
+The `vision=` continuation line under a tuned row carries no flag of its own. The `--help`
+text describes the suffix.
+
+`--json` prints the pipeline result unchanged. Its compare rows come from `benchCompare`
+(`packages/core/src/bench/compare.ts`), filtered to the candidate's class, and they carry
+every stage on `qualificationStage`, including a pinned `validated`, so the filtering to the
+two flagged stages happens only in the human table. With `--node`, the target agent's
+`candidateTestRun` subscription (`packages/remote/src/router.ts`) runs the pipeline and builds
+the compare rows, so the stage is the one from that node's catalog and qualification overrides
+file.
+
+The MCP tool `llamactl.workload.list` (`packages/mcp/src/tools/reads.ts`) returns `count` and
+`workloads`: the ModelRun and ModelHost rows sorted by `name`. Each row passes through
+`withQualificationStage`, using the `catalogQualificationStages` map
+(`packages/core/src/workloadRuntime.ts`), which holds the catalog row's stage, overlaid by the
+`applied` rows and then by the `pin` rows. A row whose rel is `experimental` or `degraded`
+gains `qualificationStage`. Every other row is returned as-is, so its JSON is byte-identical to
+before. A ModelRun's rel is its target value. A ModelHost row is keyed by `hostedModels[0]`,
+the first hosted rel, so a later hosted model never flags the row, and a host with no hosted
+models has rel "" and is never flagged. The tool description says this too. An experimental
+workload is served only on an exact model pin, and a degraded one is served but ranked behind
+healthy routes.
+
+The flag is a signal only: it never changes routing, the sorting, the exit code or any file. It
+shows the current stage, not the stage at bench or apply time, so a rel pinned `experimental`
+after its workload was created is flagged on the next call, and lifting the pin unflags it.
+Coverage: `packages/cli/test/candidate-compare-qualification.test.ts` and
+`packages/mcp/test/workload-list-qualification-tool.test.ts`.
+
 ### Demotion
 
 The optional `demotion` block on the promotion policy carries the floors
@@ -1097,6 +1135,48 @@ gate's re-parse of the policy refuses it; and, for `apply` only,
 `cannot record applied stage: <detail>` when `writeAppliedStage` refuses the
 row or the write fails. Only the Zod refusal guarantees that nothing was
 written; an IO failure says nothing about the file.
+
+### Qualification flags in the MCP promotions and bench history tools
+
+Both tools read this machine's files and take no node argument (Part of
+#518). Both flag the same two stages, `experimental` and `degraded`, and
+the flag never changes routing.
+
+`llamactl.promotions.list` (`packages/mcp/src/tools/reads.ts`) returns the
+`preset-overrides.tsv` rows as JSON, in file order. The rows pass through
+`flagPromotionStages` (`packages/core/src/presets.ts`) with the
+`catalogQualificationStages` map (`packages/core/src/workloadRuntime.ts`),
+which holds the catalog row's stage, overlaid first by the `applied` rows
+and then by the `pin` rows. A row whose rel's stage is `experimental` or
+`degraded` carries `qualificationStage` with that stage. Every other stage,
+and a rel with no stage, gets a plain copy with no extra key, so its JSON
+is unchanged. An `experimental` promotion is inert, because `resolvePreset`
+skips it and reports it on `skippedExperimental`; a `degraded` one is still
+served, but demoted. The key is a signal for the consumer only and never
+changes resolution.
+
+`llamactl.bench.history` (`packages/mcp/src/tools/operator.ts`) returns
+`count`, `total`, `legacyCount` and `rows`. The rows are the current
+bench-history rows only, filtered by an exact `rel` match when `rel` is
+given, sorted newest `updated_at` first and cut to the first `limit` rows
+(default 50, max 500). `total` counts the filtered rows, before that cut.
+Legacy rows are counted on `legacyCount` and are never returned, so they
+are never flagged. A row whose rel's stage is `experimental` or `degraded`
+carries `qualificationStage`: an experimental rel is served only on an exact
+model pin, and a degraded one is demoted behind healthy candidates. The
+stage is the current one, not the stage at record time, so re-pinning a rel
+restages every row that names it.
+
+The Ops Chat tools of the same names do not carry the flag
+(`packages/remote/src/ops-chat/dispatch.ts`): `llamactl.promotions.list`
+maps to the router's `promotions` query and `llamactl.bench.history` maps
+to `benchHistory` (`packages/remote/src/router.ts`), and both procedures
+return the rows without `qualificationStage`. `benchHistory` also returns
+the legacy rows, each marked `kind: "legacy"`, sorts them oldest first and
+returns the last `limit` rows.
+
+Covered by `packages/mcp/test/promotions-list-qualification-tool.test.ts`
+and `packages/mcp/test/bench-history-qualification-tool.test.ts`.
 
 ## Exclusive-window runbook
 
@@ -1590,6 +1670,49 @@ lifecycle refuses with "... run the server externally"
 `packages/eval/src/matrix/lifecycle.ts`). The `gufo-glm53-exp`
 template is a `ModelHost` with `engine: llamacpp`, not the `gufo` engine.
 
+### Flag refusals for eval perf
+
+Flags are given as `--flag value` or `--flag=value`. Every refusal below
+prints `eval perf: <message>` on stderr and exits 1 (`parsePerfArgv`,
+`parseSingleArg` and `fail`, `packages/cli/src/commands/eval-perf.ts`).
+
+An unknown flag refuses with `eval perf: unknown flag '<arg>'`, so a
+mistyped flag never starts a suite. A bare argument refuses with
+`eval perf: unexpected argument '<arg>'`; `eval perf` takes no positional
+input. Giving the boolean a value refuses with
+`eval perf: --launch takes no value`: `--launch=1` is a refusal, not a
+truthy value.
+
+A valued flag given twice refuses with
+`eval perf: <flag> given more than once`, and a repeated boolean refuses
+with `eval perf: --launch given more than once`, so a later flag never
+silently overrides an earlier one.
+
+A valued flag with no value refuses with
+`eval perf: missing value for <flag>`, and so does one whose next token
+starts with `--` (`takeSeparateValue`). For example, `--quant --launch`
+refuses instead of taking `--launch` as the quant label. To pass launch
+flags that start with `--`, use the inline form, e.g.
+`--flags=--ctx-size 4096`. A separate value that starts with a single `-`
+is still taken as the value: `--pid -5` reaches the positive-integer check
+and refuses with `--pid must be a positive integer`.
+
+A blank or whitespace-only value for `--binary`, `--db`, `--gguf`,
+`--quant` or `--run-id` (`NON_BLANK_VALUE_FLAGS`, `isMissingValue`) also
+refuses with `missing value for <flag>`, because nothing validates them
+later: a blank `--db` would open an anonymous temp store, and a blank
+`--run-id` would store a run that no perf diff can address. The other
+valued flags refuse an empty value with their own message. `--flags=`
+stays an explicit empty launch-flag list, recorded as `flags: []` rather
+than null.
+
+The argv is parsed first in `runEvalPerf`, so every refusal here happens
+before the engine is contacted and before a perf store is opened.
+
+Coverage: `packages/cli/test/eval-perf-strict-flags.test.ts`. `perf-diff`
+applies the same contract with its own `perf-diff:` prefix, see
+[Comparing perf runs for an arm](#comparing-perf-runs-for-an-arm).
+
 ### Scheduled perf suites for an arm
 
 A schedule is the recurring alternative to `eval perf` for an arm that is
@@ -1930,8 +2053,12 @@ evidence on an arm, run `llamactl eval perf` against the engine's own URL.
 
 Prefill runs after the load phase. The model context comes from the suite's
 `ctx` option (`--ctx` on `eval perf`), then the provenance `ctx`, then the
-first `/v1/models` entry's `context_length`, `max_model_len`, `meta.n_ctx` or
-`meta.n_ctx_train` (`resolveModelCtx`, `packages/eval/src/perf/runner.ts`).
+`context_length`, `max_model_len`, `meta.n_ctx` or `meta.n_ctx_train` of the
+`/v1/models` entry whose `id` is the suite's model name, or of the only entry
+when the engine lists exactly one (`resolveModelCtx`,
+`packages/eval/src/perf/runner.ts`). When the engine lists several entries and
+none has that `id`, no context is resolved; another served model's context is
+never borrowed.
 With `--launch`, the suite `ctx` is the launch flags' context size instead of
 `--ctx` (see Measured load with --launch).
 With no context, each of `prefill_4k_tps`, `prefill_16k_tps`,
