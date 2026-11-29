@@ -4,15 +4,36 @@ import { isAbsolute, relative, resolve } from "node:path";
 
 import type { ModelSpec } from "./types.js";
 
+import { realpathSync } from "../safe-fs.js";
+
+/**
+ * #517: `ggufPath` relative to `root` with symlinks resolved on both sides, or
+ * null when either path does not resolve or the resolved gguf is not beneath
+ * the resolved root. Never throws: a missing root or gguf is a miss, not an error.
+ */
+function realRelUnder(root: string, ggufPath: string): string | null {
+  try {
+    const realRoot = realpathSync(resolve(root));
+    const realGguf = realpathSync(resolve(ggufPath));
+    const r = relative(realRoot, realGguf);
+    return r !== "" && !r.startsWith("..") && !isAbsolute(r) ? r : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * #517: the pre-spawn exclusive-group gate shared by the eval matrix runner and
  * `llamactl eval perf --launch`. The residency group comes from the catalog row
  * of `ggufPath` under the resolved `LLAMA_CPP_MODELS` (the variable when set and
  * non-empty, else the test-profile default, else `$LLAMA_CPP_ROOT/models` /
  * `$DEV_STORAGE/ai-models/llama.cpp/models`), so a boot launched without the
- * variable exported still maps its gguf to a catalog rel. When the gguf is not
- * a catalogued rel under that root, the row whose `rel` is `name` is the
- * fallback. The local residency store is read read-only.
+ * variable exported still maps its gguf to a catalog rel. The gguf is matched
+ * lexically under that root first, and then by real path, with symlinks resolved
+ * on both sides; a rel whose subdirectory is symlinked off the root is matched
+ * only by the lexical spelling. When neither match finds a catalogued rel, the row
+ * whose `rel` is `name` is the fallback. The local residency store is read
+ * read-only.
  */
 export function launchGateRefusal(name: string, ggufPath: string): string | null {
   const rel = relative(resolve(env.resolveEnv().LLAMA_CPP_MODELS), resolve(ggufPath));
@@ -24,6 +45,14 @@ export function launchGateRefusal(name: string, ggufPath: string): string | null
     if (found !== null) {
       matchedRel = rel;
       row = found;
+    }
+  }
+  if (row === null) {
+    const realRel = realRelUnder(env.resolveEnv().LLAMA_CPP_MODELS, ggufPath);
+    const realRow = realRel === null ? null : catalog.findByRel(realRel);
+    if (realRow !== null) {
+      matchedRel = realRel;
+      row = realRow;
     }
   }
   row ??= catalog.findByRel(name);
