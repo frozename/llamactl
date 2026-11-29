@@ -1,10 +1,19 @@
 import { catalog, env } from "@llamactl/core";
 import { defaultResidencyStorePath, exclusiveGroupLaunchRefusal } from "@llamactl/remote";
-import { isAbsolute, relative, resolve } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 
 import type { ModelSpec } from "./types.js";
 
 import { realpathSync } from "../safe-fs.js";
+
+/**
+ * #517: true when `r`, a `path.relative(root, x)` result, names an entry beneath
+ * `root`: not the root itself, not `..` or a `../` prefix, and not absolute. A
+ * top-level entry whose name merely starts with `..` (`..cache/x.gguf`) is beneath.
+ */
+function isBeneathRoot(r: string): boolean {
+  return r !== "" && r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r);
+}
 
 /**
  * #517: `ggufPath` relative to `root` with symlinks resolved on both sides, or
@@ -16,7 +25,7 @@ function realRelUnder(root: string, ggufPath: string): string | null {
     const realRoot = realpathSync(resolve(root));
     const realGguf = realpathSync(resolve(ggufPath));
     const r = relative(realRoot, realGguf);
-    return r !== "" && !r.startsWith("..") && !isAbsolute(r) ? r : null;
+    return isBeneathRoot(r) ? r : null;
   } catch {
     return null;
   }
@@ -40,7 +49,7 @@ export function launchGateRefusal(name: string, ggufPath: string): string | null
   let matchedRel: string | null = null;
   let row: ReturnType<typeof catalog.findByRel> = null;
 
-  if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) {
+  if (isBeneathRoot(rel)) {
     const found = catalog.findByRel(rel);
     if (found !== null) {
       matchedRel = rel;

@@ -1,3 +1,4 @@
+import { catalog } from "@llamactl/core";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -104,6 +105,28 @@ function seedOccupiedStore(dir: string): string {
   process.env["LOCAL_AI_CUSTOM_CATALOG_FILE"] = customCatalog;
   seedReady("qwen-prod", storePath);
   return storePath;
+}
+
+function refusedFor(rel: string): string {
+  return (
+    `residency lifecycle refused ${rel} downloaded -> loading: ` +
+    `ExclusiveGroupOccupied: exclusive group ${GROUP} is held by qwen-prod in state ready`
+  );
+}
+
+function writeCustomRow(dir: string, rel: string): void {
+  const row = catalog.formatCatalogRow({
+    id: "custom-gate-row",
+    label: "Custom gate row",
+    family: "custom",
+    class: "custom",
+    scope: "test",
+    rel,
+    repo: "test/custom-gate-row",
+    format: "gguf",
+    residencyGroup: GROUP,
+  });
+  writeFileSync(join(dir, "curated-models.tsv"), `${row}\n`);
 }
 
 function glmSpec(ggufPath: string, name = "glm-matrix-spec"): ModelSpec {
@@ -234,5 +257,54 @@ describe("matrix launch gate realpath resolution (#517)", () => {
 
     expect(() => matrixLaunchRefusal(glmSpec(ggufPath, "unrelated-model"))).not.toThrow();
     expect(matrixLaunchRefusal(glmSpec(ggufPath, "unrelated-model"))).toBeNull();
+  });
+
+  // Kills: dropping the containment guard on either branch, so a `../` catalog rel matches a gguf outside the root.
+  test("C1 a custom row whose rel starts with ../ does not match the real gguf outside the models root", () => {
+    const dir = tempDir();
+    seedOccupiedStore(dir);
+    const rel = join("..", "outside", "x.gguf");
+    writeCustomRow(dir, rel);
+    const models = join(dir, "models");
+    mkdirSync(models, { recursive: true });
+    const ggufPath = join(dir, "outside", "x.gguf");
+    writeEmptyFile(ggufPath);
+    process.env["LLAMA_CPP_MODELS"] = models;
+
+    expect(catalog.findByRel(rel)?.residencyGroup).toBe(GROUP);
+    expect(matrixLaunchRefusal(glmSpec(ggufPath, "unrelated-model"))).toBeNull();
+  });
+
+  // Kills: a bare `startsWith("..")` lexical guard that rejects a top-level entry named `..cache`.
+  // The `..cache` dir is symlinked off the root, so only the lexical branch can match.
+  test("C2 a lexical top-level entry whose name starts with .. is beneath the root", () => {
+    const dir = tempDir();
+    seedOccupiedStore(dir);
+    const rel = join("..cache", "x.gguf");
+    writeCustomRow(dir, rel);
+    const models = join(dir, "models");
+    mkdirSync(models, { recursive: true });
+    writeEmptyFile(join(dir, "ssd", "x.gguf"));
+    symlinkSync(join(dir, "ssd"), join(models, "..cache"), "dir");
+    const ggufPath = join(models, rel);
+    process.env["LLAMA_CPP_MODELS"] = models;
+
+    expect(matrixLaunchRefusal(glmSpec(ggufPath, "unrelated-model"))).toBe(refusedFor(rel));
+  });
+
+  // Kills: a bare `startsWith("..")` real-path guard that rejects a top-level entry named `..cache`.
+  test("C3 a real-path top-level entry whose name starts with .. is beneath the real root", () => {
+    const dir = tempDir();
+    seedOccupiedStore(dir);
+    const rel = join("..cache", "x.gguf");
+    writeCustomRow(dir, rel);
+    const realModels = join(dir, "real-models");
+    const linkModels = join(dir, "link-models");
+    const ggufPath = join(realModels, rel);
+    writeEmptyFile(ggufPath);
+    symlinkSync(realModels, linkModels, "dir");
+    process.env["LLAMA_CPP_MODELS"] = linkModels;
+
+    expect(matrixLaunchRefusal(glmSpec(ggufPath, "unrelated-model"))).toBe(refusedFor(rel));
   });
 });
