@@ -120,20 +120,45 @@ describe("#519 non-finite and negative ranking signals", () => {
     expect(entry(ranked, "deploy/local/a")?.switchCostMs).toBe(60_000);
   });
 
-  test("R6: non-finite cooldown instants contribute no cooldown cost", () => {
-    const candidates = candidatesFor([rankAd("a", 0), rankAd("b", 1)]);
+  test("R6: an unbounded cooldown ranks last; NaN and -Infinity cooldowns cost nothing", () => {
+    const candidates = candidatesFor([rankAd("a", 0), rankAd("b", 1), rankAd("c", 2)]);
     const signals: routingRanking.RankingSignals = {
       cooldownUntil: (ad) => {
-        if (ad.deploymentId === "deploy/local/a") return NaN;
-        if (ad.deploymentId === "deploy/local/b") return Number.POSITIVE_INFINITY;
+        if (ad.deploymentId === "deploy/local/a") return Number.POSITIVE_INFINITY;
+        if (ad.deploymentId === "deploy/local/b") return NaN;
+        if (ad.deploymentId === "deploy/local/c") return Number.NEGATIVE_INFINITY;
         return undefined;
       },
     };
     const ranked = routingRanking.rankRouteCandidates(candidates, { now: NOW, signals });
-    expect(entry(ranked, "deploy/local/a")?.switchCostMs).toBe(0);
+    const a = entry(ranked, "deploy/local/a");
+    expect(a?.switchCostMs).toBe(routingRanking.UNBOUNDED_COOLDOWN_COST_MS);
+    expect(a?.score).toBe(90_000 - routingRanking.UNBOUNDED_COOLDOWN_COST_MS);
+    expect(Number.isFinite(a?.score)).toBe(true);
     expect(entry(ranked, "deploy/local/b")?.switchCostMs).toBe(0);
-    expect(entry(ranked, "deploy/local/a")?.score).toBe(90_000);
     expect(entry(ranked, "deploy/local/b")?.score).toBe(90_000);
+    expect(entry(ranked, "deploy/local/c")?.switchCostMs).toBe(0);
+    expect(entry(ranked, "deploy/local/c")?.score).toBe(90_000);
+    expect(ranked.map((r) => r.candidate.advertisement.deploymentId)).toEqual([
+      "deploy/local/b",
+      "deploy/local/c",
+      "deploy/local/a",
+    ]);
+    const picked = routingRanking.pickRouteCandidate(candidates, { now: NOW, signals });
+    expect(picked?.advertisement.deploymentId).toBe("deploy/local/b");
+  });
+
+  test("R6b: a huge finite cooldown never ranks behind an unbounded one", () => {
+    const candidates = candidatesFor([rankAd("a", 0), rankAd("b", 1)]);
+    const signals: routingRanking.RankingSignals = {
+      cooldownUntil: (ad) =>
+        ad.deploymentId === "deploy/local/a" ? Number.MAX_VALUE : Number.POSITIVE_INFINITY,
+    };
+    const ranked = routingRanking.rankRouteCandidates(candidates, { now: NOW, signals });
+    expect(entry(ranked, "deploy/local/a")?.switchCostMs).toBe(
+      routingRanking.UNBOUNDED_COOLDOWN_COST_MS,
+    );
+    expect(ranked.every((r) => Number.isFinite(r.score))).toBe(true);
     const picked = routingRanking.pickRouteCandidate(candidates, { now: NOW, signals });
     expect(picked?.advertisement.deploymentId).toBe("deploy/local/a");
   });
@@ -212,5 +237,23 @@ describe("#519 non-finite and negative ranking signals", () => {
       policy: { coldLoadPenaltyMs: 1_000, residentPreference: 0 },
     });
     expect(entry(ranked, "deploy/local/a")?.score).toBe(-11_000);
+  });
+
+  test("G1 guard: a finite defaultExpectedLoadMs override is honoured", () => {
+    // Guard: every RankingWeights field must reach the resolved weights, so a
+    // valid finite default-load override replaces the 60s default exactly.
+    const candidates = candidatesFor([rankAd("a", 0), rankAd("b", 1)]);
+    const signals: routingRanking.RankingSignals = {
+      resident: new Set(["deploy/local/b"]),
+    };
+    const ranked = routingRanking.rankRouteCandidates(candidates, {
+      now: NOW,
+      signals,
+      weights: { defaultExpectedLoadMs: 10_000 },
+    });
+    const a = entry(ranked, "deploy/local/a");
+    expect(a?.switchCostMs).toBe(10_000);
+    expect(a?.score).toBe(80_000);
+    expect(entry(ranked, "deploy/local/b")?.score).toBe(90_000);
   });
 });
