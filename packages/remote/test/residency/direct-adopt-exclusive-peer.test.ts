@@ -2,7 +2,8 @@
  * #517: adoption-time exclusive-group checks for direct residency starts. A
  * ready row may be adopted only when its target group is not corroborated by
  * an occupying peer; an ungrouped row adopted into a group must be re-walked
- * so its group is recorded instead of silently keeping the stale row.
+ * so its group is recorded instead of silently keeping the stale row. A
+ * declared-exclusive adopt whose store cannot be listed fails closed.
  */
 import type { ResidencyGroupDeclaration, ResidencyState } from "@llamactl/core/residency/lifecycle";
 
@@ -109,6 +110,17 @@ function lifecycleOpts(
     log: (line) => lines.push(line),
     ...(overrides ?? {}),
   };
+}
+
+// Opens the real store but makes its residency listing throw, the way a
+// corrupt or locked lifecycle table would.
+function throwingListing(path: string): ReturnType<typeof openResidencyOperationStore> {
+  const store = openResidencyOperationStore({ path });
+  return Object.assign(store, {
+    listResidencyStates: (): ResidencyStateRecord[] => {
+      throw new Error("listing exploded");
+    },
+  });
 }
 
 beforeEach(() => {
@@ -244,6 +256,32 @@ describe("direct residency start adoption exclusive peers", () => {
     expect(readState("run-a")?.version).toBe(seededVersion);
   });
 
+  test("AX6: an unlistable store refuses a grouped adopt (fails closed)", async () => {
+    seed([{ model: "run-a", target: "ready", group: GROUP }]);
+    const seededVersion = readState("run-a")?.version ?? 0;
+    const lines: string[] = [];
+    const counted = countingDep({ ok: true });
+
+    const outcome = await runDirectResidencyStart(
+      "run-a",
+      counted.dep,
+      lifecycleOpts(lines, {
+        isRunning: (model) => model === "run-a",
+        openStore: throwingListing,
+      }),
+    );
+
+    expect(outcome.ran).toBe(false);
+    if (!outcome.ran) {
+      expect(outcome.detail).toBe(
+        "residency lifecycle refused run-a: store unavailable (listing exploded)",
+      );
+    }
+    expect(counted.calls()).toBe(0);
+    expect(readState("run-a")?.version).toBe(seededVersion);
+    expect(lines.join("")).not.toContain("start kept ready");
+  });
+
   test("AX4: group drift re-records instead of adopting", async () => {
     seed([{ model: "run-a", target: "ready" }]);
     const seededVersion = readState("run-a")?.version ?? 0;
@@ -310,6 +348,30 @@ describe("direct residency start adoption exclusive peers", () => {
       lifecycleOpts(lines, {
         group: undefined,
         isRunning: (model) => model === "run-a",
+      }),
+    );
+
+    expect(outcome.ran).toBe(true);
+    expect(counted.calls()).toBe(1);
+    expect(lines.join("")).toContain(
+      "[residency] lifecycle run-a start kept ready: host already running",
+    );
+    expect(readState("run-a")?.version).toBe(seededVersion);
+  });
+
+  test("AG2b: an ungrouped adopt never lists, so an unlistable store still adopts", async () => {
+    seed([{ model: "run-a", target: "ready" }]);
+    const seededVersion = readState("run-a")?.version ?? 0;
+    const lines: string[] = [];
+    const counted = countingDep({ ok: true });
+
+    const outcome = await runDirectResidencyStart(
+      "run-a",
+      counted.dep,
+      lifecycleOpts(lines, {
+        group: undefined,
+        isRunning: (model) => model === "run-a",
+        openStore: throwingListing,
       }),
     );
 

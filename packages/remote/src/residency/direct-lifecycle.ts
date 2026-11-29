@@ -279,28 +279,33 @@ async function releaseReadyRow<T extends DepResult>(
 // The peer an adopted re-start must not step over: the first corroborated
 // occupant of the start's declared-exclusive group, sorted by model the way
 // core's `evaluateExclusiveEntry` and `exclusiveGroupLaunchRefusal` pick one.
-// An undeclared or non-exclusive group has nothing to refuse, and a store that
-// cannot be listed is treated like `occupyingPeers` — nothing to refuse.
+// An undeclared or non-exclusive group has nothing to refuse. A store that
+// cannot be listed fails closed with `{ unavailable }`, unlike `occupyingPeers`:
+// that set only seeds the walk's plan-time occupancy and the walked transition
+// still runs core's exclusive-group check against the store, but an adopt runs
+// no store transition, so this listing is the only exclusive check it gets
+// (the same reason `unrecordedOrFail` and `exclusiveGroupLaunchRefusal`
+// refuse a grouped start when the store is unavailable).
 function exclusiveAdoptPeer<T extends DepResult>(
   store: Store,
   workload: string,
   env: DepEnv<T>,
   opts: DirectLifecycleOpts,
-): ResidencyStateRecord | undefined {
+): { peer?: ResidencyStateRecord } | { unavailable: string } {
   const group = env.lifecycleGroup;
   if (group === undefined) {
-    return undefined;
+    return {};
   }
   if (env.groups.find((declared) => declared.name === group)?.exclusive !== true) {
-    return undefined;
+    return {};
   }
   let rows: ResidencyStateRecord[];
   try {
     rows = store.listResidencyStates();
-  } catch {
-    return undefined;
+  } catch (error) {
+    return { unavailable: messageOf(error) };
   }
-  return rows
+  const peer = rows
     .filter((row) => isCorroboratedOccupant(row, workload, group, opts))
     .sort((a, b) => {
       if (a.model < b.model) {
@@ -308,6 +313,7 @@ function exclusiveAdoptPeer<T extends DepResult>(
       }
       return a.model > b.model ? 1 : 0;
     })[0];
+  return peer === undefined ? {} : { peer };
 }
 
 // Adopts a `ready` row for an already-running host (start only): run the dep
@@ -330,7 +336,14 @@ async function adoptReadyStart<T extends DepResult>(
   }
   const group = env.lifecycleGroup;
   if (group !== undefined) {
-    const peer = exclusiveAdoptPeer(store, workload, env, opts);
+    const adoptCheck = exclusiveAdoptPeer(store, workload, env, opts);
+    if ("unavailable" in adoptCheck) {
+      return {
+        ran: false,
+        detail: `residency lifecycle refused ${workload}: store unavailable (${adoptCheck.unavailable})`,
+      };
+    }
+    const peer = adoptCheck.peer;
     if (peer !== undefined) {
       return {
         ran: false,
