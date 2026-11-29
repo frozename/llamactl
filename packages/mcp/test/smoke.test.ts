@@ -304,6 +304,7 @@ describe("@llamactl/mcp read surface", () => {
       "llamactl.residency.evictIdle",
       "llamactl.residency.forceUnload",
       "llamactl.residency.plan",
+      "llamactl.residency.profiles",
       "llamactl.residency.releaseSession",
       "llamactl.residency.status",
       "llamactl.server.status",
@@ -1226,13 +1227,14 @@ describe("@llamactl/mcp M.1 pipeline-tool pickup", () => {
     // llamactl.residency.cancelOperation mutation;
     // + 1 from the #284 (DF-11) llamactl.residency.releaseSession operator tool;
     // + 1 from the #519 llamactl.residency.evictIdle preview tool
+    // + 1 from the #284 (DF-11) llamactl.residency.profiles read tool
     // the retained underscore aliases use the `llamactl_` prefix and are not counted here).
     const { client } = await connected();
     const list = await client.listTools();
     const llamactlTools = list.tools
       .map((t) => t.name)
       .filter((n) => n.startsWith("llamactl.") && !n.startsWith("llamactl.pipeline."));
-    expect(llamactlTools.length).toBe(62);
+    expect(llamactlTools.length).toBe(63);
   });
 });
 
