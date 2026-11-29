@@ -66,8 +66,8 @@ describe("#522 residency enforcement summary", () => {
     expect(openItemsBullet, "stale ModelHost-pending sentence").not.toContain(STALE_PENDING);
   });
 
-  // Kills: serverStart reverting to directModelRunOpts, or the fallback
-  // being dropped from directModelRunStartOpts.
+  // Kills: serverStart reverting to directModelRunOpts, the fallback
+  // being dropped from directModelRunStartOpts, or serverStart dropping the input labels.
   test("ModelRun start group falls back to the catalog", () => {
     const pendingAt = states.indexOf("Still pending #276");
     const beforePending = pendingAt === -1 ? states : states.slice(0, pendingAt);
@@ -85,7 +85,7 @@ describe("#522 residency enforcement summary", () => {
       "catalog.findByRel(rel)?.residencyGroup",
     );
     expect(flatRouter, "serverStart start opts").toContain(
-      "directModelRunStartOpts(input.workload, input.target)",
+      "directModelRunStartOpts(input.workload, input.target, input.labels)",
     );
   });
 

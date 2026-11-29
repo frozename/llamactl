@@ -95,7 +95,7 @@ const BOOLEAN_FLAGS: ReadonlySet<string> = new Set(["--launch"]);
 // These valued flags have no later validation, so a blank value would be
 // stored rather than refused: a blank --db opens an anonymous temp store and a
 // blank --run-id stores a run no diff can address. The other valued flags
-// already refuse a blank with their own message (--url/--model are required,
+// already refuse an empty value with their own message (--url/--model are required,
 // unknown engine, positive-integer pid/ctx/slots, unknown suite, the
 // hf-revision commit refusal) and `--flags=` stays an explicit empty
 // launch-flag list.
