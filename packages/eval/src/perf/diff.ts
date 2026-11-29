@@ -24,6 +24,7 @@ import type { EvalProvenance, MetricValue, PerfRunRow, ProvenanceField } from ".
 import type { PERF_METRIC_NAMES } from "./metrics.js";
 
 import { compareMetric, formatMetric } from "../matrix/diff.js";
+import { mdCell } from "../matrix/md-cell.js";
 import { listPerfRuns } from "../matrix/store.js";
 import { PROVENANCE_UNAVAILABLE_FIELDS } from "../matrix/types.js";
 import { existsSync } from "../safe-fs.js";
@@ -226,15 +227,11 @@ export function diffPerfProvenance(
   return out;
 }
 
-function mdField(value: string): string {
-  return value.replaceAll("|", "\\|");
-}
-
 function provenanceCell(value: ProvenanceValue): string {
-  if (value === null) return mdField("unavailable");
-  if (typeof value === "number") return mdField(String(value));
-  if (Array.isArray(value)) return mdField(value.length === 0 ? "(none)" : value.join(" "));
-  return mdField(value);
+  if (value === null) return mdCell("unavailable");
+  if (typeof value === "number") return mdCell(String(value));
+  if (Array.isArray(value)) return mdCell(value.length === 0 ? "(none)" : value.join(" "));
+  return mdCell(value);
 }
 
 export function renderPerfDiffMd(diffs: PerfMetricDiff[], meta: PerfDiffMeta): string {
@@ -248,8 +245,8 @@ export function renderPerfDiffMd(diffs: PerfMetricDiff[], meta: PerfDiffMeta): s
   for (const d of diffs) {
     lines.push(
       `| ${[
-        mdField(d.suite_name),
-        mdField(d.metric_name),
+        mdCell(d.suite_name),
+        mdCell(d.metric_name),
         formatMetric(d.baseline, 2),
         formatMetric(d.candidate, 2),
         d.delta === null ? "n/a" : d.delta.toFixed(2),
