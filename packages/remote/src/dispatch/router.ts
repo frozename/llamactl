@@ -200,11 +200,19 @@ export function resolveDispatchTarget(
   }
   const ctx = cfg.contexts.find((c) => c.name === cfg.currentContext);
   if (!ctx) return fail("no_current_context", nodeName);
+  const cluster = cfg.clusters.find((c) => c.name === ctx.cluster);
+  // Eviction happens on every successful resolve, before any of the
+  // failures below, so a stale client cannot outlive the node it points
+  // at even when the requested node itself no longer resolves.
+  pruneDispatchClientCache(
+    new Set(
+      (cluster?.nodes ?? []).filter((n) => n.endpoint !== LOCAL_NODE_ENDPOINT).map((n) => n.name),
+    ),
+  );
   // The caller's selected node takes precedence over kubeconfig's
   // default — so switching the UI doesn't also change what `llamactl`
   // defaults to from the CLI.
   const name = nodeName ?? ctx.defaultNode;
-  const cluster = cfg.clusters.find((c) => c.name === ctx.cluster);
   const node = cluster?.nodes.find((n) => n.name === name);
   if (!node) return fail("unknown_node", name);
   if (node.endpoint === LOCAL_NODE_ENDPOINT) return { kind: "local" };
@@ -243,11 +251,23 @@ export function resolveDispatchTarget(
  *
  * Alternating identities under one node name rebuild the client.
  *
- * Clients for removed nodes are still retained until process exit
- * (bounded by the node names seen); eviction on node removal is a
- * follow-up.
+ * Every resolve keeps only the current context's remote nodes, so a
+ * client for a node that left the kubeconfig, became local or moved to
+ * another cluster is dropped. Retained clients are therefore bounded by
+ * the live kubeconfig (Part of #367).
  */
 const clientCache = new Map<string, { key: string; client: RemoteClient }>();
+
+/**
+ * Drop every cached client whose node is not in `live`. Dropped clients
+ * are not closed: in-flight calls and subscriptions keep their own
+ * references, exactly as on the identity-replacement path.
+ */
+function pruneDispatchClientCache(live: ReadonlySet<string>): void {
+  for (const name of [...clientCache.keys()]) {
+    if (!live.has(name)) clientCache.delete(name);
+  }
+}
 
 function cacheKey(target: DispatchTarget): string {
   if (!target.node || !target.token) return "";
