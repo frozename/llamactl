@@ -322,7 +322,7 @@ function positiveIntOrNull(raw: string | undefined): number | null {
  *  - A `--ctx-size`/`-c` with no following argument, or one that is not
  *    all digits (e.g. `-c auto`), is not a match: the scan falls through
  *    to earlier occurrences. */
-function lastCtxSize(flags: readonly string[]): number | null {
+export function lastCtxSize(flags: readonly string[]): number | null {
   for (let i = flags.length - 1; i >= 0; i -= 1) {
     const flag = flags[i];
     if (flag === undefined) continue;

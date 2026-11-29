@@ -45,14 +45,15 @@ describe("catalog.BUILTIN_CATALOG", () => {
     "mimo26-flash-mopd-bpw25": "b6e95d58",
   };
 
-  test("has 20 entries in the expected order", () => {
-    expect(BUILTIN_CATALOG.length).toBe(20);
+  test("has 21 entries in the expected order", () => {
+    expect(BUILTIN_CATALOG.length).toBe(21);
     expect(BUILTIN_CATALOG[0]?.id).toBe("gemma4-e4b-q8");
     expect(BUILTIN_CATALOG[11]?.id).toBe("granite41-3b-q4");
     expect(BUILTIN_CATALOG[BUILTIN_CATALOG.length - 1]?.id).toBe("mimo26-flash-mopd-bpw30");
     expect(BUILTIN_CATALOG.slice(12).map((row) => row.id)).toStrictEqual([
       "glm53-flash-aj-iq2xxs",
       "glm53-flash-a4e3s",
+      "glm53-flash-ud-iq2xxs",
       "deepseek41-flash-1017-ud-iq1s",
       "deepseek41-flash-1017-ud-iq1m",
       "deepseek41-flash-1017-gsq-rco-iq1m",
@@ -769,6 +770,8 @@ describe("catalog candidate metadata (#515)", () => {
 describe("catalog experimental candidate rows (#515)", () => {
   const GLM_REL = "GLM-5.3-Flash-AJ-GGUF/AJ-IQ2_XXS/GLM-5.3-Flash-AJ-IQ2_XXS-00001-of-00002.gguf";
   const GLM_A4E3S = "GLM-5.3-Flash-a4e3s-j2ipper/5716e483/GLM-5.3-Flash-a4e3s-00001-of-00004.gguf";
+  const GLM_UD_IQ2_XXS_REL =
+    "GLM-5.3-Flash-GGUF/UD-IQ2_XXS/GLM-5.3-Flash-UD-IQ2_XXS-00001-of-00004.gguf";
   const HALO_MINBUILD =
     "patched:ggml-org/llama.cpp@529ac893e+nsbradley88/halo-tuning@16da7de2+local-0047";
   const DS_S_REL =
@@ -784,6 +787,7 @@ describe("catalog experimental candidate rows (#515)", () => {
   const EXPERIMENTAL: readonly (readonly [string, string])[] = [
     [GLM_REL, "glm53-flash-aj-iq2xxs"],
     [GLM_A4E3S, "glm53-flash-a4e3s"],
+    [GLM_UD_IQ2_XXS_REL, "glm53-flash-ud-iq2xxs"],
     [DS_S_REL, "deepseek41-flash-1017-ud-iq1s"],
     [DS_M_NEW, "deepseek41-flash-1017-ud-iq1m"],
     [DS_GSQ_REL, "deepseek41-flash-1017-gsq-rco-iq1m"],
