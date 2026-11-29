@@ -271,4 +271,20 @@ describe("llamactl.residency.profiles MCP tool", () => {
       duplicateIds: [],
     });
   });
+
+  test("MP6 node routing: queries the requested node, not LLAMACTL_NODE_NAME", async () => {
+    seedFixture();
+    const { client } = await connected();
+    const result = await callProfiles(client, { node: "other" });
+
+    expect(result.isError).not.toBe(true);
+    const parsed = JSON.parse(textOf(result)) as { node: string };
+    expect(parsed).toEqual(await router.createCaller({}).residencyProfiles({ node: "other" }));
+    expect(parsed.node).toBe("other");
+    const text = JSON.stringify(parsed);
+    expect(text).toContain("off-1");
+    for (const local of ["chat-a", "code-b", "dis-c", "mh"]) {
+      expect(text).not.toContain(local);
+    }
+  });
 });

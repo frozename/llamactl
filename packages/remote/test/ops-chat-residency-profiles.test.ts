@@ -204,4 +204,24 @@ describe("llamactl.residency.profiles Ops Chat dispatch", () => {
     expect(matching[0]?.ok).toBe(true);
     expect(matching[0]?.dryRun).toBe(false);
   });
+
+  test("OP6 node routing: dispatch queries args.node, not LLAMACTL_NODE_NAME", async () => {
+    seedFixture();
+    const caller = router.createCaller({});
+    const expected = await caller.residencyProfiles({ node: "other" });
+    const res = await caller.operatorRunTool({
+      name: TOOL,
+      arguments: { node: "other" },
+      dryRun: false,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.result).toEqual(expected);
+    expect((res.result as { node: string }).node).toBe("other");
+    const text = JSON.stringify(res.result);
+    expect(text).toContain("off-1");
+    for (const local of ["chat-a", "code-b", "dis-c", "mh"]) {
+      expect(text).not.toContain(local);
+    }
+  });
 });
