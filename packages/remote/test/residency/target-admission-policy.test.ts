@@ -1042,7 +1042,7 @@ test("the owner requires explicit bounded quiet swap and rechecks the policy on 
       expect(verifyActivation()).toBe("ManagedCapacity: SwapUsed");
       setQuietSwapLimit(runtimeDir, 3072, "maxQuietDarwinSwapMiB");
       expect(verifyActivation()).toBe("ManagedCapacity: SwapUsed");
-      setQuietSwapLimit(runtimeDir, 65);
+      setQuietSwapLimit(runtimeDir, 193);
       expect(verifyActivation()).toBe("ManagedCapacity: NodeBudgetUnknown");
       setQuietSwapLimit(runtimeDir, 64);
       expect(verifyActivation()).toBe("ManagedCapacity: SwapIoWindowPending");
@@ -1076,6 +1076,43 @@ test("the owner requires explicit bounded quiet swap and rechecks the policy on 
       swapUsedBytes += 1;
       expect(verifyActivation()).toBe("ManagedCapacity: SwapUsed");
       setQuietSwapLimit(runtimeDir, 0);
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapUsed");
+    },
+  );
+});
+
+test("an explicit 160 MiB Linux setting still requires quiet swap and normal pressure", async () => {
+  let monotonicAtMs = 0;
+  let outPages = 48;
+  let occupiedMiB = 117;
+  let pressure: ManagedCapacitySample["pressure"] = "normal";
+  await withCapacityOwner(
+    () => ({
+      ...localCapacity(56),
+      pressure,
+      swapUsedBytes: occupiedMiB * 1024 ** 2,
+      swapIo: { monotonicAtMs: (monotonicAtMs += 0.01), inPages: 12, outPages },
+    }),
+    async ({ admission, verifyActivation }, request, runtimeDir) => {
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapUsed");
+      setQuietSwapLimit(runtimeDir, 64);
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapUsed");
+      setQuietSwapLimit(runtimeDir, 160);
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapIoWindowPending");
+      monotonicAtMs += 1_000;
+      expect(verifyActivation()).toBeUndefined();
+      const launch = mock(() => Promise.resolve({ ran: false as const, detail: "reached launch" }));
+      expect(await admission.run(request, new AbortController().signal, launch)).toEqual({
+        ran: false,
+        detail: "reached launch",
+      });
+      expect(launch).toHaveBeenCalledTimes(1);
+      outPages++;
+      expect(verifyActivation()).toBe("ManagedCapacity: SwapIoActive");
+      pressure = "critical";
+      expect(verifyActivation()).toBe("ManagedCapacity: MemoryPressure");
+      pressure = "normal";
+      occupiedMiB = 161;
       expect(verifyActivation()).toBe("ManagedCapacity: SwapUsed");
     },
   );
