@@ -280,6 +280,13 @@ interface PerfDiffArgs {
 
 function parseTolerance(raw: string | undefined): number {
   if (raw === undefined) return 0;
+  // Number() also accepts hex/binary/octal literals, a leading sign and blank or
+  // padded strings: a typo such as 0x10 would widen the band to 16x |baseline|
+  // and turn a regression into "unchanged" (#521). Exponents parse correctly but
+  // are refused too, so --tolerance has one canonical plain-decimal spelling.
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw)) {
+    throw new Error("--tolerance must be a finite number >= 0");
+  }
   const value = Number(raw);
   if (!Number.isFinite(value) || value < 0) {
     throw new Error("--tolerance must be a finite number >= 0");
