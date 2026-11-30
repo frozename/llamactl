@@ -93,6 +93,13 @@ describe("retention", () => {
     expect(listCaptures(file, T0 + RETENTION_MS)).toEqual([]);
   });
 
+  test("a capture is found until its exact expiry and then is not", () => {
+    storeCapture(file, rec(A, T0), T0);
+
+    expect(findCapture(file, A, T0 + RETENTION_MS - 1)).toEqual(rec(A, T0));
+    expect(findCapture(file, A, T0 + RETENTION_MS)).toBeNull();
+  });
+
   test("inserting a newer capture physically prunes one that has just expired", () => {
     storeCapture(file, rec(A, T0), T0);
     storeCapture(file, rec(B, T0 + RETENTION_MS), T0 + RETENTION_MS);
@@ -148,13 +155,28 @@ describe("private database guards", () => {
     );
   });
 
-  test("a capture directory reached through a symlink is refused", () => {
+  test("a capture directory reached through a symlink is refused because it is not a directory", () => {
     const real = join(dir, "real");
     mkdirSync(real, { mode: 0o700 });
     chmodSync(real, 0o700);
-    symlinkSync(real, join(dir, "alias"));
+    const alias = join(dir, "alias");
+    // Create the link under a private umask. macOS derives a symlink's own mode
+    // from the umask, so the link is 0o700 and the owner and 0o077 checks pass:
+    // only isDirectory() can refuse it. Linux pins symlink modes at 0o777, so
+    // there the mode check also fires and this case cannot isolate that branch.
+    const savedUmask = process.umask(0o077);
+    try {
+      symlinkSync(real, alias);
+    } finally {
+      process.umask(savedUmask);
+    }
+    const link = safeFs.lstatSync(alias);
+    expect(link.isSymbolicLink()).toBe(true);
+    expect(link.isDirectory()).toBe(false);
+    expect(link.uid).toBe(process.getuid?.() ?? -1);
+    if (process.platform === "darwin") expect(link.mode & 0o077).toBe(0);
 
-    expect(() => listCaptures(join(dir, "alias", "c.sqlite"), T0)).toThrow(
+    expect(() => listCaptures(join(alias, "c.sqlite"), T0)).toThrow(
       "Capture directory must be private",
     );
   });
@@ -162,6 +184,20 @@ describe("private database guards", () => {
   test("a capture file readable by others is refused", () => {
     writeFileSync(file, "");
     chmodSync(file, 0o644);
+
+    expect(() => listCaptures(file, T0)).toThrow("Capture file must be private");
+  });
+
+  test("a capture file readable only by others is refused", () => {
+    writeFileSync(file, "");
+    chmodSync(file, 0o604);
+
+    expect(() => listCaptures(file, T0)).toThrow("Capture file must be private");
+  });
+
+  test("a capture file readable only by its group is refused", () => {
+    writeFileSync(file, "");
+    chmodSync(file, 0o640);
 
     expect(() => listCaptures(file, T0)).toThrow("Capture file must be private");
   });
