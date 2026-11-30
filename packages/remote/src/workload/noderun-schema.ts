@@ -208,3 +208,24 @@ export function nodeRunKnobScopeMismatch(nodeRun: {
   if (residency !== undefined) parts.push("spec.residency");
   return `NodeRun '${name}' sets ${parts.join(" and ")} but metadata.name '${name}' differs from spec.node '${node}': admission, the residency planner and ranking look NodeRun knobs up by metadata.name, so they would apply to node '${name}', not '${node}'; set metadata.name to '${node}' or drop ${parts.join(" and ")}`;
 }
+
+/**
+ * Part of #519: defaultNodeBudgetGiB in workload/admission.ts and
+ * resolveModelHostBudgetGiB in workload/apply.ts return an explicit
+ * spec.budget.memoryGiB before they read safetyMarginRatio, so a ratio set next
+ * to an explicit budget is inert. This is advisory only and never refuses.
+ */
+export function nodeRunInertKnobWarnings(nodeRun: {
+  metadata: { name: string };
+  spec: {
+    budget?: { memoryGiB: number } | undefined;
+    residency?: { safetyMarginRatio?: number | undefined } | undefined;
+  };
+}): string[] {
+  const memoryGiB = nodeRun.spec.budget?.memoryGiB;
+  const ratio = nodeRun.spec.residency?.safetyMarginRatio;
+  if (typeof memoryGiB !== "number" || ratio === undefined) return [];
+  return [
+    `NodeRun '${nodeRun.metadata.name}' sets spec.budget.memoryGiB ${String(memoryGiB)} and spec.residency.safetyMarginRatio ${String(ratio)}: the explicit budget overrides the computed one, so admission and the residency planner never apply safetyMarginRatio; drop spec.residency.safetyMarginRatio or spec.budget.memoryGiB`,
+  ];
+}

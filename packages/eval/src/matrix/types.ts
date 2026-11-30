@@ -59,6 +59,10 @@ export interface ModelSpec {
    *  a future operator can decide whether to un-quarantine (restore the
    *  binary) or delete the spec. */
   quarantined?: { reason: string };
+  /** 40-character lowercase hex HF commit the model was pulled at.
+   *  Recorded as provenance hf_revision; wins over a revision derived
+   *  from a `snapshots/<rev>/` gguf path; loadModels refuses any other shape. */
+  hf_revision?: string;
 }
 
 export interface WorkloadEval {

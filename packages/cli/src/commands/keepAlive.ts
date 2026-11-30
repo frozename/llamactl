@@ -8,6 +8,7 @@ import {
   runDirectResidencyStop,
 } from "@llamactl/remote";
 import { spawn } from "node:child_process";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import {
   getGlobals,
@@ -146,23 +147,51 @@ function duplicateStartRefusal(): { msg: string; pid: number } | null {
 }
 
 /**
- * Read-only exclusive-group gate for a resolved catalog rel (#517). Reads the rel's
- * `residencyGroup` and delegates to `exclusiveGroupLaunchRefusal` with the local store, using the
- * rel as the refusal id. Returns null when the launch may proceed. `runStart` calls it before the
+ * Canonicalize a target spelling under `LLAMA_CPP_MODELS` before it reaches the
+ * catalog lookup (#517). The root is `resolveEnv`'s on purpose: it is the root core
+ * `startServer` launches under (`server.ts` joins the rel against `resolveEnv`'s
+ * `LLAMA_CPP_MODELS`), so a `./`, doubled-slash, interior-`..` or models-root-parent
+ * spelling that resolves back inside it names the same file the engine would open.
+ * This is deliberately not the same rule as `evalSandboxLaunchRel` in
+ * `packages/cli/src/commands/eval.ts`, which reads the raw env value. A spelling that
+ * escapes the root (or normalizes to nothing) is returned unchanged, and no realpath
+ * is consulted.
+ */
+function keepAliveGateRel(rel: string): string {
+  const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
+  if (!root) return rel;
+  const canon = relative(resolve(root), resolve(join(root, rel)));
+  if (canon === "" || canon === ".." || canon.startsWith(`..${sep}`) || isAbsolute(canon)) {
+    return rel;
+  }
+  return canon;
+}
+
+/**
+ * Read-only exclusive-group gate for a resolved catalog rel (#517). The rel is canonicalized
+ * under `LLAMA_CPP_MODELS` first, so a raw-spelling catalog row still matches through the
+ * fallback lookup on the given spelling, while a spelling escaping the root stays unmapped.
+ * Delegates to `exclusiveGroupLaunchRefusal` with the local store, using the matched spelling
+ * as the refusal id. Returns null when the launch may proceed. `runStart` calls it before the
  * detached spawn with the target resolved by `resolveTarget`; the worker passes it as `beforeStart`,
  * which receives the rel the loop already resolved. `ignoreModel` names the caller's own workload
- * (the keep-alive target) so its recorded row never refuses its own restart. A node with no store
- * file launches as before.
+ * (the keep-alive target, raw) so its recorded row never refuses its own restart. A node with no
+ * store file launches as before.
  */
 function keepAliveLaunchRefusal(rel: string, ignoreModel?: string): string | null {
-  const entry = catalog.findByRel(rel);
-  if (!entry) return null;
-  return exclusiveGroupLaunchRefusal({
-    id: rel,
-    group: entry.residencyGroup,
-    storePath: defaultResidencyStorePath(),
-    ...(ignoreModel !== undefined ? { ignoreModel } : {}),
-  });
+  const gateRel = keepAliveGateRel(rel);
+  const candidates = gateRel === rel ? [rel] : [gateRel, rel];
+  for (const candidate of candidates) {
+    const entry = catalog.findByRel(candidate);
+    if (!entry) continue;
+    return exclusiveGroupLaunchRefusal({
+      id: candidate,
+      group: entry.residencyGroup,
+      storePath: defaultResidencyStorePath(),
+      ...(ignoreModel !== undefined ? { ignoreModel } : {}),
+    });
+  }
+  return null;
 }
 
 // The lifecycle opts the worker's recorded start/stop run under (#517): the
@@ -183,17 +212,21 @@ function keepAliveLifecycleOpts(group: string | undefined): DirectLifecycleOpts 
 /**
  * The worker's engine start with its `residency_states` row recorded (#517). The
  * row is keyed by the workload name — the `<target>` as given — and grouped by
- * the catalog row of the rel being started, so a failed start leaves it `failed`
- * with that group. A walk that refuses before the dep returns its detail as the
- * start error, so the worker takes its unchanged start-failed path.
+ * the catalog row of the rel being started, read through the canonical spelling
+ * first so a raw-spelling target still carries its catalog group. A failed start
+ * leaves it `failed` with that group. A walk that refuses before the dep returns
+ * its detail as the start error, so the worker takes its unchanged start-failed path.
  */
 async function keepAliveRecordedStart(
   o: server.StartServerOptions,
 ): Promise<server.StartServerResult> {
+  const group =
+    catalog.findByRel(keepAliveGateRel(o.target))?.residencyGroup ??
+    catalog.findByRel(o.target)?.residencyGroup;
   const outcome = await runDirectResidencyStart(
     o.key.name,
     () => server.startServer(o),
-    keepAliveLifecycleOpts(catalog.findByRel(o.target)?.residencyGroup),
+    keepAliveLifecycleOpts(group),
   );
   if (outcome.ran) {
     return outcome.result;
