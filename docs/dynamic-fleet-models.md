@@ -1558,6 +1558,56 @@ it reports `pruned promotion overrides for <rel>`. Without it those rows
 survive and still name the removed rel, so `catalog promotions` keeps
 listing a rel that is no longer on disk.
 
+### Qualification flags in catalog promote results
+
+Part of #518. `llamactl catalog promote` prints a third line
+`qualification=degraded` after `Promoted <rel>` and
+`profile=<profile> preset=<preset>` when the promoted rel's routing
+stage is `degraded`. The line comes from `promotedStageLine`
+(`packages/cli/src/commands/catalog.ts`) and is written only after the
+row write succeeded. Its stage comes from `catalogQualificationStages`
+(`packages/core/src/workloadRuntime.ts`): the catalog stage, overlaid by
+`applied` rows and then by `pin` rows. An experimental rel never reaches
+the line, because `writePresetOverride` refuses it first. With `--node`
+there is no third line, because the stage map is node-local. The
+`llamactl catalog --help` subcommand listing — the catalog usage text —
+describes the third line; `catalog promote -h`/`--help` still prints
+only its one-line usage, as the rollback section says. The line is a
+signal only and never changes resolution or the TSV row. It is distinct
+from `catalog promotions`, which appends a ` qualification=<stage>`
+suffix to the same row line.
+
+`llamactl.catalog.promote` (`packages/mcp/src/tools/mutations.ts`) flags
+its result rows through the same stage map. A dry run passes `prior` and
+`next` through `withQualificationStage`
+(`packages/mcp/src/tools/shared.ts`), so a refused experimental dry run
+reports `refused` together with
+`next.qualificationStage: "experimental"`. A wet success returns
+`ok: true` and `promotions` in file order, passed through
+`flagPromotionStages` (`packages/core/src/presets.ts`). It flags every
+remaining row whose rel is experimental or degraded, not only the
+promoted one. A wet refusal returns `ok: false` with `error` and no
+flag.
+
+`llamactl.catalog.promoteDelete` flags its dry-run `prior` the same way,
+and its wet `promotions` go through `flagPromotionStages`; `removed` is
+unchanged. Rows at any other stage, and rows whose rel has no stage, get
+no key. `withQualificationStage` returns the row itself, while
+`flagPromotionStages` returns a `{ ...row }` copy, so the JSON is
+byte-identical.
+
+The Ops Chat `llamactl.catalog.promote` and
+`llamactl.catalog.promoteDelete`
+(`packages/remote/src/ops-chat/dispatch.ts`) call the router's `promote`
+and `promoteDelete` procedures (`packages/remote/src/router.ts`) and
+return their rows without `qualificationStage`. Their dry runs echo
+`wouldWrite` and `wouldRemove`. That is consistent with the MCP
+promotions section: there the router procedures return plain rows and
+the dispatch layer adds flags only to the two read surfaces.
+
+Covered by `packages/cli/test/catalog-promote-qualification.test.ts` and
+`packages/mcp/test/catalog-promote-qualification-tool.test.ts`.
+
 ## GLM-5.3-Flash z13 eval record
 
 One row per GLM template arm; one column per promotion metric.
