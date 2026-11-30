@@ -1774,6 +1774,14 @@ accepted than drafted tokens records `unavailable` with
 `engine reported <accepted> accepted draft tokens of <drafted> drafted; acceptance
 cannot exceed 1`, and the ratio is never clamped to 1.
 
+`decode_tps` needs at least 2 completion tokens from the decode stream
+(`runDecodePhase`, `packages/eval/src/perf/runner.ts`). One generated token has
+no inter-token interval, so an engine-reported rate for it is not a measurement.
+When the stream's completion-token count is below 2 or not finite,
+`decode_tps` records `unavailable` as `decode_tps needs at least 2 completion
+tokens; the decode stream produced <n>`, and the engine's rate is not stored.
+`ttft_ms` and `spec_acceptance` are still read from the same stream.
+
 `--binary` gives the engine version, the engine commit and the `binary_sha256`.
 `--gguf` gives `gguf_sha256`. `hf_revision` is derived from an HF
 `snapshots/<rev>/` path unless `--hf-revision` is given. `--hf-revision` must

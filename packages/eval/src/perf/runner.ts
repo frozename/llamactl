@@ -369,7 +369,17 @@ async function runDecodePhase(run: PerfSuiteRun): Promise<void> {
       messages: [{ role: "user", content: DECODE_PROMPT }],
       maxTokens: run.decodeTokens,
     });
-    run.record("decode_tps", normaliseDecodeTps(stream.final));
+    // One generated token has no inter-token interval, so an engine-reported
+    // decode rate for it is not a measurement (#521).
+    const tokens = stream.completionTokens;
+    run.record(
+      "decode_tps",
+      Number.isFinite(tokens) && tokens >= 2
+        ? normaliseDecodeTps(stream.final)
+        : unavailableMetric(
+            `decode_tps needs at least 2 completion tokens; the decode stream produced ${String(tokens)}`,
+          ),
+    );
     run.record("ttft_ms", ttftMetric(stream.ttftMs));
     run.record("spec_acceptance", normaliseAcceptance(stream.final));
   });
