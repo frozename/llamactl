@@ -63,14 +63,43 @@ const textChat = z
   })
   .refine((body) => body.stream_options === undefined || body.stream === true);
 
+const textParts = z
+  .array(z.strictObject({ type: z.literal("text"), text: z.string() }))
+  .min(1)
+  .max(256);
+
+function normalizeTextParts(body: Record<string, unknown>): Record<string, unknown> | undefined {
+  const messages = body["messages"];
+  if (!Array.isArray(messages)) return body;
+  const normalized: unknown[] = [];
+  for (const message of messages as unknown[]) {
+    if (
+      typeof message !== "object" ||
+      message === null ||
+      !("content" in message) ||
+      !Array.isArray(message.content)
+    ) {
+      normalized.push(message);
+      continue;
+    }
+    const parsed = textParts.safeParse(message.content);
+    if (!parsed.success) return undefined;
+    normalized.push({ ...message, content: parsed.data.map(({ text }) => text).join("") });
+  }
+  return { ...body, messages: normalized };
+}
+
 function requestSupported(req: Request, body: Record<string, unknown>): boolean {
   if (new URL(req.url).search !== "" || req.headers.has("x-llamactl-session")) return false;
-  if (textChat.safeParse(body).success) return true;
+  // The owner still receives the original chat JSON, including part boundaries.
+  const normalized = normalizeTextParts(body);
+  if (normalized === undefined) return false;
+  if (textChat.safeParse(normalized).success) return true;
   return (
     (body["n"] === undefined || body["n"] === 1) &&
     count.safeParse(body["max_tokens"]).success &&
     count.safeParse(body["max_completion_tokens"]).success &&
-    countedChatKind(body) === "function-tools"
+    countedChatKind(normalized) === "function-tools"
   );
 }
 

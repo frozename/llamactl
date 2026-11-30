@@ -423,3 +423,117 @@ test("an in-flight profile on one owner does not block another owner", async () 
   switchMac.resolve(result());
   expect((await mac).status).toBe(200);
 });
+
+function textPart(text: string): { type: "text"; text: string } {
+  return { type: "text", text };
+}
+
+const piAcpChat = {
+  model: alpha.alias,
+  messages: [
+    { role: "system", content: "Use the tool for this fixture." },
+    { role: "user", content: [textPart("Read "), textPart("sample.txt.")] },
+  ],
+  stream: true,
+  stream_options: { include_usage: true },
+  max_completion_tokens: 120,
+  tools: [
+    {
+      type: "function",
+      function: {
+        name: "read",
+        parameters: {
+          type: "object",
+          properties: { path: { type: "string" } },
+          required: ["path"],
+        },
+      },
+    },
+  ],
+};
+
+function postChat(body: string): Request {
+  return new Request(request().url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body,
+  });
+}
+
+test("accepts the Pi ACP first turn and forwards ordered text parts unchanged", async () => {
+  const f = fixture();
+  const body = JSON.stringify(piAcpChat);
+  const response = await f.gateway()(postChat(body));
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe(body);
+  expect(f.calls).toEqual(["switch:alpha", "listed:alpha-id", "chat"]);
+});
+
+test("accepts a Pi ACP follow-up with text parts in user, assistant and tool-result messages", async () => {
+  const f = fixture();
+  const body = JSON.stringify({
+    ...piAcpChat,
+    messages: [
+      ...piAcpChat.messages,
+      {
+        role: "assistant",
+        content: [textPart("I’ll read it.")],
+        tool_calls: [
+          {
+            id: "read_1",
+            type: "function",
+            function: { name: "read", arguments: '{"path":"sample.txt"}' },
+          },
+        ],
+      },
+      { role: "tool", content: [textPart("sample\n")], tool_call_id: "read_1" },
+      { role: "user", content: [textPart("Repeat the sample.")] },
+    ],
+  });
+  const response = await f.gateway()(postChat(body));
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe(body);
+});
+
+test("accepts plain text chat without tools when the content is in parts", async () => {
+  const f = fixture();
+  const body = JSON.stringify({ model: alpha.alias, messages: piAcpChat.messages });
+  const response = await f.gateway()(postChat(body));
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe(body);
+});
+
+test.each([
+  { type: "image_url", image_url: { url: "https://image.invalid/sample" } },
+  { type: "input_audio", input_audio: { data: "AA==", format: "wav" } },
+  { type: "unknown", text: "unsupported" },
+  { type: "text", text: "supported", metadata: "unexpected" },
+  { type: "text", text: 123 },
+])("rejects unsupported Pi ACP content before activation (%j)", async (part) => {
+  const f = fixture();
+  const response = await f.gateway()(
+    postChat(
+      JSON.stringify({
+        ...piAcpChat,
+        messages: [{ role: "user", content: [textPart("Read this."), part] }],
+      }),
+    ),
+  );
+  expect(response.status).toBe(400);
+  expect(await code(response)).toBe("unsupported_managed_chat");
+  expect(f.calls).toEqual([]);
+});
+
+test.each([0, 257])("rejects an out-of-range text-part count (%i)", async (length) => {
+  const f = fixture();
+  const response = await f.gateway()(
+    postChat(
+      JSON.stringify({
+        ...piAcpChat,
+        messages: [{ role: "user", content: Array.from({ length }, () => textPart("a")) }],
+      }),
+    ),
+  );
+  expect(response.status).toBe(400);
+  expect(f.calls).toEqual([]);
+});

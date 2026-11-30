@@ -56,6 +56,8 @@ advertise a cold model as ready. Provision mapped aliases explicitly in clients
 such as Pi. Use the private gateway's `/v1` base URL and the same exact model ID
 that the owner will serve after activation. Pi's `openai-completions` first-tool
 and follow-up tool-result shapes are supported, including `reasoning_content`.
+Pi ACP may use up to 256 text parts per message. The gateway forwards the
+original JSON with its text parts and rejects image, audio, and other part types.
 Do not use discovery to build the Pi list of cold aliases.
 
 ## Behavior
