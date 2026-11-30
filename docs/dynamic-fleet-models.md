@@ -166,6 +166,9 @@ node's `catalogList` procedure (`packages/remote/src/router.ts`), which adds an
 field. `--node all --json` prints the fan-out results instead of an entries
 array: one element per node, `{ node, ok, data }` with that node's entries in
 `data`, or `{ node, ok, error }` when the node failed (`runListFanOut`).
+A local `--json` row carries `qualificationStage` only when its rel's routing
+stage is `experimental` or `degraded` (`withListQualificationStage`), and a
+`--node <node>` row is never annotated, because the stage map is node-local.
 
 These exit 1: `Unknown flag for catalog list: <flag>`, `Unexpected extra
 argument: <arg>`, `Unknown scope: <arg> (expected all | builtin | custom)`,
