@@ -1217,8 +1217,10 @@ the rows through `flagPromotionStages`, as the MCP tool does. Ops Chat
 `llamactl.bench.history` flags each row by its rel and leaves order, filter
 and limit to the procedure. `benchHistory` also returns the legacy rows, each
 marked `kind: "legacy"`, sorts them oldest first and returns the last
-`limit` rows, so in Ops Chat a legacy row is flagged like a current one. No
-other Ops Chat tool carries the flag.
+`limit` rows, so in Ops Chat a legacy row is flagged like a current one. Ops
+Chat `llamactl.catalog.list` and `llamactl.workload.list` carry it as well, as
+the Ops Chat catalog.list and workload.list section below describes. No other
+Ops Chat tool carries the flag.
 
 Covered by `packages/mcp/test/promotions-list-qualification-tool.test.ts`,
 `packages/mcp/test/bench-history-qualification-tool.test.ts` and
@@ -1250,7 +1252,8 @@ MCP entries carry no `installed` field. The Ops Chat tool of the same name
 (`packages/remote/src/ops-chat/dispatch.ts`) maps to the router's
 `catalogList` procedure (`packages/remote/src/router.ts`), with `scope`
 coerced to `all` unless it is `builtin` or `custom`. That procedure adds
-`installed` and carries no `qualificationStage`.
+`installed` and carries no `qualificationStage`. The Ops Chat dispatch adds the
+flag afterwards, as the next section describes.
 
 Covered by `packages/mcp/test/catalog-list-qualification-tool.test.ts`.
 
@@ -1295,6 +1298,32 @@ routing. The runbook mutates nothing, and `ok` and the exit code are
 unchanged.
 
 Covered by `packages/agents/test/audit-fleet-qualification.test.ts`.
+
+### Qualification flags in the Ops Chat catalog.list and workload.list tools
+
+Ops Chat `llamactl.catalog.list` and `llamactl.workload.list` map to the
+router's `catalogList` and `workloadList` procedures
+(`packages/remote/src/router.ts`). Both procedures return their rows without
+`qualificationStage`.
+
+`packages/remote/src/ops-chat/dispatch.ts` adds the key per row afterwards,
+matched by `rel`, from the same `catalogQualificationStages` map
+(`packages/core/src/workloadRuntime.ts`): the catalog row's stage first, then
+every `applied` row, then every `pin` row, so `pin` rows win; `freeze` rows do
+not change the stage. The key is added only when that stage is `experimental`
+or `degraded`.
+
+Every other row, the row count and the order are unchanged, and catalog rows
+keep `installed`, which only the router procedure adds. A ModelHost row is
+flagged by its first hosted rel.
+
+The key matches the row's `rel` exactly. A ModelRun that targets an alias
+carries the alias string in `rel` and is not flagged, the same as MCP
+`workload.list`. The key is a signal for the consumer only and never changes
+routing.
+
+Covered by
+`packages/remote/test/ops-chat-catalog-workload-qualification.test.ts`.
 
 ## Exclusive-window runbook
 
@@ -1816,6 +1845,14 @@ accepted than drafted tokens records `unavailable` with
 `engine reported <accepted> accepted draft tokens of <drafted> drafted; acceptance
 cannot exceed 1`, and the ratio is never clamped to 1.
 
+`decode_tps` needs at least 2 completion tokens from the decode stream
+(`runDecodePhase`, `packages/eval/src/perf/runner.ts`). One generated token has
+no inter-token interval, so an engine-reported rate for it is not a measurement.
+When the stream's completion-token count is below 2 or not finite,
+`decode_tps` records `unavailable` as `decode_tps needs at least 2 completion
+tokens; the decode stream produced <n>`, and the engine's rate is not stored.
+`ttft_ms` and `spec_acceptance` are still read from the same stream.
+
 `--binary` gives the engine version, the engine commit and the `binary_sha256`.
 `--gguf` gives `gguf_sha256`. `hf_revision` is derived from an HF
 `snapshots/<rev>/` path unless `--hf-revision` is given. `--hf-revision` must
@@ -1837,6 +1874,29 @@ lifecycle refuses with "... run the server externally"
 (`buildBootCommandForModelSpec` and `ensureModelServing`,
 `packages/eval/src/matrix/lifecycle.ts`). The `gufo-glm53-exp`
 template is a `ModelHost` with `engine: llamacpp`, not the `gufo` engine.
+
+### Reason cells in the eval perf table
+
+`printPerfTable` (`packages/cli/src/commands/eval-perf.ts`, Part of #521,
+PR #1134) passes each row's metric name and reason through `mdCell`
+(`packages/eval/src/matrix/md-cell.ts`, exported from `@llamactl/eval`)
+before it writes the `| metric | status | value | reason |` row. The status
+and value cells are written as they are: status is `ok` or `unavailable`,
+and value is a number or `unavailable`.
+
+`mdCell` first folds every line break (CR/LF, CR or LF) and the spaces or
+tabs around it into one space. It then doubles each backslash and escapes
+each pipe as `\|`. Because folding runs first, CR/LF bytes are never
+escaped. A multi-line HTTP error body in a reason therefore stays on one
+table row of four cells.
+
+Escaping is display-only. `runEvalPerf` stores the rows before it prints
+them (via `listPerfRuns`, `packages/eval/src/matrix/store.ts`), so
+`perf.sqlite` keeps the raw reason text. JSON output does not go through
+it, and CSV output does not either.
+
+Covered by `packages/cli/test/eval-perf-table-md-cell.test.ts` and
+`packages/eval/test/md-cell-escaping.test.ts`.
 
 ### Flag refusals for eval perf
 
