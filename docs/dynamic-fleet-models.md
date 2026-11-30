@@ -2077,6 +2077,13 @@ direction is reported `unavailable` with `no direction for metric <name>`.
 The verdicts are `improved`, `regressed`, `unchanged` and `unavailable`.
 
 `--tolerance <fraction>` defaults to 0 and must be a finite number >= 0.
+It must be a plain decimal such as `0.05` or `.5`
+(`parseTolerance`, `packages/eval/src/perf/diff.ts`): a hex, binary or
+octal literal such as `0x10`, a leading sign, and blank or space-padded
+values exit 1 with the same message, so a typo such as `0x10` can no
+longer widen the band to 16 times the baseline and turn a regression into
+`unchanged`; an exponent such as `5e-2` is refused too, so the flag keeps
+one canonical spelling.
 It is a fraction of the baseline value, not an absolute delta: a change no
 larger than `abs(baseline) * <fraction>` is `unchanged` (`compareMetric`,
 `packages/eval/src/matrix/diff.ts`). When either side is `unavailable`,
@@ -2207,13 +2214,39 @@ Validation refuses, in order, with
 `--launch starts llama-server through the eval matrix lifecycle and supports only --engine llamacpp (got <engine>)`,
 `--launch does not support an IPv6 --url (got <host>); use 127.0.0.1 or localhost`,
 `--launch needs a loopback --url (got <host>); the engine is started on this machine`,
+`--launch needs an http:// --url (got <scheme>); the eval matrix lifecycle starts and probes llama-server over plain HTTP`,
 `--launch needs an explicit port in --url`,
 `--launch needs --binary <path> and --gguf <path>`,
 `--launch needs an existing --binary (not found: <path>)`,
 `--launch needs an existing --gguf (not found: <path>)`,
-`--pid cannot be combined with --launch; the launched engine's PID is not known before the suite starts`, and
-`--ctx cannot be combined with --launch; the launched engine's context size comes from --ctx-size/-c in --flags`.
+`--pid cannot be combined with --launch; the launched engine's PID is not known before the suite starts`,
+`--ctx cannot be combined with --launch; the launched engine's context size comes from --ctx-size/-c in --flags`, and
+`--flags cannot carry <flag> with --launch; the launched llama-server takes its model from --gguf and its plain-HTTP listen address from --url`.
 Giving the boolean a value refuses with `--launch takes no value`.
+
+The scheme check runs before the explicit-port check, and `<scheme>` is the
+URL protocol with its trailing colon, so `https://127.0.0.1:18443` refuses
+with `(got https:)`. The `--flags` check exists because `buildLlamaCppBootCommand`
+(`packages/eval/src/matrix/lifecycle.ts`) passes `-m <--gguf> --host <host>
+--port <port>` ahead of the `--flags` list, and llama.cpp keeps the last
+value of a repeated flag: a model source in `--flags` would launch an
+artifact the residency gate and the gguf provenance never checked, and a
+listener override would move or TLS-wrap `/health` so the plain-HTTP boot
+probe never answers. The owned names are `-m`, `--model`, `-mu`,
+`--model-url`, `-hf`, `-hfr`, `--hf-repo`, `-dr`, `--docker-repo`, `--host`,
+`--port`, `--api-prefix`, `--ssl-key-file` and `--ssl-cert-file`
+(`LAUNCH_OWNED_FLAGS` and `launchOwnedFlag`,
+`packages/cli/src/commands/eval-perf-launch.ts`). Each token matches by
+exact name, in the separate form and, for `--` names, the inline
+`--flag=value` form; `_` is normalised to `-` in `--` tokens the way
+llama.cpp does, so `--hf_repo` refuses as `--hf-repo`. The first owned token
+is reported, and the scan is token-wise, so a value spelled like an owned
+flag (`--alias --port`) refuses too. Look-alikes stay legal: `--model-draft`,
+`-md`, `-ngl`, `--ssl-ciphers` and `--alias`. Both refusals come from
+`validateLaunch`, which `prepareLaunch` (`packages/cli/src/commands/eval-perf.ts`)
+runs before the residency gate and the `/health` preflight, so a refused
+launch never reads residency rows or probes the port. Coverage:
+`packages/cli/test/eval-perf-launch-owned-flags.test.ts`.
 
 Before launching, `preflightLaunch` (`packages/cli/src/commands/eval-perf-launch.ts`)
 probes `GET /health`. Any resolved response, even a non-2xx response, means
