@@ -174,11 +174,22 @@ describe("update engine-scope warning boundaries", () => {
     expectNoEngineScopeWarning(report);
   });
 
-  test("G4: the controller unit's engine-scope setting is ignored", async () => {
-    const w = controllerScopeWorld(makeWorld(), "mixed", "off");
+  for (const agentScope of [null, "on"] as const) {
+    test(`G4: the controller unit's engine-scope setting is ignored (agent scope ${agentScope ?? "unset"})`, async () => {
+      // The agent is KillMode=mixed, so only its own LLAMACTL_ENGINE_SCOPE
+      // keeps this quiet; off appears solely in the controller environment.
+      const w = controllerScopeWorld(
+        agentScopeWorld(makeWorld(), "mixed", agentScope),
+        "mixed",
+        "off",
+      );
+      expect(w.files.get(AGENT_ENV_FILE)).not.toContain("LLAMACTL_ENGINE_SCOPE=off");
+      expect(w.files.get(CONTROLLER_ENV_FILE)).toContain("LLAMACTL_ENGINE_SCOPE=off");
 
-    const { report } = await run(w, ["--check"]);
+      const { code, report } = await run(w, ["--check"]);
 
-    expectNoEngineScopeWarning(report);
-  });
+      expect(code).toBe(0);
+      expectNoEngineScopeWarning(report);
+    });
+  }
 });
