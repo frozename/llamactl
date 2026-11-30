@@ -303,3 +303,87 @@ describe("#517 bench run exclusive-group normalized relative targets", () => {
     expect(existsSync(benchMarker)).toBe(false);
   }, 20_000);
 });
+
+// One custom-catalog row per [id, rel] keyed in the occupied group.
+function writeCustomCatalog(rows: readonly (readonly [string, string])[]): void {
+  const catalogFile = join(root, "custom-catalog.tsv");
+  writeFileSync(
+    catalogFile,
+    rows
+      .map(
+        ([id, rel]) =>
+          `${id}\t${id}\tcustom\tcustom\tcustom\t${rel}\tlocal/${id}\tgguf\t{"residencyGroup":"${GROUP}"}\n`,
+      )
+      .join(""),
+  );
+  Object.assign(process.env, { LOCAL_AI_CUSTOM_CATALOG_FILE: catalogFile });
+}
+
+function occupiedRefusal(id: string): string {
+  return `residency lifecycle refused ${id} downloaded -> loading: ExclusiveGroupOccupied: exclusive group ${GROUP} is held by peer-qwen in state ready`;
+}
+
+const RAW_REL = "./Raw-GGUF/raw-Q4_K_M.gguf";
+const RAW_CANON = "Raw-GGUF/raw-Q4_K_M.gguf";
+const ESCAPE_REL = "../elsewhere/Uncatalogued-GGUF/uncatalogued-Q4_K_M.gguf";
+
+// Ported from the CLI suite (bench-exclusive-group-normalized-rel.test.ts) so
+// the agent-side candidate loop in benchLaunchRefusal pins the same behaviour.
+describe("#517 agent benchLaunchRefusal raw-spelling fallback and escape guard", () => {
+  // Kills: dropping the raw fallback (candidates = [gateRel] only). The row
+  // is keyed on the non-canonical spelling, so only the raw candidate hits.
+  test("F1: a custom row keyed on a non-canonical spelling is refused under the raw id", async () => {
+    seedReady("peer-qwen");
+    writeCustomCatalog([["raw-only", RAW_REL]]);
+    const { error } = await drain(await presetRun(RAW_REL));
+    expect(error?.message ?? "").toContain(occupiedRefusal(RAW_REL));
+    expect(existsSync(benchMarker)).toBe(false);
+  }, 20_000);
+
+  // Kills: reversing the candidate order. With rows for both spellings the
+  // canonical row wins, so the refusal names the canonical rel.
+  test("F2: the canonical candidate is tried before the raw spelling", async () => {
+    seedReady("peer-qwen");
+    writeCustomCatalog([
+      ["raw-first", RAW_REL],
+      ["canon-second", RAW_CANON],
+    ]);
+    const { error } = await drain(await presetRun(RAW_REL));
+    expect(error?.message ?? "").toContain(occupiedRefusal(RAW_CANON));
+    expect(error?.message ?? "").not.toContain(occupiedRefusal(RAW_REL));
+    expect(existsSync(benchMarker)).toBe(false);
+  }, 20_000);
+
+  // Positive control for F4: the escaping row is valid and matches its own
+  // raw spelling, so F4's missing refusal is not a dead row.
+  test("F3: a custom row keyed on an escaping spelling matches that exact spelling", async () => {
+    seedReady("peer-qwen");
+    writeCustomCatalog([["escape-row", ESCAPE_REL]]);
+    const { error } = await drain(await presetRun(ESCAPE_REL));
+    expect(error?.message ?? "").toContain(occupiedRefusal(ESCAPE_REL));
+    expect(existsSync(benchMarker)).toBe(false);
+  }, 20_000);
+
+  // Kills: dropping the escape guard. `../models/../elsewhere/<rel>` would
+  // canonicalize to the escaping `../elsewhere/<rel>` and match that row;
+  // with the guard the raw spelling is kept and no row names it.
+  test("F4: an escaping spelling is not matched through its canonical form", async () => {
+    seedReady("peer-qwen");
+    writeCustomCatalog([["escape-row", ESCAPE_REL]]);
+    const { error } = await drain(
+      await presetRun("../models/../elsewhere/Uncatalogued-GGUF/uncatalogued-Q4_K_M.gguf"),
+    );
+    expect(error?.message ?? "").not.toContain("residency lifecycle refused");
+  }, 20_000);
+
+  // Kills: dropping the bare `..` check from the escape guard. The spelling
+  // `../models/..` canonicalizes to `..` (the models root's parent), which
+  // does not start with `../`; the guard keeps the raw spelling, so a row
+  // keyed on `..` is not matched.
+  test("F5: a row keyed on a bare dot-dot is not matched through the root's parent", async () => {
+    seedReady("peer-qwen");
+    writeCustomCatalog([["parent-row", ".."]]);
+    const { error } = await drain(await presetRun("../models/.."));
+    expect(error?.message ?? "").not.toContain("residency lifecycle refused");
+  }, 20_000);
+});
