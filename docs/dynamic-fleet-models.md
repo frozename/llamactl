@@ -1257,6 +1257,48 @@ flag afterwards, as the next section describes.
 
 Covered by `packages/mcp/test/catalog-list-qualification-tool.test.ts`.
 
+### Reading the qualification flag in the audit-fleet runbook
+
+`llamactl runbook run audit-fleet` (`packages/cli/src/commands/runbook.ts`,
+Part of #518, PR #1088) runs the read-only runbook in
+`packages/agents/src/runbooks/audit-fleet.ts` through the in-process MCP
+tools. It prints the result as pretty JSON on stdout and exits 0 when `ok`
+is true.
+
+The runbook calls the fleet reads in a fixed order: `llamactl.node.ls`,
+then `llamactl.promotions.list`, then `llamactl.workload.list`, then
+`llamactl.server.status`, and finally `llamactl.bench.compare` with
+`classFilter: "all"` and `scopeFilter: "all"`. It does no stage lookup of
+its own: every stage comes from those tools, and so from the control
+plane's catalog and qualification overrides file.
+
+Bench rows need interpretation. `benchCompare`
+(`packages/core/src/bench/compare.ts`) carries every stage on
+`qualificationStage`, including a pinned `validated`; the narrowing happens
+in the runbook. There `routingFlag` keeps only `experimental` and
+`degraded`. `installedAndBenched` keeps only rows that are installed,
+tuned, and have `gen_tps` above 0. Each `installedAndBenched` summary entry
+is `rel`, `class` and `genTps`, plus `qualificationStage` only for those
+two stages.
+
+The `llamactl.bench.compare` step result is `inspected`,
+`installedAndBenched`, `experimental` and `degraded`; the two stage counts
+cover installed+benched rows only. The `llamactl.promotions.list` step
+result is `count`, `experimental` and `degraded`. `summary.promotions`
+passes the tool rows through unchanged, with the `qualificationStage` that
+`flagPromotionStages` (`packages/core/src/presets.ts`) set. The
+`llamactl.workload.list` step result is `{ count }` only, with no stage
+counts. `summary.workloads` passes the rows through with the key that
+`withQualificationStage` (`packages/mcp/src/tools/shared.ts`, applied in
+`packages/mcp/src/tools/reads.ts`) added.
+
+The stderr log line `audit-fleet: <n> nodes, <n> promotions, <n> workloads, <n> benched models`
+carries no stage counts. The flag is a signal only and never changes
+routing. The runbook mutates nothing, and `ok` and the exit code are
+unchanged.
+
+Covered by `packages/agents/test/audit-fleet-qualification.test.ts`.
+
 ### Qualification flags in the Ops Chat catalog.list and workload.list tools
 
 Ops Chat `llamactl.catalog.list` and `llamactl.workload.list` map to the
