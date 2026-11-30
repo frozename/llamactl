@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import {
   DEFAULT_UNITS,
   parseEnvFile,
+  parseEnvironmentAssignments,
   parseSystemctlShow,
   readCgroupProcs,
 } from "../update/services.js";
@@ -560,34 +561,192 @@ function checkKillModeCgroupRecheck(
   return cgroupGuardProblem(targets.unitName, unit.cgroup, unit.mainPid, cgroupReadFile(deps));
 }
 
-// #806 phase 4: systemd applies EnvironmentFile= after Environment=, so an
-// --env-file can turn engine scopes off even when no --env flag does. The
-// parser cannot read files; this runs before any install side effect.
+interface KillModeDropIn {
+  path: string;
+  text: string;
+}
+
+type KillModeDropInsResult =
+  | { ok: true; dropIns: KillModeDropIn[] }
+  | { ok: false; problem: string };
+
+// #806 phase 4: a reinstall rewrites only the main unit, so drop-ins keep applying.
+function readKillModeDropIns(
+  deps: InstallLaunchdDeps,
+  parsed: InstallSystemdFlags,
+  targets: InstallSystemdTargets,
+): KillModeDropInsResult {
+  const res = deps.spawnSync(
+    "systemctl",
+    [
+      ...systemdCtlArgs(parsed.scope),
+      "show",
+      "-p",
+      "LoadState",
+      "-p",
+      "DropInPaths",
+      targets.unitName,
+    ],
+    { encoding: "utf8" },
+  );
+  const props = parseSystemctlShow(res.stdout ?? "");
+  if (res.status !== 0 || props["LoadState"] !== "loaded") {
+    return { ok: true, dropIns: [] };
+  }
+  const paths = (props["DropInPaths"] ?? "").split(/\s+/).filter((path) => path !== "");
+  const dropIns: KillModeDropIn[] = [];
+  for (const path of paths) {
+    try {
+      dropIns.push({ path, text: deps.fs.readFileSync(path, "utf8") });
+    } catch {
+      return {
+        ok: false,
+        problem:
+          `refusing --kill-mode=mixed: cannot read drop-in ${path} listed by systemd; ` +
+          "keep --kill-mode=process",
+      };
+    }
+  }
+  return { ok: true, dropIns };
+}
+
+interface DropInServiceSettings {
+  environmentValues: string[];
+  environmentFileValues: string[];
+}
+
+function parseDropInServiceSettings(text: string): DropInServiceSettings {
+  const settings: DropInServiceSettings = { environmentValues: [], environmentFileValues: [] };
+  let inService = false;
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (line === "" || line.startsWith("#") || line.startsWith(";")) continue;
+    if (/^\[[^\]]+\]$/.test(line)) {
+      inService = line === "[Service]";
+      continue;
+    }
+    if (!inService) continue;
+    const eq = line.indexOf("=");
+    if (eq < 0) continue;
+    const key = line.slice(0, eq);
+    const value = line.slice(eq + 1).trim();
+    if (key === "Environment") settings.environmentValues.push(value);
+    if (key === "EnvironmentFile") settings.environmentFileValues.push(value);
+  }
+  return settings;
+}
+
+type EngineScopeSource =
+  | { kind: "env-flag" }
+  | { kind: "env-file"; path: string }
+  | { kind: "drop-in-environment"; path: string }
+  | { kind: "drop-in-environment-file"; file: string; dropInPath: string };
+
+interface EngineScopeSetting {
+  value: string;
+  source: EngineScopeSource;
+}
+
+type KillModeEnvironmentFile =
+  | { kind: "env-file"; path: string }
+  | { kind: "drop-in"; path: string; dropInPath: string };
+
+function engineScopeRefusal(source: EngineScopeSource): string | null {
+  const suffix =
+    "engines fall back to a direct spawn inside the agent cgroup, and the unit's stop would kill them";
+  if (source.kind === "env-file") {
+    return (
+      `--kill-mode=mixed is incompatible with LLAMACTL_ENGINE_SCOPE=off (set by --env-file ${source.path}); ` +
+      suffix
+    );
+  }
+  if (source.kind === "drop-in-environment") {
+    return (
+      `--kill-mode=mixed is incompatible with LLAMACTL_ENGINE_SCOPE=off (set by drop-in ${source.path}); ` +
+      suffix
+    );
+  }
+  if (source.kind === "drop-in-environment-file") {
+    return (
+      `--kill-mode=mixed is incompatible with LLAMACTL_ENGINE_SCOPE=off ` +
+      `(set by EnvironmentFile ${source.file} from drop-in ${source.dropInPath}); ` +
+      suffix
+    );
+  }
+  return null;
+}
+
+// systemd applies EnvironmentFile= after Environment=, so either kind of
+// setting can turn engine scopes off even when no --env flag does. The parser
+// cannot read files; this runs before any install side effect.
 function checkKillModeEnvFiles(
   deps: InstallLaunchdDeps,
   parsed: InstallSystemdFlags,
+  dropIns: KillModeDropIn[],
 ): string | null {
   if (parsed.killMode !== "mixed") return null;
-  let scope = parsed.envOverrides["LLAMACTL_ENGINE_SCOPE"];
-  let source: string | undefined;
-  for (const path of parsed.envFiles) {
+  const key = "LLAMACTL_ENGINE_SCOPE";
+  const flagScope = parsed.envOverrides[key];
+  let environmentScope: EngineScopeSetting | undefined =
+    flagScope === undefined ? undefined : { value: flagScope, source: { kind: "env-flag" } };
+  let environmentFiles: KillModeEnvironmentFile[] = parsed.envFiles.map((path) => ({
+    kind: "env-file",
+    path,
+  }));
+
+  for (const dropIn of dropIns) {
+    const settings = parseDropInServiceSettings(dropIn.text);
+    for (const value of settings.environmentValues) {
+      if (value === "") {
+        environmentScope = undefined;
+        continue;
+      }
+      const assigned = parseEnvironmentAssignments(value)[key];
+      if (assigned !== undefined) {
+        environmentScope = {
+          value: assigned,
+          source: { kind: "drop-in-environment", path: dropIn.path },
+        };
+      }
+    }
+    for (const value of settings.environmentFileValues) {
+      if (value === "") {
+        environmentFiles = [];
+        continue;
+      }
+      environmentFiles.push({
+        kind: "drop-in",
+        path: value.startsWith("-") ? value.slice(1) : value,
+        dropInPath: dropIn.path,
+      });
+    }
+  }
+
+  let scope = environmentScope;
+  for (const entry of environmentFiles) {
     let text: string;
     try {
-      text = deps.fs.readFileSync(path, "utf8");
+      text = deps.fs.readFileSync(entry.path, "utf8");
     } catch {
       continue;
     }
-    const value = parseEnvFile(text)["LLAMACTL_ENGINE_SCOPE"];
-    if (value !== undefined) {
-      scope = value;
-      source = path;
-    }
+    const value = parseEnvFile(text)[key];
+    if (value === undefined) continue;
+    scope = {
+      value,
+      source:
+        entry.kind === "env-file"
+          ? { kind: "env-file", path: entry.path }
+          : {
+              kind: "drop-in-environment-file",
+              file: entry.path,
+              dropInPath: entry.dropInPath,
+            },
+    };
   }
-  if (scope !== "off" || source === undefined) return null;
-  return (
-    `--kill-mode=mixed is incompatible with LLAMACTL_ENGINE_SCOPE=off (set by --env-file ${source}); ` +
-    "engines fall back to a direct spawn inside the agent cgroup, and the unit's stop would kill them"
-  );
+
+  if (scope?.value !== "off" || scope.source.kind === "env-flag") return null;
+  return engineScopeRefusal(scope.source);
 }
 
 interface InstallGuardResult {
@@ -603,7 +762,15 @@ function checkInstallGuard(
   parsed: InstallSystemdFlags,
   targets: InstallSystemdTargets,
 ): InstallGuardResult {
-  const envProblem = checkKillModeEnvFiles(deps, parsed);
+  const dropInsResult: KillModeDropInsResult =
+    parsed.killMode === "mixed" && !parsed.dryRun
+      ? readKillModeDropIns(deps, parsed, targets)
+      : { ok: true, dropIns: [] };
+  if (!dropInsResult.ok) {
+    deps.stderr(`agent install-systemd: ${dropInsResult.problem}\n`);
+    return { exitCode: 1, unitLoaded: false };
+  }
+  const envProblem = checkKillModeEnvFiles(deps, parsed, dropInsResult.dropIns);
   if (envProblem !== null) {
     deps.stderr(`agent install-systemd: ${envProblem}\n`);
     return { exitCode: 1, unitLoaded: false };
