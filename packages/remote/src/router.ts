@@ -105,8 +105,10 @@ import { resolveRagNode } from "./rag/resolve.js";
 import {
   applyResidencyProfile,
   cancelResidencyProfileOperation,
+  previewCancelResidencyProfileOperation,
   residencyApplyProfileRefusal,
   type ResidencyApplyProfileResult,
+  type ResidencyCancelOperationPreviewResult,
   type ResidencyCancelOperationResult,
 } from "./residency/apply-profile.js";
 import { residencyGroupLabelOf } from "./residency/coordinator.js";
@@ -3035,6 +3037,20 @@ export const router = t.router({
     .mutation(
       ({ input }): ResidencyCancelOperationResult =>
         cancelResidencyProfileOperation({
+          operationId: input.operationId,
+          storePath: defaultResidencyStorePath(),
+        }),
+    ),
+
+  // #284 (DF-11): read-only twin of residencyCancelOperation. It reports what
+  // the cancel would answer without delivering the abort, so it needs no
+  // confirm; like the cancel it is process-local and reaches only a switch
+  // whose controller is registered in this serving process.
+  residencyCancelOperationPreview: t.procedure
+    .input(z.object({ operationId: z.string().min(1) }))
+    .query(
+      ({ input }): ResidencyCancelOperationPreviewResult =>
+        previewCancelResidencyProfileOperation({
           operationId: input.operationId,
           storePath: defaultResidencyStorePath(),
         }),
