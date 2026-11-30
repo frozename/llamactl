@@ -244,11 +244,16 @@ refuses when a unit that was loaded at the first check can no longer be read
 from systemd. On hosts set up with the install script, use
 `install-agent.sh?token=<token>&killMode=mixed` instead, which checks the same
 cgroup before it downloads the agent, writes the unit or registers the node,
-and checks it again on Linux right before it writes the unit file. A refusal
-at that second check leaves the node registered and the existing unit with its
-current KillMode. The second check fails closed: when a unit that was loaded at
-the first check can no longer be read from systemd, or `systemctl` is no
-longer found, the script refuses instead of writing a `KillMode=mixed` unit.
+and checks it again on Linux right before it writes the unit file. Like
+`agent install-systemd`, the script also reads the drop-ins systemd lists for
+a loaded unit before the download, and refuses when their `Environment=`
+settings, applied in drop-in order, leave `LLAMACTL_ENGINE_SCOPE=off`, or when
+a listed drop-in cannot be read; it does not read `EnvironmentFile=` settings.
+A refusal at that second check leaves the node registered and the existing
+unit with its current KillMode. The second check fails closed: when a unit
+that was loaded at the first check can no longer be read from systemd, or
+`systemctl` is no longer found, the script refuses instead of writing a
+`KillMode=mixed` unit.
 `llamactl deploy-node <name> --kill-mode=mixed` mints the bootstrap token and
 prints that install one-liner with `&killMode=mixed` added.
 
