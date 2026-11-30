@@ -72,7 +72,7 @@ import { appendUsageBackground } from "@novaproto/mcp-shared";
 import { createTRPCClient } from "@trpc/client";
 import { initTRPC, TRPCError } from "@trpc/server";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
 import { z } from "zod";
 
 import type { CompositeApplyEvent } from "./composite/types.js";
@@ -781,22 +781,46 @@ function directModelRunStartOpts(
 }
 
 /**
+ * Canonical rel under the models root for a resolved agent bench target (#517),
+ * mirroring the CLI's `benchLaunchGateRel` (#1116). Deliberately lexical with no
+ * realpath: `./`, `//` and interior `..` spellings that stay inside the root
+ * collapse to the canonical rel; a spelling that escapes the root keeps its raw
+ * form.
+ */
+function agentBenchGateRel(rel: string): string {
+  const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
+  if (!root) return rel;
+  const canon = relative(resolvePath(root), resolvePath(join(root, rel)));
+  return canon !== "" && canon !== ".." && !canon.startsWith(`..${sep}`) && !isAbsolute(canon)
+    ? canon
+    : rel;
+}
+
+/**
  * Read-only exclusive-group gate for an agent-side bench launch (#517). Resolves
- * `<target>` with `resolveTarget`, reads the rel's `residencyGroup` and delegates
- * to `exclusiveGroupLaunchRefusal` with the local store, using the rel as the
- * refusal id. An unresolvable target or a rel with no catalog row returns null, so
- * the bench launches as before; a node with no store file launches as before.
+ * `<target>` with `resolveTarget`, canonicalizes that rel under `LLAMA_CPP_MODELS`
+ * before the catalog lookup and delegates to `exclusiveGroupLaunchRefusal` with
+ * the local store, so the refusal names the canonical rel. A canonical spelling
+ * that misses still falls back to the raw spelling, so a custom catalog row keyed
+ * on the raw form matches. An unresolvable target or a rel with no catalog row
+ * returns null, so the bench launches as before; a node with no store file
+ * launches as before.
  */
 function benchLaunchRefusal(target: string): string | null {
   const rel = targetMod.resolveTarget(target);
   if (rel === null) return null;
-  const entry = catalog.findByRel(rel);
-  if (!entry) return null;
-  return exclusiveGroupLaunchRefusal({
-    id: rel,
-    group: entry.residencyGroup,
-    storePath: defaultResidencyStorePath(),
-  });
+  const gateRel = agentBenchGateRel(rel);
+  for (const candidate of gateRel === rel ? [rel] : [gateRel, rel]) {
+    const entry = catalog.findByRel(candidate);
+    if (entry) {
+      return exclusiveGroupLaunchRefusal({
+        id: candidate,
+        group: entry.residencyGroup,
+        storePath: defaultResidencyStorePath(),
+      });
+    }
+  }
+  return null;
 }
 
 /**
