@@ -2154,6 +2154,14 @@ candidate values, verdict and reason; an unavailable side is null there
 runs whose only difference is provenance exits 0, so a `differs` row
 explains a metric change but is not a regression.
 
+After the provenance table, the Markdown output lists every field whose
+verdict is `unavailable` under an `Unavailable provenance:` line, one line
+per field in table order, giving the field name and its reason, so the
+reason the table cell leaves out is readable without the JSON output. The
+list is omitted when no field is `unavailable`. Unavailable metric reasons
+have their own `Unavailable metrics:` list, which comes before the
+provenance table.
+
 ### Load and prefill metrics for an arm
 
 `load_cold_ms` and `load_warm_ms` are measured only when the caller injects
