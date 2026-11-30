@@ -579,3 +579,243 @@ test.each([0, 257])("rejects an out-of-range text-part count (%i)", async (lengt
   expect(response.status).toBe(400);
   expect(f.calls).toEqual([]);
 });
+
+function handoffBusy(): ResidencyApplyProfileResult {
+  return result({
+    ok: false,
+    outcome: "busy",
+    refusal: {
+      reason: "NodeBusy",
+      detail: "incumbent handoff drain has not settled",
+      retryAfterMs: 1,
+    },
+  });
+}
+
+test("parks an exact handoff refusal and serves the incumbent's next turn during reconsideration", async () => {
+  const reconsidered = Promise.withResolvers<boolean>();
+  const incumbentFinished = Promise.withResolvers<boolean>();
+  let attempts = 0;
+  const f = fixture({
+    async apply() {
+      attempts += 1;
+      if (attempts === 1) return handoffBusy();
+      reconsidered.resolve(true);
+      await incumbentFinished.promise;
+      f.setState(selected(alpha.profile, alpha.workload));
+      return result();
+    },
+    async chat(req) {
+      const body = await req.text();
+      const alias = (JSON.parse(body) as { model: string }).model;
+      f.calls.push(`forward:${alias}`);
+      if (alias === beta.alias) incumbentFinished.resolve(true);
+      return new Response(body, {
+        headers: { "x-original-header": req.headers.get("x-original-header") ?? "" },
+      });
+    },
+  });
+  const gateway = f.gateway({ busyRetryWaitMs: 4_000 });
+  const original = JSON.stringify(piAcpChat, null, 2);
+  const queued = gateway(
+    new Request(request().url, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-original-header": "untouched" },
+      body: original,
+    }),
+  );
+  const advanced = await Promise.race([
+    reconsidered.promise.then(() => "reconsidered"),
+    queued.then((response) => response.status),
+  ]);
+  expect(advanced).toBe("reconsidered");
+  expect(f.calls).toEqual([]);
+  const incumbent = await gateway(request(beta.alias));
+  expect(incumbent.status).toBe(200);
+  const response = await queued;
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe(original);
+  expect(response.headers.get("x-original-header")).toBe("untouched");
+  expect(f.calls.filter((call) => call.startsWith("forward:"))).toEqual([
+    "forward:beta-id",
+    "forward:alpha-id",
+  ]);
+  expect(attempts).toBe(2);
+});
+
+test("the opt-in park cap is per owner and client cancellation releases its slot", async () => {
+  const attempted = Promise.withResolvers<boolean>();
+  let alphaAttempts = 0;
+  let canSwitch = false;
+  const f = fixture({
+    apply: () => {
+      alphaAttempts += 1;
+      attempted.resolve(true);
+      if (!canSwitch) return Promise.resolve(handoffBusy());
+      f.setState(selected(alpha.profile, alpha.workload));
+      return Promise.resolve(result());
+    },
+  });
+  const z13 = fixture();
+  z13.setState({ ...selected(gamma.profile, gamma.workload), ownerNodeId: gamma.ownerNodeId });
+  const gateway = createManagedProfileDemandGateway({
+    bindings: [alpha, beta, gamma],
+    ownerFor: (id) => (id === "mac" ? f.owner : z13.owner),
+    fallback: () => new Response(null, { status: 418 }),
+    limits: { maxWaitingPerOwner: 1, busyRetryWaitMs: 4_000 },
+  });
+  const aborter = new AbortController();
+  const pending = gateway(request(alpha.alias, aborter.signal));
+  await attempted.promise;
+  expect((await gateway(request(gamma.alias))).status).toBe(200);
+  expect((await gateway(request())).status).toBe(429);
+  expect(alphaAttempts).toBe(2);
+  aborter.abort();
+  expect((await pending).status).toBe(499);
+  canSwitch = true;
+  expect((await gateway(request())).status).toBe(200);
+  expect(alphaAttempts).toBe(3);
+  expect(f.calls.filter((call) => call === "chat")).toHaveLength(1);
+});
+
+test("expiration while parked returns the last busy response and starts no new activation", async () => {
+  const f = fixture({
+    apply: () => {
+      f.calls.push("apply");
+      return Promise.resolve(handoffBusy());
+    },
+  });
+  const response = await f.gateway({ busyRetryWaitMs: 25 })(request());
+  expect(response.status).toBe(429);
+  expect(await code(response)).toBe("managed_profile_busy");
+  expect(f.calls).toEqual(["apply"]);
+});
+
+test("the retry option is disabled by default", async () => {
+  const f = fixture({
+    apply: () => {
+      f.calls.push("apply");
+      return Promise.resolve(handoffBusy());
+    },
+  });
+  const response = await f.gateway()(request());
+  expect(response.status).toBe(429);
+  expect(await code(response)).toBe("managed_profile_busy");
+  expect(f.calls).toEqual(["apply"]);
+});
+
+const nonRetryable: { name: string; reply: () => ResidencyApplyProfileResult }[] = [
+  { name: "operation", reply: () => ({ ...handoffBusy(), operationId: "known-operation" }) },
+  {
+    name: "in-flight",
+    reply: () => ({ ...handoffBusy(), inFlightOperationId: "active-operation" }),
+  },
+  {
+    name: "busy operation",
+    reply: () => ({
+      ...handoffBusy(),
+      busy: { reason: "Busy", node: "mac", operationId: "active", detail: "busy" },
+    }),
+  },
+  { name: "controller", reply: () => ({ ...handoffBusy(), controllerPid: 101 }) },
+  { name: "stale source", reply: () => ({ ...handoffBusy(), from: "stale-incumbent" }) },
+  {
+    name: "failed drain",
+    reply: () => ({
+      ...handoffBusy(),
+      outcome: "failed",
+      steps: [{ action: "drain", workload: beta.workload, status: "failed" }],
+    }),
+  },
+  {
+    name: "profile selection changed",
+    reply: () => ({
+      ...handoffBusy(),
+      refusal: { reason: "ProfileSelectionChanged", detail: "changed" },
+    }),
+  },
+];
+
+test.each(nonRetryable)(
+  "the opted-in gateway refuses ambiguous parked retry ($name)",
+  async ({ reply }) => {
+    const f = fixture({
+      apply: () => {
+        f.calls.push("apply");
+        return Promise.resolve(reply());
+      },
+    });
+    const response = await f.gateway({ busyRetryWaitMs: 1_500 })(request());
+    expect(response.status).toBe(429);
+    expect(await code(response)).toBe("managed_profile_busy");
+    expect(f.calls).toEqual(["apply"]);
+  },
+);
+
+test("an engine 429 with identical error bytes passes through exactly once", async () => {
+  const body = JSON.stringify({
+    error: { code: "managed_profile_busy", type: "overloaded_error" },
+  });
+  const f = fixture({
+    chat(req) {
+      f.calls.push("forward");
+      expect(req.signal.aborted).toBe(false);
+      return Promise.resolve(new Response(body, { status: 429, headers: { "retry-after": "1" } }));
+    },
+  });
+  const response = await f.gateway({ busyRetryWaitMs: 1_500 })(request(beta.alias));
+  expect(response.status).toBe(429);
+  expect(await response.text()).toBe(body);
+  expect(f.calls).toEqual(["listed:beta-id", "forward"]);
+});
+
+test("an unknown wet operation from a parked request does not get resubmitted", async () => {
+  let attempts = 0;
+  const f = fixture({
+    apply() {
+      attempts += 1;
+      if (attempts === 1) return Promise.resolve(handoffBusy());
+      return Promise.reject(new Error("lost result of wet operation"));
+    },
+  });
+  const response = await f.gateway({ busyRetryWaitMs: 2_500 })(request());
+  expect(response.status).toBe(503);
+  expect(await code(response)).toBe("managed_profile_unverified");
+  expect(attempts).toBe(2);
+  expect(f.calls).toHaveLength(0);
+});
+
+test("validates the opt-in retry window independently of the existing activation limit", () => {
+  const f = fixture();
+  for (const busyRetryWaitMs of [0, 1.5, 240_001]) {
+    expect(() => f.gateway({ busyRetryWaitMs })).toThrow(RangeError);
+  }
+  expect(() => f.gateway({ busyRetryWaitMs: 240_000 })).not.toThrow();
+});
+
+test("a parked request does not let a competing incumbent turn through an actual cold switch", async () => {
+  const switching = Promise.withResolvers<boolean>();
+  const opened = Promise.withResolvers<boolean>();
+  let attempts = 0;
+  const f = fixture({
+    async apply() {
+      attempts += 1;
+      if (attempts === 1) return handoffBusy();
+      f.setState({ ...selected(beta.profile, beta.workload), profile: { kind: "switching" } });
+      switching.resolve(true);
+      await opened.promise;
+      f.setState(selected(alpha.profile, alpha.workload));
+      return result();
+    },
+  });
+  const gateway = f.gateway({ busyRetryWaitMs: 4_000 });
+  const queued = gateway(request());
+  await switching.promise;
+  const competing = await gateway(request(beta.alias));
+  expect(competing.status).toBe(429);
+  expect(await code(competing)).toBe("managed_profile_busy");
+  expect(f.calls).toEqual([]);
+  opened.resolve(true);
+  expect((await queued).status).toBe(200);
+  expect(attempts).toBe(2);
+});

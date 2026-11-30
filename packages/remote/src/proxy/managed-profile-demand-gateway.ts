@@ -33,6 +33,7 @@ export interface ManagedProfileDemandGatewayOptions {
     bodyReadMs?: number;
     maxWaitingPerOwner?: number;
     waitMs?: number;
+    busyRetryWaitMs?: number;
   };
 }
 
@@ -40,6 +41,7 @@ const CHAT_PATH = "/v1/chat/completions";
 const MAX_OWNER_PROBE_MS = 5_000;
 const MAX_BINDING_ACTIVATION_WAIT_MS = 600_000;
 const MAX_RETRY_SECONDS = 30;
+const MAX_BUSY_RETRY_WAIT_MS = 240_000;
 
 const chatMessage = z.strictObject({
   role: z.enum(["system", "developer", "user", "assistant"]),
@@ -105,7 +107,7 @@ function requestSupported(req: Request, body: Record<string, unknown>): boolean 
   );
 }
 
-type Failure = { status: number; code: string; retrySeconds?: number };
+type Failure = { status: number; code: string; retrySeconds?: number; preSwitchBusy?: true };
 type Activation = { state: ManagedProfileDemandState } | Failure;
 
 const warming = { status: 503, code: "managed_profile_warming", retrySeconds: 1 };
@@ -191,6 +193,7 @@ interface Flight {
 interface OwnerLane {
   flight?: Flight;
   uncertain?: ManagedProfileDemandBinding;
+  parked: number;
 }
 
 function bounded<T>(operation: () => Promise<T>, signal: AbortSignal): Promise<T> {
@@ -236,6 +239,26 @@ function hasClearUnload(state: ManagedProfileDemandState, workload: string): boo
   );
 }
 
+function isPreSwitchHandoffBusy(
+  result: ResidencyApplyProfileResult,
+  from: string | undefined,
+): boolean {
+  return (
+    !result.ok &&
+    result.outcome === "busy" &&
+    result.refusal?.reason === "NodeBusy" &&
+    from !== undefined &&
+    result.from === from &&
+    result.to !== from &&
+    result.steps.length === 0 &&
+    result.deferred.length === 0 &&
+    result.busy === undefined &&
+    result.controllerPid === undefined &&
+    (result.operationId === undefined || result.operationId === null) &&
+    (result.inFlightOperationId === undefined || result.inFlightOperationId === null)
+  );
+}
+
 async function applyOnce(
   owner: ManagedProfileDemandOwner,
   lane: OwnerLane,
@@ -256,7 +279,9 @@ async function applyOnce(
   }
 
   const failure = switchFailure(result);
-  if (failure !== undefined) return failure;
+  if (failure !== undefined) {
+    return isPreSwitchHandoffBusy(result, from) ? { ...failure, preSwitchBusy: true } : failure;
+  }
   const fresh = await readOwner(owner, AbortSignal.timeout(MAX_OWNER_PROBE_MS));
   return fresh === undefined ? unavailable : { state: fresh };
 }
@@ -313,12 +338,22 @@ function activationFor(
   signal: AbortSignal,
   client: AbortSignal,
   maxWaiting: number,
+  allowIncumbent: boolean,
 ): Promise<Activation> {
   const active = lane.flight;
   if (active !== undefined) {
-    if (active.binding.profile !== binding.profile || active.waiters.size >= maxWaiting) {
-      return Promise.resolve(busy());
+    if (active.binding.profile !== binding.profile) {
+      if (!allowIncumbent || lane.parked === 0) return Promise.resolve(busy());
+      const probe = AbortSignal.any([signal, AbortSignal.timeout(MAX_OWNER_PROBE_MS)]);
+      return readOwner(owner, probe).then((state) =>
+        state !== undefined &&
+        lane.uncertain === undefined &&
+        checkServingState(state, binding) === undefined
+          ? { state }
+          : busy(),
+      );
     }
+    if (active.waiters.size >= maxWaiting) return Promise.resolve(busy());
     return waitForActivation(active, signal, client);
   }
   const flight: Flight = { binding, waiters: new Set() };
@@ -400,14 +435,22 @@ function bound(value: number | undefined, fallback: number, max: number): number
   return value;
 }
 
-function checkLimits(
-  limits: ManagedProfileDemandGatewayOptions["limits"],
-): Required<NonNullable<ManagedProfileDemandGatewayOptions["limits"]>> {
+type CheckedLimits = Required<
+  Omit<NonNullable<ManagedProfileDemandGatewayOptions["limits"]>, "busyRetryWaitMs">
+> & {
+  busyRetryWaitMs: number | undefined;
+};
+
+function checkLimits(limits: ManagedProfileDemandGatewayOptions["limits"]): CheckedLimits {
   return {
     maxBodyBytes: bound(limits?.maxBodyBytes, 1024 * 1024, 10 * 1024 * 1024),
     bodyReadMs: bound(limits?.bodyReadMs, 5_000, 30_000),
     maxWaitingPerOwner: bound(limits?.maxWaitingPerOwner, 8, 64),
     waitMs: bound(limits?.waitMs, 90_000, 240_000),
+    busyRetryWaitMs:
+      limits?.busyRetryWaitMs === undefined
+        ? undefined
+        : bound(limits.busyRetryWaitMs, 0, MAX_BUSY_RETRY_WAIT_MS),
   };
 }
 
@@ -479,8 +522,79 @@ async function serveActivated(
   }
 }
 
+function waitForRetry(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const finish = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener("abort", finish, { once: true });
+  });
+}
+
 type ParsedChat = { body: Record<string, unknown>; text: string } | Failure;
-type CheckedLimits = ReturnType<typeof checkLimits>;
+
+async function activateForRequest(
+  owner: ManagedProfileDemandOwner,
+  lane: OwnerLane,
+  binding: ManagedProfileDemandBinding,
+  request: Request,
+  limits: CheckedLimits,
+): Promise<{ activation: Activation; signal: AbortSignal }> {
+  const client = request.signal;
+  const waitMs = binding.activationWaitMs ?? limits.waitMs;
+  const maxWaiting = limits.maxWaitingPerOwner;
+  const busyRetryWaitMs = limits.busyRetryWaitMs;
+  let signal = AbortSignal.any([client, AbortSignal.timeout(waitMs)]);
+  let activation = await activationFor(
+    owner,
+    lane,
+    binding,
+    signal,
+    client,
+    maxWaiting,
+    busyRetryWaitMs !== undefined,
+  );
+  if (
+    busyRetryWaitMs === undefined ||
+    "state" in activation ||
+    !activation.preSwitchBusy ||
+    client.aborted ||
+    signal.aborted ||
+    lane.parked >= maxWaiting
+  ) {
+    return { activation, signal };
+  }
+
+  lane.parked += 1;
+  try {
+    const parkedSignal = AbortSignal.any([client, AbortSignal.timeout(busyRetryWaitMs)]);
+    while (!("state" in activation) && activation.preSwitchBusy) {
+      await waitForRetry((activation.retrySeconds ?? 1) * 1_000, parkedSignal);
+      if (parkedSignal.aborted) return { activation, signal: client };
+
+      // Waiting never reserves the switch flight or blocks incumbent turns.
+      const flight = lane.flight;
+      if (
+        flight !== undefined &&
+        (flight.binding.profile !== binding.profile || flight.waiters.size >= maxWaiting)
+      ) {
+        continue;
+      }
+      signal = AbortSignal.any([parkedSignal, AbortSignal.timeout(waitMs)]);
+      activation = await activationFor(owner, lane, binding, signal, client, maxWaiting, true);
+    }
+    return { activation, signal };
+  } finally {
+    lane.parked -= 1;
+  }
+}
 
 async function parseChat(req: Request, limits: CheckedLimits): Promise<ParsedChat> {
   if (req.signal.aborted) return cancelled;
@@ -533,19 +647,10 @@ export function createManagedProfileDemandGateway(
     if (owner === undefined) return reject(unavailable);
     let lane = lanes.get(binding.ownerNodeId);
     if (lane === undefined) {
-      lane = {};
+      lane = { parked: 0 };
       lanes.set(binding.ownerNodeId, lane);
     }
-    const waitMs = binding.activationWaitMs ?? limits.waitMs;
-    const signal = AbortSignal.any([req.signal, AbortSignal.timeout(waitMs)]);
-    const activation = await activationFor(
-      owner,
-      lane,
-      binding,
-      signal,
-      req.signal,
-      limits.maxWaitingPerOwner,
-    );
+    const { activation, signal } = await activateForRequest(owner, lane, binding, request, limits);
     return await serveActivated(owner, binding, activation, request, signal);
   };
 }
