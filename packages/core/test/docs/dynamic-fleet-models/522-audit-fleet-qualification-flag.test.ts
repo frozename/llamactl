@@ -74,6 +74,17 @@ describe("#522 audit-fleet runbook qualification flag", () => {
       expect(at, call).toBeGreaterThan(previous);
       previous = at;
     }
+
+    const orderSentence = "The runbook calls the fleet reads in a fixed order:";
+    const orderStart = S.indexOf(orderSentence);
+    expect(orderStart, orderSentence).toBeGreaterThanOrEqual(0);
+    const orderText = S.slice(orderStart, S.indexOf("with `classFilter", orderStart));
+    let docPrevious = -1;
+    for (const call of calls) {
+      const at = orderText.indexOf(`\`${call}\``);
+      expect(at, `doc order: ${call}`).toBeGreaterThan(docPrevious);
+      docPrevious = at;
+    }
     expect(AUDIT).toContain('arguments: { classFilter: "all", scopeFilter: "all" }');
 
     expect(RUNBOOK_CLI).toContain('process.stdout.write(JSON.stringify(result, null, 2) + "\\n");');
@@ -90,6 +101,7 @@ describe("#522 audit-fleet runbook qualification flag", () => {
       "`installedAndBenched`",
       "`validated`",
       "`benchCompare`",
+      "There `routingFlag` keeps only `experimental` and `degraded`.",
     ]);
 
     const flag = enclosingBody(AUDIT, "function routingFlag(");
