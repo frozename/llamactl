@@ -119,9 +119,11 @@ import {
 } from "./residency/direct-lifecycle.js";
 import {
   type ForceUnloadKind,
+  type ForceUnloadPreview,
   type ForceUnloadResult,
   type ForceUnloadStop,
   forceUnloadWorkload,
+  previewForceUnload,
   releaseResidencySession,
   type ReleaseSessionResult,
 } from "./residency/force-unload.js";
@@ -710,6 +712,14 @@ export function directWorkloadProvenDown(model: string): boolean {
     return serverMod.isServerProvenDown({ name: model });
   }
   return keepAliveWorkloadProvenDown(model);
+}
+
+function forceUnloadKindOf(name: string): ForceUnloadKind | null {
+  return workloadStoreMod.listWorkloads().some((m) => m.metadata.name === name)
+    ? "modelrun"
+    : modelHostStoreMod.listModelHosts().some((h) => h.metadata.name === name)
+      ? "modelhost"
+      : null;
 }
 
 function directResidencyOpts(
@@ -3782,13 +3792,7 @@ export const router = t.router({
     )
     .mutation(async ({ input }): Promise<ForceUnloadResult> => {
       const name = input.workload;
-      const kind: ForceUnloadKind | null = workloadStoreMod
-        .listWorkloads()
-        .some((m) => m.metadata.name === name)
-        ? "modelrun"
-        : modelHostStoreMod.listModelHosts().some((h) => h.metadata.name === name)
-          ? "modelhost"
-          : null;
+      const kind = forceUnloadKindOf(name);
       const registry = getResidencyLeaseRegistry();
       // The wrapper never refuses a stop: forceUnloadWorkload calls stop() only
       // after commitUnload, so the engine still stops while the fence drains and
@@ -3847,6 +3851,26 @@ export const router = t.router({
         stop,
       });
     }),
+
+  // #284: read-only twin of residencyForceUnload; never drains, revokes,
+  // releases sessions or stops. It takes no confirm because it only reads
+  // snapshots and the current session bindings.
+  residencyForceUnloadPreview: t.procedure
+    .input(
+      z.object({
+        workload: z.string().min(1),
+        reason: z.string().trim().min(1).max(200),
+      }),
+    )
+    .query(
+      ({ input }): ForceUnloadPreview =>
+        previewForceUnload({
+          workload: input.workload,
+          reason: input.reason,
+          kind: forceUnloadKindOf(input.workload),
+          registry: getResidencyLeaseRegistry(),
+        }),
+    ),
 
   // #520: per-session explicit release. Unlike residencyForceUnload this
   // never drains, revokes leases or stops anything — it drops only the
