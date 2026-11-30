@@ -60,7 +60,8 @@ stderr.
   [Service managers](#service-managers)), or a unit's main process is a
   managed model host;
 - a systemd unit's `KillMode` (`control-group`, `mixed`) would kill other
-  processes in its cgroup when stopped;
+  processes in its cgroup when stopped, or a loaded systemd unit reports no
+  `KillMode`, so that guard cannot be checked;
 - a local `main` branch has commits the target does not contain (the switch
   below would move `main` off them);
 - dependencies changed, `LLAMACTL_UPDATE_HEAVY_LOCK` is set, and the lock is
@@ -98,6 +99,11 @@ in this order:
    `/healthz` is `ok`, and every model host answers `/v1/models` and, when
    its ModelHost/ModelRun declares `spec.readiness`, that probe passes. The
    worker RPC `inferenceRpc.negotiate` outcome is printed for information.
+
+Right before step 1 stops the controller and step 7 restarts the agent, the
+updater reads the unit from systemd again and re-runs the KillMode/cgroup
+guard. That step fails when a unit loaded at preflight can no longer be read
+or reports no `KillMode`, or when its cgroup now holds another process.
 
 If any step fails, the same procedure runs back to the previous ref (the
 agent is restarted again only if the failed run got that far), the history
@@ -217,9 +223,13 @@ restarted normally. New agent units still default to `KillMode=process`. To
 opt in, use `llamactl agent install-systemd --kill-mode=mixed`. It is for user
 units only: it refuses `--scope=system`, `LLAMACTL_ENGINE_SCOPE=off` in
 `--env` or `--env-file`, and an existing unit whose cgroup holds other
-processes. On hosts set up with the install script, use
+processes. It checks the cgroup again right before it writes the unit, and
+refuses when a unit that was loaded at the first check can no longer be read
+from systemd. On hosts set up with the install script, use
 `install-agent.sh?token=<token>&killMode=mixed` instead, which checks the same
 cgroup before it downloads the agent, writes the unit or registers the node.
+`llamactl deploy-node <name> --kill-mode=mixed` mints the bootstrap token and
+prints that install one-liner with `&killMode=mixed` added.
 
 **launchd (macOS)**: default labels `com.llamactl.controller` and
 `com.llamactl.agent` in `gui/<uid>`. The controller is stopped with
