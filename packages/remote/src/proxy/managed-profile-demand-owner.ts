@@ -1,5 +1,6 @@
 import type { ClusterNode } from "@llamactl/core/config/schema";
 
+import { openaiProxy } from "@llamactl/core";
 import { createTRPCClient } from "@trpc/client";
 import { z } from "zod";
 
@@ -112,12 +113,19 @@ export function createPinnedManagedProfileDemandOwner(
       const headers = new Headers({ authorization, "content-type": "application/json" });
       const accept = req.headers.get("accept");
       if (accept !== null) headers.set("accept", accept);
-      const response = await noRedirect(new URL("/v1/chat/completions", endpoint), {
+      // A full cold prefill can be silent past Bun's implicit 360s idle limit.
+      const signal = AbortSignal.any([
+        req.signal,
+        AbortSignal.timeout(openaiProxy.upstreamTimeoutMs()),
+      ]);
+      const requestOptions = {
         method: "POST",
         headers,
         body: await req.text(),
-        signal: req.signal,
-      });
+        signal,
+        timeout: false,
+      };
+      const response = await noRedirect(new URL("/v1/chat/completions", endpoint), requestOptions);
       const downstream = new Headers(response.headers);
       for (const name of [
         "content-encoding",

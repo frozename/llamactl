@@ -1,6 +1,6 @@
 import type { ClusterNode } from "@llamactl/core/config/schema";
 
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +18,8 @@ let certificateFingerprint: string;
 let selected = "initial";
 let advertised = "exact-alias";
 let chatStatus = 200;
+let chatDelayMs = 0;
+let onChat: (() => void) | undefined;
 let control: unknown;
 let forwarded: { body: unknown; headers: Headers } | undefined;
 let statusReads = 0;
@@ -86,6 +88,8 @@ beforeAll(async () => {
           return new Response(null, { status: 307, headers: { location: "/unintended" } });
         }
         forwarded = { body: await req.json(), headers: req.headers };
+        onChat?.();
+        if (chatDelayMs > 0) await Bun.sleep(chatDelayMs);
         return new Response("data: one\n\ndata: [DONE]\n\n", {
           headers: { "content-type": "text/event-stream" },
         });
@@ -114,9 +118,10 @@ function node(): ClusterNode {
 
 const body = { model: binding.alias, messages: [{ role: "user", content: "hello" }], stream: true };
 
-function req(): Request {
+function req(signal?: AbortSignal): Request {
   return new Request("https://mini.invalid/v1/chat/completions", {
     method: "POST",
+    ...(signal === undefined ? {} : { signal }),
     body: JSON.stringify(body),
     headers: {
       "content-type": "application/json",
@@ -167,4 +172,61 @@ test("rejects unpinned and plaintext owner configuration", () => {
   expect(() =>
     createPinnedManagedProfileDemandOwner({ ...node(), certificateFingerprint: "bad" }, bearer),
   ).toThrow(/fingerprint mismatch/);
+});
+
+test("keeps a silent prefill alive past the transport default without losing cancellation", async () => {
+  chatStatus = 200;
+  chatDelayMs = 150;
+  const actualFetch = globalThis.fetch;
+  const shortenedIdle: (...args: Parameters<typeof fetch>) => ReturnType<typeof fetch> = (
+    input,
+    init,
+  ) => {
+    const options = init as (RequestInit & { timeout?: boolean }) | undefined;
+    if (options?.timeout === false) return actualFetch(input, init);
+    // Model the Bun client's idle timeout without waiting the production six minutes.
+    const idle = AbortSignal.timeout(50);
+    const signal = options?.signal ? AbortSignal.any([options.signal, idle]) : idle;
+    return actualFetch(input, { ...init, signal });
+  };
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+    Object.assign(shortenedIdle, { preconnect: actualFetch.preconnect }),
+  );
+  try {
+    const owner = createPinnedManagedProfileDemandOwner(node(), bearer);
+    const response = await owner.chat(req());
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("[DONE]");
+    const controller = new AbortController();
+    const arrived = Promise.withResolvers<null>();
+    onChat = (): void => {
+      arrived.resolve(null);
+    };
+    const dispatched = owner.chat(req(controller.signal)).then(
+      () => ({ name: "resolved" }),
+      (error: unknown) => error,
+    );
+    await arrived.promise;
+    controller.abort();
+    expect(await dispatched).toMatchObject({ name: "AbortError" });
+
+    const actualTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const deadline = spyOn(AbortSignal, "timeout").mockImplementation((millis) =>
+      actualTimeout(millis === 900_000 ? 50 : millis),
+    );
+    try {
+      const outcome = await owner.chat(req()).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(outcome).toMatchObject({ name: "TimeoutError" });
+      expect(deadline).toHaveBeenCalledWith(900_000);
+    } finally {
+      deadline.mockRestore();
+    }
+  } finally {
+    fetchSpy.mockRestore();
+    chatDelayMs = 0;
+    onChat = undefined;
+  }
 });
