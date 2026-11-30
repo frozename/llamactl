@@ -171,7 +171,8 @@ const POLL_SHOW = "ActiveState=active\nMainPID=1000\n";
 
 interface DropInFixture {
   name: string;
-  content: string | ((tmp: string) => string);
+  /** null lists the path in DropInPaths without creating the file. */
+  content: string | ((tmp: string) => string) | null;
 }
 
 interface InstallFixtureOptions {
@@ -236,6 +237,7 @@ function writeFixtureDropIns(tmp: string, dropIns: DropInFixture[]): string[] {
   return dropIns.map((dropIn) => {
     mkdirSync(dropInDir(tmp), { recursive: true });
     const path = dropInPath(tmp, dropIn.name);
+    if (dropIn.content === null) return path;
     const content = typeof dropIn.content === "function" ? dropIn.content(tmp) : dropIn.content;
     writeFileSync(path, content);
     return path;
@@ -608,6 +610,51 @@ describe("install-systemd KillMode drop-in environment", () => {
         expect(stderr).toContain("LLAMACTL_ENGINE_SCOPE=off");
         expect(stderr).toContain(path);
         expectNoInstallMutation(fixture);
+      },
+    );
+  });
+
+  test("G9 refuses when a drop-in listed by systemd cannot be read", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          { name: "10-ok.conf", content: "[Service]\nEnvironment=HF_HOME=/x\n" },
+          { name: "20-missing.conf", content: null },
+        ],
+      },
+      async (fixture) => {
+        const missing = dropInPath(fixture.tmp, "20-missing.conf");
+        expect(existsSync(missing)).toBe(false);
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(1);
+        const stderr = fixture.stderrChunks.join("");
+        expect(stderr).toContain(`cannot read drop-in ${missing} listed by systemd`);
+        expectNoInstallMutation(fixture);
+        expect(existsSync(fixture.unitPath)).toBe(false);
+      },
+    );
+  });
+
+  test("G10 an empty drop-in Environment= clears an earlier drop-in scope", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content: "[Service]\nEnvironment=LLAMACTL_ENGINE_SCOPE=off\n",
+          },
+          { name: "20-reset.conf", content: "[Service]\nEnvironment=\n" },
+        ],
+      },
+      async (fixture) => {
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(0);
+        expect(fixture.stderrChunks.join("")).not.toContain("LLAMACTL_ENGINE_SCOPE=off");
+        expect(readFileSync(fixture.unitPath, "utf8")).toContain("KillMode=mixed");
       },
     );
   });
