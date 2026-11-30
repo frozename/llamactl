@@ -154,6 +154,8 @@ export interface NodeBudgetView {
   budgetSource?: "noderun" | "computed";
   /** Absent on payloads from an older agent, which reported no ratio. */
   safetyMarginRatio?: { value: number; defaulted: boolean };
+  /** Absent when the NodeRun makes no knob inert, and on payloads from an older agent. */
+  inertKnobWarnings?: string[];
   reserved: number;
   workloads: {
     name: string;
@@ -254,6 +256,10 @@ export function renderNodeBudget(budget: NodeBudgetRenderInput): string {
     ? ` (${formatNodeBudgetSource(budgetSource, budget.safetyMarginRatio)})`
     : "";
   out.push(`Budget:   ${budget.reserved.toFixed(1)} / ${budget.budget.toFixed(1)} GiB${source}`);
+  // Part of #519: advisory only — the budget above is unchanged and nothing is refused.
+  for (const warning of budget.inertKnobWarnings ?? []) {
+    out.push(`Warning:  ${warning}`);
+  }
   out.push(`Workloads:`);
   if (budget.workloads.length === 0) {
     out.push("  (none)");
