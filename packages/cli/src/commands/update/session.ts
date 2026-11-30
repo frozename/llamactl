@@ -267,6 +267,8 @@ function loadedUnits(services: ServicesState): ServiceInfo[] {
  * A unit stop or restart must not take a model host down. With a readable
  * cgroup, any process besides the unit's main one blocks a KillMode that kills
  * the cgroup; otherwise fall back to the hosts found through their pid files.
+ * A loaded systemd unit with no readable KillMode is refused, matching the
+ * stop-time `killModeRecheck`.
  */
 function killModeProblems(
   deps: UpdateDeps,
@@ -274,7 +276,14 @@ function killModeProblems(
   hosts: readonly HostStatus[],
 ): string[] {
   if (services.kind !== "systemd") return [];
-  return loadedUnits(services).flatMap((unit) => unitKillModeProblems(unit, hosts, deps.readFile));
+  return loadedUnits(services).flatMap((unit) => {
+    if (unit.killMode === null) {
+      return [
+        `${unit.name} reports no KillMode from systemd, so its KillMode/cgroup guard cannot be checked; re-run once \`systemctl --user show ${unit.name} -p KillMode\` answers, or set KillMode=process on the unit`,
+      ];
+    }
+    return unitKillModeProblems(unit, hosts, deps.readFile);
+  });
 }
 
 /** A unit whose main process is a model host is the wrong unit (e.g. a misnamed one). */
