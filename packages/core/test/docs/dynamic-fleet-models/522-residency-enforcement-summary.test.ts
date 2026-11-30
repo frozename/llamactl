@@ -80,10 +80,16 @@ describe("#522 residency enforcement summary", () => {
     expect(startOpts, "directModelRunStartOpts fallback").toContain(
       "if (opts.group !== undefined) return opts;",
     );
-    expect(startOpts, "pinned targets avoid a second resolution").toContain(
-      "pinnedRel === undefined ? catalogTargetGroup(target) : catalog.findByRel(pinnedRel)?.residencyGroup",
+    expect(startOpts, "pinned targets share the catalog fallback").toContain(
+      "catalogTargetGroup(target, pinnedRel)",
     );
     const targetGroup = flat(enclosingBody(router, "function catalogTargetGroup("));
+    expect(targetGroup, "pinned targets avoid a second resolution").toContain(
+      "const resolved = pinnedRel ?? targetMod.resolveTarget(target);",
+    );
+    expect(targetGroup, "catalogTargetGroup uses normalized candidates").toContain(
+      "directStartGroupRels(resolved).find(",
+    );
     expect(targetGroup, "catalogTargetGroup rel lookup").toContain(
       "catalog.findByRel(rel)?.residencyGroup",
     );
