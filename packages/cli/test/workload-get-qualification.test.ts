@@ -6,7 +6,11 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { __resetWorkloadTestSeams, runGet } from "../src/commands/workload.js";
+import {
+  __resetWorkloadTestSeams,
+  __setWorkloadTestSeams,
+  runGet,
+} from "../src/commands/workload.js";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "../src/safe-fs.js";
 
 const GLM = "GLM-5.3-Flash-AJ-GGUF/AJ-IQ2_XXS/GLM-5.3-Flash-AJ-IQ2_XXS-00001-of-00002.gguf";
@@ -18,6 +22,9 @@ const EXPERIMENTAL_LINE =
   "qualification: modelrun/exp-run is experimental (served only on an exact model pin)";
 const DEGRADED_LINE =
   "qualification: modelhost/deg-host is degraded (served but ranked behind healthy routes)";
+
+type WorkloadSeams = Parameters<typeof __setWorkloadTestSeams>[0];
+type NodeClientFactory = NonNullable<WorkloadSeams["getNodeClientByName"]>;
 
 let tmp = "";
 const originalEnv = { ...process.env };
@@ -85,6 +92,24 @@ function writeHost(name: string, rel: string, port: number): void {
       spec: {
         engine: "omlx",
         node: "local",
+        binary: join(tmp, "omlx"),
+        endpoint: { host: "127.0.0.1", port },
+        hostedModels: [{ rel }],
+        extraArgs: [],
+      },
+    }),
+  );
+}
+
+function writeRemoteHost(name: string, node: string, rel: string, port: number): void {
+  saveModelHost(
+    ModelHostManifestSchema.parse({
+      apiVersion: "llamactl/v1",
+      kind: "ModelHost",
+      metadata: { name },
+      spec: {
+        engine: "omlx",
+        node,
         binary: join(tmp, "omlx"),
         endpoint: { host: "127.0.0.1", port },
         hostedModels: [{ rel }],
@@ -178,6 +203,32 @@ test("R4: text prints exact qualification lines after the table in row order", a
   expect(lines.indexOf(EXPERIMENTAL_LINE)).toBeGreaterThan(lastTableRowIndex);
   expect(lines.indexOf(DEGRADED_LINE)).toBeGreaterThan(lastTableRowIndex);
   expect(lines.indexOf(EXPERIMENTAL_LINE)).toBeLessThan(lines.indexOf(DEGRADED_LINE));
+});
+
+test("R6: text prints qualification lines after the unreachable notes", async () => {
+  writeGatewayRun("exp-run", GLM);
+  writeRemoteHost("far-host", "far-node", MLX, 8125);
+  const client = {
+    modelHostStatus: {
+      query: (): Promise<never> => Promise.reject(new Error("connect ECONNREFUSED far-node")),
+    },
+  };
+  __setWorkloadTestSeams({
+    getNodeClientByName: (() => client) as unknown as NodeClientFactory,
+    nodeQueryTimeoutMs: 1_000,
+  });
+
+  const { result, stdout } = await withCapturedIo(() => runGet(["workloads"]));
+
+  expect(result).toBe(0);
+  const lines = stdout.split("\n");
+  const unreachableIndex = lines.findIndex((line) =>
+    line.startsWith("unreachable: modelhost/far-host on node far-node"),
+  );
+  expect(unreachableIndex).toBeGreaterThan(-1);
+  const experimentalIndex = lines.indexOf(EXPERIMENTAL_LINE);
+  expect(experimentalIndex).toBeGreaterThan(-1);
+  expect(experimentalIndex).toBeGreaterThan(unreachableIndex);
 });
 
 test("R5: get workloads help documents the json field and text lines", async () => {
