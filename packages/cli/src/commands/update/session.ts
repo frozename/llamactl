@@ -34,6 +34,7 @@ import {
   checkServiceMatch,
   DEFAULT_UNITS,
   enclosingService,
+  killsChildren,
   LAUNCHD_AGENT_FALLBACK,
   makeServiceManager,
   parseCgroupPath,
@@ -286,6 +287,24 @@ function killModeProblems(
   });
 }
 
+/**
+ * #806 phase 4: a KillMode=mixed/control-group agent unit is engine-safe only
+ * while the agent launches engines into their own systemd scopes. A unit whose
+ * environment sets LLAMACTL_ENGINE_SCOPE=off spawns them directly inside its
+ * cgroup instead, so its next stop or restart would kill them — and
+ * `llamactl update` refuses at that point. Advisory: never a problem.
+ */
+function engineScopeKillModeWarnings(services: ServicesState): string[] {
+  if (services.kind !== "systemd") return [];
+  const agent = services.agent;
+  if (agent?.loaded !== true || !killsChildren(agent)) return [];
+  // Mirrors engineScopeOptIn in commands/agent.ts: exact, no trim, no case folding.
+  if (agent.env["LLAMACTL_ENGINE_SCOPE"] !== "off") return [];
+  return [
+    `${agent.name} has KillMode=${String(agent.killMode)} but its environment sets LLAMACTL_ENGINE_SCOPE=off: engines it launches after this restart are direct spawns inside its cgroup, so its next stop or restart would kill them (and 'llamactl update' refuses then); drop LLAMACTL_ENGINE_SCOPE=off (unit, drop-in or EnvironmentFile) or set KillMode=process on the unit`,
+  ];
+}
+
 /** A unit whose main process is a model host is the wrong unit (e.g. a misnamed one). */
 function hostUnitProblems(services: ServicesState, hosts: readonly HostStatus[]): string[] {
   return loadedUnits(services).flatMap((unit) => {
@@ -390,7 +409,12 @@ export async function openSession(flags: UpdateFlags, deps: UpdateDeps): Promise
             nonEmpty(settingEnv["LLAMACTL_UPDATE_CONTROLLER_LOG"]),
           ),
     insideUnit: await findInsideUnit(deps, services),
-    warnings: [...warnings, ...services.warnings, ...missingHostsWarning(deps, stateEnv, hosts)],
+    warnings: [
+      ...warnings,
+      ...services.warnings,
+      ...missingHostsWarning(deps, stateEnv, hosts),
+      ...engineScopeKillModeWarnings(services),
+    ],
   };
 }
 
