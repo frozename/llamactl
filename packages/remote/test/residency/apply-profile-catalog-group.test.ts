@@ -49,7 +49,7 @@ const PROFILES_ANNOTATION = "llamactl.io/residency-profiles";
 const GROUP = "z13-large-gpu";
 const OTHER_GROUP = "other-group";
 const GLM_REL = "GLM-5.3-Flash-AJ-GGUF/AJ-IQ2_XXS/GLM-5.3-Flash-AJ-IQ2_XXS-00001-of-00002.gguf";
-const CATALOG_RELS = [GLM_REL, `./${GLM_REL}`] as const;
+const CATALOG_RELS = [GLM_REL, `./${GLM_REL}`];
 const UNCAT = "org/repo/run.gguf";
 
 const ROUTER_ENV_KEYS = [
