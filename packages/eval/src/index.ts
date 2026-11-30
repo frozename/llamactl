@@ -1,6 +1,7 @@
 export * from "./client.js";
 export { launchGateRefusal } from "./matrix/launch-gate.js";
 export * from "./matrix/lifecycle.js";
+export { mdCell } from "./matrix/md-cell.js";
 export * from "./matrix/report.js";
 export * from "./matrix/runner.js";
 export * from "./matrix/scoring.js";
