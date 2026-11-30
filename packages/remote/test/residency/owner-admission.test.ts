@@ -406,7 +406,13 @@ test.each([1, 2])(
         dispatch(
           18200,
           (signal) => {
-            signal.addEventListener("abort", () => transportClosed.resolve(true), { once: true });
+            signal.addEventListener(
+              "abort",
+              () => {
+                transportClosed.resolve(true);
+              },
+              { once: true },
+            );
             return Promise.resolve(
               new Response(
                 new ReadableStream<Uint8Array>({

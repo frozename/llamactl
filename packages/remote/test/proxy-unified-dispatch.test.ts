@@ -361,12 +361,12 @@ test("unified ingress stops reading oversized JSON before dispatch", async () =>
   let cancelled = false;
   const body = new ReadableStream<Uint8Array>(
     {
-      pull(controller) {
+      pull(controller): void {
         const chunk = chunks[reads++];
         if (chunk === undefined) controller.close();
         else controller.enqueue(chunk);
       },
-      cancel() {
+      cancel(): void {
         cancelled = true;
       },
     },
