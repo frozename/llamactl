@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 
-import { defaultProvenanceReaders } from "../perf/provenance.js";
+import { defaultProvenanceReaders, HF_COMMIT_RE } from "../perf/provenance.js";
 import { matrixLaunchRefusal } from "./launch-gate.js";
 import { renderCsvReport, renderMarkdownReport } from "./report.js";
 import { runMatrix } from "./runner.js";
@@ -202,6 +202,15 @@ function validateModelSpec(value: unknown): ModelSpec {
   if (!isValidQuarantineField(spec["quarantined"])) {
     throw new Error(
       "invalid ModelSpec: quarantined must be { reason: <non-empty string> } when present",
+    );
+  }
+  const hfRevision = spec["hf_revision"];
+  if (
+    hfRevision !== undefined &&
+    (typeof hfRevision !== "string" || !HF_COMMIT_RE.test(hfRevision))
+  ) {
+    throw new Error(
+      "invalid ModelSpec: hf_revision must be a 40-character lowercase hex commit hash",
     );
   }
   return spec as unknown as ModelSpec;
