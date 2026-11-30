@@ -38,6 +38,48 @@ function isLoopback(hostname: string): boolean {
   return hostname === "localhost" || /^127\.\d+\.\d+\.\d+$/.test(hostname);
 }
 
+// These llama-server flags set the model source or the plain-HTTP listener.
+// buildLlamaCppBootCommand (packages/eval/src/matrix/lifecycle.ts) passes
+// `-m <--gguf> --host --port` before extra_args and llama.cpp keeps the last
+// value, so a repeat in --flags would launch an artifact that the #517
+// residency gate and the gguf provenance never saw, or move or TLS-wrap the
+// listener (or /health, via --api-prefix) so the plain-HTTP boot probe never
+// answers. llama.cpp normalises '_' to '-' in '--' tokens. Part of #521.
+export const LAUNCH_OWNED_FLAGS: readonly string[] = [
+  "-m",
+  "--model",
+  "-mu",
+  "--model-url",
+  "-hf",
+  "-hfr",
+  "--hf-repo",
+  "-dr",
+  "--docker-repo",
+  "--host",
+  "--port",
+  "--api-prefix",
+  "--ssl-key-file",
+  "--ssl-cert-file",
+];
+
+function ownedFlagName(token: string): string {
+  if (!token.startsWith("--")) return token;
+  const eq = token.indexOf("=");
+  const flag = eq === -1 ? token : token.slice(0, eq);
+  return flag.replaceAll("_", "-");
+}
+
+// The scan is token-wise, so a value spelled like an owned flag (`--alias
+// --port`) is refused too. Exact names only: --model-draft, -md, -ngl and
+// --ssl-ciphers stay legal.
+export function launchOwnedFlag(flags: readonly string[]): string | null {
+  for (const token of flags) {
+    const name = ownedFlagName(token);
+    if (LAUNCH_OWNED_FLAGS.includes(name)) return name;
+  }
+  return null;
+}
+
 export function validateLaunch(
   values: Record<string, string>,
   input: ValidateLaunchInput,
@@ -62,6 +104,11 @@ export function validateLaunch(
   }
 
   const parsed = new URL(input.url);
+  if (parsed.protocol !== "http:") {
+    return {
+      error: `--launch needs an http:// --url (got ${parsed.protocol}); the eval matrix lifecycle starts and probes llama-server over plain HTTP`,
+    };
+  }
   if (parsed.port === "") {
     return { error: "--launch needs an explicit port in --url" };
   }
@@ -87,6 +134,13 @@ export function validateLaunch(
     return {
       error:
         "--ctx cannot be combined with --launch; the launched engine's context size comes from --ctx-size/-c in --flags",
+    };
+  }
+
+  const owned = launchOwnedFlag(input.flags ?? []);
+  if (owned !== null) {
+    return {
+      error: `--flags cannot carry ${owned} with --launch; the launched llama-server takes its model from --gguf and its plain-HTTP listen address from --url`,
     };
   }
 
