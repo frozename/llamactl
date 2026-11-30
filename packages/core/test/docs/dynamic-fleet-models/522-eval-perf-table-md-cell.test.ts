@@ -62,6 +62,22 @@ test("reason-cell folding, escaping and output scope are documented", () => {
   }
 });
 
+test("documented mdCell order folds line breaks before escaping", () => {
+  expect(RAW, "missing section").toBeDefined();
+
+  const foldPhrase = "`mdCell` first folds every line break (CR/LF, CR or LF)";
+  const backslashPhrase = "It then doubles each backslash and escapes each pipe as `\\|`.";
+  const orderPhrase = "Because folding runs first, CR/LF bytes are never escaped.";
+  const foldIdx = S.indexOf(foldPhrase);
+  const backslashIdx = S.indexOf(backslashPhrase);
+  const orderIdx = S.indexOf(orderPhrase);
+  expect(foldIdx, foldPhrase).toBeGreaterThanOrEqual(0);
+  expect(backslashIdx, backslashPhrase).toBeGreaterThanOrEqual(0);
+  expect(orderIdx, orderPhrase).toBeGreaterThanOrEqual(0);
+  expect(foldIdx).toBeLessThan(backslashIdx);
+  expect(backslashIdx).toBeLessThan(orderIdx);
+});
+
 test("reason-cell implementation and print ordering are pinned", () => {
   expect(RAW, "missing section").toBeDefined();
 
