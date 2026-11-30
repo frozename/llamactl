@@ -303,4 +303,24 @@ describe("#517 keepAliveStart raw-spelling custom-row fallback", () => {
     );
     expect(existsSync(marker)).toBe(false);
   }, 20_000);
+
+  // Kills: trying the raw spelling before the canonical rel. The custom row
+  // keyed on `./<GLM_REL>` has no residencyGroup, so a raw-first lookup stops
+  // on it, finds no group to gate and spawns the worker beside the occupied
+  // group; canonical-first hits the grouped builtin row and refuses.
+  test("F2: the canonical builtin row wins over an ungrouped custom row keyed on the raw spelling", async () => {
+    const rawRel = `./${GLM_REL}`;
+    const catalogFile = join(root, "custom-catalog.tsv");
+    writeFileSync(
+      catalogFile,
+      `raw-glm\traw-glm\tcustom\tcustom\tcustom\t${rawRel}\tlocal/raw-glm\tgguf\n`,
+    );
+    Object.assign(process.env, { LOCAL_AI_CUSTOM_CATALOG_FILE: catalogFile });
+    seedReady("peer-qwen");
+    const res = await keepAliveStart(rawRel);
+    expect(res.ok).toBe(false);
+    expect(res.pid).toBeNull();
+    expect(res.error).toBe(`keep-alive start: ${OCCUPIED_REFUSAL}`);
+    expect(existsSync(marker)).toBe(false);
+  }, 20_000);
 });
