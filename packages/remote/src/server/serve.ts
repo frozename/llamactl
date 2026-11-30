@@ -1057,6 +1057,18 @@ function handlePeerColdRequest(
   return serving.isCredential(req) ? unauthorizedResponse() : undefined;
 }
 
+function setManagedProfileApplyTimeout(
+  req: Request,
+  pathname: string,
+  endpoint: string,
+  server: AgentFetchServer,
+): void {
+  if (req.method === "POST" && pathname === `${endpoint}/${MANAGED_PROFILE_APPLY_PROCEDURE}`) {
+    // Let the bounded owner client surface its deadline before the socket's idle timer.
+    server.timeout?.(req, MANAGED_PROFILE_APPLY_TIMEOUT_MS / 1000 + 10);
+  }
+}
+
 function createAgentFetchHandler(args: {
   opts: ServingAgentOptions;
   endpoint: string;
@@ -1090,13 +1102,7 @@ function createAgentFetchHandler(args: {
       const denied = authGateReject(req, url.pathname, clientAddress, opts, gate);
       if (denied) return denied;
     }
-    if (
-      req.method === "POST" &&
-      url.pathname === `${endpoint}/${MANAGED_PROFILE_APPLY_PROCEDURE}`
-    ) {
-      // Let the bounded owner client surface its deadline before the socket's idle timer.
-      server.timeout?.(req, MANAGED_PROFILE_APPLY_TIMEOUT_MS / 1000 + 10);
-    }
+    setManagedProfileApplyTimeout(req, url.pathname, endpoint, server);
     return fetchRequestHandler({
       req,
       endpoint,

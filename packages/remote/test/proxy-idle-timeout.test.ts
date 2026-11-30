@@ -125,7 +125,7 @@ test("allows a long HTTP reply only on the authenticated exact managed-profile m
   const observe = spyOn(Bun, "serve").mockImplementation((options) => {
     const instance = serve(options);
     const timeout = instance.timeout.bind(instance);
-    instance.timeout = (request, seconds) => {
+    instance.timeout = (request, seconds): void => {
       observed.push([new URL(request.url).pathname, seconds]);
       timeout(request, seconds);
     };
@@ -141,7 +141,7 @@ test("allows a long HTTP reply only on the authenticated exact managed-profile m
   try {
     const path = "/trpc/residencyApplyManagedProfile";
     const mutation = { node: "local", to: "target", dryRun: false, confirm: true, version: 1 };
-    const request = (pathname: string, body: unknown, authorized: boolean) =>
+    const request = (pathname: string, body: unknown, authorized: boolean): Promise<Response> =>
       fetch(local.url + pathname, {
         method: "POST",
         headers: {
