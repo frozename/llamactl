@@ -17,6 +17,7 @@ import {
   prepareManagedColdModelRun,
 } from "../../src/residency/managed-cold-modelrun.js";
 import { createManagedLaunchAdmission } from "../../src/residency/managed-launch-admission.js";
+import { withManagedProfilePermit } from "../../src/residency/managed-profile-selection.js";
 import {
   defaultResidencyStorePath,
   openResidencyOperationStore,
@@ -353,6 +354,72 @@ for (const cause of ["physical headroom", "desired allocation", "cold pin"] as c
     }
   });
 }
+
+test.each(["replacement", "direct", "canceled", "pressure"] as const)(
+  "managed capacity after verified profile release: %s",
+  async (mode) => {
+    using files = fixture();
+    saveWorkload(storedRun(), files.workloadsDir);
+    const now = 80_000;
+    const GiB = 1024 ** 3;
+    const controller = new AbortController();
+    let availableGiB = 18;
+    let pressure: "normal" | "critical" = "normal";
+    const { admission, authority } = await openNodeManagedAdmission({
+      nodeName: "local",
+      workloadsDir: files.workloadsDir,
+      nowMs: () => now,
+      readCapacity: () => ({
+        source: "darwin-vm",
+        observedAtMs: now,
+        physicalBytes: 64 * GiB,
+        availableBytes: availableGiB * GiB,
+        scope: { kind: "host-physical" },
+        pressure,
+        swapUsedBytes: 0,
+      }),
+      onCapacityAudit(audit) {
+        if (audit.phase !== "launch" || audit.refusal !== "ManagedCapacity: InsufficientHeadroom")
+          return;
+        availableGiB = 24;
+        if (mode === "canceled") controller.abort();
+        if (mode === "pressure") pressure = "critical";
+      },
+    });
+    try {
+      const dispatchResult = { ran: false as const, detail: "fixture-dispatch" };
+      const dispatch = mock(() => Promise.resolve(dispatchResult));
+      const launch = (): ReturnType<typeof admission.run> =>
+        admission.run(
+          {
+            kind: "ModelRun",
+            runtimeKey: WORKLOAD,
+            launch: {},
+            effectiveSpecDigest: compileFixture().effectiveSpecDigest,
+          },
+          controller.signal,
+          dispatch,
+        );
+      const permit = { operationId: "fixture", fenceToken: 1, awaitPhysicalRelease: true };
+      const report = await (mode === "direct"
+        ? launch()
+        : withManagedProfilePermit(permit, launch));
+      expect(report).toEqual({
+        ran: false,
+        detail: {
+          replacement: "fixture-dispatch",
+          direct: "ManagedCapacity: InsufficientHeadroom",
+          canceled: "LaunchCanceled",
+          pressure: "ManagedCapacity: MemoryPressure",
+        }[mode],
+      });
+      expect(dispatch).toHaveBeenCalledTimes(mode === "replacement" ? 1 : 0);
+      expect(authority.snapshot()).toEqual([]);
+    } finally {
+      authority.close();
+    }
+  },
+);
 
 test("policy drift inside the admitted launch scope prevents spawn and keeps the claim charged", async () => {
   using files = fixture();

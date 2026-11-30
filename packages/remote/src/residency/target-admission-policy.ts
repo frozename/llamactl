@@ -424,6 +424,37 @@ function preLaunchGate(physical: PhysicalPolicy, request: ManagedLaunchRequest):
   return gate;
 }
 
+const RELEASE_HEADROOM_WAIT_MS = 10_000;
+const RELEASE_HEADROOM_POLL_MS = 250;
+const INSUFFICIENT_HEADROOM = capacityRefusal("InsufficientHeadroom").refusal;
+
+async function waitForReleaseHeadroom(
+  physical: PhysicalPolicy,
+  request: ManagedLaunchRequest,
+  signal: AbortSignal,
+  checkSpawn: (() => string | undefined) | undefined,
+): Promise<string | undefined> {
+  const deadline = performance.now() + RELEASE_HEADROOM_WAIT_MS;
+  const launchBlocked = (): string | undefined =>
+    signal.aborted ? "LaunchCanceled" : checkSpawn?.();
+  let refusal = physical.checkLaunch(request, "launch");
+  // A dead generation may still be charged by the OS while its GPU allocations unwind.
+  while (
+    refusal === INSUFFICIENT_HEADROOM &&
+    managedProfilePermit()?.awaitPhysicalRelease === true
+  ) {
+    const blocked = launchBlocked();
+    if (blocked !== undefined) return blocked;
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) break;
+    await Bun.sleep(Math.min(remaining, RELEASE_HEADROOM_POLL_MS));
+    const changed = launchBlocked();
+    if (changed !== undefined) return changed;
+    refusal = physical.checkLaunch(request, "launch");
+  }
+  return refusal;
+}
+
 function launchWithPhysicalGate(
   admission: ManagedLaunchAdmission,
   physical: PhysicalPolicy,
@@ -431,7 +462,7 @@ function launchWithPhysicalGate(
 ): ManagedLaunchAdmission["run"] {
   return (request, signal, start) =>
     admission.run(request, signal, async (commit, checkSpawn) => {
-      const refusal = physical.checkLaunch(request, "launch");
+      const refusal = await waitForReleaseHeadroom(physical, request, signal, checkSpawn);
       if (refusal !== undefined) return { ran: false, detail: refusal };
       const gate = preLaunchGate(physical, request);
       const result = await engineGate.run(gate, () =>

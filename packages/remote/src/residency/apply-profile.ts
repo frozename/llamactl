@@ -737,7 +737,11 @@ async function runFencedSwitch(
         },
       });
     const report = await (managed
-      ? withManagedProfilePermit({ operationId, fenceToken }, execute, args.guard?.check)
+      ? withManagedProfilePermit(
+          { operationId, fenceToken, awaitPhysicalRelease: plan.victims.length > 0 },
+          execute,
+          args.guard?.check,
+        )
       : execute());
     const result = mapReport(report);
     return managed && report.ok && report.operation?.recorded !== true

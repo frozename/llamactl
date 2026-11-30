@@ -22,12 +22,14 @@ export {
   managedProfileTargetState,
 } from "@llamactl/core/residency/profile-selection";
 
+type ProfileLaunchPermit = ManagedProfilePermit & { awaitPhysicalRelease?: boolean };
+
 const currentPermit = new AsyncLocalStorage<{
-  permit: ManagedProfilePermit;
+  permit: ProfileLaunchPermit;
   checkLaunch: (() => string | undefined) | undefined;
 }>();
 
-export function managedProfilePermit(): ManagedProfilePermit | undefined {
+export function managedProfilePermit(): ProfileLaunchPermit | undefined {
   return currentPermit.getStore()?.permit;
 }
 
@@ -36,7 +38,7 @@ export function managedProfileLaunchRefusal(): string | undefined {
 }
 
 export function withManagedProfilePermit<T>(
-  permit: ManagedProfilePermit,
+  permit: ProfileLaunchPermit,
   apply: () => T,
   checkLaunch?: () => string | undefined,
 ): T {
