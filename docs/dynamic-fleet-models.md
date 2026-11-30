@@ -1796,6 +1796,29 @@ lifecycle refuses with "... run the server externally"
 `packages/eval/src/matrix/lifecycle.ts`). The `gufo-glm53-exp`
 template is a `ModelHost` with `engine: llamacpp`, not the `gufo` engine.
 
+### Reason cells in the eval perf table
+
+`printPerfTable` (`packages/cli/src/commands/eval-perf.ts`, Part of #521,
+PR #1134) passes each row's metric name and reason through `mdCell`
+(`packages/eval/src/matrix/md-cell.ts`, exported from `@llamactl/eval`)
+before it writes the `| metric | status | value | reason |` row. The status
+and value cells are written as they are: status is `ok` or `unavailable`,
+and value is a number or `unavailable`.
+
+`mdCell` first folds every line break (CR/LF, CR or LF) and the spaces or
+tabs around it into one space. It then doubles each backslash and escapes
+each pipe as `\|`. Because folding runs first, CR/LF bytes are never
+escaped. A multi-line HTTP error body in a reason therefore stays on one
+table row of four cells.
+
+Escaping is display-only. `runEvalPerf` stores the rows before it prints
+them (via `listPerfRuns`, `packages/eval/src/matrix/store.ts`), so
+`perf.sqlite` keeps the raw reason text. JSON output does not go through
+it, and CSV output does not either.
+
+Covered by `packages/cli/test/eval-perf-table-md-cell.test.ts` and
+`packages/eval/test/md-cell-escaping.test.ts`.
+
 ### Flag refusals for eval perf
 
 Flags are given as `--flag value` or `--flag=value`. Every refusal below
