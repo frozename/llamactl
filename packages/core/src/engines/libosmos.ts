@@ -17,8 +17,11 @@
 // The hosted model rel must stay lexically inside the models dir and is
 // refused at validateSpec, so apply and start refuse an escaping rel before
 // the manifest is saved or a prior host is reaped; existence is still checked
-// at launch.
+// at launch. osmos.json is replaced atomically through a same-dir 0600 temp
+// file and a rename, so it is never written through a symlink or hard link
+// and a concurrent capacity reader never sees a torn config.
 
+import { randomBytes } from "node:crypto";
 import { basename, isAbsolute, join, normalize, resolve, sep } from "node:path";
 
 import type {
@@ -29,7 +32,15 @@ import type {
 } from "./types.js";
 
 import { resolveEnv } from "../env.js";
-import { chmodSync, existsSync, mkdirSync, statSync, writeFileSync } from "../safe-fs.js";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "../safe-fs.js";
 import { ensureWorkloadRuntimeDir } from "../workloadRuntime.js";
 import { gracefulShutdown, pollUntilModelIds } from "./lifecycle.js";
 
@@ -363,8 +374,23 @@ function writeOsmosJson(spec: ModelHostSpecForEngine, bootEnv: EngineBootEnv): v
 
   const cfg = buildOsmosConfig(parsed.args, modelsDir, model.rel, fullPath);
   const configPath = join(home, "osmos.json");
-  writeFileSync(configPath, `${JSON.stringify(cfg, null, 2)}\n`, { mode: 0o600 });
-  chmodSync(configPath, 0o600);
+  const body = `${JSON.stringify(cfg, null, 2)}\n`;
+  const tmp = join(
+    home,
+    `.osmos.json.tmp-${String(process.pid)}-${randomBytes(6).toString("hex")}`,
+  );
+  try {
+    writeFileSync(tmp, body, { mode: 0o600, flag: "wx" });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, configPath);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      /* ignore cleanup failure */
+    }
+    throw err;
+  }
 }
 
 /**
