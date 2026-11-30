@@ -95,18 +95,35 @@ describe("#522 eval perf launch owned-flag refusals", () => {
     expect(body).toContain('token.startsWith("--")');
     expect(body).toContain('indexOf("=")');
     expect(body).toContain('replaceAll("_", "-")');
+    expect(body).toContain('return flag.replaceAll("_", "-");');
+  });
+
+  // Kills: reporting the raw token (so --hf_repo would surface as --hf_repo
+  // instead of --hf-repo), or scanning to the end and reporting the last
+  // owned token instead of returning on the first one in --flags order.
+  test("guard: launchOwnedFlag reports the first owned token by its normalised name", () => {
+    const body = enclosingBody(launchSrc, "export function launchOwnedFlag(");
+    expect(body).not.toBe("");
+    expect(body).toContain("for (const token of flags) {");
+    expect(body).toContain("const name = ownedFlagName(token);");
+    expect(body).toContain("if (LAUNCH_OWNED_FLAGS.includes(name)) return name;");
+    expect(body).not.toContain("return token");
+    expect(body).not.toMatch(/\b(let|var) /);
+    expect(body).not.toMatch(/\.reverse\(|findLast|reduce\(/);
   });
 
   // Kills: extra launch args being placed before llama.cpp's owned --port,
   // where a repeated later occurrence could not be relied on to move the
   // listener back under --url.
-  test("guard: buildLlamaCppBootCommand puts --port before extra args", () => {
+  test("guard: buildLlamaCppBootCommand puts -m, --host and --port before extra args", () => {
     const body = enclosingBody(lifecycleSrc, "function buildLlamaCppBootCommand(");
-    const portAt = body.indexOf('"--port"');
     const extraAt = body.indexOf("...(model.extra_args ?? [])");
-    expect(portAt).toBeGreaterThanOrEqual(0);
     expect(extraAt).toBeGreaterThanOrEqual(0);
-    expect(portAt).toBeLessThan(extraAt);
+    for (const flag of ["-m", "--host", "--port"]) {
+      const flagAt = body.indexOf(`"${flag}"`);
+      expect(flagAt, flag).toBeGreaterThanOrEqual(0);
+      expect(flagAt, flag).toBeLessThan(extraAt);
+    }
   });
 
   // Kills: the residency gate or health preflight running before launch
@@ -191,6 +208,11 @@ describe("#522 eval perf launch owned-flag refusals", () => {
       "The first owned token is reported",
       "(`--alias --port`) refuses too",
       "before the residency gate and the `/health` preflight",
+      "so `https://127.0.0.1:18443` refuses with `(got https:)`",
+      "Each token matches by exact name",
+      "for `--` names, the inline `--flag=value` form",
+      "so a refused launch never reads residency rows or probes the port",
+      "the residency gate and the gguf provenance never checked",
     ]) {
       expect(sec, needle).toContain(needle);
     }
