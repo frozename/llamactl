@@ -1,0 +1,183 @@
+# libosmos inference workers
+
+`engine: libosmos` runs `osmos-api` (mrsirg97-rgb/libosmos v0.5.5 @934b51b9,
+ROCm/HIP) as a tier-1 `ModelHost`: it goes through the same process lifecycle,
+readiness probe, route registry, HTTPS agent and forwarding proxy as the other
+engines. The command contract was checked against v0.5.5 @934b51b9; qualify any
+other version before deploying it. Tier-0 arms that speak the `llama-server` CLI
+stay `engine: llamacpp`.
+
+## Binary and endpoint
+
+The binary must be an existing absolute path named `osmos-api`, so persisted
+process identity can corroborate it during status and teardown. The endpoint
+host must be exactly `127.0.0.1`: osmos-api binds IPv4 through `inet_pton`, so
+`localhost` and `::1` are refused even though other engines accept them.
+
+## Model and identity
+
+- Exactly one hosted model, and its `rel` must name a `.gguf` file.
+- The `rel` must stay lexically inside the models dir. An absolute `rel`, or one
+  that walks out with `..`, is refused at `validateSpec` — before the manifest is
+  saved or a prior host is reaped — and the file's existence is checked again at
+  launch.
+- The pack is the `rel` basename without `.gguf`, and it must be 1-63 bytes.
+- osmos-api advertises the model as `osmos-<pack>`. The readiness probe folds
+  that id back to `<pack>.gguf`, which is the hosted `rel` basename, so the
+  ownership check accepts the process that is serving our model.
+- LoRA and `hostedModels[].dflash` are refused; osmos-api has no such settings.
+- The models root is `LLAMACTL_MODELS_DIR`, falling back to `LLAMA_CPP_MODELS`.
+  For libosmos the agent fills `LLAMA_CPP_MODELS` from `resolveEnv()` — the same
+  root admission and the catalog `installed` check use — so an agent env that
+  does not export it still launches.
+
+## Config and launch
+
+At `prepareLaunch` the adapter writes `.osmos/osmos.json` under the workload
+runtime directory (`<runtime>/workloads/<name>/.osmos`), which it creates and
+holds at mode 0700. The file is replaced atomically: a same-directory temp file
+written with mode 0600, then renamed over the target. It is never written
+through a symlink or a hard link, and a concurrent capacity reader never sees a
+torn config.
+
+`osmos.json` always carries `pack` (the `rel` basename without `.gguf`) and
+`model` (the resolved absolute model path), plus the keys in the table below.
+
+The adapter launches `osmos-api` with only `--config <path>`, `--host <host>`
+and `--port <port>`. `--config`, `--host`, `--port` and `--engine` are
+adapter-owned and are refused in `extraArgs`. `--overlay`, `-m`, `--model`,
+`--eos` and `--temperature` are refused as not osmos-api settings, and so is
+every other flag. A sanctioned flag may carry its value inline
+(`--max-context=65536`) or as the next token, but a following flag token is never
+taken as a value: `--picks --no-guess` is refused rather than silently paired.
+A repeated flag is refused.
+
+| `extraArgs` flag | `osmos.json` key                                             |
+| ---------------- | ------------------------------------------------------------ |
+| `--picks`        | `picks`                                                      |
+| `--dspark`       | `drafter`                                                    |
+| `--budget`       | `budget_gib`, or `drafted_budget_gib` when `--dspark` is set |
+| `--max-context`  | `max_context`                                                |
+| `--parallel`     | `parallel`                                                   |
+| `--max-tokens`   | `max_tokens`                                                 |
+| `--no-guess`     | `no_guess`                                                   |
+
+`--max-context` is required. The rules the adapter applies before it writes
+anything:
+
+- The integer flags `--max-context`, `--parallel` and `--max-tokens` take a
+  plain integer from 1 to 10,000,000.
+- `--budget` takes a plain positive decimal number of GiB (`80`, `80.5`) or
+  `"auto"` — no hex, no exponent, no sign, no leading zero and no surrounding
+  whitespace. `"auto"` writes no budget key at all and leaves the choice to
+  osmos-api.
+- The asset flags `--picks` and `--dspark` take a path that is absolute or
+  inside the models dir, and it must exist at launch. A directory is allowed,
+  because the shipped DSpark drafter assets are directories.
+
+## Readiness
+
+The built-in gate is GET /health returning 200 with `{"status":"ok"}`, because
+`/v1/models` answers before the weights are loaded. A declared readiness may
+only add conditions to that gate — extra `expectJson` keys on the same path and
+status — never replace it with an earlier or weaker signal; a probe on another
+path, another status, or without the `status: ok` condition is refused. The
+probe still reads `/v1/models` for the advertised id and reports ready only once
+the health gate passes.
+
+## Greedy-only serving
+
+osmos-api decodes greedily: it answers 400 when `temperature` is not 0 or when
+`top_p` is not 1, and it constrains `stop` and `n`. The proxy rewrites a libosmos
+request before the body feeds the response-cache key and the upstream fetch:
+`temperature` to 0, `top_p` to 1 and `n` to 1, and `stop` is dropped, so
+generation runs past client stop strings — a semantic change accepted for a
+benchmark arm, and never a silent one: every rewrite logs a `libosmos_greedy_rewrite`
+line naming the workload and the rewritten fields.
+An already-greedy body stays byte-identical, absent keys are never added, and
+null values, an empty `stop` list and a non-integer `n` are left alone because
+osmos-api accepts them. The rewrite runs on the routed body, so it applies to
+translated Messages and Responses requests too.
+
+## Capabilities
+
+`LIBOSMOS_PROXY_CAPABILITIES` advertises the `generate` operation only, served
+on `/v1/chat/completions` (Anthropic Messages and OpenAI Responses are
+translated to that endpoint), with text modalities only. There are no embeddings,
+no token counting and no structured output. `tools` is true, but only
+`tool_choice: auto` works upstream, so a forced tool choice stays an upstream
+error. Sessions and cancellation are proxy-side, the same as the legacy surface.
+The capability gate rejects the libosmos arm for anything outside that surface,
+so unified routing falls through to another arm of the same rel — a `llamacpp`
+arm, where one is deployed — for embeddings, token counting and structured
+output.
+
+## Capacity
+
+osmos-api exposes no `/slots` and no `/metrics` endpoint, so the workload
+observation reads capacity from the `osmos.json` the adapter wrote: `parallel`
+(defaults to 1) is the slot count and `max_context` is the context length, and
+each `parallel` lane is bounded by the full `max_context`. The reader keeps the
+workload directory inside the runtime root and opens the config `O_NOFOLLOW`, so
+a symlinked config yields no observation rather than an escaped read.
+
+## Example manifest
+
+```yaml
+apiVersion: llamactl/v1
+kind: ModelHost
+metadata:
+  name: libosmos-ds41-ud-iq1m
+  labels:
+    family: deepseek41
+    llamactl.io/qualification: experimental
+    llamactl.io/residency-group: z13-large-gpu
+    llamactl.io/runtime-arm: libosmos-934b51b932be
+    llamactl.io/backend: hip
+spec:
+  engine: libosmos
+  node: z13
+  enabled: false
+  binary: /home/alex/strix-halo-bench/runtimes/libosmos-934b51b932be/src/bin/osmos-api
+  endpoint:
+    host: 127.0.0.1
+    port: 8085
+  hostedModels:
+    - rel: DeepSeek-V4.1-Flash-1017-GGUF-unsloth/2688c0c3/UD-IQ1_M/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00001-of-00005.gguf
+  extraArgs:
+    - --picks
+    - osmos-evo-1017/3c6b0aeb256c/picks/UD-IQ1_M/osmos-picks.bin
+    - --dspark
+    - osmos-evo-1017/3c6b0aeb256c/dspark-iq2xs
+    - --budget
+    - "100"
+    - --max-context
+    - "65536"
+    - --parallel
+    - "1"
+    - --no-guess
+  resources:
+    residentGiB: 100
+    diskBackedGiB: 133.2
+  readiness:
+    path: /health
+    expectStatus: 200
+    expectJson:
+      status: ok
+  restartPolicy: Never
+```
+
+`--budget` is osmos-api's own weight budget in GiB (`budget_gib`, or
+`drafted_budget_gib` when a drafter is set) while `resources.residentGiB` is
+llamactl's residency reservation for the whole process — two different
+envelopes, so size the reservation from a measured footprint rather than by
+copying the flag.
+
+`llamactl.io/residency-group: z13-large-gpu` is a declared-exclusive group, so a
+second `loading`, `warming` or `ready` row in it is refused; that is why the
+template ships `enabled: false` and why turning it on needs an operator window in
+which no other group member is resident.
+
+The control-plane CLI and the worker must both run a build whose engine schema
+lists libosmos before this manifest applies — an agent on an older build refuses
+the manifest, because its engine enum predates the arm.
