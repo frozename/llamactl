@@ -82,6 +82,10 @@ import {
   type PeerColdCredential,
 } from "../residency/peer-cold.js";
 import {
+  MANAGED_PROFILE_APPLY_PROCEDURE,
+  MANAGED_PROFILE_APPLY_TIMEOUT_MS,
+} from "../residency/profile-protocol.js";
+import {
   createResidencyLeaseAuditSink,
   defaultResidencyStorePath,
   openResidencyOperationStore,
@@ -1085,6 +1089,13 @@ function createAgentFetchHandler(args: {
     if (claims === null && !negotiateOnly(url.pathname, endpoint)) {
       const denied = authGateReject(req, url.pathname, clientAddress, opts, gate);
       if (denied) return denied;
+    }
+    if (
+      req.method === "POST" &&
+      url.pathname === `${endpoint}/${MANAGED_PROFILE_APPLY_PROCEDURE}`
+    ) {
+      // Let the bounded owner client surface its deadline before the socket's idle timer.
+      server.timeout?.(req, MANAGED_PROFILE_APPLY_TIMEOUT_MS / 1000 + 10);
     }
     return fetchRequestHandler({
       req,

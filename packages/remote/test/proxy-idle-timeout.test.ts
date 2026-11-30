@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -117,4 +117,50 @@ describe("startAgentServer — proxied inference outlives the global idleTimeout
     });
     expect(res.status).toBe(200);
   }, 10_000);
+});
+
+test("allows a long HTTP reply only on the authenticated exact managed-profile mutation", async () => {
+  const observed: [pathname: string, seconds: number][] = [];
+  const serve = Bun.serve;
+  const observe = spyOn(Bun, "serve").mockImplementation((options) => {
+    const instance = serve(options);
+    const timeout = instance.timeout.bind(instance);
+    instance.timeout = (request, seconds) => {
+      observed.push([new URL(request.url).pathname, seconds]);
+      timeout(request, seconds);
+    };
+    return instance;
+  });
+  const { token, hash } = generateToken();
+  let local: RunningAgent;
+  try {
+    local = startAgentServer({ tokenHash: hash });
+  } finally {
+    observe.mockRestore();
+  }
+  try {
+    const path = "/trpc/residencyApplyManagedProfile";
+    const mutation = { node: "local", to: "target", dryRun: false, confirm: true, version: 1 };
+    const request = (pathname: string, body: unknown, authorized: boolean) =>
+      fetch(local.url + pathname, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(authorized ? { authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+    expect((await request(path, mutation, false)).status).toBe(401);
+    expect((await request("/trpc/residencyCancelOperation", {}, true)).status).toBe(400);
+    await request(path + ",noSuchProcedure?batch=1", { 0: mutation, 1: {} }, true);
+    expect(observed).toEqual([]);
+    expect((await request(path, mutation, true)).status).toBe(200);
+    expect((await request(path + "?batch=1", { 0: mutation }, true)).status).toBe(200);
+    expect(observed).toEqual([
+      [path, 610],
+      [path, 610],
+    ]);
+  } finally {
+    await local.stop();
+  }
 });

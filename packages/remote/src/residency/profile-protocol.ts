@@ -2,6 +2,8 @@ import { z } from "zod";
 
 export const RESIDENCY_APPLY_PROFILE_TOOL = "llamactl.residency.applyProfile";
 export const MANAGED_PROFILE_PROTOCOL_VERSION = 1;
+export const MANAGED_PROFILE_APPLY_PROCEDURE = "residencyApplyManagedProfile";
+export const MANAGED_PROFILE_APPLY_TIMEOUT_MS = 600_000;
 
 export const profileMutationSchema = z.object({
   node: z.string().min(1),
