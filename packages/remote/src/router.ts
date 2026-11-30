@@ -1207,9 +1207,9 @@ function directModelRunOpts(workload: string): DirectLifecycleOpts {
 // spelling as the fallback (#1151); an unresolvable target, a rel with no row
 // under either spelling or a throwing resolver means no group, so a start never
 // aborts on it.
-function catalogTargetGroup(target: string): string | undefined {
+function catalogTargetGroup(target: string, pinnedRel?: string): string | undefined {
   try {
-    const resolved = targetMod.resolveTarget(target);
+    const resolved = pinnedRel ?? targetMod.resolveTarget(target);
     if (resolved === null) return undefined;
     const rel = directStartGroupRels(resolved).find(
       (candidate) => catalog.findByRel(candidate) !== null,
@@ -1239,10 +1239,7 @@ function directModelRunStartOpts(
   if (opts.group !== undefined) return opts;
   return {
     ...opts,
-    group:
-      pinnedRel === undefined
-        ? catalogTargetGroup(target)
-        : catalog.findByRel(pinnedRel)?.residencyGroup,
+    group: catalogTargetGroup(target, pinnedRel),
   };
 }
 
