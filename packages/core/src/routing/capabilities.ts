@@ -154,6 +154,36 @@ export const LEGACY_PROXY_CAPABILITIES: RouteCapabilities = freezeCapabilities({
   sessions: true,
 });
 
+/**
+ * What the libosmos forwarding path serves today (osmos-api 934b51b9).
+ * tools/api/main.c serves only GET /health, GET /v1/models and POST
+ * /v1/chat/completions — no /v1/embeddings and no /tokenize.  The
+ * llamactl proxy translates Messages and Responses to chat, so all
+ * three protocols stay.  request.c never reads response_format.  The
+ * deepseek41 and qwen4exp dialects are text-only.  tools stays true
+ * because tool_choice auto is accepted (request.c refuses any other
+ * tool_choice — 'tool_choice: auto only'), and RouteCapabilities does
+ * not model forced or required tool_choice, so those stay an upstream
+ * error.  Sessions and cancellation are proxy-side, the same as
+ * legacy.
+ */
+export const LIBOSMOS_PROXY_CAPABILITIES: RouteCapabilities = freezeCapabilities({
+  operations: ["generate"],
+  protocols: ["openai-chat", "openai-responses", "anthropic-messages"],
+  streaming: "sse",
+  modalities: ["text"],
+  tools: true,
+  structuredOutput: false,
+  tokenCounting: false,
+  cancellation: true,
+  sessions: true,
+});
+
+/** Return the proxy capability surface for an engine name. */
+export function proxyCapabilitiesForEngine(engine: string): RouteCapabilities {
+  return engine === "libosmos" ? LIBOSMOS_PROXY_CAPABILITIES : LEGACY_PROXY_CAPABILITIES;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
