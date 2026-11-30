@@ -14,6 +14,7 @@ const PINNED = [
   "packages/core/src/workloadRuntime.ts",
   "packages/mcp/src/tools/reads.ts",
   "packages/cli/test/workload-get-qualification.test.ts",
+  "packages/cli/test/workload-describe-qualification.test.ts",
 ] as const;
 
 function expectDocNeedles(needles: readonly string[]): void {
@@ -106,19 +107,52 @@ describe("#522 get workloads qualification flag", () => {
     expect(RAW, "missing section").toBeDefined();
     expectDocNeedles([
       "this node's catalog",
-      "`llamactl describe workload`",
+      "`llamactl describe workload` carries the same flag",
+      "`Qualification: <stage> (<detail>)`",
+      "`writeQualificationLine`",
+      "`--json` adds `qualificationStage`",
       "never changes routing",
       "`get workloads --help`",
+      "`describe workload --help`",
     ]);
+    expect(S).not.toContain("`llamactl describe workload` carries no flag");
 
+    // describe workload carries the flag (PR #1143); removing it again must fail here.
     const describeWorkload = enclosingBody(WORKLOAD, "async function runDescribeWorkload(");
     const describeModelHost = enclosingBody(WORKLOAD, "async function runDescribeModelHost(");
     expect(describeWorkload).not.toBe("");
     expect(describeModelHost).not.toBe("");
-    expect(describeWorkload).not.toContain("qualification");
-    expect(describeModelHost).not.toContain("qualification");
+    expect(describeWorkload).toContain(
+      "const flag = stageFlag(catalogQualificationStages(resolveEnv()), manifest.spec.target.value);",
+    );
+    expect(describeWorkload).toContain(
+      "JSON.stringify({ manifest, liveStatus, ...flag }, null, 2)",
+    );
+    expect(describeWorkload).toContain("writeQualificationLine(flag.qualificationStage);");
+    expect(describeModelHost).toContain(
+      'const flag = stageFlag(catalogQualificationStages(resolveEnv()), spec.hostedModels[0]?.rel ?? "");',
+    );
+    expect(describeModelHost).toContain("{ manifest, liveStatus, controllerHistory, ...flag }");
+    expect(describeModelHost).toContain("{ manifest, liveStatus, ...flag }");
+    expect(describeModelHost).toContain("writeQualificationLine(flag.qualificationStage);");
+
+    const line = enclosingBody(WORKLOAD, "function writeQualificationLine(");
+    expect(line).toContain("if (stage === undefined) return;");
+    expect(line).toContain('"served only on an exact model pin"');
+    expect(line).toContain('"served but ranked behind healthy routes"');
+    expect(line).toContain("`Qualification: ${stage} (${detail})\\n`");
+
+    // Signal only: neither describe path touches routing state or the exit code.
+    for (const body of [describeWorkload, describeModelHost, line]) {
+      expect(body).not.toContain("writeQualificationOverride(");
+      expect(body).not.toContain("writeAppliedStage(");
+      expect(body).not.toContain("process.exitCode");
+    }
     expect(WORKLOAD).toContain(
       "carries qualificationStage. The stage is read from this node's catalog and",
+    );
+    expect(WORKLOAD).toContain(
+      "and --json carries qualificationStage. The stage is read from this node's\ncatalog and qualification overrides file.",
     );
   });
 

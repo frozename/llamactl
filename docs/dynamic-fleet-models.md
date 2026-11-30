@@ -842,9 +842,18 @@ Text output leaves the table header and columns unchanged. After the `warning:`,
 store prints only `No workloads registered.`
 
 The stage comes from this node's catalog and overrides file, even for a row on another node.
-`llamactl describe workload` carries no flag. The flag is a signal only: it never changes
-routing, row order, the exit code or any file. `get workloads --help` describes it.
-Coverage: `packages/cli/test/workload-get-qualification.test.ts`.
+`llamactl describe workload` carries the same flag (PR #1143, Part of #518), keyed the same way:
+a ModelRun by `spec.target.value`, a ModelHost by `hostedModels[0]`. For an `experimental` or
+`degraded` rel, text output prints one `Qualification: <stage> (<detail>)` line after the
+`RestartPolicy:` and `IdleHold:` lines (`writeQualificationLine`), with the same detail text as
+`get workloads`, and `--json` adds `qualificationStage` to the payload. Every other stage leaves
+its output unchanged. Its stage is also read from this node's catalog and overrides file, even for
+a workload on another node.
+
+The flag is a signal only: in both commands it never changes routing, row order, the exit code
+or any file. `get workloads --help` and `describe workload --help` describe it.
+Coverage: `packages/cli/test/workload-get-qualification.test.ts` and
+`packages/cli/test/workload-describe-qualification.test.ts`.
 
 ### Demotion
 
