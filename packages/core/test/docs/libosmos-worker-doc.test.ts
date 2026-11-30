@@ -37,6 +37,19 @@ function ownedFlags(): string[] {
   return dashDashLiterals(body);
 }
 
+/** The `extraArgs` flag -> `osmos.json` key rows of the doc's mapping table. */
+function mappingTable(): Record<string, string> {
+  const rows: Record<string, string> = {};
+  for (const line of DOC.split("\n")) {
+    const cells = line.split("|").map((cell) => cell.trim());
+    if (cells.length !== 4 || cells[0] !== "" || cells[3] !== "") continue;
+    const flag = /^`(--[a-z-]+)`$/.exec(cells[1] ?? "")?.[1];
+    const key = cells[2];
+    if (flag !== undefined && key !== undefined) rows[flag] = key;
+  }
+  return rows;
+}
+
 describe("#557 libosmos worker doc", () => {
   test("L1: document title", () => {
     expect(DOC).not.toBe("");
@@ -97,6 +110,29 @@ describe("#557 libosmos worker doc", () => {
     }
     expect(SRC).toContain('cfg["drafter"]');
     expect(SRC).toContain('"drafted_budget_gib" : "budget_gib"');
+    expect(SRC).toContain(
+      'return [args.dspark !== undefined ? "drafted_budget_gib" : "budget_gib", gib];',
+    );
+    for (const line of [
+      'cfg["picks"] = resolveAssetPath(modelsDir, args.picks, "--picks");',
+      'cfg["drafter"] = resolveAssetPath(modelsDir, args.dspark, "--dspark");',
+      'cfg["max_context"] = Number(args.maxContext);',
+      'if (args.parallel !== undefined) cfg["parallel"] = Number(args.parallel);',
+      'if (args.maxTokens !== undefined) cfg["max_tokens"] = Number(args.maxTokens);',
+      'if (args.noGuess === true) cfg["no_guess"] = true;',
+    ]) {
+      expect(SRC).toContain(line);
+    }
+    expect(mappingTable()).toEqual({
+      "--picks": "`picks`",
+      "--dspark": "`drafter`",
+      "--budget": "`budget_gib`, or `drafted_budget_gib` when `--dspark` is set",
+      "--max-context": "`max_context`",
+      "--parallel": "`parallel`",
+      "--max-tokens": "`max_tokens`",
+      "--no-guess": "`no_guess`",
+    });
+    expect(Object.keys(mappingTable())).toEqual(osFlags());
     expect(SRC).toContain('cfg["no_guess"] = true');
     expect(SRC).toContain('"--max-context is required"');
     expect(flat(DOC)).toMatch(/--max-context`? is required/);
@@ -145,9 +181,10 @@ describe("#557 libosmos worker doc", () => {
     expect(LIBOSMOS_PROXY_CAPABILITIES.tokenCounting).toBe(false);
     expect(flat(DOC)).toContain("`LIBOSMOS_PROXY_CAPABILITIES`");
     expect(flat(DOC)).toContain("/v1/chat/completions");
-    expect(flat(DOC)).toMatch(/embedding/i);
-    expect(flat(DOC)).toMatch(/structured output/i);
-    expect(flat(DOC)).toMatch(/token count/i);
+    expect(LIBOSMOS_PROXY_CAPABILITIES.operations).not.toContain("embed");
+    expect(flat(DOC)).toContain(
+      "There are no embeddings, no token counting and no structured output.",
+    );
   });
 
   test("L9: identity and models root", () => {
