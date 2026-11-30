@@ -61,7 +61,9 @@ export type ProfileWorkloadSource =
 // under LLAMA_CPP_MODELS is looked up first, so the builtin row a raw spelling
 // hides wins, then the raw spelling, so a custom row keyed on that form still
 // matches. Deliberately lexical with no realpath, and a spelling that escapes
-// the models root stays raw.
+// the models root stays raw. This is a deliberate copy of the router.ts pair,
+// kept module-private rather than shared through a new export; keep the two in
+// sync when either changes.
 function profileGroupRels(rel: string): string[] {
   const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
   if (!root) return [rel];

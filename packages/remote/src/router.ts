@@ -1266,6 +1266,8 @@ function agentBenchGateRel(rel: string): string {
  * mirroring the gates above (#1151): the canonical spelling under
  * `LLAMA_CPP_MODELS` first, so the builtin row a raw spelling hides wins, then
  * the raw spelling, so a custom row keyed on that form still matches.
+ * residency/coordinator.ts profileGroupRels is a module-private copy of this
+ * pair for the profile-switch planner; keep the two in sync.
  */
 function directStartGroupRels(rel: string): string[] {
   const gateRel = agentBenchGateRel(rel);
