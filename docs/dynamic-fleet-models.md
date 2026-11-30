@@ -1217,8 +1217,10 @@ the rows through `flagPromotionStages`, as the MCP tool does. Ops Chat
 `llamactl.bench.history` flags each row by its rel and leaves order, filter
 and limit to the procedure. `benchHistory` also returns the legacy rows, each
 marked `kind: "legacy"`, sorts them oldest first and returns the last
-`limit` rows, so in Ops Chat a legacy row is flagged like a current one. No
-other Ops Chat tool carries the flag.
+`limit` rows, so in Ops Chat a legacy row is flagged like a current one. Ops
+Chat `llamactl.catalog.list` and `llamactl.workload.list` carry it as well, as
+the Ops Chat catalog.list and workload.list section below describes. No other
+Ops Chat tool carries the flag.
 
 Covered by `packages/mcp/test/promotions-list-qualification-tool.test.ts`,
 `packages/mcp/test/bench-history-qualification-tool.test.ts` and
@@ -1250,9 +1252,36 @@ MCP entries carry no `installed` field. The Ops Chat tool of the same name
 (`packages/remote/src/ops-chat/dispatch.ts`) maps to the router's
 `catalogList` procedure (`packages/remote/src/router.ts`), with `scope`
 coerced to `all` unless it is `builtin` or `custom`. That procedure adds
-`installed` and carries no `qualificationStage`.
+`installed` and carries no `qualificationStage`. The Ops Chat dispatch adds the
+flag afterwards, as the next section describes.
 
 Covered by `packages/mcp/test/catalog-list-qualification-tool.test.ts`.
+
+### Qualification flags in the Ops Chat catalog.list and workload.list tools
+
+Ops Chat `llamactl.catalog.list` and `llamactl.workload.list` map to the
+router's `catalogList` and `workloadList` procedures
+(`packages/remote/src/router.ts`). Both procedures return their rows without
+`qualificationStage`.
+
+`packages/remote/src/ops-chat/dispatch.ts` adds the key per row afterwards,
+matched by `rel`, from the same `catalogQualificationStages` map
+(`packages/core/src/workloadRuntime.ts`): the catalog row's stage first, then
+every `applied` row, then every `pin` row, so `pin` rows win; `freeze` rows do
+not change the stage. The key is added only when that stage is `experimental`
+or `degraded`.
+
+Every other row, the row count and the order are unchanged, and catalog rows
+keep `installed`, which only the router procedure adds. A ModelHost row is
+flagged by its first hosted rel.
+
+The key matches the row's `rel` exactly. A ModelRun that targets an alias
+carries the alias string in `rel` and is not flagged, the same as MCP
+`workload.list`. The key is a signal for the consumer only and never changes
+routing.
+
+Covered by
+`packages/remote/test/ops-chat-catalog-workload-qualification.test.ts`.
 
 ## Exclusive-window runbook
 
