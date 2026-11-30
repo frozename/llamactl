@@ -183,6 +183,7 @@ export function renderResidencyStatus(s: ResidencyRenderInput, nowMs: number = D
   pushEffectivePolicyLine(lines, s.effectivePolicy);
   pushWarningLines(lines, s.knobScopeWarnings);
   pushWarningLines(lines, s.invalidNodeRunWarnings);
+  pushWarningLines(lines, s.inertKnobWarnings);
   lines.push(`Budget:     ${s.budget.memoryGiB.toFixed(1)} GiB (source: ${s.budget.source})`);
   if (!s.store.present) {
     lines.push(`Store:      not present at ${s.store.path} (scope: serving-process)`);

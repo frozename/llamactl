@@ -101,7 +101,7 @@ import type { OmlxNativeStatusRow } from "./omlx-capability.js";
 import type { ResidencyStateRecord, ResidencyStoreSnapshot } from "./store.js";
 
 import { residencyRankingReadout } from "../proxy/residency-ranking.js";
-import { nodeRunKnobScopeMismatch } from "../workload/noderun-schema.js";
+import { nodeRunInertKnobWarnings, nodeRunKnobScopeMismatch } from "../workload/noderun-schema.js";
 import { buildProfileSwitchRequest, type ObservedWorkloadState } from "./coordinator.js";
 import { profileSwitchOperationKey } from "./profile-transition.js";
 
@@ -578,6 +578,9 @@ export type ResidencyStatus = {
   // Omitted when no invalid NodeRun file matches `node`, so older payloads
   // and fixtures still type (Part of #519).
   invalidNodeRunWarnings?: string[];
+  // Omitted when the NodeRun selected by `node` sets no inert knob, so older
+  // payloads and fixtures still type (Part of #519).
+  inertKnobWarnings?: string[];
   leases: ResidencyStatusLeases;
   omlxNative?: { scope: "serving-process"; workloads: OmlxNativeStatusRow[] };
   sessions?: ResidencyStatusSessions;
@@ -613,6 +616,9 @@ export function buildResidencyStatus(input: {
     reg !== null && check !== undefined ? { checkUnload: (w) => check.call(reg, w) } : null;
   const warnings = warningsFor(input.node, input.nodeRuns ?? []);
   const invalidWarnings = invalidNodeRunWarnings(input.node, input.invalidNodeRuns ?? []);
+  // Only the name-selected NodeRun: those are the knobs admission and the
+  // planner actually read (Part of #519).
+  const inertWarnings = input.nodeRun !== undefined ? nodeRunInertKnobWarnings(input.nodeRun) : [];
   return {
     node: input.node,
     nodeRun: { present: input.nodeRun !== undefined },
@@ -650,6 +656,7 @@ export function buildResidencyStatus(input: {
     ...(sessions !== undefined ? { sessions } : {}),
     ...warnings,
     ...(invalidWarnings.length > 0 ? { invalidNodeRunWarnings: invalidWarnings } : {}),
+    ...(inertWarnings.length > 0 ? { inertKnobWarnings: inertWarnings } : {}),
   };
 }
 
