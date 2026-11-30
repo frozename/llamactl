@@ -284,8 +284,9 @@ function requireString(obj: Record<string, unknown>, key: string): string {
  * an exact pin only) and `degraded` (demoted behind healthy candidates) change
  * how a consumer must read a row, so every other stage and an unmapped rel
  * yield `{}` and leave the row byte-identical. The key is a consumer signal
- * only; it never changes resolution. Parity target: MCP `promotions.list`
- * (#1057) and `bench.history` (#1064).
+ * only; it never changes resolution. Parity targets: MCP `promotions.list`
+ * (#1057), `bench.history` (#1064), `workload.list` (#1081) and
+ * `catalog.list` (#1133).
  */
 function stageFlag(
   stages: ReadonlyMap<string, string>,
@@ -375,10 +376,19 @@ async function executeReadTool(
         await caller.promotions(),
         workloadRuntime.catalogQualificationStages(envMod.resolveEnv()),
       );
-    case "llamactl.workload.list":
-      return await caller.workloadList();
-    case "llamactl.catalog.list":
-      return await caller.catalogList(coerceScope(args["scope"]));
+    // #518: same signal as MCP `workload.list` (#1081) and `catalog.list`
+    // (#1133) — the router procedures stay unflagged and the dispatch adds the
+    // key per row, matched by rel, so an alias-targeted ModelRun is not flagged.
+    case "llamactl.workload.list": {
+      const rows = await caller.workloadList();
+      const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+      return rows.map((row) => ({ ...row, ...stageFlag(stages, row.rel) }));
+    }
+    case "llamactl.catalog.list": {
+      const rows = await caller.catalogList(coerceScope(args["scope"]));
+      const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+      return rows.map((row) => ({ ...row, ...stageFlag(stages, row.rel) }));
+    }
     case "llamactl.bench.compare":
       return await caller.benchCompare({
         classFilter:
