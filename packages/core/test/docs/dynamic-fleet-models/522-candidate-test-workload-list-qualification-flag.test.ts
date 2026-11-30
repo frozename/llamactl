@@ -11,6 +11,7 @@ const S = flat(
 const CANDIDATE = readOrEmpty(join(REPO, "packages/cli/src/commands/candidate.ts"));
 const BENCH = readOrEmpty(join(REPO, "packages/cli/src/commands/bench.ts"));
 const READS = readOrEmpty(join(REPO, "packages/mcp/src/tools/reads.ts"));
+const SHARED = readOrEmpty(join(REPO, "packages/mcp/src/tools/shared.ts"));
 
 const PINNED = [
   "packages/cli/src/commands/candidate.ts",
@@ -20,6 +21,7 @@ const PINNED = [
   "packages/core/src/candidateTest.ts",
   "packages/core/src/workloadRuntime.ts",
   "packages/mcp/src/tools/reads.ts",
+  "packages/mcp/src/tools/shared.ts",
   "packages/mcp/test/workload-list-qualification-tool.test.ts",
   "packages/remote/src/router.ts",
 ] as const;
@@ -87,6 +89,7 @@ describe("#522 candidate test and workload.list qualification flag", () => {
       "`llamactl.workload.list`",
       "`packages/mcp/src/tools/reads.ts`",
       "`withQualificationStage`",
+      "`packages/mcp/src/tools/shared.ts`",
       "`catalogQualificationStages`",
       "`packages/core/src/workloadRuntime.ts`",
       "`qualificationStage`",
@@ -95,8 +98,9 @@ describe("#522 candidate test and workload.list qualification flag", () => {
       "sorted by `name`",
     ]);
 
-    expect(READS).toContain("function withQualificationStage<");
-    expect(READS).toContain('return stage === "experimental" || stage === "degraded"');
+    expect(SHARED).toContain("export function withQualificationStage<");
+    expect(SHARED).toContain('return stage === "experimental" || stage === "degraded"');
+    expect(READS).toContain('import { withQualificationStage } from "./shared.js";');
     expect(READS).toContain("workloadRuntime.catalogQualificationStages(envMod.resolveEnv())");
     expect(READS).toContain('rel: h.spec.hostedModels[0]?.rel ?? ""');
     expect(READS).toContain(".map((row) => withQualificationStage(row, stages));");

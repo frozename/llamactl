@@ -388,6 +388,7 @@ function matrixProvenanceInput(model: ModelSpec): ProvenanceInput {
     quant: model.quant,
     flags: flagsReason === null ? flags : null,
     ctx,
+    ...(model.hf_revision !== undefined ? { hf_revision: model.hf_revision } : {}),
     ...(Object.keys(reasons).length > 0 ? { reasons } : {}),
   };
 }
