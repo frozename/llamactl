@@ -49,6 +49,7 @@ const PROFILES_ANNOTATION = "llamactl.io/residency-profiles";
 const GROUP = "z13-large-gpu";
 const OTHER_GROUP = "other-group";
 const GLM_REL = "GLM-5.3-Flash-AJ-GGUF/AJ-IQ2_XXS/GLM-5.3-Flash-AJ-IQ2_XXS-00001-of-00002.gguf";
+const CATALOG_RELS = [GLM_REL, `./${GLM_REL}`] as const;
 const UNCAT = "org/repo/run.gguf";
 
 const ROUTER_ENV_KEYS = [
@@ -58,6 +59,7 @@ const ROUTER_ENV_KEYS = [
   "LLAMACTL_CONFIG",
   "DEV_STORAGE",
   "LOCAL_AI_RUNTIME_DIR",
+  "LLAMA_CPP_MODELS",
 ] as const;
 
 type Store = ResidencyOperationStore & ResidencyLifecycleStore;
@@ -101,7 +103,7 @@ function saveRun(
   saveWorkload(runManifest(name, profiles, options), workloadsDir);
 }
 
-function hostYaml(): string {
+function hostYaml(rel: string): string {
   return `
 apiVersion: llamactl/v1
 kind: ModelHost
@@ -118,12 +120,12 @@ spec:
     host: 0.0.0.0
     port: 18120
   hostedModels:
-    - rel: ${GLM_REL}
+    - rel: ${rel}
 `;
 }
 
-function saveCodeBModelHost(): void {
-  saveModelHost(parseModelHost(hostYaml()), workloadsDir);
+function saveCodeBModelHost(rel = GLM_REL): void {
+  saveModelHost(parseModelHost(hostYaml(rel)), workloadsDir);
 }
 
 function recordingSteps(): ProfileSwitchExecutorDeps {
@@ -252,6 +254,7 @@ beforeEach(() => {
     LLAMACTL_CONFIG: join(tmp, "config-missing"),
     DEV_STORAGE: join(tmp, "dev"),
     LOCAL_AI_RUNTIME_DIR: runtimeDir,
+    LLAMA_CPP_MODELS: join(tmp, "models"),
   });
   stepCalls = [];
   writeFileSync(fakeBinary, "");
@@ -277,35 +280,41 @@ afterEach(() => {
 });
 
 describe("applyResidencyProfile catalog residency-group fallback", () => {
-  test("PC1: an unlabelled ModelRun targeting a cataloged rel refuses while its group peer is unproven", async () => {
-    saveRun("code-b", "code", { group: null, target: GLM_REL });
-    seed("deepseek-x", "ready", GROUP);
-    const logs: string[] = [];
+  test.each(CATALOG_RELS)(
+    "PC1: an unlabelled ModelRun targeting %s refuses while its group peer is unproven",
+    async (target) => {
+      saveRun("code-b", "code", { group: null, target });
+      seed("deepseek-x", "ready", GROUP);
+      const logs: string[] = [];
 
-    const result = await apply(planFor(), logs, () => false);
+      const result = await apply(planFor(), logs, () => false);
 
-    expect(result.ok).toBe(false);
-    const step = codeStartStep(result);
-    expect(step?.status).toBe("failed");
-    expect(step?.detail ?? "").toContain("ExclusiveGroupOccupied");
-    expect(step?.detail ?? "").toContain("deepseek-x");
-    expect(stepCalls).not.toContainEqual(["start", "code-b"]);
-    expect(withStore((store) => store.getResidencyState("deepseek-x")?.state)).toBe("ready");
-  });
+      expect(result.ok).toBe(false);
+      const step = codeStartStep(result);
+      expect(step?.status).toBe("failed");
+      expect(step?.detail ?? "").toContain("ExclusiveGroupOccupied");
+      expect(step?.detail ?? "").toContain("deepseek-x");
+      expect(stepCalls).not.toContainEqual(["start", "code-b"]);
+      expect(withStore((store) => store.getResidencyState("deepseek-x")?.state)).toBe("ready");
+    },
+  );
 
-  test("PC2: an unlabelled ModelRun targeting a cataloged rel records the catalog group", async () => {
-    saveRun("code-b", "code", { group: null, target: GLM_REL });
-    const logs: string[] = [];
+  test.each(CATALOG_RELS)(
+    "PC2: an unlabelled ModelRun targeting %s records the catalog group",
+    async (target) => {
+      saveRun("code-b", "code", { group: null, target });
+      const logs: string[] = [];
 
-    const result = await apply(planFor(), logs);
+      const result = await apply(planFor(), logs);
 
-    expect(result.ok).toBe(true);
-    expect(stepCalls).toContainEqual(["start", "code-b"]);
-    expect(withStore((store) => store.getResidencyState("code-b"))).toMatchObject({
-      state: "ready",
-      group: GROUP,
-    });
-  });
+      expect(result.ok).toBe(true);
+      expect(stepCalls).toContainEqual(["start", "code-b"]);
+      expect(withStore((store) => store.getResidencyState("code-b"))).toMatchObject({
+        state: "ready",
+        group: GROUP,
+      });
+    },
+  );
 
   test("PC3: a proven-down peer is reconciled before the catalog-grouped replacement starts", async () => {
     saveRun("code-b", "code", { group: null, target: GLM_REL });
@@ -322,21 +331,24 @@ describe("applyResidencyProfile catalog residency-group fallback", () => {
     });
   });
 
-  test("PC4: an unlabelled ModelHost hosting a cataloged rel refuses while its group peer is unproven", async () => {
-    saveCodeBModelHost();
-    seed("deepseek-x", "ready", GROUP);
-    const logs: string[] = [];
+  test.each(CATALOG_RELS)(
+    "PC4: an unlabelled ModelHost hosting %s refuses while its group peer is unproven",
+    async (rel) => {
+      saveCodeBModelHost(rel);
+      seed("deepseek-x", "ready", GROUP);
+      const logs: string[] = [];
 
-    const result = await apply(planFor(), logs, () => false);
+      const result = await apply(planFor(), logs, () => false);
 
-    expect(result.ok).toBe(false);
-    const step = codeStartStep(result);
-    expect(step?.status).toBe("failed");
-    expect(step?.detail ?? "").toContain("ExclusiveGroupOccupied");
-    expect(step?.detail ?? "").toContain("deepseek-x");
-    expect(stepCalls).not.toContainEqual(["start", "code-b"]);
-    expect(withStore((store) => store.getResidencyState("deepseek-x")?.state)).toBe("ready");
-  });
+      expect(result.ok).toBe(false);
+      const step = codeStartStep(result);
+      expect(step?.status).toBe("failed");
+      expect(step?.detail ?? "").toContain("ExclusiveGroupOccupied");
+      expect(step?.detail ?? "").toContain("deepseek-x");
+      expect(stepCalls).not.toContainEqual(["start", "code-b"]);
+      expect(withStore((store) => store.getResidencyState("deepseek-x")?.state)).toBe("ready");
+    },
+  );
 
   test("PG1: an uncatalogued ModelRun target stays group-less", async () => {
     saveRun("code-b", "code", { group: null, target: UNCAT });

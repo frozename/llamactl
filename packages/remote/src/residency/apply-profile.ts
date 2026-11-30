@@ -33,7 +33,7 @@
 import type { ResidencyLeases } from "@llamactl/core/residency/leases";
 import type { OkPlan } from "@llamactl/core/residency/planner";
 
-import { catalog, server as serverMod, target as targetMod } from "@llamactl/core";
+import { server as serverMod } from "@llamactl/core";
 import { omitUndefined } from "@llamactl/core/object";
 import { randomUUID } from "node:crypto";
 
@@ -50,7 +50,7 @@ import {
   saveWorkload,
   withWorkloadsMutex,
 } from "../workload/store.js";
-import { residencyGroupLabelOf } from "./coordinator.js";
+import { catalogResidencyGroupOf, residencyGroupLabelOf } from "./coordinator.js";
 import {
   managedProfileTargetState,
   withManagedProfilePermit,
@@ -599,32 +599,18 @@ function defaultApplyProfileLog(line: string): void {
   process.stderr.write(line);
 }
 
-// The exclusive residency group a workload belongs to: the manifest's
-// `llamactl.io/residency-group` label takes priority; when there is no label,
-// a ModelRun (kind !== "ModelHost") takes the catalog `residencyGroup` of
-// `targetMod.resolveTarget(manifest.spec.target.value)`, and a ModelHost takes
-// the catalog `residencyGroup` of `manifest.spec.hostedModels[0]?.rel`. A null
-// resolve, an uncatalogued rel, a missing manifest or any throw returns
-// undefined, so a switch never aborts on the lookup.
+// The executor must fence and record the same group the planner selected.
 function residencyGroupOf(workloadsDir: string, workload: string): string | undefined {
   try {
     const manifest = loadWorkloadByNameAny(workload, workloadsDir);
-    const label = residencyGroupLabelOf(manifest.metadata.labels);
-    if (label !== undefined) {
-      return label;
-    }
-    if (manifest.kind === "ModelHost") {
-      const rel = manifest.spec.hostedModels[0]?.rel;
-      if (rel === undefined) {
-        return undefined;
-      }
-      return catalog.findByRel(rel)?.residencyGroup;
-    }
-    const resolved = targetMod.resolveTarget(manifest.spec.target.value);
-    if (resolved === null) {
-      return undefined;
-    }
-    return catalog.findByRel(resolved)?.residencyGroup;
+    return (
+      residencyGroupLabelOf(manifest.metadata.labels) ??
+      catalogResidencyGroupOf(
+        manifest.kind === "ModelHost"
+          ? { kind: "ModelHost", manifest }
+          : { kind: "ModelRun", manifest },
+      )
+    );
   } catch {
     return undefined;
   }
