@@ -1224,6 +1224,36 @@ Covered by `packages/mcp/test/promotions-list-qualification-tool.test.ts`,
 `packages/mcp/test/bench-history-qualification-tool.test.ts` and
 `packages/remote/test/ops-chat-qualification-stage.test.ts`.
 
+### Qualification flag in the MCP catalog.list tool
+
+`llamactl.catalog.list` (`packages/mcp/src/tools/reads.ts`, Part of
+#518, PR #1133) reads rows on the control plane through
+`catalog.listCatalog` (`packages/core/src/catalog.ts`) and takes no node
+argument. Its one input `scope` is `all`, `builtin` or `custom`, default
+`all`. It returns one entry per (rel, scope), builtin rows first.
+
+The stage comes from the `catalogQualificationStages` map
+(`packages/core/src/workloadRuntime.ts`), built from `envMod.resolveEnv()`.
+It starts from the catalog row's `qualification` stage, then every
+`applied` row overrides it, then every `pin` row, so pin rows win; freeze
+rows do not change the stage.
+
+`withQualificationStage` (`packages/mcp/src/tools/shared.ts`) adds
+`qualificationStage` only when that stage is `experimental` or `degraded`.
+Any other stage, or a rel with no stage, returns the entry itself, so its
+JSON, the row count and order are unchanged. The tool description names
+`qualificationStage`. An experimental rel is served only on an exact model
+pin, and a degraded one is served but ranked behind healthy routes. The
+key is a signal only and never changes routing.
+
+MCP entries carry no `installed` field. The Ops Chat tool of the same name
+(`packages/remote/src/ops-chat/dispatch.ts`) maps to the router's
+`catalogList` procedure (`packages/remote/src/router.ts`), with `scope`
+coerced to `all` unless it is `builtin` or `custom`. That procedure adds
+`installed` and carries no `qualificationStage`.
+
+Covered by `packages/mcp/test/catalog-list-qualification-tool.test.ts`.
+
 ## Exclusive-window runbook
 
 Manual procedure, before DF-06 / #279 automates the swap.
@@ -1766,6 +1796,29 @@ lifecycle refuses with "... run the server externally"
 `packages/eval/src/matrix/lifecycle.ts`). The `gufo-glm53-exp`
 template is a `ModelHost` with `engine: llamacpp`, not the `gufo` engine.
 
+### Reason cells in the eval perf table
+
+`printPerfTable` (`packages/cli/src/commands/eval-perf.ts`, Part of #521,
+PR #1134) passes each row's metric name and reason through `mdCell`
+(`packages/eval/src/matrix/md-cell.ts`, exported from `@llamactl/eval`)
+before it writes the `| metric | status | value | reason |` row. The status
+and value cells are written as they are: status is `ok` or `unavailable`,
+and value is a number or `unavailable`.
+
+`mdCell` first folds every line break (CR/LF, CR or LF) and the spaces or
+tabs around it into one space. It then doubles each backslash and escapes
+each pipe as `\|`. Because folding runs first, CR/LF bytes are never
+escaped. A multi-line HTTP error body in a reason therefore stays on one
+table row of four cells.
+
+Escaping is display-only. `runEvalPerf` stores the rows before it prints
+them (via `listPerfRuns`, `packages/eval/src/matrix/store.ts`), so
+`perf.sqlite` keeps the raw reason text. JSON output does not go through
+it, and CSV output does not either.
+
+Covered by `packages/cli/test/eval-perf-table-md-cell.test.ts` and
+`packages/eval/test/md-cell-escaping.test.ts`.
+
 ### Flag refusals for eval perf
 
 Flags are given as `--flag value` or `--flag=value`. Every refusal below
@@ -2156,6 +2209,14 @@ candidate values, verdict and reason; an unavailable side is null there
 (`renderPerfDiffJson`). Provenance never changes the exit code: a pair of
 runs whose only difference is provenance exits 0, so a `differs` row
 explains a metric change but is not a regression.
+
+After the provenance table, the Markdown output lists every field whose
+verdict is `unavailable` under an `Unavailable provenance:` line, one line
+per field in table order, giving the field name and its reason, so the
+reason the table cell leaves out is readable without the JSON output. The
+list is omitted when no field is `unavailable`. Unavailable metric reasons
+have their own `Unavailable metrics:` list, which comes before the
+provenance table.
 
 ### Load and prefill metrics for an arm
 
