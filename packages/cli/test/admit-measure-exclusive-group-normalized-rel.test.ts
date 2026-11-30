@@ -356,4 +356,44 @@ describe("#517 admit measure normalized-rel exclusive-group refusal", () => {
     expect(existsSync(markerPath)).toBe(false);
     expect(existsSync(cachePath)).toBe(false);
   }, 20_000);
+  // Guard: an escaping spelling stays unmapped even when a custom row is
+  // keyed on its canonical escaping form. Kills a gate that drops the
+  // `../` escape check and looks up `../escape/raw.gguf`, which would
+  // match the row and refuse instead of launching.
+  test("G5: a non-canonical escaping spelling skips a row keyed on its canonical form", async () => {
+    seedReady("qwen-prod");
+    const catalogFile = join(tmp, "custom-catalog.tsv");
+    writeFileSync(
+      catalogFile,
+      'escape-raw\tescape-raw\tcustom\tcustom\tcustom\t../escape/raw.gguf\tlocal/escape-raw\tgguf\t{"residencyGroup":"z13-large-gpu"}\n',
+    );
+    const yamlPath = join(yamlDir, "g5.yaml");
+    writeFileSync(yamlPath, buildWorkloadYaml("    {}", "./../escape/raw.gguf"));
+    const port = await freePort();
+    const r = runMeasure(yamlPath, port, { LOCAL_AI_CUSTOM_CATALOG_FILE: catalogFile });
+    expect(r.error).toBeUndefined();
+    expect(r.status).toBe(1);
+    expect(r.stderr).not.toContain("ExclusiveGroupOccupied");
+    expect(existsSync(markerPath)).toBe(true);
+  }, 20_000);
+
+  // Guard: a spelling resolving to the models root's parent canonicalizes
+  // to a bare `..`, which the escape check must reject. Kills a gate that
+  // only tests the `../` prefix and looks up a row keyed on `..`.
+  test("G6: a parent-of-root spelling skips a row keyed on a bare dot-dot", async () => {
+    seedReady("qwen-prod");
+    const catalogFile = join(tmp, "custom-catalog.tsv");
+    writeFileSync(
+      catalogFile,
+      'dotdot\tdotdot\tcustom\tcustom\tcustom\t..\tlocal/dotdot\tgguf\t{"residencyGroup":"z13-large-gpu"}\n',
+    );
+    const yamlPath = join(yamlDir, "g6.yaml");
+    writeFileSync(yamlPath, buildWorkloadYaml("    {}", "./.."));
+    const port = await freePort();
+    const r = runMeasure(yamlPath, port, { LOCAL_AI_CUSTOM_CATALOG_FILE: catalogFile });
+    expect(r.error).toBeUndefined();
+    expect(r.status).toBe(1);
+    expect(r.stderr).not.toContain("ExclusiveGroupOccupied");
+    expect(existsSync(markerPath)).toBe(true);
+  }, 20_000);
 });
