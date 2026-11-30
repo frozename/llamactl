@@ -27,7 +27,7 @@ export function registerReadTools(server: McpServer): void {
     {
       title: "List curated models",
       description:
-        "Read the llamactl curated-models catalog on the control plane. Returns one entry per (rel, scope).",
+        "Read the llamactl curated-models catalog on the control plane. Returns one entry per (rel, scope). Rows whose rel's routing stage (catalog stage with qualification pin/applied overrides, #518) is experimental or degraded carry `qualificationStage`: an experimental rel is served only on an exact model pin and a degraded one is served but ranked behind healthy routes. Other rows are returned unchanged.",
       inputSchema: {
         scope: z
           .enum(["all", "builtin", "custom"])
@@ -35,7 +35,12 @@ export function registerReadTools(server: McpServer): void {
           .describe("Which catalog tier to include."),
       },
     },
-    ({ scope }) => toTextContent(catalog.listCatalog(scope)),
+    ({ scope }) => {
+      const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+      return toTextContent(
+        catalog.listCatalog(scope).map((entry) => withQualificationStage(entry, stages)),
+      );
+    },
   );
 
   server.registerTool(

@@ -611,6 +611,56 @@ function renderPlanStepLines(steps: ResidencyPlanView["steps"]): string[] {
   return ["Steps:", ...steps.map((step, i) => formatPlanStep(step, i))];
 }
 
+function renderPlanReservationLines(plan: ResidencyPlanView): string[] {
+  // No store property at all (older agent omits it).
+  if (plan.store === undefined) {
+    return [];
+  }
+  // Store does not apply to this node — skip the block entirely.
+  if (plan.storeAppliesToNode === false) {
+    return [];
+  }
+  const store = plan.store;
+  // Unreadable store: the refusal detail already names the error.
+  if ("error" in store) {
+    return [];
+  }
+  // Store file absent.
+  if (!store.present) {
+    return [renderResidencyPlanLabel("Reservations:", "none (no residency store)")];
+  }
+  // Readable store with no pending operations.
+  if (store.nonterminalCount === 0 && store.nonterminal.length === 0) {
+    return [renderResidencyPlanLabel("Reservations:", "none")];
+  }
+  // Readable store with pending nonterminal operations.
+  const lines: string[] = [
+    renderResidencyPlanLabel("Reservations:", `${String(store.nonterminalCount)} pending`),
+  ];
+  for (const row of store.nonterminal) {
+    const reservationGiB = row.reservationGiB;
+    const gib =
+      typeof reservationGiB === "number" && Number.isFinite(reservationGiB)
+        ? `${reservationGiB.toFixed(1)} GiB`
+        : "unknown GiB";
+    lines.push(`  ${row.operationId}  ${row.model}  ${row.phase} -> ${row.targetState}  ${gib}`);
+  }
+  return lines;
+}
+
+function renderPlanDeadlineLines(plan: ResidencyPlanView): string[] {
+  // Only on ok, non-noop plans with a valid deadline.
+  if (
+    plan.ok &&
+    !plan.noop &&
+    typeof plan.deadlineMs === "number" &&
+    Number.isFinite(plan.deadlineMs)
+  ) {
+    return [renderResidencyPlanLabel("Deadline:", new Date(plan.deadlineMs).toISOString())];
+  }
+  return [];
+}
+
 export function renderResidencyPlan(
   req: { node: string; to: string; from: string | null },
   plan: ResidencyPlanView,
@@ -630,6 +680,7 @@ export function renderResidencyPlan(
     );
   }
   lines.push(...renderPlanInFlightLines(plan));
+  lines.push(...renderPlanReservationLines(plan));
   if (plan.ok) {
     lines.push(renderResidencyPlanLabel("Result:", plan.noop ? "ok (noop)" : "ok"));
     lines.push(renderResidencyPlanLabel("Victims:", joinPlanList(plan.victims)));
@@ -641,6 +692,7 @@ export function renderResidencyPlan(
     lines.push(renderResidencyPlanLabel("After:", `${plan.afterGiB.toFixed(1)} GiB`));
     lines.push(renderResidencyPlanLabel("Peak:", `${plan.peakGiB.toFixed(1)} GiB`));
     lines.push(...renderPlanStepLines(plan.steps));
+    lines.push(...renderPlanDeadlineLines(plan));
     if (plan.storeAppliesToNode === false) {
       lines.push(
         renderResidencyPlanLabel(
