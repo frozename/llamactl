@@ -146,6 +146,13 @@ describe("perf/diff markdown unavailable reasons", () => {
     expect(lines).toContain(
       "| perf | prefill_64k_tps | 100.00 | unavailable | n/a | unavailable |",
     );
+    // The blank line is load-bearing: without it GFM folds the heading into the table.
+    expect(md).toContain(
+      "| perf | prefill_64k_tps | 100.00 | unavailable | n/a | unavailable |\n" +
+        "\n" +
+        "Unavailable metrics:\n" +
+        "- perf/prefill_64k_tps: candidate: prompt over ctx\n",
+    );
   });
 
   test("R2 lists the side missing a one-sided metric", () => {
