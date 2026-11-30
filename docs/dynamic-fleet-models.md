@@ -2027,6 +2027,13 @@ direction is reported `unavailable` with `no direction for metric <name>`.
 The verdicts are `improved`, `regressed`, `unchanged` and `unavailable`.
 
 `--tolerance <fraction>` defaults to 0 and must be a finite number >= 0.
+It must be a plain decimal such as `0.05` or `.5`
+(`parseTolerance`, `packages/eval/src/perf/diff.ts`): a hex, binary or
+octal literal such as `0x10`, a leading sign, and blank or space-padded
+values exit 1 with the same message, so a typo such as `0x10` can no
+longer widen the band to 16 times the baseline and turn a regression into
+`unchanged`; an exponent such as `5e-2` is refused too, so the flag keeps
+one canonical spelling.
 It is a fraction of the baseline value, not an absolute delta: a change no
 larger than `abs(baseline) * <fraction>` is `unchanged` (`compareMetric`,
 `packages/eval/src/matrix/diff.ts`). When either side is `unavailable`,
