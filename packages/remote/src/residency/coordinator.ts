@@ -7,7 +7,11 @@
  * `protected` so a profile switch can never evict them. Group
  * membership is the residency-group label, falling back (#517) to the
  * catalog residencyGroup of the ModelRun's resolved target rel or the
- * ModelHost's first hosted rel. Executing the switch, fencing,
+ * ModelHost's first hosted rel, looking up the canonical rel under
+ * LLAMA_CPP_MODELS first and the raw spelling as the fallback (#517), the
+ * same rule as router.ts directResidencyGroup/catalogTargetGroup (#1164)
+ * and the CLI keepAliveGateRel; a spelling that escapes the models root stays
+ * raw. Executing the switch, fencing,
  * suppression and crash recovery live outside this module.
  */
 import type {
@@ -16,11 +20,12 @@ import type {
   ProfileSwitchRequest,
 } from "@llamactl/core/residency/planner";
 
-import { catalog, target as targetMod } from "@llamactl/core";
+import { catalog, env as envMod, target as targetMod } from "@llamactl/core";
 import {
   RESIDENCY_GROUPS,
   type ResidencyGroupDeclaration,
 } from "@llamactl/core/residency/lifecycle";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import type { ModelHostManifest } from "../workload/modelhost-schema.js";
 import type { ModelRun } from "../workload/schema.js";
@@ -51,22 +56,48 @@ export type ProfileWorkloadSource =
   | { kind: "ModelRun"; manifest: ModelRun }
   | { kind: "ModelHost"; manifest: ModelHostManifest };
 
+// Catalog lookup order for a profile-switch residency-group fallback (#517),
+// mirroring router.ts agentBenchGateRel/directStartGroupRels: the canonical rel
+// under LLAMA_CPP_MODELS is looked up first, so the builtin row a raw spelling
+// hides wins, then the raw spelling, so a custom row keyed on that form still
+// matches. Deliberately lexical with no realpath, and a spelling that escapes
+// the models root stays raw.
+function profileGroupRels(rel: string): string[] {
+  const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
+  if (!root) return [rel];
+  const canon = relative(resolve(root), resolve(join(root, rel)));
+  if (canon !== "" && canon !== ".." && !canon.startsWith(`..${sep}`) && !isAbsolute(canon)) {
+    return canon === rel ? [rel] : [canon, rel];
+  }
+  return [rel];
+}
+
 // Catalog membership for a workload whose manifest carries no group label
 // (#517): the residencyGroup of a ModelRun's resolved target rel, or of a
 // ModelHost's first hosted model, read from the builtin rows plus the custom
-// TSV; callers and tests inject catalogGroupOf to resolve it differently. Any
-// lookup failure is no group, the same
+// TSV; callers and tests inject catalogGroupOf to resolve it differently. The
+// canonical rel under LLAMA_CPP_MODELS is looked up first and the raw spelling
+// is the fallback (#517), the same rule as router.ts directResidencyGroup
+// (#1164)/catalogTargetGroup and the CLI keepAliveGateRel, so a `./`, `//` or
+// interior `..` spelling that stays inside the root still inherits its group;
+// a spelling that escapes the models root stays raw. The first candidate with
+// a row decides the result, and that row's residencyGroup may be undefined.
+// Any lookup failure is no group, the same
 // contract as router.ts catalogTargetGroup (#843), directResidencyGroup (#990)
 // and the #1009 apply-profile groupOf, so planning never aborts on the catalog
 // and the planner agrees with the executor on membership.
 export function catalogResidencyGroupOf(src: ProfileWorkloadSource): string | undefined {
   try {
-    if (src.kind === "ModelHost") {
-      const rel = src.manifest.spec.hostedModels[0]?.rel;
-      return rel === undefined ? undefined : catalog.findByRel(rel)?.residencyGroup;
+    const rel =
+      src.kind === "ModelHost"
+        ? src.manifest.spec.hostedModels[0]?.rel
+        : (targetMod.resolveTarget(src.manifest.spec.target.value) ?? undefined);
+    if (rel === undefined) return undefined;
+    for (const candidate of profileGroupRels(rel)) {
+      const entry = catalog.findByRel(candidate);
+      if (entry !== null) return entry.residencyGroup;
     }
-    const rel = targetMod.resolveTarget(src.manifest.spec.target.value);
-    return rel === null ? undefined : catalog.findByRel(rel)?.residencyGroup;
+    return undefined;
   } catch {
     return undefined;
   }
