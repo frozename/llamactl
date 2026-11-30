@@ -48,7 +48,7 @@ function psTable(parents: ReadonlyMap<number, number>): { exec: ExecFn; calls: s
     const asked = [...argv];
     calls.push(asked);
     const parent = parents.get(Number.parseInt(asked.at(-1) ?? "", 10));
-    // ps pads the value, so the walk has to trim it.
+    // ps pads the value, so the parse has to tolerate the padding.
     return parent === undefined ? failed("ps: unknown process id") : ok(` ${String(parent)}\n`);
   };
   return { exec, calls };
@@ -82,6 +82,20 @@ describe("ancestorPids", () => {
   test("a ps lookup that fails ends the walk with what it found", async () => {
     const { exec, calls } = psTable(new Map([[900, 901]]));
     expect(await ancestorPids(exec, 900)).toEqual([901]);
+    expect(calls.map((c) => c.at(-1))).toEqual(["900", "901"]);
+  });
+
+  test("a failing ps lookup ends the walk even when it prints a number", async () => {
+    // The exit code alone has to stop the walk: this answer would parse as a parent.
+    const calls: string[][] = [];
+    const exec: ExecFn = (argv) => {
+      const asked = [...argv];
+      calls.push(asked);
+      if (asked.at(-1) === "900") return ok(" 901\n");
+      return Promise.resolve({ code: 1, stdout: " 902\n", stderr: "ps: lookup failed" });
+    };
+    expect(await ancestorPids(exec, 900)).toEqual([901]);
+    expect(calls).toHaveLength(2);
     expect(calls.map((c) => c.at(-1))).toEqual(["900", "901"]);
   });
 
