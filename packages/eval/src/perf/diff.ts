@@ -234,6 +234,16 @@ function provenanceCell(value: ProvenanceValue): string {
   return mdCell(value);
 }
 
+function unavailableMetricLines(diffs: PerfMetricDiff[]): string[] {
+  const items = diffs
+    .filter((d) => d.verdict === "unavailable")
+    .map(
+      (d) =>
+        `- ${mdCell(d.suite_name)}/${mdCell(d.metric_name)}: ${mdCell(d.reason ?? "no reason recorded")}`,
+    );
+  return items.length > 0 ? ["", "Unavailable metrics:", ...items] : [];
+}
+
 export function renderPerfDiffMd(diffs: PerfMetricDiff[], meta: PerfDiffMeta): string {
   const lines = [
     `baseline: ${meta.base} (${meta.baseModel}, ${meta.baseEngine})`,
@@ -254,6 +264,7 @@ export function renderPerfDiffMd(diffs: PerfMetricDiff[], meta: PerfDiffMeta): s
       ].join(" | ")} |`,
     );
   }
+  lines.push(...unavailableMetricLines(diffs));
   if (meta.provenance.length > 0) {
     lines.push("", "| Provenance | Baseline | Candidate | Verdict |", "|---|---|---|---|");
     for (const p of meta.provenance) {
