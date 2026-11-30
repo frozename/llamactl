@@ -21,7 +21,9 @@
 // deliberate mutation here: it drives a workload through
 // the lease fence, revoking active leases and auditing any revocation as an
 // operator override (an idle unload, with no leases held, writes no lease audit
-// row). evict-idle is the operator-initiated idle eviction (#519): dry by
+// row). With --dry-run, force-unload instead sends one read-only
+// residencyForceUnloadPreview query and never revokes, releases or stops.
+// evict-idle is the operator-initiated idle eviction (#519): dry by
 // default (one residencyEvictIdle query), and with --yes it stamps the durable
 // idle hold on each targeted LOCAL manifest before the fenced stop, keeping it
 // only on rows that come back evicted; release-idle clears that hold. Workloads
@@ -48,7 +50,7 @@ Subcommands:
   profiles --node <name> [--json]   Read-only listing of declared residency profiles (the --to targets for plan/apply-profile), their members (protected/disabled), pinned workloads and duplicate names. Manifests only; never reads the store, wakes a model or mutates.
   apply-profile --node <name> --to <profile> [--from <profile>] [--json]   Dry-run by default: plan and report the profile switch without touching the store. Add --execute --yes to run the switch for real (stops and starts workloads, records an operation).
   cancel-operation <operationId> --yes [--node <name>] [--json]   Request an abort of an in-flight profile switch started by apply-profile --execute --yes in the process serving <node> (an agent serve process); it stops before its next step boundary. Process-local: a switch run in-process by a local-endpoint CLI invocation cannot be cancelled from another CLI invocation. Requires --yes.
-  force-unload <workload> --reason <text> --yes [--node <name>] [--json]   Operator override of the stop fence: revoke active leases (audited as an operator override), then stop the workload. Destructive; requires --yes. Reports the released session ids when a session registry is installed.
+  force-unload <workload> --reason <text> --yes [--node <name>] [--json] [--dry-run]   Operator override of the stop fence: revoke active leases (audited as an operator override), then stop the workload. Destructive; requires --yes. Reports the released session ids when a session registry is installed. Add --dry-run (in place of --yes) for a read-only preview via one residencyForceUnloadPreview query: the lease ids it would revoke and the session ids it would release; it never revokes, releases or stops.
   evict-idle --node <name> [--yes] [--json]   Operator-initiated idle eviction: dry by default (one residencyEvictIdle query reports the window and which residents would be evicted). Add --yes to stamp the durable idle hold on each targeted local manifest and run the fenced stop, keeping the hold only on workloads that come back evicted. Workloads with no local manifest are reported skipped (NotHeld) and never targeted. Destructive with --yes.
   release-idle <workload> [--json]   Clear the durable idle hold from a local ModelRun or ModelHost manifest so the reconciler may start it again. Reports whether the hold was released, absent, or the manifest does not exist.
   release-session <sessionId> --yes [--force] [--node <name>] [--json]   Operator release of one session binding by id: drops only the binding; the DF-05 leases of in-flight requests stay held, so LeasesActive still fences their stop. An idle binding drops; an in-flight binding refuses unless --force is given. Requires --yes.
@@ -73,6 +75,10 @@ export type ResidencyProfilesView = Awaited<ReturnType<NodeClient["residencyProf
 
 export type ResidencyForceUnloadView = Awaited<
   ReturnType<NodeClient["residencyForceUnload"]["mutate"]>
+>;
+
+export type ResidencyForceUnloadPreviewView = Awaited<
+  ReturnType<NodeClient["residencyForceUnloadPreview"]["query"]>
 >;
 
 type ResidencyApplyProfileRefusalView = {
@@ -1247,6 +1253,7 @@ interface ForceUnloadFlags {
   workload: string | undefined;
   reason: string | undefined;
   yes: boolean;
+  dryRun: boolean;
   json: boolean;
   node: string | undefined;
 }
@@ -1262,6 +1269,10 @@ function applyForceUnloadArg(args: string[], i: number, flags: ForceUnloadFlags)
   }
   if (arg === "--yes") {
     flags.yes = true;
+    return { consumed: 1 };
+  }
+  if (arg === "--dry-run") {
+    flags.dryRun = true;
     return { consumed: 1 };
   }
   if (arg === "-h" || arg === "--help") {
@@ -1301,6 +1312,7 @@ function parseForceUnloadArgs(args: string[]): ForceUnloadFlags | { exit: number
     workload: undefined,
     reason: undefined,
     yes: false,
+    dryRun: false,
     json: false,
     node: undefined,
   };
@@ -1325,7 +1337,7 @@ function forceUnloadUsageError(flags: ForceUnloadFlags): string | null {
   if (reason.length > 200) {
     return "--reason must be at most 200 characters";
   }
-  if (!flags.yes) {
+  if (!flags.yes && !flags.dryRun) {
     return `refusing without --yes (a forced unload revokes active leases on ${workload})`;
   }
   return null;
@@ -1353,6 +1365,46 @@ function renderForceUnload(r: ResidencyForceUnloadView): string {
   return `${lines.join("\n")}\n`;
 }
 
+function previewIdList(ids: readonly string[]): string {
+  return ids.length === 0 ? "none" : ids.join(", ");
+}
+
+function renderForceUnloadPreview(
+  r: Extract<ResidencyForceUnloadPreviewView, { ok: true }>,
+): string {
+  const head =
+    `Forced unload preview: ${r.workload} (kind ${r.kind}, epoch ${String(r.currentEpoch)}, ` +
+    `would revoke ${String(r.wouldRevoke.length)} lease(s), source ${r.source}, reason ${r.reason})`;
+  return `${[
+    head,
+    `Would revoke: ${previewIdList(r.wouldRevoke)}`,
+    `Would release: ${previewIdList(r.wouldReleaseSessions)}`,
+    "Mode: dry-run (no leases revoked, no sessions released, nothing stopped)",
+  ].join("\n")}\n`;
+}
+
+async function runForceUnloadDryRun(
+  client: NodeClient,
+  node: string,
+  workload: string,
+  reason: string,
+  json: boolean,
+): Promise<number> {
+  const result = await withNodeQueryDeadline(node, () =>
+    client.residencyForceUnloadPreview.query({ workload, reason }),
+  );
+  if (json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.ok ? 0 : 1;
+  }
+  if (!result.ok) {
+    process.stderr.write(`residency force-unload: ${result.reason}: ${result.detail}\n`);
+    return 1;
+  }
+  process.stdout.write(renderForceUnloadPreview(result));
+  return 0;
+}
+
 async function runResidencyForceUnload(args: string[], deps: ResidencyDeps): Promise<number> {
   const parsed = parseForceUnloadArgs(args);
   if ("exit" in parsed) return parsed.exit;
@@ -1377,6 +1429,9 @@ async function runResidencyForceUnload(args: string[], deps: ResidencyDeps): Pro
 
   try {
     const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
+    if (parsed.dryRun) {
+      return await runForceUnloadDryRun(client, node, workload, reason, parsed.json);
+    }
     const result = await client.residencyForceUnload.mutate({ workload, reason, confirm: true });
     if (parsed.json) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
