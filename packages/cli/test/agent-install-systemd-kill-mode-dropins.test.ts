@@ -437,7 +437,7 @@ describe("install-systemd KillMode drop-in environment", () => {
         dropIns: [
           {
             name: "10-scope.conf",
-            content: (tmp) => `[Service]\nEnvironmentFile=-${join(tmp, "scope.env")}\n`,
+            content: (tmp): string => `[Service]\nEnvironmentFile=-${join(tmp, "scope.env")}\n`,
           },
         ],
       },
@@ -462,7 +462,7 @@ describe("install-systemd KillMode drop-in environment", () => {
         dropIns: [
           {
             name: "10-scope.conf",
-            content: (tmp) => `[Service]\nEnvironmentFile=${join(tmp, "b.env")}\n`,
+            content: (tmp): string => `[Service]\nEnvironmentFile=${join(tmp, "b.env")}\n`,
           },
         ],
       },
@@ -586,5 +586,46 @@ describe("install-systemd KillMode drop-in environment", () => {
       expect(stderr).toContain(envFile);
       expectNoInstallMutation(fixture);
     });
+  });
+
+  test("G7 honours whitespace around '=' in drop-in assignments, as systemd does", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content: "[Service]\nEnvironment = LLAMACTL_ENGINE_SCOPE=off\n",
+          },
+        ],
+      },
+      async (fixture) => {
+        const path = dropInPath(fixture.tmp, "10-scope.conf");
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(1);
+        const stderr = fixture.stderrChunks.join("");
+        expect(stderr).toContain("LLAMACTL_ENGINE_SCOPE=off");
+        expect(stderr).toContain(path);
+        expectNoInstallMutation(fixture);
+      },
+    );
+  });
+
+  test("G8 honours whitespace around '=' in a drop-in EnvironmentFile reset", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [{ name: "10-reset.conf", content: "[Service]\nEnvironmentFile =\n" }],
+      },
+      async (fixture) => {
+        const envA = join(fixture.tmp, "a.env");
+        writeFileSync(envA, "LLAMACTL_ENGINE_SCOPE=off\n");
+        const code = await runMixedInstall(fixture, [`--env-file=${envA}`]);
+
+        expect(code).toBe(0);
+        expect(readFileSync(fixture.unitPath, "utf8")).toContain("KillMode=mixed");
+      },
+    );
   });
 });

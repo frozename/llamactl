@@ -589,7 +589,7 @@ function readKillModeDropIns(
     ],
     { encoding: "utf8" },
   );
-  const props = parseSystemctlShow(res.stdout ?? "");
+  const props = parseSystemctlShow(res.stdout);
   if (res.status !== 0 || props["LoadState"] !== "loaded") {
     return { ok: true, dropIns: [] };
   }
@@ -615,23 +615,35 @@ interface DropInServiceSettings {
   environmentFileValues: string[];
 }
 
+function isIgnoredUnitLine(line: string): boolean {
+  return line === "" || line.startsWith("#") || line.startsWith(";");
+}
+
+/** systemd.syntax(7): whitespace immediately before or after the "=" is ignored. */
+function splitUnitAssignment(line: string): { key: string; value: string } | null {
+  const eq = line.indexOf("=");
+  if (eq < 0) return null;
+  return { key: line.slice(0, eq).trimEnd(), value: line.slice(eq + 1).trim() };
+}
+
+function addDropInServiceSetting(settings: DropInServiceSettings, line: string): void {
+  const assignment = splitUnitAssignment(line);
+  if (assignment === null) return;
+  if (assignment.key === "Environment") settings.environmentValues.push(assignment.value);
+  if (assignment.key === "EnvironmentFile") settings.environmentFileValues.push(assignment.value);
+}
+
 function parseDropInServiceSettings(text: string): DropInServiceSettings {
   const settings: DropInServiceSettings = { environmentValues: [], environmentFileValues: [] };
   let inService = false;
   for (const raw of text.split("\n")) {
     const line = raw.trim();
-    if (line === "" || line.startsWith("#") || line.startsWith(";")) continue;
+    if (isIgnoredUnitLine(line)) continue;
     if (/^\[[^\]]+\]$/.test(line)) {
       inService = line === "[Service]";
       continue;
     }
-    if (!inService) continue;
-    const eq = line.indexOf("=");
-    if (eq < 0) continue;
-    const key = line.slice(0, eq);
-    const value = line.slice(eq + 1).trim();
-    if (key === "Environment") settings.environmentValues.push(value);
-    if (key === "EnvironmentFile") settings.environmentFileValues.push(value);
+    if (inService) addDropInServiceSetting(settings, line);
   }
   return settings;
 }
@@ -676,6 +688,92 @@ function engineScopeRefusal(source: EngineScopeSource): string | null {
   return null;
 }
 
+const ENGINE_SCOPE_KEY = "LLAMACTL_ENGINE_SCOPE";
+
+interface ParsedKillModeDropIn {
+  path: string;
+  settings: DropInServiceSettings;
+}
+
+/** One drop-in Environment= value: empty resets the list, otherwise a later assignment wins. */
+function applyDropInEnvironmentValue(
+  scope: EngineScopeSetting | undefined,
+  value: string,
+  dropInPath: string,
+): EngineScopeSetting | undefined {
+  if (value === "") return undefined;
+  const assigned = parseEnvironmentAssignments(value)[ENGINE_SCOPE_KEY];
+  if (assigned === undefined) return scope;
+  return { value: assigned, source: { kind: "drop-in-environment", path: dropInPath } };
+}
+
+/** Environment= resolution: the --env flag, then each drop-in's Environment= in order. */
+function resolveEnvironmentScope(
+  parsed: InstallSystemdFlags,
+  dropIns: ParsedKillModeDropIn[],
+): EngineScopeSetting | undefined {
+  const flagScope = parsed.envOverrides[ENGINE_SCOPE_KEY];
+  let scope: EngineScopeSetting | undefined =
+    flagScope === undefined ? undefined : { value: flagScope, source: { kind: "env-flag" } };
+  for (const dropIn of dropIns) {
+    for (const value of dropIn.settings.environmentValues) {
+      scope = applyDropInEnvironmentValue(scope, value, dropIn.path);
+    }
+  }
+  return scope;
+}
+
+/** EnvironmentFile= list: --env-file entries, then drop-in entries (empty resets, '-' optional). */
+function resolveEnvironmentFiles(
+  parsed: InstallSystemdFlags,
+  dropIns: ParsedKillModeDropIn[],
+): KillModeEnvironmentFile[] {
+  let files: KillModeEnvironmentFile[] = parsed.envFiles.map((path) => ({
+    kind: "env-file",
+    path,
+  }));
+  for (const dropIn of dropIns) {
+    for (const value of dropIn.settings.environmentFileValues) {
+      if (value === "") {
+        files = [];
+        continue;
+      }
+      files.push({
+        kind: "drop-in",
+        path: value.startsWith("-") ? value.slice(1) : value,
+        dropInPath: dropIn.path,
+      });
+    }
+  }
+  return files;
+}
+
+function environmentFileScopeSource(entry: KillModeEnvironmentFile): EngineScopeSource {
+  return entry.kind === "env-file"
+    ? { kind: "env-file", path: entry.path }
+    : { kind: "drop-in-environment-file", file: entry.path, dropInPath: entry.dropInPath };
+}
+
+/** EnvironmentFile= applies after Environment=; unreadable files are skipped. */
+function applyEnvironmentFiles(
+  deps: InstallLaunchdDeps,
+  scope: EngineScopeSetting | undefined,
+  files: KillModeEnvironmentFile[],
+): EngineScopeSetting | undefined {
+  let resolved = scope;
+  for (const entry of files) {
+    let text: string;
+    try {
+      text = deps.fs.readFileSync(entry.path, "utf8");
+    } catch {
+      continue;
+    }
+    const value = parseEnvFile(text)[ENGINE_SCOPE_KEY];
+    if (value !== undefined) resolved = { value, source: environmentFileScopeSource(entry) };
+  }
+  return resolved;
+}
+
 // systemd applies EnvironmentFile= after Environment=, so either kind of
 // setting can turn engine scopes off even when no --env flag does. The parser
 // cannot read files; this runs before any install side effect.
@@ -685,66 +783,15 @@ function checkKillModeEnvFiles(
   dropIns: KillModeDropIn[],
 ): string | null {
   if (parsed.killMode !== "mixed") return null;
-  const key = "LLAMACTL_ENGINE_SCOPE";
-  const flagScope = parsed.envOverrides[key];
-  let environmentScope: EngineScopeSetting | undefined =
-    flagScope === undefined ? undefined : { value: flagScope, source: { kind: "env-flag" } };
-  let environmentFiles: KillModeEnvironmentFile[] = parsed.envFiles.map((path) => ({
-    kind: "env-file",
-    path,
+  const parsedDropIns: ParsedKillModeDropIn[] = dropIns.map((dropIn) => ({
+    path: dropIn.path,
+    settings: parseDropInServiceSettings(dropIn.text),
   }));
-
-  for (const dropIn of dropIns) {
-    const settings = parseDropInServiceSettings(dropIn.text);
-    for (const value of settings.environmentValues) {
-      if (value === "") {
-        environmentScope = undefined;
-        continue;
-      }
-      const assigned = parseEnvironmentAssignments(value)[key];
-      if (assigned !== undefined) {
-        environmentScope = {
-          value: assigned,
-          source: { kind: "drop-in-environment", path: dropIn.path },
-        };
-      }
-    }
-    for (const value of settings.environmentFileValues) {
-      if (value === "") {
-        environmentFiles = [];
-        continue;
-      }
-      environmentFiles.push({
-        kind: "drop-in",
-        path: value.startsWith("-") ? value.slice(1) : value,
-        dropInPath: dropIn.path,
-      });
-    }
-  }
-
-  let scope = environmentScope;
-  for (const entry of environmentFiles) {
-    let text: string;
-    try {
-      text = deps.fs.readFileSync(entry.path, "utf8");
-    } catch {
-      continue;
-    }
-    const value = parseEnvFile(text)[key];
-    if (value === undefined) continue;
-    scope = {
-      value,
-      source:
-        entry.kind === "env-file"
-          ? { kind: "env-file", path: entry.path }
-          : {
-              kind: "drop-in-environment-file",
-              file: entry.path,
-              dropInPath: entry.dropInPath,
-            },
-    };
-  }
-
+  const scope = applyEnvironmentFiles(
+    deps,
+    resolveEnvironmentScope(parsed, parsedDropIns),
+    resolveEnvironmentFiles(parsed, parsedDropIns),
+  );
   if (scope?.value !== "off" || scope.source.kind === "env-flag") return null;
   return engineScopeRefusal(scope.source);
 }
