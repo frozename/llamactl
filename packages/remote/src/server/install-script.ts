@@ -16,7 +16,8 @@
  * (#806 phase 4): it renders the systemd unit with KillMode=mixed and runs
  * a cgroup guard before the download and again before the unit write — an
  * engine can join the agent cgroup while the binary downloads and the node
- * registers. A refusal exits the script: at the first check nothing has been
+ * registers. The first guard also checks systemd-listed drop-ins.
+ * A refusal exits the script: at the first check nothing has been
  * written or registered, at the second the node stays registered and the
  * existing unit keeps its KillMode. The re-check fails closed: a unit that was
  * loaded at the first check and cannot be re-read afterwards (a failed show, a

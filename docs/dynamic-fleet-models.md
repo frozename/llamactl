@@ -1217,8 +1217,10 @@ the rows through `flagPromotionStages`, as the MCP tool does. Ops Chat
 `llamactl.bench.history` flags each row by its rel and leaves order, filter
 and limit to the procedure. `benchHistory` also returns the legacy rows, each
 marked `kind: "legacy"`, sorts them oldest first and returns the last
-`limit` rows, so in Ops Chat a legacy row is flagged like a current one. No
-other Ops Chat tool carries the flag.
+`limit` rows, so in Ops Chat a legacy row is flagged like a current one. Ops
+Chat `llamactl.catalog.list` and `llamactl.workload.list` carry it as well, as
+the Ops Chat catalog.list and workload.list section below describes. No other
+Ops Chat tool carries the flag.
 
 Covered by `packages/mcp/test/promotions-list-qualification-tool.test.ts`,
 `packages/mcp/test/bench-history-qualification-tool.test.ts` and
@@ -1250,9 +1252,78 @@ MCP entries carry no `installed` field. The Ops Chat tool of the same name
 (`packages/remote/src/ops-chat/dispatch.ts`) maps to the router's
 `catalogList` procedure (`packages/remote/src/router.ts`), with `scope`
 coerced to `all` unless it is `builtin` or `custom`. That procedure adds
-`installed` and carries no `qualificationStage`.
+`installed` and carries no `qualificationStage`. The Ops Chat dispatch adds the
+flag afterwards, as the next section describes.
 
 Covered by `packages/mcp/test/catalog-list-qualification-tool.test.ts`.
+
+### Reading the qualification flag in the audit-fleet runbook
+
+`llamactl runbook run audit-fleet` (`packages/cli/src/commands/runbook.ts`,
+Part of #518, PR #1088) runs the read-only runbook in
+`packages/agents/src/runbooks/audit-fleet.ts` through the in-process MCP
+tools. It prints the result as pretty JSON on stdout and exits 0 when `ok`
+is true.
+
+The runbook calls the fleet reads in a fixed order: `llamactl.node.ls`,
+then `llamactl.promotions.list`, then `llamactl.workload.list`, then
+`llamactl.server.status`, and finally `llamactl.bench.compare` with
+`classFilter: "all"` and `scopeFilter: "all"`. It does no stage lookup of
+its own: every stage comes from those tools, and so from the control
+plane's catalog and qualification overrides file.
+
+Bench rows need interpretation. `benchCompare`
+(`packages/core/src/bench/compare.ts`) carries every stage on
+`qualificationStage`, including a pinned `validated`; the narrowing happens
+in the runbook. There `routingFlag` keeps only `experimental` and
+`degraded`. `installedAndBenched` keeps only rows that are installed,
+tuned, and have `gen_tps` above 0. Each `installedAndBenched` summary entry
+is `rel`, `class` and `genTps`, plus `qualificationStage` only for those
+two stages.
+
+The `llamactl.bench.compare` step result is `inspected`,
+`installedAndBenched`, `experimental` and `degraded`; the two stage counts
+cover installed+benched rows only. The `llamactl.promotions.list` step
+result is `count`, `experimental` and `degraded`. `summary.promotions`
+passes the tool rows through unchanged, with the `qualificationStage` that
+`flagPromotionStages` (`packages/core/src/presets.ts`) set. The
+`llamactl.workload.list` step result is `{ count }` only, with no stage
+counts. `summary.workloads` passes the rows through with the key that
+`withQualificationStage` (`packages/mcp/src/tools/shared.ts`, applied in
+`packages/mcp/src/tools/reads.ts`) added.
+
+The stderr log line `audit-fleet: <n> nodes, <n> promotions, <n> workloads, <n> benched models`
+carries no stage counts. The flag is a signal only and never changes
+routing. The runbook mutates nothing, and `ok` and the exit code are
+unchanged.
+
+Covered by `packages/agents/test/audit-fleet-qualification.test.ts`.
+
+### Qualification flags in the Ops Chat catalog.list and workload.list tools
+
+Ops Chat `llamactl.catalog.list` and `llamactl.workload.list` map to the
+router's `catalogList` and `workloadList` procedures
+(`packages/remote/src/router.ts`). Both procedures return their rows without
+`qualificationStage`.
+
+`packages/remote/src/ops-chat/dispatch.ts` adds the key per row afterwards,
+matched by `rel`, from the same `catalogQualificationStages` map
+(`packages/core/src/workloadRuntime.ts`): the catalog row's stage first, then
+every `applied` row, then every `pin` row, so `pin` rows win; `freeze` rows do
+not change the stage. The key is added only when that stage is `experimental`
+or `degraded`.
+
+Every other row, the row count and the order are unchanged, and catalog rows
+keep `installed`, which only the router procedure adds. A ModelHost row is
+flagged by its first hosted rel.
+
+The key matches the row's `rel` exactly. A ModelRun that targets an alias
+carries the alias string in `rel` and is not flagged, the same as MCP
+`workload.list`. The key is a signal for the consumer only and never changes
+routing.
+
+Covered by
+`packages/remote/test/ops-chat-catalog-workload-qualification.test.ts`.
 
 ## Exclusive-window runbook
 
@@ -1773,6 +1844,14 @@ drafted tokens records `no draft tokens proposed`. An engine that reports more
 accepted than drafted tokens records `unavailable` with
 `engine reported <accepted> accepted draft tokens of <drafted> drafted; acceptance
 cannot exceed 1`, and the ratio is never clamped to 1.
+
+`decode_tps` needs at least 2 completion tokens from the decode stream
+(`runDecodePhase`, `packages/eval/src/perf/runner.ts`). One generated token has
+no inter-token interval, so an engine-reported rate for it is not a measurement.
+When the stream's completion-token count is below 2 or not finite,
+`decode_tps` records `unavailable` as `decode_tps needs at least 2 completion
+tokens; the decode stream produced <n>`, and the engine's rate is not stored.
+`ttft_ms` and `spec_acceptance` are still read from the same stream.
 
 `--binary` gives the engine version, the engine commit and the `binary_sha256`.
 `--gguf` gives `gguf_sha256`. `hf_revision` is derived from an HF
