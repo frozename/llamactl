@@ -14,6 +14,7 @@ import {
   SESSIONS_INGEST_MAX_QUEUED_BYTES,
   SESSIONS_INGEST_MAX_QUEUED_RECORDS,
 } from "../../src/search/ingest/sessions.js";
+import * as chatAdmission from "../../src/server/chat-admission.js";
 import { registry } from "../../src/server/metrics.js";
 import { PEER_SNAPSHOT_MAX_BODY_BYTES } from "../../src/server/peer-snapshot-poller.js";
 import { REGISTER_MAX_BODY_BYTES } from "../../src/server/register.js";
@@ -250,6 +251,16 @@ describe("docs/agent-runtime-memory.md (#367)", () => {
         label: "4096 records",
         file: "packages/remote/src/search/ingest/sessions.ts",
         imported: SESSIONS_INGEST_MAX_QUEUED_RECORDS,
+      },
+      {
+        name: "CHAT_MAX_QUEUED_BYTES",
+        expected: 32 * 1024 * 1024,
+        label: "32 MiB",
+        file: "packages/remote/src/server/chat-admission.ts",
+        imported:
+          "CHAT_MAX_QUEUED_BYTES" in chatAdmission
+            ? chatAdmission.CHAT_MAX_QUEUED_BYTES
+            : undefined,
       },
     ];
 
