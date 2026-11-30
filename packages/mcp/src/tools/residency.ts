@@ -212,13 +212,85 @@ function registerResidencyCancelOperation(server: McpServer): void {
   );
 }
 
+function previewReleaseSession(sessionId: string, force: boolean): Record<string, unknown> {
+  const registry = currentSessionRefcounts();
+  if (registry === null) {
+    return {
+      ok: false,
+      dryRun: true,
+      reason: "Unavailable",
+      sessionId,
+      detail: "no session registry installed; nothing to release",
+    };
+  }
+  try {
+    if (registry.releaseSession === undefined) {
+      return {
+        ok: false,
+        dryRun: true,
+        reason: "Unavailable",
+        sessionId,
+        detail: "the installed session registry does not support per-session release",
+      };
+    }
+    if (registry.snapshot === undefined) {
+      return {
+        ok: false,
+        dryRun: true,
+        reason: "SessionsUnknown",
+        sessionId,
+        detail: `session registry could not preview ${sessionId} (no snapshot)`,
+      };
+    }
+    const row = registry.snapshot().sessions.find((s) => s.sessionId === sessionId);
+    if (row === undefined) {
+      return {
+        ok: false,
+        dryRun: true,
+        reason: "SessionNotFound",
+        sessionId,
+        detail: `no live session ${sessionId} (unknown or idled out)`,
+      };
+    }
+    if (row.refs > 0 && !force) {
+      return {
+        ok: false,
+        dryRun: true,
+        reason: "SessionInFlight",
+        sessionId,
+        workload: row.workload,
+        refs: row.refs,
+        detail: `session ${sessionId} has ${String(row.refs)} in-flight request(s) on ${row.workload}; retry once they settle or pass force`,
+      };
+    }
+    return {
+      ok: true,
+      dryRun: true,
+      sessionId,
+      workload: row.workload,
+      refs: row.refs,
+      forced: row.refs > 0,
+      source: "operator",
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      dryRun: true,
+      reason: "SessionsUnknown",
+      sessionId,
+      detail: `session registry could not preview ${sessionId} (${msg})`,
+    };
+  }
+}
+
 function registerResidencyReleaseSession(server: McpServer): void {
   server.registerTool(
     "llamactl.residency.releaseSession",
     {
       title: "Release one residency session binding",
       description:
-        "Mirrors the remote residencyReleaseSession mutation (#520). Drops one session binding by id and nothing else: it never drains, revokes leases or stops a workload, so the DF-05 leases of in-flight requests stay held and LeasesActive still fences their stop. An idle binding (refs 0) is dropped; a binding with in-flight requests refuses SessionInFlight unless `force: true`. Other refusals: Unavailable (no session registry), SessionNotFound, SessionsUnknown. It is process-local: it reaches only the session registry installed in this MCP server process. `confirm: true` is required.",
+        "Mirrors the remote residencyReleaseSession mutation (#520). Drops one session binding by id and nothing else: it never drains, revokes leases or stops a workload, so the DF-05 leases of in-flight requests stay held and LeasesActive still fences their stop. An idle binding (refs 0) is dropped; a binding with in-flight requests refuses SessionInFlight unless `force: true`. Other refusals: Unavailable (no session registry), SessionNotFound, SessionsUnknown. It is process-local: it reaches only the session registry installed in this MCP server process. `confirm: true` is required. `dryRun: true` previews the release without `confirm`: it reads the session registry snapshot and returns the same payload plus `dryRun: true` (isError on a refusal) without dropping the binding.",
       inputSchema: {
         sessionId: z
           .string()
@@ -230,12 +302,27 @@ function registerResidencyReleaseSession(server: McpServer): void {
           .boolean()
           .default(false)
           .describe("Drop the binding even with in-flight requests; their leases stay held."),
+        dryRun: z
+          .boolean()
+          .default(false)
+          .describe("Preview the release without dropping the binding; confirm is not required."),
         confirm: z.boolean().default(false).describe("Must be true to release the binding."),
       },
       annotations: { destructiveHint: true, readOnlyHint: false },
     },
     async (input) => {
-      const { sessionId, force, confirm } = input;
+      const { sessionId, force, dryRun, confirm } = input;
+      if (dryRun) {
+        const preview = previewReleaseSession(sessionId, force);
+        appendAudit({
+          server: SERVER_SLUG,
+          tool: "llamactl.residency.releaseSession",
+          input: { sessionId, force, dryRun: true },
+          dryRun: true,
+          result: preview,
+        });
+        return { ...toTextContent(preview), ...(preview["ok"] === true ? {} : { isError: true }) };
+      }
       if (!confirm) {
         return {
           isError: true,
