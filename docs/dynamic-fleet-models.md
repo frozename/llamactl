@@ -804,8 +804,9 @@ file.
 
 The MCP tool `llamactl.workload.list` (`packages/mcp/src/tools/reads.ts`) returns `count` and
 `workloads`: the ModelRun and ModelHost rows sorted by `name`. Each row passes through
-`withQualificationStage`, using the `catalogQualificationStages` map
-(`packages/core/src/workloadRuntime.ts`), which holds the catalog row's stage, overlaid by the
+`withQualificationStage` (`packages/mcp/src/tools/shared.ts`), using the
+`catalogQualificationStages` map (`packages/core/src/workloadRuntime.ts`), which holds the
+catalog row's stage, overlaid by the
 `applied` rows and then by the `pin` rows. A row whose rel is `experimental` or `degraded`
 gains `qualificationStage`. Every other row is returned as-is, so its JSON is byte-identical to
 before. A ModelRun's rel is its target value. A ModelHost row is keyed by `hostedModels[0]`,
@@ -1167,16 +1168,24 @@ model pin, and a degraded one is demoted behind healthy candidates. The
 stage is the current one, not the stage at record time, so re-pinning a rel
 restages every row that names it.
 
-The Ops Chat tools of the same names do not carry the flag
-(`packages/remote/src/ops-chat/dispatch.ts`): `llamactl.promotions.list`
-maps to the router's `promotions` query and `llamactl.bench.history` maps
-to `benchHistory` (`packages/remote/src/router.ts`), and both procedures
-return the rows without `qualificationStage`. `benchHistory` also returns
-the legacy rows, each marked `kind: "legacy"`, sorts them oldest first and
-returns the last `limit` rows.
+The Ops Chat tools of the same names, `llamactl.promotions.list` and
+`llamactl.bench.history`, carry the flag too
+(`packages/remote/src/ops-chat/dispatch.ts`). Ops Chat
+`llamactl.promotions.list` maps to the router's `promotions` query and
+`llamactl.bench.history` maps to `benchHistory`
+(`packages/remote/src/router.ts`). Both procedures return the rows without
+`qualificationStage`; the Ops Chat dispatch adds it afterwards, from the same
+`catalogQualificationStages` map. Ops Chat `llamactl.promotions.list` passes
+the rows through `flagPromotionStages`, as the MCP tool does. Ops Chat
+`llamactl.bench.history` flags each row by its rel and leaves order, filter
+and limit to the procedure. `benchHistory` also returns the legacy rows, each
+marked `kind: "legacy"`, sorts them oldest first and returns the last
+`limit` rows, so in Ops Chat a legacy row is flagged like a current one. No
+other Ops Chat tool carries the flag.
 
-Covered by `packages/mcp/test/promotions-list-qualification-tool.test.ts`
-and `packages/mcp/test/bench-history-qualification-tool.test.ts`.
+Covered by `packages/mcp/test/promotions-list-qualification-tool.test.ts`,
+`packages/mcp/test/bench-history-qualification-tool.test.ts` and
+`packages/remote/test/ops-chat-qualification-stage.test.ts`.
 
 ## Exclusive-window runbook
 
@@ -1927,6 +1936,44 @@ described above: the engine records `llamacpp`, c2/c4 record unavailable
 without a slot count, and quant, ctx, flags and hf_revision record null
 with the gateway reason. `--json` still prints every stored field.
 
+### Argument refusals for bench schedule add
+
+`llamactl bench schedule add` takes each valued flag as `--flag value` or
+`--flag=value`. Every refusal below prints `bench schedule add: <message>` on
+stderr and exits 1 (`runAdd`, `packages/cli/src/commands/bench-schedule.ts`).
+The argv is parsed (`parseAddArgs`) and planned (`planAddArgs`) before the
+control plane is called, so a refused `add` saves no schedule.
+
+The valued flags are `--every`, `--mode`, `--rel`, `--kind`, `--suite`,
+`--engine`, `--slots`, `--quant`, `--ctx`, `--flags` and `--hf-revision`
+(`VALUED_ADD_FLAGS`). `--node` is the global flag and is not on that list.
+Any other `--` token refuses with `Unknown flag: <arg>`.
+
+A valued flag given twice refuses with `<flag> given more than once`, in
+either form (`flagTokenError`). `--quant=Q4_K_M --quant=Q8_0` refuses, and
+so does a repeated `--rel`, so a later flag never silently overrides an
+earlier one.
+
+A valued flag with no value refuses with `Missing value for <flag>`, and so
+does one whose separate value starts with `-` (`separatedValueError`). For
+example, `--rel --kind suite` refuses instead of saving `--kind` as the rel,
+and `--quant --ctx 4096` refuses instead of reporting a quant-label error.
+Unlike `eval perf`, a single leading `-` counts too: `--ctx -1` refuses with
+`Missing value for --ctx`. A separate `--flags` value that starts with a
+dash keeps its own message (see [Declared launch flags for a suite
+schedule](#declared-launch-flags-for-a-suite-schedule)).
+
+`add` takes one positional argument, the schedule `<id>`, and it can appear
+anywhere in the argv. A second positional argument refuses with `unexpected
+argument '<arg>'` (`addPositional`). So unquoted launch flags after an
+attached value refuse: `--flags=--ctx-size 4096 -fa` refuses with `unexpected
+argument '4096'`. Quote the list instead: `--flags="--ctx-size 4096 -fa"`.
+
+`--kind` must be `preset` or `suite`. Any other value, including an empty
+`--kind=`, refuses with `--kind must be one of preset, suite` (`validateKind`).
+
+Coverage: `packages/cli/test/bench-schedule-add-argv.test.ts`.
+
 ### Comparing perf runs for an arm
 
 `perf.sqlite` rows from `llamactl eval perf` and from scheduled suites can
@@ -1980,6 +2027,13 @@ direction is reported `unavailable` with `no direction for metric <name>`.
 The verdicts are `improved`, `regressed`, `unchanged` and `unavailable`.
 
 `--tolerance <fraction>` defaults to 0 and must be a finite number >= 0.
+It must be a plain decimal such as `0.05` or `.5`
+(`parseTolerance`, `packages/eval/src/perf/diff.ts`): a hex, binary or
+octal literal such as `0x10`, a leading sign, and blank or space-padded
+values exit 1 with the same message, so a typo such as `0x10` can no
+longer widen the band to 16 times the baseline and turn a regression into
+`unchanged`; an exponent such as `5e-2` is refused too, so the flag keeps
+one canonical spelling.
 It is a fraction of the baseline value, not an absolute delta: a change no
 larger than `abs(baseline) * <fraction>` is `unchanged` (`compareMetric`,
 `packages/eval/src/matrix/diff.ts`). When either side is `unavailable`,

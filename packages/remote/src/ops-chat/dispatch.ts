@@ -1,4 +1,6 @@
-import type { MachineProfile, presets, SafetyTier } from "@llamactl/core";
+import type { MachineProfile, SafetyTier } from "@llamactl/core";
+
+import { env as envMod, presets, workloadRuntime } from "@llamactl/core";
 
 import type { router as AppRouterType } from "../router.js";
 
@@ -152,6 +154,11 @@ export const OPS_CHAT_TOOLS = [
     surfaces: OPS_CHAT_AND_MCP_SURFACES,
   },
   {
+    name: "llamactl.residency.applyProfile",
+    tier: "mutation-destructive",
+    surfaces: OPS_CHAT_AND_MCP_SURFACES,
+  },
+  {
     name: "llamactl.residency.cancelOperation",
     tier: "mutation-destructive",
     surfaces: OPS_CHAT_AND_MCP_SURFACES,
@@ -268,6 +275,27 @@ function requireString(obj: Record<string, unknown>, key: string): string {
   return v;
 }
 
+/**
+ * Part of #518: the routing stage to attach to a row — the catalog stage
+ * overlaid by qualification `applied` and `pin` overrides, read from
+ * `workloadRuntime.catalogQualificationStages`. Dispatch runs in the router
+ * process (`operatorRunTool` uses `router.createCaller`), so the env resolved
+ * here is the same one the procedure resolves. Only `experimental` (served on
+ * an exact pin only) and `degraded` (demoted behind healthy candidates) change
+ * how a consumer must read a row, so every other stage and an unmapped rel
+ * yield `{}` and leave the row byte-identical. The key is a consumer signal
+ * only; it never changes resolution. Parity target: MCP `promotions.list`
+ * (#1057) and `bench.history` (#1064).
+ */
+function stageFlag(
+  stages: ReadonlyMap<string, string>,
+  rel: string,
+): { qualificationStage?: "experimental" | "degraded" } {
+  const stage = stages.get(rel);
+  if (stage === "experimental" || stage === "degraded") return { qualificationStage: stage };
+  return {};
+}
+
 function buildBenchHistoryInput(args: Record<string, unknown>): { rel?: string; limit?: number } {
   const opts: { rel?: string; limit?: number } = {};
   if (typeof args["rel"] === "string") opts.rel = args["rel"];
@@ -341,7 +369,12 @@ async function executeReadTool(
     case "llamactl.residency.evictIdle":
       return await caller.residencyEvictIdle({ node: requireString(args, "node") });
     case "llamactl.promotions.list":
-      return await caller.promotions();
+      // #518: reuse core's row transform so the flags match MCP's tool and the
+      // CLI's text output; unflagged rows stay plain copies.
+      return presets.flagPromotionStages(
+        await caller.promotions(),
+        workloadRuntime.catalogQualificationStages(envMod.resolveEnv()),
+      );
     case "llamactl.workload.list":
       return await caller.workloadList();
     case "llamactl.catalog.list":
@@ -358,8 +391,13 @@ async function executeReadTool(
             | undefined) ?? "all",
         scopeFilter: (args["scopeFilter"] as string | undefined) ?? "all",
       });
-    case "llamactl.bench.history":
-      return await caller.benchHistory(buildBenchHistoryInput(args));
+    case "llamactl.bench.history": {
+      // #518: flag by rel, legacy rows included; order, filter and limit
+      // come from the procedure untouched.
+      const rows = await caller.benchHistory(buildBenchHistoryInput(args));
+      const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+      return rows.map((row) => ({ ...row, ...stageFlag(stages, row.rel) }));
+    }
     case "llamactl.cost.snapshot":
       return await caller.costSnapshot({
         days: typeof args["days"] === "number" ? args["days"] : 7,
@@ -656,6 +694,26 @@ async function executeMutationDestructiveTool(
         async (): Promise<unknown> => await caller.projectRemove(payload),
       );
     }
+    case "llamactl.residency.applyProfile": {
+      // The procedure supports dry run natively: it plans only, runs no step
+      // and opens no store. So unlike cancelOperation, no synthesized preview
+      // is built.
+      // The Ops Chat destructive approval stands in for `confirm: true` on
+      // the wet run, as cancelOperation does.
+      // The wet run keeps the procedure's NotServingNode and ControllerActive
+      // guards.
+      const node = requireString(args, "node");
+      const to = requireString(args, "to");
+      const fromPart =
+        typeof args["from"] === "string" && args["from"] !== "" ? { from: args["from"] } : {};
+      return await caller.residencyApplyProfile({
+        node,
+        to,
+        ...fromPart,
+        dryRun,
+        confirm: !dryRun,
+      });
+    }
     case "llamactl.residency.cancelOperation": {
       // #284 (DF-11): the cancel is process-local — it reaches only profile
       // switches running in the process that hosts this router caller. The dry
@@ -813,6 +871,52 @@ function residencyCancelRefusal(
   };
 }
 
+/**
+ * #284 (DF-11): dispatch failure detector for the residency applyProfile.
+ * The procedure writes `ok: false` for refusals (with a `refusal` record)
+ * and for failed/cancelled/replayed-failure reports (no `refusal` —
+ * the transition executor's `buildReport` writes those with no
+ * `refusal`). Dispatch turns both into failed dispatches while keeping the
+ * payload in `result`.
+ */
+function residencyApplyProfileDispatchFailure(
+  name: OpsChatToolName,
+  result: unknown,
+): { code: string; message: string } | null {
+  if (name !== "llamactl.residency.applyProfile") return null;
+  const record = asRecord(result);
+  if (record?.["ok"] !== false) return null;
+  const outcome = typeof record["outcome"] === "string" ? record["outcome"] : "unknown";
+  const refusal = asRecord(record["refusal"]);
+  if (
+    refusal !== null &&
+    typeof refusal["reason"] === "string" &&
+    typeof refusal["detail"] === "string"
+  ) {
+    return {
+      code: "apply_profile_refused",
+      message: `residencyApplyProfile ${outcome} (${refusal["reason"]}): ${refusal["detail"]}`,
+    };
+  }
+  const failedStep = recordEntries(record["steps"]).find(
+    (step): step is { status: "failed"; action: string; workload: string; detail: string } =>
+      step["status"] === "failed" &&
+      typeof step["action"] === "string" &&
+      typeof step["workload"] === "string" &&
+      typeof step["detail"] === "string",
+  );
+  if (failedStep !== undefined) {
+    return {
+      code: "apply_profile_failed",
+      message: `residencyApplyProfile ${outcome} at ${failedStep.action} ${failedStep.workload}: ${failedStep.detail}`,
+    };
+  }
+  return {
+    code: "apply_profile_failed",
+    message: `residencyApplyProfile ${outcome}`,
+  };
+}
+
 async function executeToolCall(
   caller: Caller,
   name: OpsChatToolName,
@@ -858,7 +962,8 @@ export async function dispatchOpsChatTool(
 
     const refusal =
       opsChatStopRefusal(input.name, input.arguments, result) ??
-      residencyCancelRefusal(input.name, result);
+      residencyCancelRefusal(input.name, result) ??
+      residencyApplyProfileDispatchFailure(input.name, result);
     if (refusal !== null) {
       return {
         ok: false,
