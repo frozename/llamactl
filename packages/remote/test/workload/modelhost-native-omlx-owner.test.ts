@@ -18,7 +18,9 @@ import { currentWorkerRpcHost } from "../../src/inference/procedures.js";
 import { enterManagedOperatorAction } from "../../src/residency/managed-operator-control.js";
 import {
   existsSync,
+  linkSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -386,6 +388,7 @@ async function verifyNativeProcessRecovery(
   headers: Record<string, string>,
   pid: number,
   blockedStopBase?: string,
+  beforeExit?: () => void,
 ): Promise<void> {
   if (blockedStopBase !== undefined) writeFileSync(join(blockedStopBase, "hold-stop"), "");
   const stopped = fetch(`${agent.url}/trpc/managedWorkloadSetEnabled`, {
@@ -399,6 +402,7 @@ async function verifyNativeProcessRecovery(
       const signalReceived = join(blockedStopBase, "stop-received");
       for (let i = 0; i < 200 && !existsSync(signalReceived); i++) await Bun.sleep(10);
       expect(existsSync(signalReceived)).toBe(true);
+      beforeExit?.();
       const resume = await fetch(`${agent.url}/trpc/modelHostNativeResidency`, {
         method: "POST",
         headers: { ...headers, "content-type": "application/json" },
@@ -433,10 +437,81 @@ async function verifyNativeMaintenance(
   stopRace: boolean,
   setSwapUsedBytes: (bytes: number) => void,
   restart: (current: RunningAgent) => Promise<RunningAgent>,
+  beforeExit?: () => void,
 ): Promise<void> {
   await verifyNativeParkCycle(agent, headers, base, pid, setSwapUsedBytes);
   const owner = stopRace ? agent : await restart(agent);
-  await verifyNativeProcessRecovery(owner, headers, pid, stopRace ? base : undefined);
+  await verifyNativeProcessRecovery(owner, headers, pid, stopRace ? base : undefined, beforeExit);
+}
+
+function prefixReclaimFixture(base: string): () => void {
+  const identities = join(base, "cache-by-identity");
+  const entries = readdirSync(identities);
+  expect(entries).toHaveLength(1);
+  const prefix = join(identities, entries[0]!, "prefix");
+  const block = `${"a".repeat(64)}.safetensors`;
+  const sidecar = "e".repeat(64);
+  const files = [
+    [join(prefix, "a", block), "prefix block"],
+    [join(prefix, "_gdn_sidecars", sidecar, block), "sidecar"],
+    [join(prefix, "_boundary_snapshots", block), "boundary snapshot"],
+    [join(identities, "b".repeat(64), "prefix", "a", block), "old identity"],
+    [join(prefix, "block.json"), "metadata"],
+    [join(prefix, "a", "weights.safetensors"), "non-prefix weights"],
+  ] as const;
+  for (const [file, bytes] of files) {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, bytes);
+  }
+  symlinkSync(files[3][0], join(prefix, "a", `${"a".repeat(63)}b.safetensors`));
+  symlinkSync(dirname(files[3][0]), join(prefix, "b"));
+  linkSync(files[3][0], join(prefix, "a", `${"a".repeat(63)}c.safetensors`));
+  return (): void => {
+    for (const [file, bytes] of files) expect(readFileSync(file, "utf8")).toBe(bytes);
+  };
+}
+
+function prefixReclaimWitness(enabled: boolean): {
+  spec: { omlxReclaimPrefixCacheOnStop?: true };
+  prepare(base: string): void;
+  verifyBeforeExit: () => void;
+  verifyAfterStop(): void;
+  restore(): void;
+} {
+  const logs = enabled ? spyOn(process.stderr, "write") : undefined;
+  const events = (): unknown[] =>
+    (logs?.mock.calls ?? []).flatMap(([text]) => {
+      const line = String(text);
+      return line.startsWith('{"event":"omlx_prefix_cache_reclaim",')
+        ? [JSON.parse(line) as unknown]
+        : [];
+    });
+  let verifyContents: (() => void) | undefined;
+  return {
+    spec: enabled ? { omlxReclaimPrefixCacheOnStop: true } : {},
+    prepare(base): void {
+      if (enabled) verifyContents = prefixReclaimFixture(base);
+    },
+    verifyBeforeExit(): void {
+      expect(events()).toEqual([]);
+    },
+    verifyAfterStop(): void {
+      if (!enabled) return;
+      expect(events()).toEqual([
+        expect.objectContaining({
+          workload,
+          phase: "stop",
+          status: "completed",
+          files: 2,
+          bytes: 19,
+        }),
+      ]);
+      verifyContents?.();
+    },
+    restore(): void {
+      logs?.mockRestore();
+    },
+  };
 }
 
 function requireFixtureEngineScope(required: boolean | undefined): (() => void) | undefined {
@@ -633,6 +708,7 @@ test.each([
     let restoreScope: (() => void) | undefined;
     let swapUsedBytes = 0;
     const reclaim = checkpointReclaimWitness({ parkCycle, stopRace, changeArtifact });
+    const prefixReclaim = prefixReclaimWitness(stopRace && process.platform === "darwin");
     try {
       const binary = makeEngine(temp.devStorage, changeArtifact);
       const directory = join(temp.modelsDir, model);
@@ -661,6 +737,7 @@ test.each([
           omlxCacheEpoch: 0,
           omlxNativeResidency: "v0.8.4",
           ...reclaim.spec,
+          ...prefixReclaim.spec,
           readiness: { path: "/api/status", expectJson: { version: "0.8.4" } },
           timeoutSeconds: 8,
         },
@@ -763,6 +840,7 @@ test.each([
 
       if (parkCycle) {
         reclaim.verifyBoot();
+        prefixReclaim.prepare(managedBase);
         await verifyNativeMaintenance(
           running,
           headers,
@@ -777,7 +855,9 @@ test.each([
             running = await startAgent();
             return running;
           },
+          prefixReclaim.verifyBeforeExit,
         );
+        prefixReclaim.verifyAfterStop();
         reclaim.verifyCycle(directory);
         return;
       }
@@ -873,6 +953,7 @@ test.each([
       }
     } finally {
       reclaim.restore();
+      prefixReclaim.restore();
       stopFixtureEngine(bootWitness);
       await running?.stop();
       restoreScope?.();

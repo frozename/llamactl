@@ -287,6 +287,7 @@ export interface OmlxCacheLaunch {
   binary: string;
   args: string[];
   slotSavePath: string | null;
+  prefixCachePath?: string;
   verifyCacheInputs?: () => void;
 }
 
@@ -424,6 +425,7 @@ export function prepareOmlxCacheLaunch(
       ...(slotSavePath === null ? [] : ["--slot-save-path", slotSavePath]),
     ],
     slotSavePath,
+    prefixCachePath: prefix,
     verifyCacheInputs(): void {
       if (readCacheIdentity(input, requireInstalledBuild(binary, env)) !== identity) {
         throw new Error("oMLX cache inputs changed before spawn");

@@ -232,12 +232,19 @@ function omlxCacheIssue(spec: {
   omlxCacheEpoch?: number | undefined;
   omlxNativeResidency?: "v0.8.4" | undefined;
   omlxReclaimCheckpointCache?: boolean | undefined;
+  omlxReclaimPrefixCacheOnStop?: boolean | undefined;
   extraArgs: readonly string[];
 }): { path: string[]; message: string } | undefined {
   if (spec.omlxReclaimCheckpointCache === true && spec.omlxNativeResidency === undefined) {
     return {
       path: ["omlxReclaimCheckpointCache"],
       message: "checkpoint cache reclaim requires native oMLX residency",
+    };
+  }
+  if (spec.omlxReclaimPrefixCacheOnStop === true && spec.omlxNativeResidency === undefined) {
+    return {
+      path: ["omlxReclaimPrefixCacheOnStop"],
+      message: "prefix cache reclaim on stop requires native oMLX residency",
     };
   }
   if (spec.omlxCacheEpoch === undefined) return undefined;
@@ -392,6 +399,7 @@ export const ModelHostSpecSchema = z
     omlxCacheEpoch: z.int().nonnegative().optional(),
     omlxNativeResidency: z.literal("v0.8.4").optional(),
     omlxReclaimCheckpointCache: z.boolean().optional(),
+    omlxReclaimPrefixCacheOnStop: z.boolean().optional(),
   })
   .strict()
   .superRefine((spec, ctx) => {

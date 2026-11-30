@@ -68,6 +68,7 @@ export function computeModelHostSpecHash(spec: {
   omlxCacheEpoch?: number | undefined;
   omlxNativeResidency?: "v0.8.4" | undefined;
   omlxReclaimCheckpointCache?: boolean | undefined;
+  omlxReclaimPrefixCacheOnStop?: boolean | undefined;
 }): string {
   return JSON.stringify({
     engine: spec.engine,
@@ -85,6 +86,7 @@ export function computeModelHostSpecHash(spec: {
       ? { omlxNativeResidency: spec.omlxNativeResidency }
       : {}),
     ...(spec.omlxReclaimCheckpointCache === true ? { omlxReclaimCheckpointCache: true } : {}),
+    ...(spec.omlxReclaimPrefixCacheOnStop === true ? { omlxReclaimPrefixCacheOnStop: true } : {}),
   });
 }
 

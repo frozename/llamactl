@@ -35,6 +35,7 @@ interface OmlxOwnerRegistration {
   specHash: string;
   verifyLaunchInputs(): boolean;
   reclaimCheckpointCache?: () => void;
+  reclaimPrefixCacheOnStop?: () => void;
 }
 
 interface RegisteredOmlxHost {
@@ -45,6 +46,7 @@ interface RegisteredOmlxHost {
   current(): boolean;
   runtime: NativeRuntimeGeneration;
   specHash: string;
+  reclaimPrefixCacheOnStop?: () => void;
   parking?: ReturnType<typeof createDurableOmlxParking>;
   readNativeStatus(signal: AbortSignal): Promise<NativeStatus>;
 }
@@ -134,6 +136,9 @@ function newRegisteredOmlxHost(
     current,
     runtime,
     specHash,
+    ...(registration.reclaimPrefixCacheOnStop === undefined
+      ? {}
+      : { reclaimPrefixCacheOnStop: registration.reclaimPrefixCacheOnStop }),
     ...(parking === undefined ? {} : { parking }),
     readNativeStatus: (signal) => inspection.status(signal),
   };
@@ -144,6 +149,28 @@ const completions = new Set(["/v1/chat/completions", "/v1/completions"]);
 
 export function currentNativeOmlxOwner(): ReturnType<typeof createNativeOmlxOwner> | undefined {
   return ownerScope.getStore();
+}
+
+function capturePrefixCacheRelease(
+  registered: Map<string, RegisteredOmlxHost>,
+  workload: string,
+  pid: number,
+  specHash: string | undefined,
+): (() => void) | undefined {
+  const binding = registered.get(workload);
+  const reclaim = binding?.reclaimPrefixCacheOnStop;
+  if (
+    reclaim === undefined ||
+    binding?.runtime.pid !== pid ||
+    binding.specHash !== specHash ||
+    !binding.current()
+  )
+    return undefined;
+  return (): void => {
+    if (registered.get(workload) !== binding) return;
+    registered.delete(workload);
+    reclaim();
+  };
 }
 
 export function createNativeOmlxOwner(
@@ -157,6 +184,11 @@ export function createNativeOmlxOwner(
   clear(workload: string): void;
   configureParking(deps: OwnerParkingDeps): void;
   register(registration: OmlxOwnerRegistration): void;
+  preparePrefixCacheRelease(
+    workload: string,
+    pid: number,
+    specHash?: string,
+  ): (() => void) | undefined;
   setNativeResidency(
     workload: string,
     action: NativeOmlxResidencyAction,
@@ -194,6 +226,8 @@ export function createNativeOmlxOwner(
       protectedNames.add(workload);
       registered.set(workload, newRegisteredOmlxHost(registration, parkingDeps));
     },
+    preparePrefixCacheRelease: (workload, pid, specHash) =>
+      capturePrefixCacheRelease(registered, workload, pid, specHash),
     async setNativeResidency(
       workload: string,
       action: NativeOmlxResidencyAction,

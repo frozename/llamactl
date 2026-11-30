@@ -109,7 +109,7 @@ import {
   prepareOmlxCacheLaunch,
   prepareOmlxOwnerLaunch,
 } from "./omlx-cache-launch.js";
-import { prepareOmlxCheckpointReclaim } from "./omlx-checkpoint-cache.js";
+import { prepareOmlxCheckpointReclaim, prepareOmlxPrefixReclaim } from "./omlx-checkpoint-cache.js";
 import { currentNativeOmlxOwner } from "./omlx-native-owner.js";
 
 /**
@@ -1905,6 +1905,7 @@ type OwnedOmlxBoot = {
   bind: NonNullable<ReturnType<typeof managedNativeLaunch>>;
   ticket?: NonNullable<ReturnType<OwnedOmlxBoot["bind"]>>;
   owner: NonNullable<ReturnType<typeof currentNativeOmlxOwner>>;
+  reclaimPrefixCacheOnStop?: () => void;
 };
 
 function prepareOwnedOmlxBoot(
@@ -2007,6 +2008,7 @@ async function awaitOwnedOmlxReadiness(
       specHash,
       verifyLaunchInputs: () => auth.verifyLaunchInputs(),
       current,
+      ...omitUndefined({ reclaimPrefixCacheOnStop: boot.reclaimPrefixCacheOnStop }),
       ...(reclaim === undefined
         ? {}
         : {
@@ -2054,6 +2056,14 @@ async function prepareModelHostCommand(
           ),
         };
   const nativeBoot = prepareOwnedOmlxBoot(manifest, launch, childEnv);
+  if (
+    nativeBoot !== undefined &&
+    manifest.spec.omlxReclaimPrefixCacheOnStop === true &&
+    launch.prefixCachePath !== undefined
+  ) {
+    const reclaim = await prepareOmlxPrefixReclaim(workload, launch.prefixCachePath);
+    if (reclaim !== undefined) nativeBoot.reclaimPrefixCacheOnStop = reclaim;
+  }
   return {
     launch: {
       ...launch,
@@ -2609,6 +2619,7 @@ async function teardownStoppedHost(
   recordPath: string,
   host: { pid: number; engine: EngineName },
   identity: PidIdentityDeps,
+  onVerifiedDeath?: () => void,
 ): Promise<string | undefined> {
   const teardown =
     opts.teardown ??
@@ -2627,7 +2638,10 @@ async function teardownStoppedHost(
   if (verdict === "unknown" && identity.verifyGeneration !== undefined) {
     verdict = await waitForManagedStopProof(verify, opts.signal);
   }
-  if (isRecordedPidGone(verdict)) return undefined;
+  if (isRecordedPidGone(verdict)) {
+    if (verdict === "dead") onVerifiedDeath?.();
+    return undefined;
+  }
   return verdict === "alive"
     ? "process still alive after teardown"
     : "pid identity unknown after teardown";
@@ -2708,7 +2722,15 @@ export async function stopModelHost(opts: StopModelHostOptions): Promise<StopMod
     };
   }
   if (verdict === "alive") {
-    const error = await teardownStoppedHost(opts, recordPath, state, identity);
+    const reclaim =
+      state.requiresOwnerTransport === true && identity.verifyGeneration !== undefined
+        ? currentNativeOmlxOwner()?.preparePrefixCacheRelease(
+            opts.key.name,
+            state.pid,
+            state.specHash,
+          )
+        : undefined;
+    const error = await teardownStoppedHost(opts, recordPath, state, identity, reclaim);
     if (error !== undefined) return { ok: false, pid: state.pid, error };
   }
   removeModelHostState(opts.key, resolved);
