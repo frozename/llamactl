@@ -105,7 +105,7 @@ describe("#522 MCP catalog.list qualification flag", () => {
     expect(reads).toContain("`qualificationStage`");
   });
 
-  test("T5: MCP rows carry no installed field and Ops Chat carries no stage", () => {
+  test("T5: MCP rows omit installed and Ops Chat adds the stage after the procedure", () => {
     expect(opsCase.length).toBeGreaterThan(0);
     expect(routerProc.length).toBeGreaterThan(0);
     expect(reads.length).toBeGreaterThan(0);
@@ -121,8 +121,8 @@ describe("#522 MCP catalog.list qualification flag", () => {
     }
 
     expect(opsCase).toContain('caller.catalogList(coerceScope(args["scope"]))');
-    expect(opsCase).not.toContain("qualificationStage");
-    expect(opsCase).not.toContain("catalogQualificationStages");
+    expect(opsCase).toContain("stageFlag(stages, row.rel)");
+    expect(opsCase).toContain("catalogQualificationStages");
     expect(routerProc).toContain("installed: existsSync(");
     expect(routerProc).not.toContain("qualificationStage");
     expect(reads).not.toContain("installed");
