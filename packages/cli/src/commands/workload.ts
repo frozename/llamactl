@@ -128,6 +128,12 @@ The live status query has a 10 s deadline: when the node does not
 answer within 10 s, LiveStatus (liveStatus in --json) shows the error
 instead of the command waiting on the node.
 
+When the workload's rel (a ModelHost's first hosted model) has a routing
+stage (the catalog stage with qualification pin/applied overrides, #518)
+of experimental or degraded, the text output gets a Qualification: line
+and --json carries qualificationStage. The stage is read from this node's
+catalog and qualification overrides file.
+
 Usage: llamactl describe node <name> [--json]
 
 Show the node budget rollup for declared workloads on that node.
@@ -1285,6 +1291,15 @@ function writeLiveStatus(liveStatus: unknown): void {
   );
 }
 
+function writeQualificationLine(stage: "experimental" | "degraded" | undefined): void {
+  if (stage === undefined) return;
+  const detail =
+    stage === "experimental"
+      ? "served only on an exact model pin"
+      : "served but ranked behind healthy routes";
+  process.stdout.write(`Qualification: ${stage} (${detail})\n`);
+}
+
 /** The persistent ModelHost conditions, one block per condition. */
 export function formatHostRuntime(runtime: ModelHostRuntimeStatus): string {
   const lines: string[] = [];
@@ -1405,6 +1420,7 @@ export function formatIdleHoldLine(manifest: {
 
 async function runDescribeModelHost(manifest: ModelHostManifest, json: boolean): Promise<number> {
   const { spec } = manifest;
+  const flag = stageFlag(catalogQualificationStages(resolveEnv()), spec.hostedModels[0]?.rel ?? "");
   const nowMs = (workloadTestSeams.now ?? ((): Date => new Date()))().getTime();
   let liveStatus: unknown = null;
   let runtime: ModelHostRuntimeStatus | undefined;
@@ -1423,7 +1439,9 @@ async function runDescribeModelHost(manifest: ModelHostManifest, json: boolean):
     const controllerHistory = remote
       ? readControllerHostHistory(defaultModelHostDir(), spec.node, manifest.metadata.name)
       : null;
-    const payload = remote ? { manifest, liveStatus, controllerHistory } : { manifest, liveStatus };
+    const payload = remote
+      ? { manifest, liveStatus, controllerHistory, ...flag }
+      : { manifest, liveStatus, ...flag };
     process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
     return 0;
   }
@@ -1442,6 +1460,7 @@ async function runDescribeModelHost(manifest: ModelHostManifest, json: boolean):
   process.stdout.write(`RestartPolicy: ${spec.restartPolicy}\n`);
   const idleHold = formatIdleHoldLine(manifest);
   if (idleHold !== null) process.stdout.write(idleHold);
+  writeQualificationLine(flag.qualificationStage);
   writeHostHistory(manifest, runtime, nowMs);
   writeLiveStatus(liveStatus);
   return 0;
@@ -1458,6 +1477,7 @@ async function runDescribeWorkload(name: string, json: boolean): Promise<number>
   if (manifest.kind === "ModelHost") {
     return await runDescribeModelHost(manifest, json);
   }
+  const flag = stageFlag(catalogQualificationStages(resolveEnv()), manifest.spec.target.value);
   let liveStatus: unknown = null;
   try {
     const client = getWorkloadNodeClient(manifest.spec.node);
@@ -1468,7 +1488,7 @@ async function runDescribeWorkload(name: string, json: boolean): Promise<number>
     liveStatus = { error: (err as Error).message };
   }
   if (json) {
-    process.stdout.write(`${JSON.stringify({ manifest, liveStatus }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ manifest, liveStatus, ...flag }, null, 2)}\n`);
     return 0;
   }
   process.stdout.write(`Name:       ${manifest.metadata.name}\n`);
@@ -1478,6 +1498,7 @@ async function runDescribeWorkload(name: string, json: boolean): Promise<number>
   process.stdout.write(`RestartPolicy: ${manifest.spec.restartPolicy}\n`);
   const idleHold = formatIdleHoldLine(manifest);
   if (idleHold !== null) process.stdout.write(idleHold);
+  writeQualificationLine(flag.qualificationStage);
   if (manifest.status) {
     process.stdout.write(
       `Status:     phase=${manifest.status.phase} endpoint=${manifest.status.endpoint ?? "none"} pid=${String(manifest.status.serverPid ?? "none")} since=${manifest.status.lastTransitionTime}\n`,
@@ -1761,6 +1782,27 @@ async function runGetNodeRuns(json: boolean): Promise<number> {
   return 0;
 }
 
+async function nodeRunLiveInfra(node: string): Promise<unknown> {
+  try {
+    const client = getWorkloadNodeClient(node);
+    return await withNodeQueryDeadline(node, () => client.infraList.query());
+  } catch (err) {
+    return { error: (err as Error).message };
+  }
+}
+
+function writeNodeRunKnobWarnings(
+  knobScopeWarning: string | null,
+  inertKnobWarnings: readonly string[],
+): void {
+  if (knobScopeWarning !== null) {
+    process.stdout.write(`Warning:    ${knobScopeWarning}\n`);
+  }
+  for (const w of inertKnobWarnings) {
+    process.stdout.write(`Warning:    ${w}\n`);
+  }
+}
+
 async function runDescribeNodeRun(name: string, json: boolean): Promise<number> {
   const found = noderunStore.findNodeRun(name);
   if (found === null) {
@@ -1772,16 +1814,12 @@ async function runDescribeNodeRun(name: string, json: boolean): Promise<number> 
   const manifest: noderunSchema.NodeRun = found;
   const effectivePolicy = effectiveResidencyPolicy(manifest.spec.residency);
   const knobScopeWarning = noderunSchema.nodeRunKnobScopeMismatch(manifest);
-  let liveInfra: unknown = null;
-  try {
-    const client = getWorkloadNodeClient(manifest.spec.node);
-    liveInfra = await withNodeQueryDeadline(manifest.spec.node, () => client.infraList.query());
-  } catch (err) {
-    liveInfra = { error: (err as Error).message };
-  }
+  // Part of #519: the same advisory apply prints; never refuses.
+  const inertKnobWarnings = noderunSchema.nodeRunInertKnobWarnings(manifest);
+  const liveInfra = await nodeRunLiveInfra(manifest.spec.node);
   if (json) {
     process.stdout.write(
-      `${JSON.stringify({ manifest, effectivePolicy, liveInfra, ...(knobScopeWarning !== null ? { knobScopeWarning } : {}) }, null, 2)}\n`,
+      `${JSON.stringify({ manifest, effectivePolicy, liveInfra, ...(knobScopeWarning !== null ? { knobScopeWarning } : {}), ...(inertKnobWarnings.length > 0 ? { inertKnobWarnings } : {}) }, null, 2)}\n`,
     );
     return 0;
   }
@@ -1789,9 +1827,7 @@ async function runDescribeNodeRun(name: string, json: boolean): Promise<number> 
   process.stdout.write(`Node:       ${manifest.spec.node}\n`);
   process.stdout.write(`Budget:     ${formatNodeRunBudget(manifest.spec.budget)}\n`);
   process.stdout.write(`Residency:  ${formatResidencyKnobs(effectivePolicy)}\n`);
-  if (knobScopeWarning !== null) {
-    process.stdout.write(`Warning:    ${knobScopeWarning}\n`);
-  }
+  writeNodeRunKnobWarnings(knobScopeWarning, inertKnobWarnings);
   process.stdout.write(`Infra:\n`);
   for (const item of manifest.spec.infra) {
     const flags = [
