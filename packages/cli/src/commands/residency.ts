@@ -180,6 +180,24 @@ function pushWarningLines(lines: string[], warnings: readonly string[] | undefin
   }
 }
 
+// #284 (DF-11): build the age suffix for a nonterminal operation row. Only
+// when both timestamps are finite numbers does it append the started and
+// last-progress fields; otherwise it returns the empty string so older
+// agents without timestamps render the same line as before (Part of #284).
+function nonterminalProgressSuffix(
+  op: { createdAtMs?: number; updatedAtMs?: number },
+  nowMs: number,
+): string {
+  const parts: string[] = [];
+  if (typeof op.createdAtMs === "number" && Number.isFinite(op.createdAtMs)) {
+    parts.push(`started ${formatMs(Math.max(0, nowMs - op.createdAtMs))} ago`);
+  }
+  if (typeof op.updatedAtMs === "number" && Number.isFinite(op.updatedAtMs)) {
+    parts.push(`last progress ${formatMs(Math.max(0, nowMs - op.updatedAtMs))} ago`);
+  }
+  return parts.length > 0 ? `  ${parts.join("  ")}` : "";
+}
+
 export function renderResidencyStatus(s: ResidencyRenderInput, nowMs: number = Date.now()): string {
   const lines: string[] = [];
   lines.push(`Node:       ${s.node}`);
@@ -198,8 +216,9 @@ export function renderResidencyStatus(s: ResidencyRenderInput, nowMs: number = D
     lines.push(`Store:      ${s.store.path} (scope: serving-process)`);
     lines.push(`Nonterminal: ${String(s.store.nonterminalCount)}`);
     for (const op of s.store.nonterminal) {
+      const suffix = nonterminalProgressSuffix(op, nowMs);
       lines.push(
-        `  ${op.operationId}  ${op.model}  ${op.phase} -> ${op.targetState}  ${op.reservationGiB.toFixed(1)} GiB`,
+        `  ${op.operationId}  ${op.model}  ${op.phase} -> ${op.targetState}  ${op.reservationGiB.toFixed(1)} GiB${suffix}`,
       );
     }
   }
