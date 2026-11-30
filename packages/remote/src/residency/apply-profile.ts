@@ -26,6 +26,9 @@
  * is recorded as `cancelled` only when it reaches one (a step already running
  * completes and can still succeed). The cancel is process-local: it reaches
  * only switches whose AbortController is registered in this serving process.
+ * `previewCancelResidencyProfileOperation` is its read-only twin: the same
+ * checks in the same order, `would-request-cancel` in place of the abort, and
+ * it never reads or calls the in-flight controller.
  */
 import type { ResidencyLeases } from "@llamactl/core/residency/leases";
 import type { OkPlan } from "@llamactl/core/residency/planner";
@@ -134,6 +137,27 @@ export type ResidencyCancelOperationResult = {
   detail: string;
   recordedOutcome?: ResidencyOperationOutcome | null;
 };
+
+export type ResidencyCancelOperationPreviewOutcome =
+  | "would-request-cancel"
+  | "not-found"
+  | "already-terminal"
+  | "not-owned-by-this-process";
+
+export type ResidencyCancelOperationPreviewResult = {
+  ok: boolean;
+  dryRun: true;
+  outcome: ResidencyCancelOperationPreviewOutcome;
+  operationId: string;
+  detail: string;
+  recordedOutcome?: ResidencyOperationOutcome | null;
+};
+
+// The refusal builders below carry their exact outcome literal (intersected
+// with the unchanged wire type) so `asCancelPreview` can reuse their wording
+// verbatim for a preview without a cast.
+type CancelRefusal<O extends Exclude<ResidencyCancelOperationOutcome, "cancel-requested">> =
+  ResidencyCancelOperationResult & { outcome: O };
 
 export type ApplyResidencyProfileArgs = {
   plan: ResidencyPlan;
@@ -561,7 +585,7 @@ function readCancelStoreRecord(storePath: string, operationId: string): CancelSt
 function alreadyTerminalResult(
   operationId: string,
   record: ResidencyOperationRecord,
-): ResidencyCancelOperationResult {
+): CancelRefusal<"already-terminal"> {
   return {
     ok: false,
     outcome: "already-terminal",
@@ -580,7 +604,7 @@ function cancelRequestedResult(operationId: string): ResidencyCancelOperationRes
   };
 }
 
-function notFoundResult(operationId: string): ResidencyCancelOperationResult {
+function notFoundResult(operationId: string): CancelRefusal<"not-found"> {
   return {
     ok: false,
     outcome: "not-found",
@@ -589,7 +613,7 @@ function notFoundResult(operationId: string): ResidencyCancelOperationResult {
   };
 }
 
-function notOwnedResult(operationId: string): ResidencyCancelOperationResult {
+function notOwnedResult(operationId: string): CancelRefusal<"not-owned-by-this-process"> {
   return {
     ok: false,
     outcome: "not-owned-by-this-process",
@@ -616,4 +640,38 @@ export function cancelResidencyProfileOperation(args: {
     return notFoundResult(operationId);
   }
   return notOwnedResult(operationId);
+}
+
+function asCancelPreview<O extends Exclude<ResidencyCancelOperationOutcome, "cancel-requested">>(
+  result: CancelRefusal<O>,
+): ResidencyCancelOperationPreviewResult {
+  return { ...result, dryRun: true };
+}
+
+/** Reports what `cancelResidencyProfileOperation` would answer, running the
+ * same checks in the same order without touching the store's authority or the
+ * in-flight controller: a preview never aborts, never creates the store and
+ * stays process-local like the real cancel. */
+export function previewCancelResidencyProfileOperation(args: {
+  operationId: string;
+  storePath: string;
+}): ResidencyCancelOperationPreviewResult {
+  const { operationId, storePath } = args;
+  const lookup = readCancelStoreRecord(storePath, operationId);
+  if (lookup.record !== null && lookup.record.phase === "terminal") {
+    return asCancelPreview(alreadyTerminalResult(operationId, lookup.record));
+  }
+  if (inFlightSwitchControllers.has(operationId)) {
+    return {
+      ok: true,
+      dryRun: true,
+      outcome: "would-request-cancel",
+      operationId,
+      detail: `operation ${operationId} is in flight in this serving process; cancel-operation --yes would deliver the abort and the switch would stop before its next step boundary (a step already running completes); nothing was aborted`,
+    };
+  }
+  if (lookup.absent || lookup.record === null) {
+    return asCancelPreview(notFoundResult(operationId));
+  }
+  return asCancelPreview(notOwnedResult(operationId));
 }
