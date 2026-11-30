@@ -103,7 +103,7 @@ function registerResidencyEvictIdle(server: McpServer): void {
     {
       title: "Idle eviction preview (dry run)",
       description:
-        "Read-only. Mirrors the dry run of the remote residencyEvictIdle mutation: it takes `node` only and never sends targets, so it never stamps the idle hold or stops a workload; the wet run stays `llamactl residency evict-idle --node <name> --yes`, which stamps the durable llamactl.io/idle-evicted-at hold first. Returns the idle-evict window and one row per ready resident (would-evict with kind, or skipped NotDue / MinResidency / SessionsActive / SessionsUnknown), or ok:false with Disabled, NotServingNode, LeasesUnavailable, StoreUnreadable or LifecycleUnreadable. It is process-local: it reads the lease registry, session registry and node-local residency store of the MCP server's own process.",
+        "Read-only. Mirrors the dry run of the remote residencyEvictIdle mutation: it takes `node` only and never sends targets, so it never stamps the idle hold or stops a workload; the wet run stays `llamactl residency evict-idle --node <name> --yes`, which stamps the durable llamactl.io/idle-evicted-at hold first. Returns the idle-evict window and one row per ready resident (would-evict with kind, or skipped NotDue / MinResidency / SessionsActive / SessionsUnknown); a NotDue or MinResidency row whose window is still ahead carries dueAtMs, the earliest instant it could be evicted, or ok:false with Disabled, NotServingNode, LeasesUnavailable, StoreUnreadable or LifecycleUnreadable. It is process-local: it reads the lease registry, session registry and node-local residency store of the MCP server's own process.",
       inputSchema: {
         node: z
           .string()
