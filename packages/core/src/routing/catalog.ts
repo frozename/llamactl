@@ -14,7 +14,7 @@ import { QUALIFICATION_STAGES } from "../schemas.js";
 import {
   type CapabilityRejection,
   isExperimentalRoute,
-  LEGACY_PROXY_CAPABILITIES,
+  proxyCapabilitiesForEngine,
   RouteCapabilitiesSchema,
 } from "./capabilities.js";
 
@@ -287,7 +287,7 @@ function adForGroup(group: DeploymentGroup): RouteAdvertisementV1 {
     transport: group.isPeer ? "worker-rpc" : "local-http",
     endpoint: credentialFreeEndpoint(group.endpoint),
     providerKind: group.engine,
-    capabilities: LEGACY_PROXY_CAPABILITIES,
+    capabilities: proxyCapabilitiesForEngine(group.engine), // #557
     modelRevision: group.modelRevision,
     deploymentEpoch: group.deploymentEpoch,
     adapterRevision: UNKNOWN_REVISION,
