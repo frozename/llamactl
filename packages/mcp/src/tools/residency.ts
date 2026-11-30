@@ -279,7 +279,9 @@ function previewReleaseSession(sessionId: string, force: boolean): Record<string
       dryRun: true,
       reason: "SessionsUnknown",
       sessionId,
-      detail: `session registry could not preview ${sessionId} (${msg})`,
+      // Same wording as releaseResidencySession, so a registry that throws the
+      // same error from snapshot() and releaseSession previews identically.
+      detail: `session registry could not release ${sessionId} (${msg})`,
     };
   }
 }
@@ -290,7 +292,7 @@ function registerResidencyReleaseSession(server: McpServer): void {
     {
       title: "Release one residency session binding",
       description:
-        "Mirrors the remote residencyReleaseSession mutation (#520). Drops one session binding by id and nothing else: it never drains, revokes leases or stops a workload, so the DF-05 leases of in-flight requests stay held and LeasesActive still fences their stop. An idle binding (refs 0) is dropped; a binding with in-flight requests refuses SessionInFlight unless `force: true`. Other refusals: Unavailable (no session registry), SessionNotFound, SessionsUnknown. It is process-local: it reaches only the session registry installed in this MCP server process. `confirm: true` is required. `dryRun: true` previews the release without `confirm`: it reads the session registry snapshot and returns the same payload plus `dryRun: true` (isError on a refusal) without dropping the binding.",
+        "Mirrors the remote residencyReleaseSession mutation (#520). Drops one session binding by id and nothing else: it never drains, revokes leases or stops a workload, so the DF-05 leases of in-flight requests stay held and LeasesActive still fences their stop. An idle binding (refs 0) is dropped; a binding with in-flight requests refuses SessionInFlight unless `force: true`. Other refusals: Unavailable (no session registry), SessionNotFound, SessionsUnknown. It is process-local: it reaches only the session registry installed in this MCP server process. `confirm: true` is required. `dryRun: true` previews the release without `confirm`: it reads the session registry snapshot instead of releasing and never drops the binding. The preview returns the real call's payload plus `dryRun: true` (isError on a refusal) for an idle, in-flight or unknown id, no session registry, a registry without per-session release, and a registry that throws the same error from snapshot and releaseSession. It differs in two cases: a registry with releaseSession but no snapshot refuses the preview as SessionsUnknown ('could not preview <id> (no snapshot)') while the real call releases, and a registry whose snapshot throws refuses the preview as SessionsUnknown with the snapshot error whatever its releaseSession would do.",
       inputSchema: {
         sessionId: z
           .string()
