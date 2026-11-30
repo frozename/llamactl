@@ -101,6 +101,7 @@ const servingModelWinners = new WeakMap<
   Map<string, workloadRuntime.LocalRoute>
 >();
 
+// Bounds the bytes buffered while reading a JSON body, enforced on the declared content-length and on the running byte count (#367).
 const MAX_JSON_BODY_BYTES = 10 * 1024 * 1024;
 // #520: exported because the unified proxy reads the same header when it picks an executor.
 export const SESSION_HEADER = "x-llamactl-session";
@@ -1308,11 +1309,46 @@ function responsesTranslationErrorResponse(error: unknown): Response {
   );
 }
 
-function isOversizedJsonBody(req: Request): boolean {
+/**
+ * Reads a JSON body without buffering past `maxBytes`: an over-cap declared
+ * content-length is refused unread, and a streamed body is refused the moment
+ * its running byte count passes the cap. A reader error propagates so each
+ * caller keeps its own error mapping.
+ */
+async function readBoundedJsonBodyText(
+  req: Request,
+  maxBytes: number,
+): Promise<{ kind: "ok"; text: string } | { kind: "too-large" }> {
   const contentLength = req.headers.get("content-length");
-  if (!contentLength) return false;
-  const parsedContentLength = Number.parseInt(contentLength, 10);
-  return Number.isFinite(parsedContentLength) && parsedContentLength > MAX_JSON_BODY_BYTES;
+  if (contentLength) {
+    const parsedContentLength = Number.parseInt(contentLength, 10);
+    if (Number.isFinite(parsedContentLength) && parsedContentLength > maxBytes) {
+      return { kind: "too-large" };
+    }
+  }
+  if (req.body === null) return { kind: "ok", text: "" };
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) break;
+    total += next.value.byteLength;
+    if (total > maxBytes) {
+      void reader.cancel().catch(() => undefined);
+      return { kind: "too-large" };
+    }
+    chunks.push(next.value);
+  }
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { kind: "ok", text: new TextDecoder().decode(bytes) };
 }
 
 async function anthropicMessagesContext(
@@ -1320,12 +1356,12 @@ async function anthropicMessagesContext(
   resolved: ResolvedEnv,
   headers: Headers,
 ): Promise<ProxyContext | Response> {
-  if (isOversizedJsonBody(req)) {
-    return new Response("Payload Too Large", { status: 413 });
-  }
   try {
-    const bodyText = await req.text();
-    const incoming = JSON.parse(bodyText) as AnthropicMessagesRequest;
+    const read = await readBoundedJsonBodyText(req, MAX_JSON_BODY_BYTES);
+    if (read.kind === "too-large") {
+      return new Response("Payload Too Large", { status: 413 });
+    }
+    const incoming = JSON.parse(read.text) as AnthropicMessagesRequest;
     const translated = translateAnthropicRequest(incoming);
     const translatedBodyText = JSON.stringify(translated);
     const translatedUrl = new URL(req.url);
@@ -1361,12 +1397,12 @@ async function responsesApiContext(
   resolved: ResolvedEnv,
   headers: Headers,
 ): Promise<ProxyContext | Response> {
-  if (isOversizedJsonBody(req)) {
-    return new Response("Payload Too Large", { status: 413 });
-  }
   try {
-    const bodyText = await req.text();
-    const incoming = JSON.parse(bodyText) as ResponsesApiRequest;
+    const read = await readBoundedJsonBodyText(req, MAX_JSON_BODY_BYTES);
+    if (read.kind === "too-large") {
+      return new Response("Payload Too Large", { status: 413 });
+    }
+    const incoming = JSON.parse(read.text) as ResponsesApiRequest;
     const translated = translateResponsesRequest(incoming);
     const translatedBodyText = JSON.stringify(translated);
     const translatedUrl = new URL(req.url);
@@ -3010,13 +3046,11 @@ function servingWithdrawnRejectionFor(
  */
 async function resolveJsonBodyRoute(context: ProxyContext): Promise<ProxyContext | Response> {
   if (context.bodyText === undefined) {
-    if (isOversizedJsonBody(context.req)) {
+    const read = await readBoundedJsonBodyText(context.req, MAX_JSON_BODY_BYTES);
+    if (read.kind === "too-large") {
       return new Response("Payload Too Large", { status: 413 });
     }
-    const bodyText = await context.req.text();
-    if (bodyText.length > MAX_JSON_BODY_BYTES) {
-      return new Response("Payload Too Large", { status: 413 });
-    }
+    const bodyText = read.text;
     context = {
       ...context,
       bodyText,
