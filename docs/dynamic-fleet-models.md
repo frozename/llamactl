@@ -821,6 +821,31 @@ after its workload was created is flagged on the next call, and lifting the pin 
 Coverage: `packages/cli/test/candidate-compare-qualification.test.ts` and
 `packages/mcp/test/workload-list-qualification-tool.test.ts`.
 
+### Reading the qualification flag in get workloads
+
+Since #1126 (Part of #518), `llamactl get workloads` reads this node's routing stages
+through `catalogQualificationStages` (`packages/core/src/workloadRuntime.ts`): the catalog stage,
+overlaid by `applied` and then `pin` qualification rows. With `--json`, a row whose rel is
+`experimental` or `degraded` gains `qualificationStage` (`stageFlag`,
+`packages/cli/src/commands/workload.ts`). Every other row has no key, so its JSON is
+byte-identical to before.
+
+A ModelRun is keyed by its manifest `spec.target.value`, so a Mismatch row is flagged by the rel
+it should serve, not the one running. A ModelHost is keyed by `hostedModels[0]`, as in MCP
+`llamactl.workload.list` (`packages/mcp/src/tools/reads.ts`), while its REL column still joins
+every hosted rel.
+
+Text output leaves the table header and columns unchanged. After the `warning:`, `note:` and
+`unreachable:` trailers, `writeQualificationNotes` prints one line per flagged row in row order:
+`qualification: <kind>/<name> is experimental (served only on an exact model pin)` or
+`qualification: <kind>/<name> is degraded (served but ranked behind healthy routes)`. An empty
+store prints only `No workloads registered.`
+
+The stage comes from this node's catalog and overrides file, even for a row on another node.
+`llamactl describe workload` carries no flag. The flag is a signal only: it never changes
+routing, row order, the exit code or any file. `get workloads --help` describes it.
+Coverage: `packages/cli/test/workload-get-qualification.test.ts`.
+
 ### Demotion
 
 The optional `demotion` block on the promotion policy carries the floors
