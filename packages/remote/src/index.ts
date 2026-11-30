@@ -140,6 +140,14 @@ export {
   type UnifiedProxyOptions,
 } from "./proxy/create-proxy.js";
 export {
+  createManagedProfileDemandGateway,
+  type ManagedProfileDemandBinding,
+  type ManagedProfileDemandGatewayOptions,
+  type ManagedProfileDemandOwner,
+  type ManagedProfileDemandState,
+} from "./proxy/managed-profile-demand-gateway.js";
+export { createPinnedManagedProfileDemandOwner } from "./proxy/managed-profile-demand-owner.js";
+export {
   type BenchReport,
   type PerQueryResult,
   type RagBenchManifest,

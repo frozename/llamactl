@@ -1,0 +1,425 @@
+import { describe, expect, test } from "bun:test";
+
+import type { ResidencyApplyProfileResult } from "../src/residency/apply-profile.js";
+
+import {
+  createManagedProfileDemandGateway,
+  type ManagedProfileDemandGatewayOptions,
+  type ManagedProfileDemandOwner,
+  type ManagedProfileDemandState,
+} from "../src/proxy/managed-profile-demand-gateway.js";
+
+const alpha = { alias: "alpha-id", ownerNodeId: "mac", profile: "alpha", workload: "alpha-run" };
+const beta = { alias: "beta-id", ownerNodeId: "mac", profile: "beta", workload: "beta-host" };
+const gamma = { alias: "gamma-id", ownerNodeId: "z13", profile: "gamma", workload: "gamma-run" };
+
+function request(model = alpha.alias, signal?: AbortSignal): Request {
+  return new Request("https://gateway.invalid/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: "Bearer caller-test", "content-type": "application/json" },
+    body: JSON.stringify({ model, messages: [{ role: "user", content: "hello" }], stream: true }),
+    ...(signal === undefined ? {} : { signal }),
+  });
+}
+
+function selected(profile: string, workload: string): ManagedProfileDemandState {
+  return {
+    ownerNodeId: "mac",
+    ledger: "available",
+    profile: { kind: "selected", profile },
+    claims: [{ workload, state: "resident" }],
+    leases: [{ workload, phase: "open" }],
+  };
+}
+
+function result(overrides: Partial<ResidencyApplyProfileResult> = {}): ResidencyApplyProfileResult {
+  return {
+    node: "mac",
+    to: alpha.profile,
+    from: beta.profile,
+    dryRun: false,
+    outcome: "stops-and-starts-ran",
+    ok: true,
+    steps: [],
+    deferred: [],
+    ...overrides,
+  };
+}
+
+type Fixture = {
+  calls: string[];
+  owner: ManagedProfileDemandOwner;
+  setState: (value: ManagedProfileDemandState) => void;
+  gateway: (
+    limits?: ManagedProfileDemandGatewayOptions["limits"],
+  ) => (req: Request) => Promise<Response>;
+};
+
+function fixture(overrides: Partial<ManagedProfileDemandOwner> = {}): Fixture {
+  let state = selected(beta.profile, beta.workload);
+  const calls: string[] = [];
+  const owner: ManagedProfileDemandOwner = {
+    readState: () => Promise.resolve(state),
+    apply: (profile) => {
+      calls.push(`switch:${profile}`);
+      state = selected(profile, alpha.workload);
+      return Promise.resolve(result());
+    },
+    hasServingModel: (alias) => {
+      calls.push(`listed:${alias}`);
+      return Promise.resolve(true);
+    },
+    chat: (req) => {
+      calls.push("chat");
+      return Promise.resolve(
+        new Response(req.body, { headers: { "content-type": "text/event-stream" } }),
+      );
+    },
+    ...overrides,
+  };
+  return {
+    calls,
+    owner,
+    setState: (value: ManagedProfileDemandState): void => {
+      state = value;
+    },
+    gateway: (
+      limits?: ManagedProfileDemandGatewayOptions["limits"],
+    ): ((req: Request) => Promise<Response>) =>
+      createManagedProfileDemandGateway({
+        bindings: [alpha, beta, gamma],
+        ownerFor: () => owner,
+        fallback: (req): Response => {
+          calls.push("fallback");
+          return new Response(req.body, { status: 202 });
+        },
+        ...(limits === undefined ? {} : { limits }),
+      }),
+  };
+}
+
+function overSizedRequest(): Request {
+  return new Request(request().url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: new ReadableStream({
+      start(controller): void {
+        controller.enqueue(new Uint8Array(33).fill(97));
+        controller.close();
+      },
+    }),
+  });
+}
+
+async function code(response: Response): Promise<string> {
+  return ((await response.json()) as { error: { code: string } }).error.code;
+}
+
+describe("managed profile demand routing", () => {
+  test("activates only the named profile then checks its serving alias and streams unchanged body", async () => {
+    const f = fixture();
+    const response = await f.gateway()(request());
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("text/event-stream");
+    expect(((await response.json()) as { model: string }).model).toBe(alpha.alias);
+    expect(f.calls).toEqual(["switch:alpha", "listed:alpha-id", "chat"]);
+  });
+
+  test("already-resident aliases do not start a switch and unmapped traffic gets its original body", async () => {
+    const f = fixture();
+    const gateway = f.gateway();
+    const warm = await gateway(request(beta.alias));
+    expect(warm.status).toBe(200);
+    const unmapped = await gateway(request("ALPHA-ID"));
+    expect(unmapped.status).toBe(202);
+    expect(((await unmapped.json()) as { model: string }).model).toBe("ALPHA-ID");
+    expect(f.calls).toEqual(["listed:beta-id", "chat", "fallback"]);
+  });
+
+  test("joins the same switch within the cap but bounds competing and excess requests", async () => {
+    const attempted = Promise.withResolvers<boolean>();
+    const settle = Promise.withResolvers<ResidencyApplyProfileResult>();
+    const f = fixture({
+      apply: () => {
+        f.calls.push("switch:alpha");
+        attempted.resolve(true);
+        return settle.promise;
+      },
+    });
+    const gateway = f.gateway({ maxWaitingPerOwner: 2 });
+    const first = gateway(request());
+    await attempted.promise;
+    const joined = gateway(request());
+    // Requests parse their bodies asynchronously; the sibling's response
+    // proves admission had time to occur before the excess join.
+    const competing = await gateway(request(beta.alias));
+    expect(competing.status).toBe(429);
+    expect(competing.headers.get("retry-after")).toBe("1");
+    expect(await code(competing)).toBe("managed_profile_busy");
+    expect((await gateway(request())).status).toBe(429);
+    f.setState(selected(alpha.profile, alpha.workload));
+    settle.resolve(result());
+    expect((await first).status).toBe(200);
+    expect((await joined).status).toBe(200);
+    expect(f.calls.filter((name) => name === "switch:alpha")).toHaveLength(1);
+  });
+
+  test("returns retry when the native owner is busy without forwarding or reapplying", async () => {
+    const f = fixture({
+      apply: () => {
+        f.calls.push("apply");
+        return Promise.resolve(
+          result({
+            ok: false,
+            outcome: "failed",
+            steps: [
+              {
+                action: "drain",
+                workload: beta.workload,
+                status: "failed",
+                detail: "drain timeout",
+              },
+            ],
+          }),
+        );
+      },
+    });
+    const response = await f.gateway()(request());
+    expect(response.status).toBe(429);
+    expect(await code(response)).toBe("managed_profile_busy");
+    expect(f.calls).toEqual(["apply"]);
+  });
+
+  test("a success report is insufficient if owner is warming or the alias belongs elsewhere", async () => {
+    const warming = fixture({ hasServingModel: () => Promise.resolve(false) });
+    const response = await warming.gateway()(request());
+    expect(response.status).toBe(503);
+    expect(await code(response)).toBe("managed_profile_warming");
+    expect(warming.calls).toEqual(["switch:alpha"]);
+
+    const wrong = fixture({
+      apply: () => Promise.resolve(result()),
+    });
+    const stale = await wrong.gateway()(request());
+    expect(stale.status).toBe(503);
+    expect(await code(stale)).toBe("managed_profile_unverified");
+    expect(wrong.calls).toEqual([]);
+
+    const other = fixture({
+      apply: () => Promise.resolve(result({ node: "other" })),
+    });
+    expect(await code(await other.gateway()(request()))).toBe("managed_profile_unverified");
+    expect(other.calls).toEqual([]);
+  });
+
+  test("readiness sampling cannot serve through a concurrent profile change", async () => {
+    const f = fixture({
+      hasServingModel: () => {
+        f.setState(selected(beta.profile, beta.workload));
+        return Promise.resolve(true);
+      },
+    });
+    const response = await f.gateway()(request());
+    expect(response.status).toBe(503);
+    expect(await code(response)).toBe("managed_profile_unverified");
+    expect(f.calls).toEqual(["switch:alpha"]);
+  });
+
+  test("preserves cancelled and uncertain control outcomes and never falls back", async () => {
+    const cancelled = fixture({
+      apply: () => Promise.resolve(result({ ok: false, outcome: "cancelled" })),
+    });
+    expect(await code(await cancelled.gateway()(request()))).toBe("managed_profile_cancelled");
+    expect(cancelled.calls).toEqual([]);
+
+    const uncertain = fixture({
+      apply: () => {
+        uncertain.calls.push("apply");
+        return Promise.reject(new Error("lost control response"));
+      },
+    });
+    const gateway = uncertain.gateway();
+    expect(await code(await gateway(request()))).toBe("managed_profile_unverified");
+    expect(await code(await gateway(request()))).toBe("managed_profile_unverified");
+    expect(uncertain.calls).toEqual(["apply"]);
+    uncertain.setState(selected(alpha.profile, alpha.workload));
+    expect((await gateway(request())).status).toBe(200);
+    expect(uncertain.calls).toEqual(["apply", "listed:alpha-id", "chat"]);
+  });
+
+  test("rejects an oversize stream and unsupported mapped payloads before any owner calls", async () => {
+    const f = fixture({
+      readState: () => {
+        throw new Error("should not check owner");
+      },
+    });
+    expect((await f.gateway({ maxBodyBytes: 32 })(overSizedRequest())).status).toBe(413);
+    const req = new Request(request().url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: alpha.alias, messages: [], via: "other" }),
+    });
+    expect((await f.gateway()(req)).status).toBe(400);
+    expect(f.calls).toEqual([]);
+  });
+
+  test("a timed-out or disconnected waiter leaves launched owner evidence available to later callers", async () => {
+    const attempted = Promise.withResolvers<boolean>();
+    const settle = Promise.withResolvers<ResidencyApplyProfileResult>();
+    const f = fixture({
+      apply: () => {
+        f.calls.push("apply");
+        attempted.resolve(true);
+        return settle.promise;
+      },
+    });
+    const gateway = f.gateway({ waitMs: 25, maxWaitingPerOwner: 1 });
+    const abort = new AbortController();
+    const first = gateway(request(alpha.alias, abort.signal));
+    await attempted.promise;
+    abort.abort();
+    expect((await first).status).toBe(499);
+    expect(await code(await gateway(request()))).toBe("managed_profile_warming");
+    f.setState(selected(alpha.profile, alpha.workload));
+    const joined = gateway(request());
+    settle.resolve(result());
+    expect((await joined).status).toBe(200);
+    expect(f.calls).toEqual(["apply", "listed:alpha-id", "chat"]);
+  });
+});
+
+test("accepts Pi's initial tools and follow-up reasoning and tool-result turns unchanged", async () => {
+  const initial = {
+    model: alpha.alias,
+    messages: [{ role: "user", content: "Call square with n=2 once." }],
+    stream: true,
+    stream_options: { include_usage: true },
+    max_tokens: 140,
+    temperature: 0,
+    tools: [
+      {
+        type: "function",
+        function: {
+          name: "square",
+          description: "Square one integer.",
+          parameters: {
+            type: "object",
+            properties: { n: { type: "integer" } },
+            required: ["n"],
+          },
+        },
+      },
+    ],
+    tool_choice: "required",
+  };
+  const toolResult = {
+    ...initial,
+    messages: [
+      ...initial.messages,
+      {
+        role: "assistant",
+        content: null,
+        reasoning_content: "Call square n=2 once.",
+        tool_calls: [
+          {
+            id: "call_lqh9ltwi6y3ay007aebx",
+            type: "function",
+            function: { name: "square", arguments: '{"n":2}' },
+          },
+        ],
+      },
+      { role: "tool", content: "4", tool_call_id: "call_lqh9ltwi6y3ay007aebx" },
+      { role: "user", content: "Use the tool result and return only the digit." },
+    ],
+    max_tokens: 150,
+    tool_choice: "none",
+  };
+  const f = fixture();
+  const gateway = f.gateway();
+  for (const payload of [initial, toolResult]) {
+    const body = JSON.stringify(payload);
+    const res = await gateway(
+      new Request(request().url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(body);
+  }
+  expect(f.calls).toEqual(["switch:alpha", "listed:alpha-id", "chat", "listed:alpha-id", "chat"]);
+});
+
+test("caps the wait for owner model availability, and a late probe cannot dispatch", async () => {
+  const probe = Promise.withResolvers<boolean>();
+  const f = fixture({ hasServingModel: () => probe.promise });
+  const res = await f.gateway({ waitMs: 25 })(request());
+  expect(await code(res)).toBe("managed_profile_warming");
+  probe.resolve(true);
+  await Promise.resolve();
+  expect(f.calls).toEqual(["switch:alpha"]);
+});
+
+test("repairs an explicitly unloaded selected workload, but does not replay an ambiguous repair", async () => {
+  const missing = selected(alpha.profile, alpha.workload);
+  missing.claims = [];
+  missing.leases = [{ workload: alpha.workload, phase: "unloaded" }];
+  const calls: [string, string | undefined][] = [];
+  const f = fixture({
+    apply: (profile, from) => {
+      calls.push([profile, from]);
+      return Promise.reject(new Error("lost repair response"));
+    },
+  });
+  f.setState(missing);
+  const gateway = f.gateway();
+  expect(await code(await gateway(request()))).toBe("managed_profile_unverified");
+  expect(await code(await gateway(request()))).toBe("managed_profile_unverified");
+  expect(calls).toEqual([[alpha.profile, alpha.profile]]);
+  f.setState(selected(alpha.profile, alpha.workload));
+  expect((await gateway(request())).status).toBe(200);
+});
+
+test("does not repair a selected workload during loading or before its lease reopens", async () => {
+  const f = fixture();
+  const gateway = f.gateway();
+  const loading = selected(alpha.profile, alpha.workload);
+  loading.claims = [{ workload: alpha.workload, state: "pending" }];
+  loading.leases = [{ workload: alpha.workload, phase: "unloaded" }];
+  f.setState(loading);
+  expect(await code(await gateway(request()))).toBe("managed_profile_warming");
+  const notOpen = selected(alpha.profile, alpha.workload);
+  notOpen.leases = [];
+  f.setState(notOpen);
+  expect(await code(await gateway(request()))).toBe("managed_profile_warming");
+  expect(f.calls).toEqual([]);
+});
+
+test("an in-flight profile on one owner does not block another owner", async () => {
+  const started = Promise.withResolvers<boolean>();
+  const switchMac = Promise.withResolvers<ResidencyApplyProfileResult>();
+  const f = fixture({
+    apply: () => {
+      started.resolve(true);
+      return switchMac.promise;
+    },
+  });
+  const ready = { ...selected(gamma.profile, gamma.workload), ownerNodeId: gamma.ownerNodeId };
+  const z13: ManagedProfileDemandOwner = {
+    ...f.owner,
+    readState: () => Promise.resolve(ready),
+    apply: () => Promise.reject(new Error("already selected")),
+  };
+  const gateway = createManagedProfileDemandGateway({
+    bindings: [alpha, gamma],
+    ownerFor: (id) => (id === "mac" ? f.owner : z13),
+    fallback: () => new Response(null, { status: 418 }),
+  });
+  const mac = gateway(request());
+  await started.promise;
+  expect((await gateway(request(gamma.alias))).status).toBe(200);
+  f.setState(selected(alpha.profile, alpha.workload));
+  switchMac.resolve(result());
+  expect((await mac).status).toBe(200);
+});
