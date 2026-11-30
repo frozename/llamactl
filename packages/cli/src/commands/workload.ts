@@ -536,6 +536,13 @@ async function applyNodeRunFromRaw(raw: string, json: boolean): Promise<number> 
     process.stderr.write(`apply: NodeRun manifest rejected: ${knobScope}\n`);
     return 1;
   }
+  // #519: advisory only — an explicit spec.budget.memoryGiB makes
+  // spec.residency.safetyMarginRatio inert. Warn in both human and --json mode
+  // before the node client is built; never refuses, never changes the exit code.
+  const inertWarnings = noderunSchema.nodeRunInertKnobWarnings(manifest);
+  for (const w of inertWarnings) {
+    process.stderr.write(`apply: warning: ${w}\n`);
+  }
   const node = manifest.spec.node;
   const nodeClient = getWorkloadNodeClient(node);
   // #221: bound the two node queries apply makes (infraList, and nodeFacts in
@@ -569,7 +576,17 @@ async function applyNodeRunFromRaw(raw: string, json: boolean): Promise<number> 
   const savedPath = noderunStore.saveNodeRun(persisted);
   if (json) {
     process.stdout.write(
-      `${JSON.stringify({ actions: result.actions, outcomes: result.outcomes, status: result.status, path: savedPath }, null, 2)}\n`,
+      `${JSON.stringify(
+        {
+          actions: result.actions,
+          outcomes: result.outcomes,
+          status: result.status,
+          path: savedPath,
+          ...(inertWarnings.length > 0 ? { warnings: inertWarnings } : {}),
+        },
+        null,
+        2,
+      )}\n`,
     );
   } else {
     process.stdout.write(
