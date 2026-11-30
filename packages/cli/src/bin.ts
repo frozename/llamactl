@@ -147,6 +147,8 @@ Declarative workloads (Kubernetes-style):
   llamactl residency status --node <name>     Read-only residency status
       [--json]                                (policy, budget, store; never wakes a model)
   llamactl residency plan --node <name>       Read-only dry-run profile switch
+  llamactl residency load <workload> --node <name>     Preview a managed load
+  llamactl residency unload <workload> --node <name>   Preview a managed unload
       --to <profile> [--from <profile>] [--json]  (victims, replacements, budget; never mutates)
   llamactl residency profiles --node <name>   Read-only declared residency profiles
       [--json]                                (--to targets, members; never mutates)

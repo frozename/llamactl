@@ -95,13 +95,32 @@ describe("agent serve engine-scope config warnings (#806)", () => {
     },
   );
 
-  test("R2: engine-scope warning precedes the session-idle leases warning", () => {
-    expect(
-      warningsFor({
-        LLAMACTL_ENGINE_SCOPE: "required",
-        LLAMACTL_RESIDENCY_SESSION_IDLE_MS: "60000",
-      }),
-    ).toEqual([scopeWarning("required"), LEASES_OFF]);
+  test("R2: engine-scope warning precedes the session-idle leases warning", async () => {
+    const dir = freshDir();
+    const config = seedConfig(dir);
+    // Readable invalid TLS files let the CLI emit both warnings without listening.
+    await Bun.write(config.certPath, "invalid fixture certificate");
+    await Bun.write(config.keyPath, "invalid fixture key");
+    const child = Bun.spawn(
+      [process.execPath, join(import.meta.dir, "../src/bin.ts"), "agent", "serve", `--dir=${dir}`],
+      {
+        env: {
+          ...process.env,
+          LLAMACTL_ENGINE_SCOPE: "required",
+          LLAMACTL_MANAGED_RESIDENCY: "0",
+          LLAMACTL_RESIDENCY_LEASES: "0",
+          LLAMACTL_RESIDENCY_SESSION_IDLE_MS: "60000",
+        },
+        stdout: "ignore",
+        stderr: "pipe",
+      },
+    );
+    const stderr = await new Response(child.stderr).text();
+    expect(await child.exited).toBe(1);
+    const warnings = stderr.match(
+      /^warning: LLAMACTL_(?:ENGINE_SCOPE|RESIDENCY_SESSION_IDLE_MS).*\n/gm,
+    );
+    expect(warnings).toEqual([scopeWarning("required"), LEASES_OFF]);
   });
 
   test.each([undefined, "", "on", "off", "require"] as const)(
