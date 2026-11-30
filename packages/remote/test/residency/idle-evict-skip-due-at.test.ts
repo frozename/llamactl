@@ -404,4 +404,49 @@ describe("runIdleEviction skip dueAtMs guards (#519)", () => {
       dueAtMs: 61_000,
     });
   });
+
+  test("G4: dueAtMs equal to nowMs is omitted while one ms ahead is carried", async () => {
+    const run = requireRun();
+    const reached = {
+      idleEviction: availableSnapshot([snapshotRow("w", { due: false, dueAtMs: NOW_MS })]),
+      leaseRegistry: fakeLeaseRegistry(),
+      nowMs: NOW_MS,
+    };
+    const dryRow = rowFor(await run({ ...reached, targets: null, stop: recordingStop([]) }), "w");
+    expect(dryRow).toBeDefined();
+    expect(dryRow!).toEqual({ workload: "w", action: "skipped", reason: "NotDue" });
+    expect("dueAtMs" in dryRow!).toBe(false);
+
+    const stops: [string, IdleEvictKind][] = [];
+    const wetRow = rowFor(
+      await run({
+        ...reached,
+        targets: [{ workload: "w", kind: "modelrun" }],
+        stop: recordingStop(stops),
+      }),
+      "w",
+    );
+    expect(wetRow).toBeDefined();
+    expect(wetRow!).toEqual({ workload: "w", action: "skipped", reason: "NotDue" });
+    expect("dueAtMs" in wetRow!).toBe(false);
+    expect(stops).toEqual([]);
+
+    const aheadRow = rowFor(
+      await run({
+        idleEviction: availableSnapshot([snapshotRow("w", { due: false, dueAtMs: NOW_MS + 1 })]),
+        leaseRegistry: fakeLeaseRegistry(),
+        nowMs: NOW_MS,
+        targets: null,
+        stop: recordingStop([]),
+      }),
+      "w",
+    );
+    expect(aheadRow).toBeDefined();
+    expect(aheadRow!).toEqual({
+      workload: "w",
+      action: "skipped",
+      reason: "NotDue",
+      dueAtMs: NOW_MS + 1,
+    });
+  });
 });
