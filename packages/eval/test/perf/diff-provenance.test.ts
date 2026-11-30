@@ -224,7 +224,20 @@ describe("perf/diff provenance", () => {
       for (const row of rows) {
         expect(result.stdout).toContain(row);
       }
-      expect(result.stdout.endsWith("| host | h1 | h1 | same |\n")).toBe(true);
+      expect(
+        result.stdout.endsWith(
+          "| host | h1 | h1 | same |\n" +
+            "\n" +
+            "Unavailable provenance:\n" +
+            "- engine_commit: baseline: not recorded; candidate: not recorded\n" +
+            "- gguf_sha256: candidate: no --gguf given\n" +
+            "- hf_revision: baseline: " +
+            HFR +
+            "; candidate: " +
+            HFR +
+            "\n",
+        ),
+      ).toBe(true);
     },
     SPAWN_TIMEOUT_MS,
   );
