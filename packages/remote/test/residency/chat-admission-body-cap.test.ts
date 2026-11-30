@@ -81,23 +81,27 @@ function recordingForward(): {
   forwarded: () => boolean;
   byteLength: () => number;
   text: () => string | null;
+  bytes: () => Uint8Array | null;
   contentType: () => string | null;
   forward: (req: Request) => Promise<Response>;
 } {
   let forwarded = false;
   let byteLength = -1;
   let text: string | null = null;
+  let bytes: Uint8Array | null = null;
   let contentType: string | null = null;
   return {
     forwarded: () => forwarded,
     byteLength: () => byteLength,
     text: () => text,
+    bytes: () => bytes,
     contentType: () => contentType,
     forward: async (req: Request): Promise<Response> => {
       forwarded = true;
       contentType = req.headers.get("content-type");
       const body = await req.arrayBuffer();
       byteLength = body.byteLength;
+      bytes = new Uint8Array(body);
       text = new TextDecoder().decode(body);
       return new Response("ok");
     },
@@ -119,6 +123,23 @@ async function errorBody(
     error?: { code?: unknown; type?: unknown; message?: unknown };
   };
   return parsed.error ?? {};
+}
+
+/** Deterministic pseudo-random bytes, so every chunk of a multi-chunk body differs. */
+function patternBytes(length: number): Uint8Array {
+  const out = new Uint8Array(length);
+  let state = 0x9e3779b9;
+  for (let i = 0; i < length; i += 1) {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    out[i] = state & 0xff;
+  }
+  return out;
+}
+
+function sha256Hex(bytes: Uint8Array): string {
+  return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 }
 
 function productionAdmission(): ReturnType<typeof chatAdmission.createChatCompletionsAdmission> {
@@ -249,6 +270,36 @@ describe("#367 chat completions admission body cap", () => {
     expect(recorder.contentType()).toBe("application/json");
     await waitFor(() => admission.snapshot().executing === 0);
   });
+
+  test("(g5) a multi-chunk body with distinct chunks is forwarded byte-identical", async () => {
+    // Five full chunks plus a ragged tail, each chunk with its own content, so a
+    // reassembly that misplaces any chunk changes the forwarded bytes.
+    const payload = patternBytes(5 * CHUNK + 4_321);
+    const chunkHashes = new Set<string>();
+    for (let start = 0; start < payload.byteLength; start += CHUNK) {
+      chunkHashes.add(sha256Hex(payload.subarray(start, start + CHUNK)));
+    }
+    expect(chunkHashes.size).toBe(6);
+
+    const source = makeBodySource(payload);
+    const admission = productionAdmission();
+    const recorder = recordingForward();
+
+    const res = await chatAdmission.admitChatCompletions(
+      streamedChatRequest(source),
+      admission,
+      recorder.forward,
+    );
+
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("ok");
+    expect(source.pulledBytes).toBe(payload.byteLength);
+    const forwarded = recorder.bytes();
+    expect(forwarded).not.toBeNull();
+    expect(forwarded?.byteLength).toBe(payload.byteLength);
+    expect(sha256Hex(forwarded ?? new Uint8Array(0))).toBe(sha256Hex(payload));
+    await waitFor(() => admission.snapshot().executing === 0);
+  }, 10_000);
 
   test("(g4) a stream error while reading the body is a 400 and never forwarded", async () => {
     const source = makeBodySource(2 * CHUNK, { failAfterChunks: 1 });
