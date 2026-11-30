@@ -46,7 +46,7 @@ const ENGINE_VERSION_RE = /version:?\s+(\S+)(?:\s+\(([0-9a-f]{7,40})\))?/i;
 const HF_SNAPSHOT_RE = /\/snapshots\/([^/]+)(?=\/)/g;
 // The HF hub cache shape: models--<org>--<repo>/snapshots/<rev>/.
 const HF_CACHE_SNAPSHOT_RE = /\/models--[^/]+\/snapshots\/([^/]+)(?=\/)/g;
-const HF_COMMIT_RE = /^[0-9a-f]{40}$/;
+export const HF_COMMIT_RE = /^[0-9a-f]{40}$/;
 const VERSION_TIMEOUT_MS = 5000;
 
 interface Draft {
