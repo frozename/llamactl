@@ -1516,12 +1516,15 @@ function notHeldRow(workload: string, dir: string): EvictIdleRow {
   };
 }
 
-function renderEvictIdleRow(row: EvictIdleRow): string {
+function renderEvictIdleRow(row: EvictIdleRow, nowMs: number): string {
   const cols = [row.workload];
   if (row.action === "skipped") {
     cols.push("skipped");
     if (row.reason !== undefined) cols.push(row.reason);
     if (row.detail !== undefined) cols.push(row.detail);
+    if (typeof row.dueAtMs === "number" && Number.isFinite(row.dueAtMs) && row.dueAtMs > nowMs) {
+      cols.push(`due in ${formatMs(row.dueAtMs - nowMs)}`);
+    }
   } else {
     cols.push(row.action);
     if (row.kind !== undefined) cols.push(row.kind);
@@ -1533,6 +1536,7 @@ function renderEvictIdle(
   dryRun: boolean,
   windowSeconds: number,
   rows: readonly EvictIdleRow[],
+  nowMs: number,
 ): string {
   const head = dryRun
     ? `Idle eviction (dry run): window ${String(windowSeconds)}s`
@@ -1541,7 +1545,7 @@ function renderEvictIdle(
   if (rows.length === 0) {
     lines.push("  no ready workloads");
   } else {
-    for (const row of rows) lines.push(renderEvictIdleRow(row));
+    for (const row of rows) lines.push(renderEvictIdleRow(row, nowMs));
   }
   return `${lines.join("\n")}\n`;
 }
@@ -1581,12 +1585,13 @@ function emitEvictView(
   dryRun: boolean,
   windowSeconds: number,
   rows: readonly EvictIdleRow[],
+  nowMs: number,
 ): void {
   if (json) {
     process.stdout.write(`${JSON.stringify({ ok: true, dryRun, windowSeconds, rows }, null, 2)}\n`);
     return;
   }
-  process.stdout.write(renderEvictIdle(dryRun, windowSeconds, rows));
+  process.stdout.write(renderEvictIdle(dryRun, windowSeconds, rows, nowMs));
 }
 
 function stampEvictHolds(
@@ -1630,6 +1635,7 @@ async function runWetEvict(
   candidates: readonly EvictCandidate[],
   notHeld: readonly EvictIdleRow[],
   json: boolean,
+  nowMs: number,
 ): Promise<number> {
   const stamped = stampEvictHolds(candidates, stampIso, dir);
   let wet: EvictIdleResult;
@@ -1652,7 +1658,7 @@ async function runWetEvict(
     return 1;
   }
   keepOnlyEvictedHolds(candidates, wet.rows, dir);
-  emitEvictView(json, false, wet.windowSeconds, [...wet.rows, ...notHeld]);
+  emitEvictView(json, false, wet.windowSeconds, [...wet.rows, ...notHeld], nowMs);
   return wet.rows.some((row) => row.reason === "StopFailed") ? 1 : 0;
 }
 
@@ -1685,9 +1691,10 @@ async function runResidencyEvictIdle(args: string[], deps: ResidencyDeps): Promi
     return 1;
   }
 
+  const nowMs = now().getTime();
   const { display, notHeld, candidates } = classifyEvictRows(dry.rows, dir);
   if (!parsed.yes || candidates.length === 0) {
-    emitEvictView(parsed.json, true, dry.windowSeconds, display);
+    emitEvictView(parsed.json, true, dry.windowSeconds, display, nowMs);
     return 0;
   }
   return await runWetEvict(
@@ -1698,6 +1705,7 @@ async function runResidencyEvictIdle(args: string[], deps: ResidencyDeps): Promi
     candidates,
     notHeld,
     parsed.json,
+    nowMs,
   );
 }
 
