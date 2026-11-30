@@ -402,13 +402,16 @@ test("K1: raw custom-row fallback still applies when the canonical row is absent
   }
 }, 60_000);
 
-test("K2: an escaping stored peer rel stays raw for catalog lookup", async () => {
+// A stored peer whose rel does not canonicalise to a non-escaping, non-empty
+// path under the models root must reach the catalog by its raw spelling only.
+// Each rel here changes under normalisation, so dropping the matching guard in
+// residencyGateRel would add a canonical lookup and fail the calls assertion.
+async function expectRawOnlyPeerLookup(storedRel: (relA: string) => string): Promise<void> {
   const arms = armTemplates();
   const root = newRoot();
   try {
     const ctx = await setupRoot(root, arms);
-    const relA = firstHostedRel(arms.a);
-    const escapingRel = `../outside/${basename(relA)}`;
+    const rawRel = storedRel(firstHostedRel(arms.a));
     const hostedA = arms.a.manifest.spec.hostedModels[0];
     expect(hostedA).toBeDefined();
     if (hostedA === undefined) throw new Error("template A must declare a hosted model");
@@ -419,7 +422,7 @@ test("K2: an escaping stored peer rel stays raw for catalog lookup", async () =>
       metadata: { ...arms.a.manifest.metadata, labels },
       spec: {
         ...arms.a.manifest.spec,
-        hostedModels: [{ ...hostedA, rel: escapingRel }],
+        hostedModels: [{ ...hostedA, rel: rawRel }],
       },
     };
     saveModelHost(peer, ctx.workloadsDir);
@@ -435,11 +438,25 @@ test("K2: an escaping stored peer rel stays raw for catalog lookup", async () =>
 
     expect(resultB.ok).toBe(true);
     expect(residencyConflict(resultB)).toBeUndefined();
-    expect(calls).toEqual([escapingRel]);
+    expect(calls).toEqual([rawRel]);
   } finally {
     await stopBoth(root);
     rmSync(root, { recursive: true, force: true });
   }
+}
+
+test("K2: an escaping stored peer rel stays raw for catalog lookup", async () => {
+  // Non-canonical on purpose: normalises to ../outside/<file>, so the escape
+  // guard is what keeps the lookup raw.
+  await expectRawOnlyPeerLookup((relA) => `sub/../../outside/${basename(relA)}`);
+}, 60_000);
+
+test("K4: a stored peer rel normalising to the models root stays raw for catalog lookup", async () => {
+  await expectRawOnlyPeerLookup(() => "sub/..");
+}, 60_000);
+
+test("K5: a dot stored peer rel stays raw for catalog lookup", async () => {
+  await expectRawOnlyPeerLookup(() => ".");
 }, 60_000);
 
 test("K3: a throwing lookup is no group for a dot-spelled candidate", async () => {
