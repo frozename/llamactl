@@ -19,6 +19,7 @@ let selected = "initial";
 let advertised = "exact-alias";
 let chatStatus = 200;
 let chatDelayMs = 0;
+let controlDelayMs = 0;
 let onChat: (() => void) | undefined;
 let control: unknown;
 let forwarded: { body: unknown; headers: Headers } | undefined;
@@ -64,6 +65,7 @@ beforeAll(async () => {
       }
       if (pathname === "/trpc/residencyApplyManagedProfile") {
         control = await req.json();
+        if (controlDelayMs > 0) await Bun.sleep(controlDelayMs);
         selected = binding.profile;
         return Response.json([
           {
@@ -228,5 +230,43 @@ test("keeps a silent prefill alive past the transport default without losing can
     fetchSpy.mockRestore();
     chatDelayMs = 0;
     onChat = undefined;
+  }
+});
+
+test("bounds the sole pinned owner apply without using Bun's implicit fetch idle timeout", async () => {
+  controlDelayMs = 150;
+  const actualFetch = globalThis.fetch;
+  const actualTimeout = AbortSignal.timeout.bind(AbortSignal);
+  const deadlines: number[] = [];
+  const deadline = spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+    deadlines.push(ms);
+    return actualTimeout(ms);
+  });
+  const shortFetch = spyOn(globalThis, "fetch").mockImplementation(
+    Object.assign(
+      (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const opts = init as (RequestInit & { timeout?: boolean }) | undefined;
+        if (opts?.timeout === false) return actualFetch(input, init);
+        const timeout = actualTimeout(50);
+        const signal = opts?.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+        return actualFetch(input, { ...init, signal });
+      },
+      { preconnect: actualFetch.preconnect },
+    ),
+  );
+  try {
+    const owner = createPinnedManagedProfileDemandOwner(node(), bearer);
+    expect(await owner.apply(binding.profile, "initial")).toMatchObject({ ok: true });
+    expect(deadlines).toEqual([600_000]);
+    deadline.mockImplementation((ms) => actualTimeout(ms === 600_000 ? 20 : ms));
+    const result = await owner.apply(binding.profile, "initial").then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(result).toMatchObject({ cause: { name: "AbortError" } });
+  } finally {
+    shortFetch.mockRestore();
+    deadline.mockRestore();
+    controlDelayMs = 0;
   }
 });

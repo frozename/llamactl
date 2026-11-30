@@ -12,7 +12,11 @@ import type {
 
 import { buildPinnedLinks, makePinnedFetch, type PinnedFetch } from "../client/links.js";
 import { readPeerText } from "../residency/peer-cold.js";
-import { MANAGED_PROFILE_PROTOCOL_VERSION } from "../residency/profile-protocol.js";
+import {
+  MANAGED_PROFILE_APPLY_PROCEDURE,
+  MANAGED_PROFILE_APPLY_TIMEOUT_MS,
+  MANAGED_PROFILE_PROTOCOL_VERSION,
+} from "../residency/profile-protocol.js";
 
 const statusEvidence = z.object({
   node: z.string(),
@@ -79,22 +83,32 @@ export function createPinnedManagedProfileDemandOwner(
   }
   const pinned = makePinnedFetch(node);
   const noRedirect: PinnedFetch = (input, init) => pinned(input, { ...init, redirect: "error" });
+  const controlPath = `/trpc/${MANAGED_PROFILE_APPLY_PROCEDURE}`;
+  const controlFetch: PinnedFetch = (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    const isApply = init?.method === "POST" && url.pathname === controlPath;
+    const options = { ...init, ...(isApply ? { timeout: false } : {}) };
+    return noRedirect(input, options);
+  };
   const client = createTRPCClient<AppRouter>({
-    links: buildPinnedLinks({ ...node, endpoint: endpoint.origin }, bearer, () => noRedirect),
+    links: buildPinnedLinks({ ...node, endpoint: endpoint.origin }, bearer, () => controlFetch),
   });
   const authorization = `Bearer ${bearer}`;
   return {
     readState: async (signal) =>
       readEvidence(await client.residencyStatus.query({ node: node.name }, { signal }), node.name),
     apply: (to, from) =>
-      client.residencyApplyManagedProfile.mutate({
-        version: MANAGED_PROFILE_PROTOCOL_VERSION,
-        node: node.name,
-        to,
-        dryRun: false,
-        confirm: true,
-        ...(from === undefined ? {} : { from }),
-      }),
+      client.residencyApplyManagedProfile.mutate(
+        {
+          version: MANAGED_PROFILE_PROTOCOL_VERSION,
+          node: node.name,
+          to,
+          dryRun: false,
+          confirm: true,
+          ...(from === undefined ? {} : { from }),
+        },
+        { signal: AbortSignal.timeout(MANAGED_PROFILE_APPLY_TIMEOUT_MS) },
+      ),
     hasServingModel: async (alias, signal): Promise<boolean> => {
       const res = await noRedirect(new URL("/v1/models", endpoint), {
         headers: { authorization, "cache-control": "no-store" },
