@@ -244,6 +244,15 @@ function unavailableMetricLines(diffs: PerfMetricDiff[]): string[] {
   return items.length > 0 ? ["", "Unavailable metrics:", ...items] : [];
 }
 
+// The provenance table has no reason column, so the reasons the cells leave
+// out are listed after it (#521).
+function unavailableProvenanceLines(provenance: PerfProvenanceDiff[]): string[] {
+  const items = provenance
+    .filter((p) => p.verdict === "unavailable")
+    .map((p) => `- ${p.field}: ${mdCell(p.reason ?? "no reason recorded")}`);
+  return items.length > 0 ? ["", "Unavailable provenance:", ...items] : [];
+}
+
 export function renderPerfDiffMd(diffs: PerfMetricDiff[], meta: PerfDiffMeta): string {
   const lines = [
     `baseline: ${meta.base} (${meta.baseModel}, ${meta.baseEngine})`,
@@ -271,6 +280,7 @@ export function renderPerfDiffMd(diffs: PerfMetricDiff[], meta: PerfDiffMeta): s
       const cells = [p.field, provenanceCell(p.baseline), provenanceCell(p.candidate), p.verdict];
       lines.push(`| ${cells.join(" | ")} |`);
     }
+    lines.push(...unavailableProvenanceLines(meta.provenance));
   }
   return lines.join("\n") + "\n";
 }
