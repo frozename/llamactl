@@ -180,10 +180,11 @@ function pushWarningLines(lines: string[], warnings: readonly string[] | undefin
   }
 }
 
-// #284 (DF-11): build the age suffix for a nonterminal operation row. Only
-// when both timestamps are finite numbers does it append the started and
-// last-progress fields; otherwise it returns the empty string so older
-// agents without timestamps render the same line as before (Part of #284).
+// #284 (DF-11): build the age suffix for a nonterminal operation row. Each
+// field is appended independently: "started" when createdAtMs is a finite
+// number and "last progress" when updatedAtMs is a finite number. When
+// neither is, it returns the empty string so older agents without
+// timestamps render the same line as before (Part of #284).
 function nonterminalProgressSuffix(
   op: { createdAtMs?: number; updatedAtMs?: number },
   nowMs: number,
