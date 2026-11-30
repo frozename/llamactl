@@ -17,8 +17,9 @@
 // apply-profile is the dry-run-by-default profile switch (wired: it records an
 // operation and stops/starts workloads when run with --execute --yes).
 // cancel-operation requests an abort of one of those in-flight switches by
-// operationId; it is process-local and destructive. force-unload is the other
-// deliberate mutation here: it drives a workload through
+// operationId; it is process-local and destructive. With --dry-run it instead
+// sends one read-only residencyCancelOperationPreview query and never aborts.
+// force-unload is the other deliberate mutation here: it drives a workload through
 // the lease fence, revoking active leases and auditing any revocation as an
 // operator override (an idle unload, with no leases held, writes no lease audit
 // row). With --dry-run, force-unload instead sends one read-only
@@ -49,7 +50,7 @@ Subcommands:
   plan --node <name> --to <profile> [--from <profile>] [--json]   Read-only dry-run profile switch: budget source, victims, replacements, protected workloads or refusal. Never starts, stops, loads or writes the store.
   profiles --node <name> [--json]   Read-only listing of declared residency profiles (the --to targets for plan/apply-profile), their members (protected/disabled), pinned workloads and duplicate names. Manifests only; never reads the store, wakes a model or mutates.
   apply-profile --node <name> --to <profile> [--from <profile>] [--json]   Dry-run by default: plan and report the profile switch without touching the store. Add --execute --yes to run the switch for real (stops and starts workloads, records an operation).
-  cancel-operation <operationId> --yes [--node <name>] [--json]   Request an abort of an in-flight profile switch started by apply-profile --execute --yes in the process serving <node> (an agent serve process); it stops before its next step boundary. Process-local: a switch run in-process by a local-endpoint CLI invocation cannot be cancelled from another CLI invocation. Requires --yes.
+  cancel-operation <operationId> --yes [--node <name>] [--json] [--dry-run]   Request an abort of an in-flight profile switch started by apply-profile --execute --yes in the process serving <node> (an agent serve process); it stops before its next step boundary. Process-local: a switch run in-process by a local-endpoint CLI invocation cannot be cancelled from another CLI invocation. Requires --yes. Add --dry-run (in place of --yes) for a read-only preview via one residencyCancelOperationPreview query: what the cancel would answer (would-request-cancel / not-found / already-terminal / not-owned-by-this-process); it never delivers the abort.
   force-unload <workload> --reason <text> --yes [--node <name>] [--json] [--dry-run]   Operator override of the stop fence: revoke active leases (audited as an operator override), then stop the workload. Destructive; requires --yes. Reports the released session ids when a session registry is installed. Add --dry-run (in place of --yes) for a read-only preview via one residencyForceUnloadPreview query: the lease ids it would revoke and the session ids it would release; it never revokes, releases or stops.
   evict-idle --node <name> [--yes] [--json]   Operator-initiated idle eviction: dry by default (one residencyEvictIdle query reports the window and which residents would be evicted). Add --yes to stamp the durable idle hold on each targeted local manifest and run the fenced stop, keeping the hold only on workloads that come back evicted. Workloads with no local manifest are reported skipped (NotHeld) and never targeted. Destructive with --yes.
   release-idle <workload> [--json]   Clear the durable idle hold from a local ModelRun or ModelHost manifest so the reconciler may start it again. Reports whether the hold was released, absent, or the manifest does not exist.
@@ -97,6 +98,10 @@ export type ResidencyApplyProfileView = Omit<
 
 export type ResidencyCancelOperationView = Awaited<
   ReturnType<NodeClient["residencyCancelOperation"]["mutate"]>
+>;
+
+export type ResidencyCancelOperationPreviewView = Awaited<
+  ReturnType<NodeClient["residencyCancelOperationPreview"]["query"]>
 >;
 
 // #519 evict-idle view: tRPC strips `| undefined` from optional row fields, so
@@ -1129,6 +1134,7 @@ async function runResidencyApplyProfile(args: string[], deps: ResidencyDeps): Pr
 interface CancelOperationFlags {
   operationId: string | undefined;
   yes: boolean;
+  dryRun: boolean;
   json: boolean;
   node: string | undefined;
 }
@@ -1141,6 +1147,10 @@ function applyCancelOperationArg(args: string[], i: number, flags: CancelOperati
   }
   if (arg === "--yes") {
     flags.yes = true;
+    return { consumed: 1 };
+  }
+  if (arg === "--dry-run") {
+    flags.dryRun = true;
     return { consumed: 1 };
   }
   if (arg === "-h" || arg === "--help") {
@@ -1172,6 +1182,7 @@ function parseCancelOperationArgs(args: string[]): CancelOperationFlags | { exit
   const flags: CancelOperationFlags = {
     operationId: undefined,
     yes: false,
+    dryRun: false,
     json: false,
     node: undefined,
   };
@@ -1188,10 +1199,42 @@ function cancelOperationUsageError(flags: CancelOperationFlags): string | null {
   if ((flags.operationId ?? "") === "") {
     return `an operation id is required: llamactl residency cancel-operation <operationId> --yes\n${USAGE}`;
   }
-  if (!flags.yes) {
+  if (!flags.yes && !flags.dryRun) {
     return "refusing without --yes (cancelling aborts an in-flight profile switch at its next step boundary)";
   }
   return null;
+}
+
+function renderCancelOperationPreview(
+  json: boolean,
+  operationId: string,
+  result: ResidencyCancelOperationPreviewView,
+): number {
+  if (json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.ok ? 0 : 1;
+  }
+  if (!result.ok) {
+    process.stderr.write(`residency cancel-operation: ${result.outcome}: ${result.detail}\n`);
+    return 1;
+  }
+  process.stdout.write(
+    `Cancel preview: ${operationId} ${result.outcome}: ${result.detail}\n` +
+      "Mode: dry-run (no abort delivered, nothing stopped)\n",
+  );
+  return 0;
+}
+
+async function runCancelOperationDryRun(
+  client: NodeClient,
+  node: string,
+  operationId: string,
+  json: boolean,
+): Promise<number> {
+  const result = await withNodeQueryDeadline(node, () =>
+    client.residencyCancelOperationPreview.query({ operationId }),
+  );
+  return renderCancelOperationPreview(json, operationId, result);
 }
 
 function renderCancelOperation(
@@ -1238,6 +1281,9 @@ async function runResidencyCancelOperation(args: string[], deps: ResidencyDeps):
 
   try {
     const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
+    if (parsed.dryRun) {
+      return await runCancelOperationDryRun(client, node, operationId, parsed.json);
+    }
     const result = await client.residencyCancelOperation.mutate({
       operationId,
       confirm: true,
