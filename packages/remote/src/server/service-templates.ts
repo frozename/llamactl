@@ -160,8 +160,9 @@ ${pad}exit 1
 
 /** First-check drop-in Environment= scan. The shell is deliberately the
  *  fail-closed subset of install-systemd's parser: quotes are stripped only
- *  when they surround a whole whitespace-separated token, and EnvironmentFile=
- *  is not read. */
+ *  when they surround a whole whitespace-separated token, a scope token that
+ *  still carries a quote (part of a quoted multi-assignment) counts as off, and
+ *  EnvironmentFile= is not read. */
 function dropInScopeBlock(): string {
   return [
     '  KM_DROPINS=""',
@@ -231,8 +232,13 @@ function dropInScopeBlock(): string {
     '            case "$KM_TOK" in',
     "              *=*)",
     "                KM_KEY=${KM_TOK%%=*}",
+    '                KM_KEY=${KM_KEY#\\"}',
+    "                KM_KEY=${KM_KEY#\\'}",
     '                if [ "$KM_KEY" = "LLAMACTL_ENGINE_SCOPE" ]; then',
-    "                  KM_SCOPE=${KM_TOK#*=}",
+    '                  case "$KM_TOK" in',
+    "                    *\\\"*|*\\'*) KM_SCOPE=off ;;",
+    "                    *) KM_SCOPE=${KM_TOK#*=} ;;",
+    "                  esac",
     '                  KM_SCOPE_FROM="$KM_DROPIN"',
     "                fi",
     "                ;;",

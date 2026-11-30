@@ -71,9 +71,30 @@ function runKillModeGuard(opts: KillModeGuardRun): {
   const fakeBin = makeTempDir("llamactl-killmode-bin-");
   const argsLog = join(cgroupRoot, "systemctl-args.log");
   const systemctlPath = join(fakeBin, "systemctl");
+  // Like systemctl show, only print DropInPaths when it is one of the
+  // requested properties, so the guard has to ask for it.
   writeFileSync(
     systemctlPath,
-    '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$FAKE_ARGS_LOG"\nprintf \'%s\\n\' "$FAKE_SHOW"\nexit "${FAKE_SHOW_CODE:-0}"\n',
+    [
+      "#!/bin/sh",
+      'printf \'%s\\n\' "$*" >> "$FAKE_ARGS_LOG"',
+      "want=0",
+      'prev=""',
+      'for arg in "$@"; do',
+      '  props=""',
+      '  if [ "$prev" = "-p" ] || [ "$prev" = "--property" ]; then props=$arg; fi',
+      '  case "$arg" in --property=*) props=${arg#--property=} ;; esac',
+      '  case ",$props," in *,DropInPaths,*) want=1 ;; esac',
+      "  prev=$arg",
+      "done",
+      'if [ "$want" = 1 ]; then',
+      "  printf '%s\\n' \"$FAKE_SHOW\"",
+      "else",
+      "  printf '%s\\n' \"$FAKE_SHOW\" | grep -v '^DropInPaths=' || true",
+      "fi",
+      'exit "${FAKE_SHOW_CODE:-0}"',
+      "",
+    ].join("\n"),
   );
   chmodSync(systemctlPath, 0o755);
 
@@ -105,7 +126,14 @@ function runKillModeGuard(opts: KillModeGuardRun): {
   };
 }
 
+// The guard must request the DropInPaths property; the fake systemctl only
+// reports it when asked.
+function expectDropInPathsRequested(result: ReturnType<typeof runKillModeGuard>): void {
+  expect(result.argsLog).toMatch(/(^|\s)-p (\S*,)?DropInPaths(,\S*)?(\s|$)/m);
+}
+
 function expectScopeRefusal(result: ReturnType<typeof runKillModeGuard>, dropInPath: string): void {
+  expectDropInPathsRequested(result);
   expect(result.exitCode).toBe(1);
   expect(result.stdout).not.toContain("GUARD_PASSED");
   expect(result.stderr).toContain("refusing KillMode=mixed");
@@ -153,6 +181,7 @@ describe("renderSystemdKillModeGuard unit drop-ins (#806)", () => {
 
     const result = runKillModeGuard({ dropInPaths: [first, last] });
 
+    expectDropInPathsRequested(result);
     expect(result.exitCode).toBe(1);
     expect(result.stdout).not.toContain("GUARD_PASSED");
     expect(result.stderr).toContain(DROP_IN_REFUSAL);
@@ -166,10 +195,29 @@ describe("renderSystemdKillModeGuard unit drop-ins (#806)", () => {
 
     const result = runKillModeGuard({ dropInPaths: [missing] });
 
+    expectDropInPathsRequested(result);
     expect(result.exitCode).toBe(1);
     expect(result.stdout).not.toContain("GUARD_PASSED");
     expect(result.stderr).toContain("cannot read drop-in");
     expect(result.stderr).toContain(missing);
+  });
+
+  test("R7: a scope token inside a quoted multi-assignment does not override an earlier off", () => {
+    const dropIn = writeSingleDropIn(
+      "engine-scope.conf",
+      '[Service]\nEnvironment=LLAMACTL_ENGINE_SCOPE=off\nEnvironment="X=a LLAMACTL_ENGINE_SCOPE=on"\n',
+    );
+
+    expectScopeRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), dropIn);
+  });
+
+  test("R8: refuses a scope token opening a quoted multi-assignment", () => {
+    const dropIn = writeSingleDropIn(
+      "engine-scope.conf",
+      '[Service]\nEnvironment="LLAMACTL_ENGINE_SCOPE=on X=a"\n',
+    );
+
+    expectScopeRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), dropIn);
   });
 
   test("R6: the mixed install script checks drop-ins once, before the download and re-check", () => {
