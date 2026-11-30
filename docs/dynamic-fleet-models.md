@@ -821,6 +821,40 @@ after its workload was created is flagged on the next call, and lifting the pin 
 Coverage: `packages/cli/test/candidate-compare-qualification.test.ts` and
 `packages/mcp/test/workload-list-qualification-tool.test.ts`.
 
+### Reading the qualification flag in get workloads
+
+Since #1126 (Part of #518), `llamactl get workloads` reads this node's routing stages
+through `catalogQualificationStages` (`packages/core/src/workloadRuntime.ts`): the catalog stage,
+overlaid by `applied` and then `pin` qualification rows. With `--json`, a row whose rel is
+`experimental` or `degraded` gains `qualificationStage` (`stageFlag`,
+`packages/cli/src/commands/workload.ts`). Every other row has no key, so its JSON is
+byte-identical to before.
+
+A ModelRun is keyed by its manifest `spec.target.value`, so a Mismatch row is flagged by the rel
+it should serve, not the one running. A ModelHost is keyed by `hostedModels[0]`, as in MCP
+`llamactl.workload.list` (`packages/mcp/src/tools/reads.ts`), while its REL column still joins
+every hosted rel.
+
+Text output leaves the table header and columns unchanged. After the `warning:`, `note:` and
+`unreachable:` trailers, `writeQualificationNotes` prints one line per flagged row in row order:
+`qualification: <kind>/<name> is experimental (served only on an exact model pin)` or
+`qualification: <kind>/<name> is degraded (served but ranked behind healthy routes)`. An empty
+store prints only `No workloads registered.`
+
+The stage comes from this node's catalog and overrides file, even for a row on another node.
+`llamactl describe workload` carries the same flag (PR #1143, Part of #518), keyed the same way:
+a ModelRun by `spec.target.value`, a ModelHost by `hostedModels[0]`. For an `experimental` or
+`degraded` rel, text output prints one `Qualification: <stage> (<detail>)` line after the
+`RestartPolicy:` and `IdleHold:` lines (`writeQualificationLine`), with the same detail text as
+`get workloads`, and `--json` adds `qualificationStage` to the payload. Every other stage leaves
+its output unchanged. Its stage is also read from this node's catalog and overrides file, even for
+a workload on another node.
+
+The flag is a signal only: in both commands it never changes routing, row order, the exit code
+or any file. `get workloads --help` and `describe workload --help` describe it.
+Coverage: `packages/cli/test/workload-get-qualification.test.ts` and
+`packages/cli/test/workload-describe-qualification.test.ts`.
+
 ### Demotion
 
 The optional `demotion` block on the promotion policy carries the floors
@@ -2416,3 +2450,31 @@ lists flag tokens keeps them as declared flags. A `managed: true` spec keeps
 its list even when it is empty, because eval boots the engine from that
 spec. Provenance is collected before boot, so a `managed: true` spec whose
 port is already answering still records its declared list.
+
+### Declared HF revision in matrix provenance
+
+A matrix `ModelSpec` (`packages/eval/src/matrix/types.ts`) can declare the HF
+commit its weights were pulled at with the optional field `hf_revision`.
+`loadModels` reads the `--models` file and refuses a value that is not a string
+matching `HF_COMMIT_RE` (`packages/eval/src/perf/provenance.ts`), via
+`validateModelSpec` (`packages/eval/src/matrix/cli.ts`), with
+`invalid ModelSpec: hf_revision must be a 40-character lowercase hex commit
+hash`. The refusal happens while the specs are parsed, before the matrix db is
+opened and before any model is booted. It is the same 40-character lowercase
+hex shape that `--hf-revision` requires on eval perf and bench schedule add.
+
+The runner copies a declared hash into the provenance input
+(`matrixProvenanceInput`, `packages/eval/src/matrix/runner.ts`), and
+`collectHfRevision` records it before it looks at the gguf path. So the
+declared value wins over a revision derived from a `snapshots/<rev>/` path and
+is never checked against that path: a spec with no GGUF path (omlx), or with a
+gguf path outside the HF cache, still records `hf_revision`.
+
+Without the field the fallback is unchanged. The revision is derived from the
+last `snapshots/<rev>/` segment that is a 40-character commit. Otherwise it is
+null with a reason: `gguf path is not under an HF snapshots/<rev>/ directory`,
+the snapshot-directory reason, or `no GGUF path supplied; HF revision cannot be
+derived`. The `## Provenance` table of the matrix report then renders
+`unavailable (<reason>)`.
+
+Coverage: `packages/eval/test/matrix-provenance-declared-hf-revision.test.ts`.
