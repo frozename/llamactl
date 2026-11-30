@@ -190,6 +190,7 @@ export const ExecutionAdmissionSchema = z
       starvationBoundMs: z.number().int().min(0).max(120_000),
       maxCompletionTokens: z.number().int().positive().max(16_777_216).optional(),
       maxContextTokens: z.number().int().positive().max(16_777_216).optional(),
+      cancelDetachedLlamaCppStreams: z.boolean().optional(),
     }),
   )
   .max(16)

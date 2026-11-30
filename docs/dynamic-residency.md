@@ -356,6 +356,13 @@ Confirm the engines are idle before restarting the agent to clear a
 fence. Existing generation is allowed to finish when higher-priority
 work arrives.
 
+For a managed llama.cpp group with one native slot, set
+`cancelDetachedLlamaCppStreams: true` to close a detached response's
+upstream connection after it starts streaming. The owner requires
+native slot state from the same engine generation before closing the
+connection and holds the lease until that slot is idle. An unavailable
+or multi-slot inventory keeps the ordinary drain behavior.
+
 Disable the older `LLAMACTL_CHAT_ADMISSION_MAX_EXECUTIONS` cap on this
 agent when using groups, since queueing before routing can let all of
 that cap's permits be held by background work. Keep engine endpoints

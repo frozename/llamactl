@@ -12,6 +12,7 @@ async function slotState(
   endpoint: URL,
   hard: AbortSignal,
   transport: typeof fetch,
+  requireSingleSlot: boolean,
 ): Promise<"idle" | "busy" | undefined> {
   const signal = AbortSignal.any([hard, AbortSignal.timeout(1000)]);
   try {
@@ -27,6 +28,7 @@ async function slotState(
     if (
       signal.aborted ||
       !parsed.success ||
+      (requireSingleSlot && parsed.data.length !== 1) ||
       new Set(parsed.data.map(({ id }) => id)).size !== parsed.data.length
     )
       return undefined;
@@ -36,22 +38,27 @@ async function slotState(
   }
 }
 
-export async function cancelCountedPeerEngine(
+export async function cancelLlamaCppStream(
   dispatch: LocalEngineDispatch,
   hard: AbortSignal,
   closeTransport: () => Promise<void>,
   transport: typeof fetch = fetch,
+  requireSingleSlot = false,
 ): Promise<boolean | undefined> {
   const generationAvailable = (): boolean => !hard.aborted && dispatch.stillOwnsTarget?.() === true;
   const endpoint = new URL("/slots", dispatch.target);
   // An engine without verifiable slot state can still settle by draining normally.
-  if (!generationAvailable() || (await slotState(endpoint, hard, transport)) !== "busy")
+  if (
+    !generationAvailable() ||
+    (await slotState(endpoint, hard, transport, requireSingleSlot)) !== "busy"
+  )
     return undefined;
   if (!generationAvailable()) return undefined;
   await closeTransport();
   // Closing the HTTP stream does not itself prove the model released its slot.
   while (generationAvailable()) {
-    if ((await slotState(endpoint, hard, transport)) === "idle") return generationAvailable();
+    if ((await slotState(endpoint, hard, transport, requireSingleSlot)) === "idle")
+      return generationAvailable();
     await Bun.sleep(100);
   }
   return false;

@@ -368,6 +368,84 @@ test("a detached request keeps its residency lease until the engine finishes", a
   }
 });
 
+test.each([1, 2])(
+  "an opted-in detached llama.cpp stream handles %i native slots",
+  async (slots) => {
+    const previous = getResidencyLeaseRegistry();
+    const leases = createResidencyLeases();
+    setResidencyLeaseRegistry(leases);
+    const transportClosed = Promise.withResolvers<boolean>();
+    const confirmed = Promise.withResolvers<boolean>();
+    let slotProcessing = true;
+    let engineBody!: ReadableStreamDefaultController<Uint8Array>;
+    const transport = ((input: URL) => {
+      expect(input.pathname).toBe("/slots");
+      return Promise.resolve(
+        Response.json(
+          Array.from({ length: slots }, (_, id) => ({ id, is_processing: slotProcessing })),
+        ),
+      );
+    }) as typeof fetch;
+    const gate = createOwnerAdmission(
+      [{ ...group(18200, 18210), foregroundConcurrency: 1, cancelDetachedLlamaCppStreams: true }],
+      {
+        selectEngineTransport: () => transport,
+        inferenceHolds: {
+          begin: () => ({
+            confirmCompletion(): boolean {
+              confirmed.resolve(true);
+              return true;
+            },
+          }),
+          state: () => "current",
+        },
+      },
+    );
+    try {
+      const reply = await gate.forward(
+        dispatch(
+          18200,
+          (signal) => {
+            signal.addEventListener("abort", () => transportClosed.resolve(true), { once: true });
+            return Promise.resolve(
+              new Response(
+                new ReadableStream<Uint8Array>({
+                  start(controller): void {
+                    engineBody = controller;
+                    controller.enqueue(new TextEncoder().encode("data: {}\n\n"));
+                  },
+                }),
+                { headers: { "content-type": "text/event-stream" } },
+              ),
+            );
+          },
+          {
+            workload: "minimax",
+            pretokenizedCompletion: true,
+            stillOwnsTarget: () => true,
+          },
+        ),
+      );
+      const reader = reply!.body!.getReader();
+      expect((await reader.read()).done).toBe(false);
+      await reader.cancel();
+      expect(await Promise.race([transportClosed.promise, Bun.sleep(250).then(() => false)])).toBe(
+        slots === 1,
+      );
+      expect(leases.active("minimax")).toHaveLength(1);
+      expect(gate.snapshot()).toMatchObject([{ executing: 1, fenced: false }]);
+      if (slots === 1) slotProcessing = false;
+      else engineBody.close();
+      expect(await Promise.race([confirmed.promise, Bun.sleep(1000).then(() => false)])).toBe(true);
+      expect(leases.active("minimax")).toHaveLength(0);
+      expect(gate.snapshot()).toMatchObject([{ executing: 0, fenced: false }]);
+    } finally {
+      gate.stop();
+      setResidencyLeaseRegistry(previous);
+    }
+  },
+);
+
 test("an unconfirmed engine abort blocks unload through and after reader cancellation", async () => {
   const previous = getResidencyLeaseRegistry();
   const leases = createResidencyLeases();

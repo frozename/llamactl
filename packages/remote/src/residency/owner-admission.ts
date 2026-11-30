@@ -24,7 +24,7 @@ import type { OwnerActivity } from "./owner-activity.js";
 
 import { bearerFromHeader } from "../server/auth.js";
 import { admissionErrorResponse } from "../server/chat-admission.js";
-import { cancelCountedPeerEngine } from "./counted-peer-cancellation.js";
+import { cancelLlamaCppStream } from "./llamacpp-stream-cancellation.js";
 import { readChatInputTokens } from "./owner-chat-input-tokens.js";
 import { boundOwnerRequest, type OwnerRequestBounds } from "./owner-request-bounds.js";
 import {
@@ -46,6 +46,7 @@ interface ExecutionGroup {
   model: QueueModelRef;
   admission: ReservableRequestAdmission;
   bounds: OwnerRequestBounds;
+  cancelDetachedLlamaCppStreams: boolean;
   inferenceHolds?: InferenceHolds;
   activity?: OwnerActivity;
   allowsProfileServing?: (workload: string) => boolean;
@@ -340,13 +341,17 @@ async function forwardEngineResponse(
   finish: (confirmed: boolean) => void,
   transport: typeof fetch | undefined,
   body: string | undefined,
+  cancelDetachedStream: boolean,
 ): Promise<Response> {
   const peerChat =
     body !== undefined &&
     dispatch.pretokenizedCompletion === true &&
     "scope" in dispatch.principal &&
     dispatch.principal.service === "peer-cold";
-  const abort = peerChat ? new AbortController() : undefined;
+  const abort =
+    peerChat || (cancelDetachedStream && dispatch.pretokenizedCompletion === true)
+      ? new AbortController()
+      : undefined;
   const signal = abort === undefined ? hard : AbortSignal.any([hard, abort.signal]);
   const response = await dispatch.send(signal, body, transport);
   const isEventStream =
@@ -355,7 +360,7 @@ async function forwardEngineResponse(
   const cancel: CancelEngineBody | undefined =
     abort !== undefined && response.ok && isEventStream
       ? async (closeBody): Promise<boolean | undefined> =>
-          await cancelCountedPeerEngine(
+          await cancelLlamaCppStream(
             dispatch,
             hard,
             async (): Promise<void> => {
@@ -363,6 +368,7 @@ async function forwardEngineResponse(
               await closeBody().catch(() => undefined);
             },
             transport,
+            !peerChat,
           )
       : undefined;
   return bindEngineBody(response, dispatch, hard, finish, cancel);
@@ -453,6 +459,7 @@ async function forwardGranted(
         complete,
         transport,
         countedChat?.body,
+        hold !== undefined && group.cancelDetachedLlamaCppStreams,
       );
     } catch {
       complete(false);
@@ -661,6 +668,7 @@ export function createOwnerAdmission(
     const group: ExecutionGroup = {
       model,
       bounds: spec,
+      cancelDetachedLlamaCppStreams: spec.cancelDetachedLlamaCppStreams === true,
       ...(options.inferenceHolds === undefined ? {} : { inferenceHolds: options.inferenceHolds }),
       ...(options.activity === undefined ? {} : { activity: options.activity }),
       ...(options.allowsProfileServing === undefined
