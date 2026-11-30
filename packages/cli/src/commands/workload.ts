@@ -1761,6 +1761,27 @@ async function runGetNodeRuns(json: boolean): Promise<number> {
   return 0;
 }
 
+async function nodeRunLiveInfra(node: string): Promise<unknown> {
+  try {
+    const client = getWorkloadNodeClient(node);
+    return await withNodeQueryDeadline(node, () => client.infraList.query());
+  } catch (err) {
+    return { error: (err as Error).message };
+  }
+}
+
+function writeNodeRunKnobWarnings(
+  knobScopeWarning: string | null,
+  inertKnobWarnings: readonly string[],
+): void {
+  if (knobScopeWarning !== null) {
+    process.stdout.write(`Warning:    ${knobScopeWarning}\n`);
+  }
+  for (const w of inertKnobWarnings) {
+    process.stdout.write(`Warning:    ${w}\n`);
+  }
+}
+
 async function runDescribeNodeRun(name: string, json: boolean): Promise<number> {
   const found = noderunStore.findNodeRun(name);
   if (found === null) {
@@ -1772,16 +1793,12 @@ async function runDescribeNodeRun(name: string, json: boolean): Promise<number> 
   const manifest: noderunSchema.NodeRun = found;
   const effectivePolicy = effectiveResidencyPolicy(manifest.spec.residency);
   const knobScopeWarning = noderunSchema.nodeRunKnobScopeMismatch(manifest);
-  let liveInfra: unknown = null;
-  try {
-    const client = getWorkloadNodeClient(manifest.spec.node);
-    liveInfra = await withNodeQueryDeadline(manifest.spec.node, () => client.infraList.query());
-  } catch (err) {
-    liveInfra = { error: (err as Error).message };
-  }
+  // Part of #519: the same advisory apply prints; never refuses.
+  const inertKnobWarnings = noderunSchema.nodeRunInertKnobWarnings(manifest);
+  const liveInfra = await nodeRunLiveInfra(manifest.spec.node);
   if (json) {
     process.stdout.write(
-      `${JSON.stringify({ manifest, effectivePolicy, liveInfra, ...(knobScopeWarning !== null ? { knobScopeWarning } : {}) }, null, 2)}\n`,
+      `${JSON.stringify({ manifest, effectivePolicy, liveInfra, ...(knobScopeWarning !== null ? { knobScopeWarning } : {}), ...(inertKnobWarnings.length > 0 ? { inertKnobWarnings } : {}) }, null, 2)}\n`,
     );
     return 0;
   }
@@ -1789,9 +1806,7 @@ async function runDescribeNodeRun(name: string, json: boolean): Promise<number> 
   process.stdout.write(`Node:       ${manifest.spec.node}\n`);
   process.stdout.write(`Budget:     ${formatNodeRunBudget(manifest.spec.budget)}\n`);
   process.stdout.write(`Residency:  ${formatResidencyKnobs(effectivePolicy)}\n`);
-  if (knobScopeWarning !== null) {
-    process.stdout.write(`Warning:    ${knobScopeWarning}\n`);
-  }
+  writeNodeRunKnobWarnings(knobScopeWarning, inertKnobWarnings);
   process.stdout.write(`Infra:\n`);
   for (const item of manifest.spec.infra) {
     const flags = [

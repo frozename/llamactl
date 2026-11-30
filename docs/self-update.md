@@ -227,7 +227,12 @@ processes. It checks the cgroup again right before it writes the unit, and
 refuses when a unit that was loaded at the first check can no longer be read
 from systemd. On hosts set up with the install script, use
 `install-agent.sh?token=<token>&killMode=mixed` instead, which checks the same
-cgroup before it downloads the agent, writes the unit or registers the node.
+cgroup before it downloads the agent, writes the unit or registers the node,
+and checks it again on Linux right before it writes the unit file. A refusal
+at that second check leaves the node registered and the existing unit with its
+current KillMode. The second check fails closed: when a unit that was loaded at
+the first check can no longer be read from systemd, or `systemctl` is no
+longer found, the script refuses instead of writing a `KillMode=mixed` unit.
 `llamactl deploy-node <name> --kill-mode=mixed` mints the bootstrap token and
 prints that install one-liner with `&killMode=mixed` added.
 
