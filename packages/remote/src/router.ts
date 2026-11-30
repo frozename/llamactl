@@ -586,8 +586,9 @@ function residencyPlanFor(input: {
 // load failure means no group, so a deleted manifest never aborts the dep.
 // Only a start passes `start` (#517): an unlabelled start then falls back to
 // the catalog `residencyGroup` of its first hosted rel, the inline rel winning
-// over the stored rel; an uncatalogued rel means no group. Stops pass no
-// `start` and keep the label-only group.
+// over the stored rel, with the canonical rel looked up first and the raw
+// spelling as the fallback (#1151); no row under either spelling means no
+// group. Stops pass no `start` and keep the label-only group.
 export function directResidencyGroup(
   workload: string,
   labels: Readonly<Record<string, string>> | undefined,
@@ -613,7 +614,13 @@ export function directResidencyGroup(
     return undefined;
   }
   try {
-    return catalog.findByRel(rel)?.residencyGroup;
+    for (const candidate of directStartGroupRels(rel)) {
+      const entry = catalog.findByRel(candidate);
+      if (entry !== null) {
+        return entry.residencyGroup;
+      }
+    }
+    return undefined;
   } catch {
     return undefined;
   }
@@ -753,12 +760,18 @@ function directModelRunOpts(workload: string): DirectLifecycleOpts {
 }
 
 // The catalog residencyGroup of the rel resolveTarget returns for a ModelRun
-// start's target (#517); an unresolvable target, an uncatalogued rel or a
-// throwing resolver means no group, so a start never aborts on it.
+// start's target (#517), with the canonical rel looked up first and the raw
+// spelling as the fallback (#1151); an unresolvable target, a rel with no row
+// under either spelling or a throwing resolver means no group, so a start never
+// aborts on it.
 function catalogTargetGroup(target: string): string | undefined {
   try {
-    const rel = targetMod.resolveTarget(target);
-    return rel === null ? undefined : catalog.findByRel(rel)?.residencyGroup;
+    const resolved = targetMod.resolveTarget(target);
+    if (resolved === null) return undefined;
+    const rel = directStartGroupRels(resolved).find(
+      (candidate) => catalog.findByRel(candidate) !== null,
+    );
+    return rel === undefined ? undefined : catalog.findByRel(rel)?.residencyGroup;
   } catch {
     return undefined;
   }
@@ -788,7 +801,8 @@ function directModelRunStartOpts(
  * realpath: `./`, `//` and interior `..` spellings that stay inside the root
  * collapse to the canonical rel; a spelling that escapes the root keeps its raw
  * form. Serves the agent keep-alive gate too, mirroring the CLI's
- * `keepAliveGateRel` (#1125).
+ * `keepAliveGateRel` (#1125), and the direct-start residency-group fallback
+ * below (#517).
  */
 function agentBenchGateRel(rel: string): string {
   const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
@@ -797,6 +811,17 @@ function agentBenchGateRel(rel: string): string {
   return canon !== "" && canon !== ".." && !canon.startsWith(`..${sep}`) && !isAbsolute(canon)
     ? canon
     : rel;
+}
+
+/**
+ * Catalog lookup order for a direct-start residency-group fallback (#517),
+ * mirroring the gates above (#1151): the canonical spelling under
+ * `LLAMA_CPP_MODELS` first, so the builtin row a raw spelling hides wins, then
+ * the raw spelling, so a custom row keyed on that form still matches.
+ */
+function directStartGroupRels(rel: string): string[] {
+  const gateRel = agentBenchGateRel(rel);
+  return gateRel === rel ? [rel] : [gateRel, rel];
 }
 
 /**
