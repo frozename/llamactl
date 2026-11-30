@@ -14,6 +14,10 @@
  * - G2: a grouped custom row keyed on the raw spelling still resolves through raw fallback.
  * - G3: a padded residency-group label wins over an uncatalogued dot-spelled rel.
  * - G4: the canonical spelling still resolves the catalog group.
+ * - G5: a grouped custom row keyed on the escaped canonical form never matches a
+ *   spelling that escapes the models root (pins the root-escape guard).
+ * - G6: the first candidate with a row decides: an ungrouped canonical row beats a
+ *   grouped raw-spelling row, the same rule as router.ts directResidencyGroup.
  *
  * Every RED failure is an expect assertion: imports are static, the implementation
  * modules already exist, and no case depends on a thrown exception.
@@ -336,6 +340,35 @@ describe("profile switch catalog residency-group normalized rels", () => {
 
     const request = okRequest(built);
     expect(plannerWorkload(request, "x").group).toBe(GROUP);
+  });
+
+  test("G5: a grouped custom row keyed on the escaped canonical form never matches an escaping spelling", () => {
+    writeCustomCatalog([
+      customCatalogRow("escaped-x", "../x.gguf", `{"residencyGroup":"${GROUP}"}`),
+    ]);
+
+    expect(
+      catalogResidencyGroupOf({
+        kind: "ModelRun",
+        manifest: runManifest("escape", { target: "a/../../x.gguf" }),
+      }),
+    ).toBeUndefined();
+  });
+
+  test("G6: an ungrouped canonical row decides over a grouped raw-spelling row", () => {
+    const canonical = "custom/y.gguf";
+    const raw = `./${canonical}`;
+    writeCustomCatalog([
+      customCatalogRow("canon-y", canonical),
+      customCatalogRow("raw-y", raw, `{"residencyGroup":"${GROUP}"}`),
+    ]);
+
+    expect(
+      catalogResidencyGroupOf({
+        kind: "ModelRun",
+        manifest: runManifest("y", { target: raw }),
+      }),
+    ).toBeUndefined();
   });
 
   test("G4: the canonical spelling resolves the catalog group", () => {
