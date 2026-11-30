@@ -6,7 +6,7 @@ import { modelhostPidFile, readModelHostState } from "@llamactl/core/engines/sta
 import { resolveEnv } from "@llamactl/core/env";
 import { isRecordedPidAlive } from "@llamactl/core/pidIdentity";
 import { formatEndpoint, probeEndpointOwnership } from "@llamactl/core/probe";
-import { workloadRuntimeDir } from "@llamactl/core/workloadRuntime";
+import { catalogQualificationStages, workloadRuntimeDir } from "@llamactl/core/workloadRuntime";
 import {
   type ClusterNode,
   effectiveResidencyPolicy,
@@ -109,6 +109,13 @@ of a ModelHost (the controller that supervises it), or null for an
 unlabeled ModelHost and for every ModelRun. Each labeled ModelHost gets
 a trailing 'note:' line, because this node's controller does not
 reconcile it.
+
+A row whose rel's routing stage (the catalog stage with qualification
+pin/applied overrides, #518) is experimental or degraded gets a trailing
+'qualification:' line ("experimental" or "degraded"), and its --json row
+carries qualificationStage. The stage is read from this node's catalog and
+qualification overrides file. A ModelHost's rel is its single hosted
+model, as in MCP llamactl.workload.list.
 `;
 
 const DESCRIBE_USAGE = `Usage: llamactl describe workload <name> [--json]
@@ -984,6 +991,17 @@ interface GetHostRow {
   allowExternalBind: boolean;
   managedBy: string | null;
   nodeQuery?: NodeQueryOutcome | undefined;
+  qualificationStage?: "experimental" | "degraded";
+}
+
+// Mirrors MCP withQualificationStage (#1081): consumer signal only,
+// never changes routing, row order, or the exit code.
+function stageFlag(
+  stages: ReadonlyMap<string, string>,
+  rel: string,
+): { qualificationStage?: "experimental" | "degraded" } {
+  const stage = stages.get(rel);
+  return stage === "experimental" || stage === "degraded" ? { qualificationStage: stage } : {};
 }
 
 export async function runGet(args: string[]): Promise<number> {
@@ -1009,10 +1027,12 @@ export async function runGet(args: string[]): Promise<number> {
 
   const manifests = workloadStore.listWorkloads();
   const modelHosts = listModelHosts();
+  const stages = catalogQualificationStages(resolveEnv());
   const runRows = (await Promise.all(manifests.map(inspect))).map((row) => ({
     ...row,
     kind: "modelrun" as const,
     managedBy: null,
+    ...stageFlag(stages, row.rel),
   }));
   const hostRows = await Promise.all(
     modelHosts.map(async (manifest): Promise<GetHostRow> => {
@@ -1034,6 +1054,7 @@ export async function runGet(args: string[]): Promise<number> {
         allowExternalBind: manifest.spec.allowExternalBind === true,
         managedBy: externalManagerOf(manifest),
         nodeQuery: live.nodeQuery,
+        ...stageFlag(stages, manifest.spec.hostedModels[0]?.rel ?? ""),
       };
     }),
   );
@@ -1070,6 +1091,7 @@ export async function runGet(args: string[]): Promise<number> {
   writeExternalBindWarnings(rows);
   writeManagedByNotes(rows);
   writeUnreachableNotes(rows);
+  writeQualificationNotes(rows);
   return 0;
 }
 
@@ -1198,6 +1220,30 @@ function writeUnreachableNotes(
     process.stdout.write(
       `unreachable: ${r.kind}/${r.name} on node ${r.node}, last answered ${r.lastSeen ?? "never"}: ${r.error}\n`,
     );
+  }
+}
+
+// #518: print qualification notes for rows whose rel's routing stage is
+// experimental or degraded, after the unreachable notes so the order
+// stays writeExternalBindWarnings < writeManagedByNotes < writeUnreachableNotes < writeQualificationNotes.
+function writeQualificationNotes(
+  rows: readonly {
+    kind: string;
+    name: string;
+    qualificationStage?: "experimental" | "degraded";
+  }[],
+): void {
+  for (const r of rows) {
+    if (r.qualificationStage === undefined) continue;
+    if (r.qualificationStage === "experimental") {
+      process.stdout.write(
+        `qualification: ${r.kind}/${r.name} is experimental (served only on an exact model pin)\n`,
+      );
+    } else {
+      process.stdout.write(
+        `qualification: ${r.kind}/${r.name} is degraded (served but ranked behind healthy routes)\n`,
+      );
+    }
   }
 }
 
