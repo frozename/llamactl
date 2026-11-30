@@ -752,7 +752,9 @@ let routeMapBuildCount = 0;
 const servingVerdictCache = new Map<string, { expiresAt: number; verdict: Promise<boolean> }>();
 // #280 DF-07: ids whose last routing outcome was warming, mapped to the
 // clock instant their record expires. Read fresh by serve-registered sources
-// via servingWarmingModelIds to project a 'loading' declared state.
+// via servingWarmingModelIds to project a 'loading' declared state. Expired
+// records are swept on each new warming record, so ids that left the route map
+// (alias rename, removed workload, peer churn) do not accumulate (#367).
 const servingWarmingRecords = new Map<string, number>();
 // #280 DF-07: per-workload refcount of active route withdrawals. A workload
 // under eviction has its local routes pulled from the serving gate for the
@@ -807,7 +809,11 @@ export function servingWarmingModelIds(): ReadonlySet<string> {
 }
 
 function recordServingWarming(model: string): void {
-  servingWarmingRecords.set(model, servingReadinessNow() + servingReadinessTtlMs());
+  const now = servingReadinessNow();
+  for (const [recordedModel, expiresAt] of servingWarmingRecords) {
+    if (expiresAt <= now) servingWarmingRecords.delete(recordedModel);
+  }
+  servingWarmingRecords.set(model, now + servingReadinessTtlMs());
 }
 
 function clearServingWarming(model: string): void {
@@ -1265,6 +1271,10 @@ export function __getOpenAIProxyResponseCacheEvictTotalForTests(resolved: Resolv
 
 export function __getOpenAIProxyServingVerdictCacheSizeForTests(): number {
   return servingVerdictCache.size;
+}
+
+export function __getOpenAIProxyServingWarmingRecordCountForTests(): number {
+  return servingWarmingRecords.size;
 }
 
 export function __getOpenAIProxySlotAllocatorInUseForTests(
