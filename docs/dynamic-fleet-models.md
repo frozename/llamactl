@@ -2450,3 +2450,31 @@ lists flag tokens keeps them as declared flags. A `managed: true` spec keeps
 its list even when it is empty, because eval boots the engine from that
 spec. Provenance is collected before boot, so a `managed: true` spec whose
 port is already answering still records its declared list.
+
+### Declared HF revision in matrix provenance
+
+A matrix `ModelSpec` (`packages/eval/src/matrix/types.ts`) can declare the HF
+commit its weights were pulled at with the optional field `hf_revision`.
+`loadModels` reads the `--models` file and refuses a value that is not a string
+matching `HF_COMMIT_RE` (`packages/eval/src/perf/provenance.ts`), via
+`validateModelSpec` (`packages/eval/src/matrix/cli.ts`), with
+`invalid ModelSpec: hf_revision must be a 40-character lowercase hex commit
+hash`. The refusal happens while the specs are parsed, before the matrix db is
+opened and before any model is booted. It is the same 40-character lowercase
+hex shape that `--hf-revision` requires on eval perf and bench schedule add.
+
+The runner copies a declared hash into the provenance input
+(`matrixProvenanceInput`, `packages/eval/src/matrix/runner.ts`), and
+`collectHfRevision` records it before it looks at the gguf path. So the
+declared value wins over a revision derived from a `snapshots/<rev>/` path and
+is never checked against that path: a spec with no GGUF path (omlx), or with a
+gguf path outside the HF cache, still records `hf_revision`.
+
+Without the field the fallback is unchanged. The revision is derived from the
+last `snapshots/<rev>/` segment that is a 40-character commit. Otherwise it is
+null with a reason: `gguf path is not under an HF snapshots/<rev>/ directory`,
+the snapshot-directory reason, or `no GGUF path supplied; HF revision cannot be
+derived`. The `## Provenance` table of the matrix report then renders
+`unavailable (<reason>)`.
+
+Coverage: `packages/eval/test/matrix-provenance-declared-hf-revision.test.ts`.
