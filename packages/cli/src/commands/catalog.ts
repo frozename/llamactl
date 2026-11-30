@@ -106,6 +106,20 @@ async function fetchCatalogEntries(scope: Scope): Promise<CuratedModel[] | null>
   }
 }
 
+/** Mirrors MCP withQualificationStage (#1133) and workload stageFlag
+ *  (#1126): a consumer signal only (#518). It never changes routing, row
+ *  order or the exit code, and the stage map is node-local. An unflagged
+ *  entry is returned as-is so it serialises byte-identically. */
+function withListQualificationStage(
+  entry: CuratedModel,
+  stages: ReadonlyMap<string, string>,
+): CuratedModel | (CuratedModel & { qualificationStage: "experimental" | "degraded" }) {
+  const stage = stages.get(entry.rel);
+  return stage === "experimental" || stage === "degraded"
+    ? { ...entry, qualificationStage: stage }
+    : entry;
+}
+
 async function runList(args: string[]): Promise<number> {
   const parsed = parseList(args);
   if ("error" in parsed) {
@@ -121,7 +135,17 @@ async function runList(args: string[]): Promise<number> {
   if (entries === null) return 1;
 
   if (parsed.format === "json") {
-    process.stdout.write(`${JSON.stringify(entries, null, 2)}\n`);
+    // The stage map is node-local, so a remote `--node <node>` result (the
+    // router's catalogList rows, which carry `installed`) stays unannotated,
+    // as in runPromotions. Part of #518.
+    const stages = isLocalDispatch()
+      ? workloadRuntime.catalogQualificationStages(envMod.resolveEnv())
+      : undefined;
+    const rows =
+      stages === undefined
+        ? entries
+        : entries.map((entry) => withListQualificationStage(entry, stages));
+    process.stdout.write(`${JSON.stringify(rows, null, 2)}\n`);
     return 0;
   }
 
@@ -137,6 +161,10 @@ const USAGE = `Usage: llamactl catalog <subcommand>
 Subcommands:
   list [all|builtin|custom] [--json|--tsv]
       Print catalog rows. Default scope: all. Default format: tsv.
+      With --json on the local node, a row whose rel's routing stage
+      (catalog stage with qualification pin/applied overrides, #518) is
+      experimental or degraded carries qualificationStage; the TSV is
+      unchanged.
 
   status <rel> [--json]
       Inspect a rel: catalog membership, layered class resolution
