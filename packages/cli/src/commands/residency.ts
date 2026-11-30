@@ -17,11 +17,14 @@
 // apply-profile is the dry-run-by-default profile switch (wired: it records an
 // operation and stops/starts workloads when run with --execute --yes).
 // cancel-operation requests an abort of one of those in-flight switches by
-// operationId; it is process-local and destructive. force-unload is the other
-// deliberate mutation here: it drives a workload through
+// operationId; it is process-local and destructive. With --dry-run it instead
+// sends one read-only residencyCancelOperationPreview query and never aborts.
+// force-unload is the other deliberate mutation here: it drives a workload through
 // the lease fence, revoking active leases and auditing any revocation as an
 // operator override (an idle unload, with no leases held, writes no lease audit
-// row). evict-idle is the operator-initiated idle eviction (#519): dry by
+// row). With --dry-run, force-unload instead sends one read-only
+// residencyForceUnloadPreview query and never revokes, releases or stops.
+// evict-idle is the operator-initiated idle eviction (#519): dry by
 // default (one residencyEvictIdle query), and with --yes it stamps the durable
 // idle hold on each targeted LOCAL manifest before the fenced stop, keeping it
 // only on rows that come back evicted; release-idle clears that hold. Workloads
@@ -53,8 +56,8 @@ Subcommands:
   apply-profile --node <name> --to <profile> [--from <profile>] [--managed] [--json]   Dry-run by default. Use --managed on a managed owner. Add --execute --yes to run the switch and record an operation.
   load <workload> --node <name> [--execute --yes] [--json]   Preview loading an enabled workload on its managed owner. Execution uses the owner admission and readiness gates.
   unload <workload> --node <name> [--wait-seconds <1-60>] [--execute --yes] [--json]   Preview stopping an idle, unprotected workload on its managed owner. A wait drains active leases before stopping. Execution leaves the desired manifest enabled, so eligible workloads can load again.
-  cancel-operation <operationId> --yes [--node <name>] [--json]   Request an abort of an in-flight profile switch started by apply-profile --execute --yes in the process serving <node> (an agent serve process); it stops before its next step boundary. Process-local: a switch run in-process by a local-endpoint CLI invocation cannot be cancelled from another CLI invocation. Requires --yes.
-  force-unload <workload> --reason <text> --yes [--node <name>] [--json]   Operator override of the stop fence: revoke active leases (audited as an operator override), then stop the workload. Destructive; requires --yes. Reports the released session ids when a session registry is installed.
+  cancel-operation <operationId> --yes [--node <name>] [--json] [--dry-run]   Request an abort of an in-flight profile switch started by apply-profile --execute --yes in the process serving <node> (an agent serve process); it stops before its next step boundary. Process-local: a switch run in-process by a local-endpoint CLI invocation cannot be cancelled from another CLI invocation. Requires --yes. Add --dry-run (in place of --yes) for a read-only preview via one residencyCancelOperationPreview query: what the cancel would answer (would-request-cancel / not-found / already-terminal / not-owned-by-this-process); it never delivers the abort.
+  force-unload <workload> --reason <text> --yes [--node <name>] [--json] [--dry-run]   Operator override of the stop fence: revoke active leases (audited as an operator override), then stop the workload. Destructive; requires --yes. Reports the released session ids when a session registry is installed. Add --dry-run (in place of --yes) for a read-only preview via one residencyForceUnloadPreview query: the lease ids it would revoke and the session ids it would release; it never revokes, releases or stops.
   evict-idle --node <name> [--yes] [--json]   Operator-initiated idle eviction: dry by default (one residencyEvictIdle query reports the window and which residents would be evicted). Add --yes to stamp the durable idle hold on each targeted local manifest and run the fenced stop, keeping the hold only on workloads that come back evicted. Workloads with no local manifest are reported skipped (NotHeld) and never targeted. Destructive with --yes.
   release-idle <workload> [--json]   Clear the durable idle hold from a local ModelRun or ModelHost manifest so the reconciler may start it again. Reports whether the hold was released, absent, or the manifest does not exist.
   release-session <sessionId> --yes [--force] [--node <name>] [--json]   Operator release of one session binding by id: drops only the binding; the DF-05 leases of in-flight requests stay held, so LeasesActive still fences their stop. An idle binding drops; an in-flight binding refuses unless --force is given. Requires --yes.
@@ -81,6 +84,10 @@ export type ResidencyForceUnloadView = Awaited<
   ReturnType<NodeClient["residencyForceUnload"]["mutate"]>
 >;
 
+export type ResidencyForceUnloadPreviewView = Awaited<
+  ReturnType<NodeClient["residencyForceUnloadPreview"]["query"]>
+>;
+
 type ResidencyApplyProfileRefusalView = {
   reason: string;
   detail: string;
@@ -97,6 +104,10 @@ export type ResidencyApplyProfileView = Omit<
 
 export type ResidencyCancelOperationView = Awaited<
   ReturnType<NodeClient["residencyCancelOperation"]["mutate"]>
+>;
+
+export type ResidencyCancelOperationPreviewView = Awaited<
+  ReturnType<NodeClient["residencyCancelOperationPreview"]["query"]>
 >;
 
 // #519 evict-idle view: tRPC strips `| undefined` from optional row fields, so
@@ -183,6 +194,7 @@ export function renderResidencyStatus(s: ResidencyRenderInput, nowMs: number = D
   pushEffectivePolicyLine(lines, s.effectivePolicy);
   pushWarningLines(lines, s.knobScopeWarnings);
   pushWarningLines(lines, s.invalidNodeRunWarnings);
+  pushWarningLines(lines, s.inertKnobWarnings);
   lines.push(`Budget:     ${s.budget.memoryGiB.toFixed(1)} GiB (source: ${s.budget.source})`);
   if (!s.store.present) {
     lines.push(`Store:      not present at ${s.store.path} (scope: serving-process)`);
@@ -631,6 +643,56 @@ function renderPlanStepLines(steps: ResidencyPlanView["steps"]): string[] {
   return ["Steps:", ...steps.map((step, i) => formatPlanStep(step, i))];
 }
 
+function renderPlanReservationLines(plan: ResidencyPlanView): string[] {
+  // No store property at all (older agent omits it).
+  if (plan.store === undefined) {
+    return [];
+  }
+  // Store does not apply to this node — skip the block entirely.
+  if (plan.storeAppliesToNode === false) {
+    return [];
+  }
+  const store = plan.store;
+  // Unreadable store: the refusal detail already names the error.
+  if ("error" in store) {
+    return [];
+  }
+  // Store file absent.
+  if (!store.present) {
+    return [renderResidencyPlanLabel("Reservations:", "none (no residency store)")];
+  }
+  // Readable store with no pending operations.
+  if (store.nonterminalCount === 0 && store.nonterminal.length === 0) {
+    return [renderResidencyPlanLabel("Reservations:", "none")];
+  }
+  // Readable store with pending nonterminal operations.
+  const lines: string[] = [
+    renderResidencyPlanLabel("Reservations:", `${String(store.nonterminalCount)} pending`),
+  ];
+  for (const row of store.nonterminal) {
+    const reservationGiB = row.reservationGiB;
+    const gib =
+      typeof reservationGiB === "number" && Number.isFinite(reservationGiB)
+        ? `${reservationGiB.toFixed(1)} GiB`
+        : "unknown GiB";
+    lines.push(`  ${row.operationId}  ${row.model}  ${row.phase} -> ${row.targetState}  ${gib}`);
+  }
+  return lines;
+}
+
+function renderPlanDeadlineLines(plan: ResidencyPlanView): string[] {
+  // Only on ok, non-noop plans with a valid deadline.
+  if (
+    plan.ok &&
+    !plan.noop &&
+    typeof plan.deadlineMs === "number" &&
+    Number.isFinite(plan.deadlineMs)
+  ) {
+    return [renderResidencyPlanLabel("Deadline:", new Date(plan.deadlineMs).toISOString())];
+  }
+  return [];
+}
+
 export function renderResidencyPlan(
   req: { node: string; to: string; from: string | null },
   plan: ResidencyPlanView,
@@ -650,6 +712,7 @@ export function renderResidencyPlan(
     );
   }
   lines.push(...renderPlanInFlightLines(plan));
+  lines.push(...renderPlanReservationLines(plan));
   if (plan.ok) {
     lines.push(renderResidencyPlanLabel("Result:", plan.noop ? "ok (noop)" : "ok"));
     lines.push(renderResidencyPlanLabel("Victims:", joinPlanList(plan.victims)));
@@ -661,6 +724,7 @@ export function renderResidencyPlan(
     lines.push(renderResidencyPlanLabel("After:", `${plan.afterGiB.toFixed(1)} GiB`));
     lines.push(renderResidencyPlanLabel("Peak:", `${plan.peakGiB.toFixed(1)} GiB`));
     lines.push(...renderPlanStepLines(plan.steps));
+    lines.push(...renderPlanDeadlineLines(plan));
     if (plan.storeAppliesToNode === false) {
       lines.push(
         renderResidencyPlanLabel(
@@ -1110,6 +1174,7 @@ async function runResidencyApplyProfile(args: string[], deps: ResidencyDeps): Pr
 interface CancelOperationFlags {
   operationId: string | undefined;
   yes: boolean;
+  dryRun: boolean;
   json: boolean;
   node: string | undefined;
 }
@@ -1122,6 +1187,10 @@ function applyCancelOperationArg(args: string[], i: number, flags: CancelOperati
   }
   if (arg === "--yes") {
     flags.yes = true;
+    return { consumed: 1 };
+  }
+  if (arg === "--dry-run") {
+    flags.dryRun = true;
     return { consumed: 1 };
   }
   if (arg === "-h" || arg === "--help") {
@@ -1153,6 +1222,7 @@ function parseCancelOperationArgs(args: string[]): CancelOperationFlags | { exit
   const flags: CancelOperationFlags = {
     operationId: undefined,
     yes: false,
+    dryRun: false,
     json: false,
     node: undefined,
   };
@@ -1169,10 +1239,42 @@ function cancelOperationUsageError(flags: CancelOperationFlags): string | null {
   if ((flags.operationId ?? "") === "") {
     return `an operation id is required: llamactl residency cancel-operation <operationId> --yes\n${USAGE}`;
   }
-  if (!flags.yes) {
+  if (!flags.yes && !flags.dryRun) {
     return "refusing without --yes (cancelling aborts an in-flight profile switch at its next step boundary)";
   }
   return null;
+}
+
+function renderCancelOperationPreview(
+  json: boolean,
+  operationId: string,
+  result: ResidencyCancelOperationPreviewView,
+): number {
+  if (json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.ok ? 0 : 1;
+  }
+  if (!result.ok) {
+    process.stderr.write(`residency cancel-operation: ${result.outcome}: ${result.detail}\n`);
+    return 1;
+  }
+  process.stdout.write(
+    `Cancel preview: ${operationId} ${result.outcome}: ${result.detail}\n` +
+      "Mode: dry-run (no abort delivered, nothing stopped)\n",
+  );
+  return 0;
+}
+
+async function runCancelOperationDryRun(
+  client: NodeClient,
+  node: string,
+  operationId: string,
+  json: boolean,
+): Promise<number> {
+  const result = await withNodeQueryDeadline(node, () =>
+    client.residencyCancelOperationPreview.query({ operationId }),
+  );
+  return renderCancelOperationPreview(json, operationId, result);
 }
 
 function renderCancelOperation(
@@ -1219,6 +1321,9 @@ async function runResidencyCancelOperation(args: string[], deps: ResidencyDeps):
 
   try {
     const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
+    if (parsed.dryRun) {
+      return await runCancelOperationDryRun(client, node, operationId, parsed.json);
+    }
     const result = await client.residencyCancelOperation.mutate({
       operationId,
       confirm: true,
@@ -1234,6 +1339,7 @@ interface ForceUnloadFlags {
   workload: string | undefined;
   reason: string | undefined;
   yes: boolean;
+  dryRun: boolean;
   json: boolean;
   node: string | undefined;
 }
@@ -1249,6 +1355,10 @@ function applyForceUnloadArg(args: string[], i: number, flags: ForceUnloadFlags)
   }
   if (arg === "--yes") {
     flags.yes = true;
+    return { consumed: 1 };
+  }
+  if (arg === "--dry-run") {
+    flags.dryRun = true;
     return { consumed: 1 };
   }
   if (arg === "-h" || arg === "--help") {
@@ -1288,6 +1398,7 @@ function parseForceUnloadArgs(args: string[]): ForceUnloadFlags | { exit: number
     workload: undefined,
     reason: undefined,
     yes: false,
+    dryRun: false,
     json: false,
     node: undefined,
   };
@@ -1312,7 +1423,7 @@ function forceUnloadUsageError(flags: ForceUnloadFlags): string | null {
   if (reason.length > 200) {
     return "--reason must be at most 200 characters";
   }
-  if (!flags.yes) {
+  if (!flags.yes && !flags.dryRun) {
     return `refusing without --yes (a forced unload revokes active leases on ${workload})`;
   }
   return null;
@@ -1340,6 +1451,46 @@ function renderForceUnload(r: ResidencyForceUnloadView): string {
   return `${lines.join("\n")}\n`;
 }
 
+function previewIdList(ids: readonly string[]): string {
+  return ids.length === 0 ? "none" : ids.join(", ");
+}
+
+function renderForceUnloadPreview(
+  r: Extract<ResidencyForceUnloadPreviewView, { ok: true }>,
+): string {
+  const head =
+    `Forced unload preview: ${r.workload} (kind ${r.kind}, epoch ${String(r.currentEpoch)}, ` +
+    `would revoke ${String(r.wouldRevoke.length)} lease(s), source ${r.source}, reason ${r.reason})`;
+  return `${[
+    head,
+    `Would revoke: ${previewIdList(r.wouldRevoke)}`,
+    `Would release: ${previewIdList(r.wouldReleaseSessions)}`,
+    "Mode: dry-run (no leases revoked, no sessions released, nothing stopped)",
+  ].join("\n")}\n`;
+}
+
+async function runForceUnloadDryRun(
+  client: NodeClient,
+  node: string,
+  workload: string,
+  reason: string,
+  json: boolean,
+): Promise<number> {
+  const result = await withNodeQueryDeadline(node, () =>
+    client.residencyForceUnloadPreview.query({ workload, reason }),
+  );
+  if (json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.ok ? 0 : 1;
+  }
+  if (!result.ok) {
+    process.stderr.write(`residency force-unload: ${result.reason}: ${result.detail}\n`);
+    return 1;
+  }
+  process.stdout.write(renderForceUnloadPreview(result));
+  return 0;
+}
+
 async function runResidencyForceUnload(args: string[], deps: ResidencyDeps): Promise<number> {
   const parsed = parseForceUnloadArgs(args);
   if ("exit" in parsed) return parsed.exit;
@@ -1364,6 +1515,9 @@ async function runResidencyForceUnload(args: string[], deps: ResidencyDeps): Pro
 
   try {
     const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
+    if (parsed.dryRun) {
+      return await runForceUnloadDryRun(client, node, workload, reason, parsed.json);
+    }
     const result = await client.residencyForceUnload.mutate({ workload, reason, confirm: true });
     if (parsed.json) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
@@ -1448,12 +1602,15 @@ function notHeldRow(workload: string, dir: string): EvictIdleRow {
   };
 }
 
-function renderEvictIdleRow(row: EvictIdleRow): string {
+function renderEvictIdleRow(row: EvictIdleRow, nowMs: number): string {
   const cols = [row.workload];
   if (row.action === "skipped") {
     cols.push("skipped");
     if (row.reason !== undefined) cols.push(row.reason);
     if (row.detail !== undefined) cols.push(row.detail);
+    if (typeof row.dueAtMs === "number" && Number.isFinite(row.dueAtMs) && row.dueAtMs > nowMs) {
+      cols.push(`due in ${formatMs(row.dueAtMs - nowMs)}`);
+    }
   } else {
     cols.push(row.action);
     if (row.kind !== undefined) cols.push(row.kind);
@@ -1465,6 +1622,7 @@ function renderEvictIdle(
   dryRun: boolean,
   windowSeconds: number,
   rows: readonly EvictIdleRow[],
+  nowMs: number,
 ): string {
   const head = dryRun
     ? `Idle eviction (dry run): window ${String(windowSeconds)}s`
@@ -1473,7 +1631,7 @@ function renderEvictIdle(
   if (rows.length === 0) {
     lines.push("  no ready workloads");
   } else {
-    for (const row of rows) lines.push(renderEvictIdleRow(row));
+    for (const row of rows) lines.push(renderEvictIdleRow(row, nowMs));
   }
   return `${lines.join("\n")}\n`;
 }
@@ -1513,12 +1671,13 @@ function emitEvictView(
   dryRun: boolean,
   windowSeconds: number,
   rows: readonly EvictIdleRow[],
+  nowMs: number,
 ): void {
   if (json) {
     process.stdout.write(`${JSON.stringify({ ok: true, dryRun, windowSeconds, rows }, null, 2)}\n`);
     return;
   }
-  process.stdout.write(renderEvictIdle(dryRun, windowSeconds, rows));
+  process.stdout.write(renderEvictIdle(dryRun, windowSeconds, rows, nowMs));
 }
 
 function stampEvictHolds(
@@ -1562,6 +1721,7 @@ async function runWetEvict(
   candidates: readonly EvictCandidate[],
   notHeld: readonly EvictIdleRow[],
   json: boolean,
+  nowMs: number,
 ): Promise<number> {
   const stamped = stampEvictHolds(candidates, stampIso, dir);
   let wet: EvictIdleResult;
@@ -1584,7 +1744,7 @@ async function runWetEvict(
     return 1;
   }
   keepOnlyEvictedHolds(candidates, wet.rows, dir);
-  emitEvictView(json, false, wet.windowSeconds, [...wet.rows, ...notHeld]);
+  emitEvictView(json, false, wet.windowSeconds, [...wet.rows, ...notHeld], nowMs);
   return wet.rows.some((row) => row.reason === "StopFailed") ? 1 : 0;
 }
 
@@ -1617,9 +1777,10 @@ async function runResidencyEvictIdle(args: string[], deps: ResidencyDeps): Promi
     return 1;
   }
 
+  const nowMs = now().getTime();
   const { display, notHeld, candidates } = classifyEvictRows(dry.rows, dir);
   if (!parsed.yes || candidates.length === 0) {
-    emitEvictView(parsed.json, true, dry.windowSeconds, display);
+    emitEvictView(parsed.json, true, dry.windowSeconds, display, nowMs);
     return 0;
   }
   return await runWetEvict(
@@ -1630,6 +1791,7 @@ async function runResidencyEvictIdle(args: string[], deps: ResidencyDeps): Promi
     candidates,
     notHeld,
     parsed.json,
+    nowMs,
   );
 }
 

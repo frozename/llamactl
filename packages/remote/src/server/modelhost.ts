@@ -65,7 +65,7 @@ import { currentSessionRefcounts } from "@llamactl/core/residency/sessions";
 import { type WorkloadKey, workloadRuntimeDir } from "@llamactl/core/workloadRuntime";
 import { type ChildProcess, spawn as nodeSpawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 
@@ -115,7 +115,8 @@ import { currentNativeOmlxOwner } from "./omlx-native-owner.js";
 /**
  * Label marking ModelHosts that share exclusive memory on a node (#557 S5):
  * membership is the trimmed label, else the catalog `residencyGroup` of the
- * first hosted rel (#517); a label always wins, and an uncatalogued,
+ * first hosted rel, whose canonical spelling under `LLAMA_CPP_MODELS` is tried
+ * first with a raw-spelling fallback (#517); a label always wins, and an uncatalogued,
  * unlabelled host has no group. At most one host per group may hold the
  * group's memory at a time, so startModelHost refuses a same-group start
  * while a peer is Running, Starting, or unverifiable (Unknown).
@@ -176,7 +177,9 @@ export interface StartModelHostOptions {
   engineScope?: EngineScopeLauncher | null;
   /** #517: optional test seam for catalog-based residency-group lookup.
    *  When undefined, production uses `catalog.findByRel(rel)?.residencyGroup`
-   *  on the first hosted model's rel. The seam must trim and treat blank as
+   *  on the first hosted model's rel. The rel it receives is the canonical
+   *  spelling under `LLAMA_CPP_MODELS`, tried first, with the raw spelling as a
+   *  fallback (#517). The seam must trim and treat blank as
    *  undefined, matching the label normalizer. */
   catalogGroupOf?: (rel: string) => string | undefined;
 }
@@ -2292,23 +2295,47 @@ async function launchModelHost(
   }
 }
 
+// #517: canonical spelling of a hosted rel under the models root, mirroring
+// `agentBenchGateRel` in the router and the CLI's `keepAliveGateRel`. It is
+// deliberately lexical with no realpath: `./`, `//` and interior `..` spellings
+// that stay inside the root collapse to the canonical rel, because that is the
+// file the engine opens. A spelling that escapes the root (or normalizes to
+// nothing) keeps its raw form — for a libosmos candidate validateSpec has
+// already refused an escaping rel by here, so that fallback only bites for
+// stored peers and for engines without that validation.
+function residencyGateRel(rel: string, modelsRoot: string | undefined): string {
+  if (!modelsRoot) return rel;
+  const canon = relative(resolve(modelsRoot), resolve(join(modelsRoot, rel)));
+  return canon !== "" && canon !== ".." && !canon.startsWith(`..${sep}`) && !isAbsolute(canon)
+    ? canon
+    : rel;
+}
+
 // #517: derive the residency group for a ModelHost: the trimmed label wins
 // when present (including a label naming an undeclared group), otherwise the
-// catalog `residencyGroup` of the first hosted model's rel. A missing rel,
+// catalog `residencyGroup` of the first hosted model's rel, looked up by its
+// canonical spelling under the models root first and by the raw spelling as a
+// fallback for custom rows keyed on it (#517). A missing rel,
 // an undefined or blank catalog value, or a throwing lookup returns undefined,
 // so the guard never aborts a start on the catalog.
 function modelHostResidencyGroup(
   manifest: ModelHostManifest,
   lookup: (rel: string) => string | undefined,
+  modelsRoot: string | undefined,
 ): string | undefined {
   const label = residencyGroupLabelOf(manifest.metadata.labels);
   if (label !== undefined) return label;
   const firstHostedModel = manifest.spec.hostedModels[0];
   if (!firstHostedModel) return undefined;
+  const rel = firstHostedModel.rel;
+  const canon = residencyGateRel(rel, modelsRoot);
   try {
-    const result = lookup(firstHostedModel.rel);
-    const trimmed = typeof result === "string" ? result.trim() : "";
-    return trimmed.length > 0 ? trimmed : undefined;
+    for (const candidate of canon === rel ? [rel] : [canon, rel]) {
+      const result = lookup(candidate);
+      const trimmed = typeof result === "string" ? result.trim() : "";
+      if (trimmed.length > 0) return trimmed;
+    }
+    return undefined;
   } catch {
     return undefined;
   }
@@ -2360,7 +2387,8 @@ function residencyPeerState(
 // peer's starting record is written only after prepareLaunch and spawn — a known
 // limit; a per-group lock file under the runtime dir is out of scope.
 // Membership is the trimmed label, else the catalog residencyGroup of the
-// first hosted rel; a label wins, and an uncatalogued, unlabelled host has
+// first hosted rel, canonicalized under `LLAMA_CPP_MODELS` with a raw-spelling
+// fallback (#517); a label wins, and an uncatalogued, unlabelled host has
 // no group.
 function residencyGroupConflict(
   manifest: ModelHostManifest,
@@ -2370,11 +2398,12 @@ function residencyGroupConflict(
   const lookup =
     opts.catalogGroupOf ??
     ((rel: string): string | undefined => catalog.findByRel(rel)?.residencyGroup);
-  const group = modelHostResidencyGroup(manifest, lookup);
+  const modelsRoot = resolved.LLAMA_CPP_MODELS;
+  const group = modelHostResidencyGroup(manifest, lookup, modelsRoot);
   if (group === undefined) return null;
   for (const peer of listModelHosts(opts.workloadsDir)) {
     if (peer.metadata.name === manifest.metadata.name) continue;
-    const peerGroup = modelHostResidencyGroup(peer, lookup);
+    const peerGroup = modelHostResidencyGroup(peer, lookup, modelsRoot);
     if (peerGroup === undefined || peerGroup !== group) continue;
     const state = residencyPeerState({ name: peer.metadata.name }, opts, resolved);
     if (state !== null) {

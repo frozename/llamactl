@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
-import { env as envMod, presets } from "@llamactl/core";
+import { env as envMod, presets, workloadRuntime } from "@llamactl/core";
 import {
   agentConfig,
   type ClusterNode,
@@ -16,6 +16,7 @@ import {
   PRESET_ENUM,
   PROFILE_ENUM,
   SERVER_SLUG,
+  withQualificationStage,
   type WorkloadDeleteDryRunResult,
 } from "./shared.js";
 
@@ -351,13 +352,22 @@ function registerWorkloadDelete(server: McpServer): void {
   );
 }
 
+/** Routing stages for the promote results: the catalog stage with the
+ *  qualification `pin`/`applied` overrides overlaid (#518). Overlay rules stay
+ *  in core (`catalogQualificationStages`). */
+function promotionStages(
+  resolved: ReturnType<typeof envMod.resolveEnv>,
+): ReadonlyMap<string, string> {
+  return workloadRuntime.catalogQualificationStages(resolved);
+}
+
 function registerCatalogPromote(server: McpServer): void {
   server.registerTool(
     "llamactl.catalog.promote",
     {
       title: "Promote a rel to a (profile, preset) slot",
       description:
-        "Write a preset override so `llamactl resolve --preset <preset>` on `--profile <profile>` picks this rel. Accepts `dryRun: true` to preview without writing.",
+        "Write a preset override so `llamactl resolve --preset <preset>` on `--profile <profile>` picks this rel. Accepts `dryRun: true` to preview without writing. Rows and the prior/next previews whose rel's routing stage (catalog stage with qualification pin/applied overrides, #518) is experimental or degraded carry `qualificationStage`: an experimental promotion is inert (resolvePreset skips it) and a degraded one is still served but demoted. Other rows are unchanged.",
       inputSchema: {
         profile: PROFILE_ENUM,
         preset: PRESET_ENUM,
@@ -370,12 +380,13 @@ function registerCatalogPromote(server: McpServer): void {
       const resolved = envMod.resolveEnv();
       const file = resolved.LOCAL_AI_PRESET_OVERRIDES_FILE;
       const before = presets.readPresetOverrides(file);
+      const stages = promotionStages(resolved);
       if (dryRun) {
-        const payload = promoteDryRunPayload(file, before, profile, preset, rel);
+        const payload = promoteDryRunPayload(file, before, profile, preset, rel, stages);
         appendAudit({ server: SERVER_SLUG, tool: "llamactl.catalog.promote", input, dryRun: true });
         return toTextContent(payload);
       }
-      return promoteWet(input, profile, preset, rel, file);
+      return promoteWet(input, profile, preset, rel, file, stages);
     },
   );
 }
@@ -386,24 +397,25 @@ function promoteDryRunPayload(
   profile: z.infer<typeof PROFILE_ENUM>,
   preset: z.infer<typeof PRESET_ENUM>,
   rel: string,
+  stages: ReadonlyMap<string, string>,
 ): Record<string, unknown> {
   const prior = before.find((r) => r.profile === profile && r.preset === preset);
+  const preview = {
+    dryRun: true,
+    file,
+    prior: prior ? withQualificationStage(prior, stages) : null,
+    next: withQualificationStage({ profile, preset, rel }, stages),
+  };
   const refused = presets.presetPromotionRefusal(rel);
   if (refused !== null) {
     return {
-      dryRun: true,
-      file,
-      prior: prior ?? null,
-      next: { profile, preset, rel },
+      ...preview,
       refused,
       message: `would refuse (${profile}, ${preset}) → ${rel}: ${refused}`,
     };
   }
   return {
-    dryRun: true,
-    file,
-    prior: prior ?? null,
-    next: { profile, preset, rel },
+    ...preview,
     message: prior
       ? `would replace ${prior.rel} with ${rel} for (${profile}, ${preset})`
       : `would add (${profile}, ${preset}) → ${rel}`,
@@ -421,6 +433,7 @@ function promoteWet(
   preset: z.infer<typeof PRESET_ENUM>,
   rel: string,
   file: string,
+  stages: ReadonlyMap<string, string>,
 ): ReturnType<typeof toTextContent> {
   try {
     presets.writePresetOverride(profile, preset, rel);
@@ -446,7 +459,10 @@ function promoteWet(
     dryRun: false,
     result: { ok: true, rows: after.length },
   });
-  return toTextContent({ ok: true, promotions: after });
+  return toTextContent({
+    ok: true,
+    promotions: presets.flagPromotionStages(after, stages),
+  });
 }
 
 function registerCatalogPromoteDelete(server: McpServer): void {
@@ -455,7 +471,7 @@ function registerCatalogPromoteDelete(server: McpServer): void {
     {
       title: "Clear a (profile, preset) promotion",
       description:
-        "Remove the override row at (profile, preset). No-op if absent. Accepts `dryRun: true`.",
+        "Remove the override row at (profile, preset). No-op if absent. Accepts `dryRun: true`. Rows and the dry-run prior preview whose rel's routing stage (catalog stage with qualification pin/applied overrides, #518) is experimental or degraded carry `qualificationStage`: an experimental promotion is inert (resolvePreset skips it) and a degraded one is still served but demoted. Other rows are unchanged.",
       inputSchema: {
         profile: PROFILE_ENUM,
         preset: PRESET_ENUM,
@@ -477,7 +493,7 @@ function registerCatalogPromoteDelete(server: McpServer): void {
         });
         return toTextContent({
           dryRun: true,
-          prior: match ?? null,
+          prior: match ? withQualificationStage(match, promotionStages(resolved)) : null,
           message: match
             ? `would remove (${profile}, ${preset}) → ${match.rel}`
             : `no promotion found for (${profile}, ${preset}) — no-op`,
@@ -492,7 +508,11 @@ function registerCatalogPromoteDelete(server: McpServer): void {
         dryRun: false,
         result: { removed, rows: after.length },
       });
-      return toTextContent({ ok: true, removed, promotions: after });
+      return toTextContent({
+        ok: true,
+        removed,
+        promotions: presets.flagPromotionStages(after, promotionStages(resolved)),
+      });
     },
   );
 }

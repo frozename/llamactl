@@ -188,9 +188,13 @@ async function readGateInput(req: Request, peerCold: boolean): Promise<GateInput
   if (req.body === null || !isJsonContentType(req.headers.get("content-type"))) {
     return { bodyText: null, body: null, model: null };
   }
-  const bodyText = peerCold
-    ? await readPeerText(req, PEER_COLD_MAX_BODY_BYTES, req.signal)
-    : await req.text();
+  const read = peerCold ? null : await openaiProxy.readBoundedJsonBodyText(req);
+  const bodyText =
+    read === null
+      ? await readPeerText(req, PEER_COLD_MAX_BODY_BYTES, req.signal)
+      : read.kind === "ok"
+        ? read.text
+        : undefined;
   if (bodyText === undefined) {
     return Response.json(
       { error: { type: "invalid_request_error", code: "request_body_too_large" } },

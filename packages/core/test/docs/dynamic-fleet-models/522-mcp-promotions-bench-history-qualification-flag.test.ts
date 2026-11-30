@@ -104,26 +104,57 @@ describe("#522 MCP promotions.list and bench.history qualification flag", () => 
     expect(operatorSrc).not.toContain("rows.legacy.map");
   });
 
-  test("T3: Ops Chat tools of the same name do not carry the flag", () => {
+  test("T3: Ops Chat tools of the same name carry the flag too", () => {
     for (const n of [
       "Ops Chat",
       "`packages/remote/src/ops-chat/dispatch.ts`",
+      "`llamactl.promotions.list` and\n`llamactl.bench.history`, carry the flag too",
       "`promotions`",
       "`benchHistory`",
       "`packages/remote/src/router.ts`",
+      "`flagPromotionStages`",
+      "`catalogQualificationStages`",
       '`kind: "legacy"`',
       "oldest first",
+      "a legacy row is flagged",
+      "No other Ops Chat tool carries the flag",
+      "`packages/remote/test/ops-chat-qualification-stage.test.ts`",
     ])
-      expect(S, n).toContain(n);
+      expect(S, n).toContain(flat(n));
+    expect(S).not.toContain("do not carry the flag");
 
-    expect(flat(dispatchSrc)).toContain(
-      flat('case "llamactl.promotions.list":\n      return await caller.promotions();'),
+    const dispatch = flat(dispatchSrc);
+    const promotionsCase = sliceBetween(
+      dispatch,
+      'case "llamactl.promotions.list":',
+      'case "llamactl.workload.list":',
     );
-    expect(flat(dispatchSrc)).toContain(
+    expect(promotionsCase).toContain(
       flat(
-        'case "llamactl.bench.history":\n      return await caller.benchHistory(buildBenchHistoryInput(args));',
+        "return presets.flagPromotionStages(\n        await caller.promotions(),\n        workloadRuntime.catalogQualificationStages(envMod.resolveEnv()),\n      );",
       ),
     );
+    expect(promotionsCase).not.toContain("return await caller.promotions();");
+
+    const benchCase = sliceBetween(
+      dispatch,
+      'case "llamactl.bench.history":',
+      'case "llamactl.cost.snapshot":',
+    );
+    expect(benchCase).toContain(
+      "const rows = await caller.benchHistory(buildBenchHistoryInput(args));",
+    );
+    expect(benchCase).toContain(
+      "const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());",
+    );
+    expect(benchCase).toContain(
+      "return rows.map((row) => ({ ...row, ...stageFlag(stages, row.rel) }));",
+    );
+    expect(benchCase).not.toContain("return await caller.benchHistory(");
+
+    const stageFlagBody = enclosingBody(dispatchSrc, "function stageFlag(");
+    expect(stageFlagBody).toContain('stage === "experimental" || stage === "degraded"');
+    expect(stageFlagBody).toContain("return { qualificationStage: stage };");
 
     const promotions = sliceBetween(
       routerSrc,

@@ -234,6 +234,25 @@ function provenanceCell(value: ProvenanceValue): string {
   return mdCell(value);
 }
 
+function unavailableMetricLines(diffs: PerfMetricDiff[]): string[] {
+  const items = diffs
+    .filter((d) => d.verdict === "unavailable")
+    .map(
+      (d) =>
+        `- ${mdCell(d.suite_name)}/${mdCell(d.metric_name)}: ${mdCell(d.reason ?? "no reason recorded")}`,
+    );
+  return items.length > 0 ? ["", "Unavailable metrics:", ...items] : [];
+}
+
+// The provenance table has no reason column, so the reasons the cells leave
+// out are listed after it (#521).
+function unavailableProvenanceLines(provenance: PerfProvenanceDiff[]): string[] {
+  const items = provenance
+    .filter((p) => p.verdict === "unavailable")
+    .map((p) => `- ${p.field}: ${mdCell(p.reason ?? "no reason recorded")}`);
+  return items.length > 0 ? ["", "Unavailable provenance:", ...items] : [];
+}
+
 export function renderPerfDiffMd(diffs: PerfMetricDiff[], meta: PerfDiffMeta): string {
   const lines = [
     `baseline: ${meta.base} (${meta.baseModel}, ${meta.baseEngine})`,
@@ -254,12 +273,14 @@ export function renderPerfDiffMd(diffs: PerfMetricDiff[], meta: PerfDiffMeta): s
       ].join(" | ")} |`,
     );
   }
+  lines.push(...unavailableMetricLines(diffs));
   if (meta.provenance.length > 0) {
     lines.push("", "| Provenance | Baseline | Candidate | Verdict |", "|---|---|---|---|");
     for (const p of meta.provenance) {
       const cells = [p.field, provenanceCell(p.baseline), provenanceCell(p.candidate), p.verdict];
       lines.push(`| ${cells.join(" | ")} |`);
     }
+    lines.push(...unavailableProvenanceLines(meta.provenance));
   }
   return lines.join("\n") + "\n";
 }
@@ -280,6 +301,13 @@ interface PerfDiffArgs {
 
 function parseTolerance(raw: string | undefined): number {
   if (raw === undefined) return 0;
+  // Number() also accepts hex/binary/octal literals, a leading sign and blank or
+  // padded strings: a typo such as 0x10 would widen the band to 16x |baseline|
+  // and turn a regression into "unchanged" (#521). Exponents parse correctly but
+  // are refused too, so --tolerance has one canonical plain-decimal spelling.
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw)) {
+    throw new Error("--tolerance must be a finite number >= 0");
+  }
   const value = Number(raw);
   if (!Number.isFinite(value) || value < 0) {
     throw new Error("--tolerance must be a finite number >= 0");

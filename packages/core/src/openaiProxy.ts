@@ -111,6 +111,7 @@ const servingModelWinners = new WeakMap<
   Map<string, workloadRuntime.LocalRoute>
 >();
 
+// Bounds the bytes buffered while reading a JSON body, enforced on the declared content-length and on the running byte count (#367).
 const MAX_JSON_BODY_BYTES = 10 * 1024 * 1024;
 // #520: exported because the unified proxy reads the same header when it picks an executor.
 export const SESSION_HEADER = "x-llamactl-session";
@@ -767,7 +768,9 @@ let routeMapBuildCount = 0;
 const servingVerdictCache = new Map<string, { expiresAt: number; verdict: Promise<boolean> }>();
 // #280 DF-07: ids whose last routing outcome was warming, mapped to the
 // clock instant their record expires. Read fresh by serve-registered sources
-// via servingWarmingModelIds to project a 'loading' declared state.
+// via servingWarmingModelIds to project a 'loading' declared state. Expired
+// records are swept on each new warming record, so ids that left the route map
+// (alias rename, removed workload, peer churn) do not accumulate (#367).
 const servingWarmingRecords = new Map<string, number>();
 // #280 DF-07: per-workload refcount of active route withdrawals. A workload
 // under eviction has its local routes pulled from the serving gate for the
@@ -822,7 +825,11 @@ export function servingWarmingModelIds(): ReadonlySet<string> {
 }
 
 function recordServingWarming(model: string): void {
-  servingWarmingRecords.set(model, servingReadinessNow() + servingReadinessTtlMs());
+  const now = servingReadinessNow();
+  for (const [recordedModel, expiresAt] of servingWarmingRecords) {
+    if (expiresAt <= now) servingWarmingRecords.delete(recordedModel);
+  }
+  servingWarmingRecords.set(model, now + servingReadinessTtlMs());
 }
 
 function clearServingWarming(model: string): void {
@@ -1285,6 +1292,10 @@ export function __getOpenAIProxyServingVerdictCacheSizeForTests(): number {
   return servingVerdictCache.size;
 }
 
+export function __getOpenAIProxyServingWarmingRecordCountForTests(): number {
+  return servingWarmingRecords.size;
+}
+
 export function __getOpenAIProxySlotAllocatorInUseForTests(
   resolved: ResolvedEnv,
   workload: string,
@@ -1316,11 +1327,47 @@ function responsesTranslationErrorResponse(error: unknown): Response {
   );
 }
 
-function isOversizedJsonBody(req: Request): boolean {
+function declaresOversizedJsonBody(req: Request, maxBytes: number): boolean {
   const contentLength = req.headers.get("content-length");
-  if (!contentLength) return false;
+  if (contentLength === null) return false;
   const parsedContentLength = Number.parseInt(contentLength, 10);
-  return Number.isFinite(parsedContentLength) && parsedContentLength > MAX_JSON_BODY_BYTES;
+  return Number.isFinite(parsedContentLength) && parsedContentLength > maxBytes;
+}
+
+/**
+ * Reads a JSON body without buffering past `maxBytes`: an over-cap declared
+ * content-length is refused unread, and a streamed body is refused the moment
+ * its running byte count passes the cap. A reader error propagates so each
+ * caller keeps its own error mapping.
+ */
+export async function readBoundedJsonBodyText(
+  req: Request,
+  maxBytes = MAX_JSON_BODY_BYTES,
+): Promise<{ kind: "ok"; text: string } | { kind: "too-large" }> {
+  if (declaresOversizedJsonBody(req, maxBytes)) return { kind: "too-large" };
+  if (req.body === null) return { kind: "ok", text: "" };
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) break;
+    total += next.value.byteLength;
+    if (total > maxBytes) {
+      void reader.cancel().catch(() => undefined);
+      return { kind: "too-large" };
+    }
+    chunks.push(next.value);
+  }
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { kind: "ok", text: new TextDecoder().decode(bytes) };
 }
 
 async function anthropicMessagesContext(
@@ -1328,12 +1375,12 @@ async function anthropicMessagesContext(
   resolved: ResolvedEnv,
   headers: Headers,
 ): Promise<ProxyContext | Response> {
-  if (isOversizedJsonBody(req)) {
-    return new Response("Payload Too Large", { status: 413 });
-  }
   try {
-    const bodyText = await req.text();
-    const incoming = JSON.parse(bodyText) as AnthropicMessagesRequest;
+    const read = await readBoundedJsonBodyText(req);
+    if (read.kind === "too-large") {
+      return new Response("Payload Too Large", { status: 413 });
+    }
+    const incoming = JSON.parse(read.text) as AnthropicMessagesRequest;
     const translated = translateAnthropicRequest(incoming);
     const translatedBodyText = JSON.stringify(translated);
     const translatedUrl = new URL(req.url);
@@ -1369,12 +1416,12 @@ async function responsesApiContext(
   resolved: ResolvedEnv,
   headers: Headers,
 ): Promise<ProxyContext | Response> {
-  if (isOversizedJsonBody(req)) {
-    return new Response("Payload Too Large", { status: 413 });
-  }
   try {
-    const bodyText = await req.text();
-    const incoming = JSON.parse(bodyText) as ResponsesApiRequest;
+    const read = await readBoundedJsonBodyText(req);
+    if (read.kind === "too-large") {
+      return new Response("Payload Too Large", { status: 413 });
+    }
+    const incoming = JSON.parse(read.text) as ResponsesApiRequest;
     const translated = translateResponsesRequest(incoming);
     const translatedBodyText = JSON.stringify(translated);
     const translatedUrl = new URL(req.url);
@@ -3046,13 +3093,11 @@ function servingWithdrawnRejectionFor(
  */
 async function resolveJsonBodyRoute(context: ProxyContext): Promise<ProxyContext | Response> {
   if (context.bodyText === undefined) {
-    if (isOversizedJsonBody(context.req)) {
+    const read = await readBoundedJsonBodyText(context.req);
+    if (read.kind === "too-large") {
       return new Response("Payload Too Large", { status: 413 });
     }
-    const bodyText = await context.req.text();
-    if (bodyText.length > MAX_JSON_BODY_BYTES) {
-      return new Response("Payload Too Large", { status: 413 });
-    }
+    const bodyText = read.text;
     context = {
       ...context,
       bodyText,
@@ -4266,7 +4311,10 @@ function exactOwnerContext(req: Request, resolved: ResolvedEnv, bodyText: string
 }
 
 function excessiveOwnerBody(req: Request, bodyText: string): boolean {
-  return isOversizedJsonBody(req) || bodyText.length > MAX_JSON_BODY_BYTES;
+  return (
+    declaresOversizedJsonBody(req, MAX_JSON_BODY_BYTES) ||
+    Buffer.byteLength(bodyText) > MAX_JSON_BODY_BYTES
+  );
 }
 
 /** Unified ingress has already selected an exact id without a catalog route. */

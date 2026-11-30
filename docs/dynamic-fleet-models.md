@@ -166,6 +166,9 @@ node's `catalogList` procedure (`packages/remote/src/router.ts`), which adds an
 field. `--node all --json` prints the fan-out results instead of an entries
 array: one element per node, `{ node, ok, data }` with that node's entries in
 `data`, or `{ node, ok, error }` when the node failed (`runListFanOut`).
+A local `--json` row carries `qualificationStage` only when its rel's routing
+stage is `experimental` or `degraded` (`withListQualificationStage`), and a
+`--node <node>` row is never annotated, because the stage map is node-local.
 
 These exit 1: `Unknown flag for catalog list: <flag>`, `Unexpected extra
 argument: <arg>`, `Unknown scope: <arg> (expected all | builtin | custom)`,
@@ -866,8 +869,9 @@ file.
 
 The MCP tool `llamactl.workload.list` (`packages/mcp/src/tools/reads.ts`) returns `count` and
 `workloads`: the ModelRun and ModelHost rows sorted by `name`. Each row passes through
-`withQualificationStage`, using the `catalogQualificationStages` map
-(`packages/core/src/workloadRuntime.ts`), which holds the catalog row's stage, overlaid by the
+`withQualificationStage` (`packages/mcp/src/tools/shared.ts`), using the
+`catalogQualificationStages` map (`packages/core/src/workloadRuntime.ts`), which holds the
+catalog row's stage, overlaid by the
 `applied` rows and then by the `pin` rows. A row whose rel is `experimental` or `degraded`
 gains `qualificationStage`. Every other row is returned as-is, so its JSON is byte-identical to
 before. A ModelRun's rel is its target value. A ModelHost row is keyed by `hostedModels[0]`,
@@ -881,6 +885,40 @@ shows the current stage, not the stage at bench or apply time, so a rel pinned `
 after its workload was created is flagged on the next call, and lifting the pin unflags it.
 Coverage: `packages/cli/test/candidate-compare-qualification.test.ts` and
 `packages/mcp/test/workload-list-qualification-tool.test.ts`.
+
+### Reading the qualification flag in get workloads
+
+Since #1126 (Part of #518), `llamactl get workloads` reads this node's routing stages
+through `catalogQualificationStages` (`packages/core/src/workloadRuntime.ts`): the catalog stage,
+overlaid by `applied` and then `pin` qualification rows. With `--json`, a row whose rel is
+`experimental` or `degraded` gains `qualificationStage` (`stageFlag`,
+`packages/cli/src/commands/workload.ts`). Every other row has no key, so its JSON is
+byte-identical to before.
+
+A ModelRun is keyed by its manifest `spec.target.value`, so a Mismatch row is flagged by the rel
+it should serve, not the one running. A ModelHost is keyed by `hostedModels[0]`, as in MCP
+`llamactl.workload.list` (`packages/mcp/src/tools/reads.ts`), while its REL column still joins
+every hosted rel.
+
+Text output leaves the table header and columns unchanged. After the `warning:`, `note:` and
+`unreachable:` trailers, `writeQualificationNotes` prints one line per flagged row in row order:
+`qualification: <kind>/<name> is experimental (served only on an exact model pin)` or
+`qualification: <kind>/<name> is degraded (served but ranked behind healthy routes)`. An empty
+store prints only `No workloads registered.`
+
+The stage comes from this node's catalog and overrides file, even for a row on another node.
+`llamactl describe workload` carries the same flag (PR #1143, Part of #518), keyed the same way:
+a ModelRun by `spec.target.value`, a ModelHost by `hostedModels[0]`. For an `experimental` or
+`degraded` rel, text output prints one `Qualification: <stage> (<detail>)` line after the
+`RestartPolicy:` and `IdleHold:` lines (`writeQualificationLine`), with the same detail text as
+`get workloads`, and `--json` adds `qualificationStage` to the payload. Every other stage leaves
+its output unchanged. Its stage is also read from this node's catalog and overrides file, even for
+a workload on another node.
+
+The flag is a signal only: in both commands it never changes routing, row order, the exit code
+or any file. `get workloads --help` and `describe workload --help` describe it.
+Coverage: `packages/cli/test/workload-get-qualification.test.ts` and
+`packages/cli/test/workload-describe-qualification.test.ts`.
 
 ### Demotion
 
@@ -1229,16 +1267,83 @@ model pin, and a degraded one is demoted behind healthy candidates. The
 stage is the current one, not the stage at record time, so re-pinning a rel
 restages every row that names it.
 
-The Ops Chat tools of the same names do not carry the flag
-(`packages/remote/src/ops-chat/dispatch.ts`): `llamactl.promotions.list`
-maps to the router's `promotions` query and `llamactl.bench.history` maps
-to `benchHistory` (`packages/remote/src/router.ts`), and both procedures
-return the rows without `qualificationStage`. `benchHistory` also returns
-the legacy rows, each marked `kind: "legacy"`, sorts them oldest first and
-returns the last `limit` rows.
+The Ops Chat tools of the same names, `llamactl.promotions.list` and
+`llamactl.bench.history`, carry the flag too
+(`packages/remote/src/ops-chat/dispatch.ts`). Ops Chat
+`llamactl.promotions.list` maps to the router's `promotions` query and
+`llamactl.bench.history` maps to `benchHistory`
+(`packages/remote/src/router.ts`). Both procedures return the rows without
+`qualificationStage`; the Ops Chat dispatch adds it afterwards, from the same
+`catalogQualificationStages` map. Ops Chat `llamactl.promotions.list` passes
+the rows through `flagPromotionStages`, as the MCP tool does. Ops Chat
+`llamactl.bench.history` flags each row by its rel and leaves order, filter
+and limit to the procedure. `benchHistory` also returns the legacy rows, each
+marked `kind: "legacy"`, sorts them oldest first and returns the last
+`limit` rows, so in Ops Chat a legacy row is flagged like a current one. Ops
+Chat `llamactl.catalog.list` and `llamactl.workload.list` carry it as well, as
+the Ops Chat catalog.list and workload.list section below describes. No other
+Ops Chat tool carries the flag.
 
-Covered by `packages/mcp/test/promotions-list-qualification-tool.test.ts`
-and `packages/mcp/test/bench-history-qualification-tool.test.ts`.
+Covered by `packages/mcp/test/promotions-list-qualification-tool.test.ts`,
+`packages/mcp/test/bench-history-qualification-tool.test.ts` and
+`packages/remote/test/ops-chat-qualification-stage.test.ts`.
+
+### Qualification flag in the MCP catalog.list tool
+
+`llamactl.catalog.list` (`packages/mcp/src/tools/reads.ts`, Part of
+#518, PR #1133) reads rows on the control plane through
+`catalog.listCatalog` (`packages/core/src/catalog.ts`) and takes no node
+argument. Its one input `scope` is `all`, `builtin` or `custom`, default
+`all`. It returns one entry per (rel, scope), builtin rows first.
+
+The stage comes from the `catalogQualificationStages` map
+(`packages/core/src/workloadRuntime.ts`), built from `envMod.resolveEnv()`.
+It starts from the catalog row's `qualification` stage, then every
+`applied` row overrides it, then every `pin` row, so pin rows win; freeze
+rows do not change the stage.
+
+`withQualificationStage` (`packages/mcp/src/tools/shared.ts`) adds
+`qualificationStage` only when that stage is `experimental` or `degraded`.
+Any other stage, or a rel with no stage, returns the entry itself, so its
+JSON, the row count and order are unchanged. The tool description names
+`qualificationStage`. An experimental rel is served only on an exact model
+pin, and a degraded one is served but ranked behind healthy routes. The
+key is a signal only and never changes routing.
+
+MCP entries carry no `installed` field. The Ops Chat tool of the same name
+(`packages/remote/src/ops-chat/dispatch.ts`) maps to the router's
+`catalogList` procedure (`packages/remote/src/router.ts`), with `scope`
+coerced to `all` unless it is `builtin` or `custom`. That procedure adds
+`installed` and carries no `qualificationStage`. The Ops Chat dispatch adds the
+flag afterwards, as the next section describes.
+
+Covered by `packages/mcp/test/catalog-list-qualification-tool.test.ts`.
+
+### Qualification flags in the Ops Chat catalog.list and workload.list tools
+
+Ops Chat `llamactl.catalog.list` and `llamactl.workload.list` map to the
+router's `catalogList` and `workloadList` procedures
+(`packages/remote/src/router.ts`). Both procedures return their rows without
+`qualificationStage`.
+
+`packages/remote/src/ops-chat/dispatch.ts` adds the key per row afterwards,
+matched by `rel`, from the same `catalogQualificationStages` map
+(`packages/core/src/workloadRuntime.ts`): the catalog row's stage first, then
+every `applied` row, then every `pin` row, so `pin` rows win; `freeze` rows do
+not change the stage. The key is added only when that stage is `experimental`
+or `degraded`.
+
+Every other row, the row count and the order are unchanged, and catalog rows
+keep `installed`, which only the router procedure adds. A ModelHost row is
+flagged by its first hosted rel.
+
+The key matches the row's `rel` exactly. A ModelRun that targets an alias
+carries the alias string in `rel` and is not flagged, the same as MCP
+`workload.list`. The key is a signal for the consumer only and never changes
+routing.
+
+Covered by
+`packages/remote/test/ops-chat-catalog-workload-qualification.test.ts`.
 
 ## Exclusive-window runbook
 
@@ -1611,6 +1716,56 @@ it reports `pruned promotion overrides for <rel>`. Without it those rows
 survive and still name the removed rel, so `catalog promotions` keeps
 listing a rel that is no longer on disk.
 
+### Qualification flags in catalog promote results
+
+Part of #518. `llamactl catalog promote` prints a third line
+`qualification=degraded` after `Promoted <rel>` and
+`profile=<profile> preset=<preset>` when the promoted rel's routing
+stage is `degraded`. The line comes from `promotedStageLine`
+(`packages/cli/src/commands/catalog.ts`) and is written only after the
+row write succeeded. Its stage comes from `catalogQualificationStages`
+(`packages/core/src/workloadRuntime.ts`): the catalog stage, overlaid by
+`applied` rows and then by `pin` rows. An experimental rel never reaches
+the line, because `writePresetOverride` refuses it first. With `--node`
+there is no third line, because the stage map is node-local. The
+`llamactl catalog --help` subcommand listing — the catalog usage text —
+describes the third line; `catalog promote -h`/`--help` still prints
+only its one-line usage, as the rollback section says. The line is a
+signal only and never changes resolution or the TSV row. It is distinct
+from `catalog promotions`, which appends a ` qualification=<stage>`
+suffix to the same row line.
+
+`llamactl.catalog.promote` (`packages/mcp/src/tools/mutations.ts`) flags
+its result rows through the same stage map. A dry run passes `prior` and
+`next` through `withQualificationStage`
+(`packages/mcp/src/tools/shared.ts`), so a refused experimental dry run
+reports `refused` together with
+`next.qualificationStage: "experimental"`. A wet success returns
+`ok: true` and `promotions` in file order, passed through
+`flagPromotionStages` (`packages/core/src/presets.ts`). It flags every
+remaining row whose rel is experimental or degraded, not only the
+promoted one. A wet refusal returns `ok: false` with `error` and no
+flag.
+
+`llamactl.catalog.promoteDelete` flags its dry-run `prior` the same way,
+and its wet `promotions` go through `flagPromotionStages`; `removed` is
+unchanged. Rows at any other stage, and rows whose rel has no stage, get
+no key. `withQualificationStage` returns the row itself, while
+`flagPromotionStages` returns a `{ ...row }` copy, so the JSON is
+byte-identical.
+
+The Ops Chat `llamactl.catalog.promote` and
+`llamactl.catalog.promoteDelete`
+(`packages/remote/src/ops-chat/dispatch.ts`) call the router's `promote`
+and `promoteDelete` procedures (`packages/remote/src/router.ts`) and
+return their rows without `qualificationStage`. Their dry runs echo
+`wouldWrite` and `wouldRemove`. That is consistent with the MCP
+promotions section: there the router procedures return plain rows and
+the dispatch layer adds flags only to the two read surfaces.
+
+Covered by `packages/cli/test/catalog-promote-qualification.test.ts` and
+`packages/mcp/test/catalog-promote-qualification-tool.test.ts`.
+
 ## GLM-5.3-Flash z13 eval record
 
 One row per GLM template arm; one column per promotion metric.
@@ -1710,6 +1865,14 @@ accepted than drafted tokens records `unavailable` with
 `engine reported <accepted> accepted draft tokens of <drafted> drafted; acceptance
 cannot exceed 1`, and the ratio is never clamped to 1.
 
+`decode_tps` needs at least 2 completion tokens from the decode stream
+(`runDecodePhase`, `packages/eval/src/perf/runner.ts`). One generated token has
+no inter-token interval, so an engine-reported rate for it is not a measurement.
+When the stream's completion-token count is below 2 or not finite,
+`decode_tps` records `unavailable` as `decode_tps needs at least 2 completion
+tokens; the decode stream produced <n>`, and the engine's rate is not stored.
+`ttft_ms` and `spec_acceptance` are still read from the same stream.
+
 `--binary` gives the engine version, the engine commit and the `binary_sha256`.
 `--gguf` gives `gguf_sha256`. `hf_revision` is derived from an HF
 `snapshots/<rev>/` path unless `--hf-revision` is given. `--hf-revision` must
@@ -1731,6 +1894,29 @@ lifecycle refuses with "... run the server externally"
 (`buildBootCommandForModelSpec` and `ensureModelServing`,
 `packages/eval/src/matrix/lifecycle.ts`). The `gufo-glm53-exp`
 template is a `ModelHost` with `engine: llamacpp`, not the `gufo` engine.
+
+### Reason cells in the eval perf table
+
+`printPerfTable` (`packages/cli/src/commands/eval-perf.ts`, Part of #521,
+PR #1134) passes each row's metric name and reason through `mdCell`
+(`packages/eval/src/matrix/md-cell.ts`, exported from `@llamactl/eval`)
+before it writes the `| metric | status | value | reason |` row. The status
+and value cells are written as they are: status is `ok` or `unavailable`,
+and value is a number or `unavailable`.
+
+`mdCell` first folds every line break (CR/LF, CR or LF) and the spaces or
+tabs around it into one space. It then doubles each backslash and escapes
+each pipe as `\|`. Because folding runs first, CR/LF bytes are never
+escaped. A multi-line HTTP error body in a reason therefore stays on one
+table row of four cells.
+
+Escaping is display-only. `runEvalPerf` stores the rows before it prints
+them (via `listPerfRuns`, `packages/eval/src/matrix/store.ts`), so
+`perf.sqlite` keeps the raw reason text. JSON output does not go through
+it, and CSV output does not either.
+
+Covered by `packages/cli/test/eval-perf-table-md-cell.test.ts` and
+`packages/eval/test/md-cell-escaping.test.ts`.
 
 ### Flag refusals for eval perf
 
@@ -1989,6 +2175,44 @@ described above: the engine records `llamacpp`, c2/c4 record unavailable
 without a slot count, and quant, ctx, flags and hf_revision record null
 with the gateway reason. `--json` still prints every stored field.
 
+### Argument refusals for bench schedule add
+
+`llamactl bench schedule add` takes each valued flag as `--flag value` or
+`--flag=value`. Every refusal below prints `bench schedule add: <message>` on
+stderr and exits 1 (`runAdd`, `packages/cli/src/commands/bench-schedule.ts`).
+The argv is parsed (`parseAddArgs`) and planned (`planAddArgs`) before the
+control plane is called, so a refused `add` saves no schedule.
+
+The valued flags are `--every`, `--mode`, `--rel`, `--kind`, `--suite`,
+`--engine`, `--slots`, `--quant`, `--ctx`, `--flags` and `--hf-revision`
+(`VALUED_ADD_FLAGS`). `--node` is the global flag and is not on that list.
+Any other `--` token refuses with `Unknown flag: <arg>`.
+
+A valued flag given twice refuses with `<flag> given more than once`, in
+either form (`flagTokenError`). `--quant=Q4_K_M --quant=Q8_0` refuses, and
+so does a repeated `--rel`, so a later flag never silently overrides an
+earlier one.
+
+A valued flag with no value refuses with `Missing value for <flag>`, and so
+does one whose separate value starts with `-` (`separatedValueError`). For
+example, `--rel --kind suite` refuses instead of saving `--kind` as the rel,
+and `--quant --ctx 4096` refuses instead of reporting a quant-label error.
+Unlike `eval perf`, a single leading `-` counts too: `--ctx -1` refuses with
+`Missing value for --ctx`. A separate `--flags` value that starts with a
+dash keeps its own message (see [Declared launch flags for a suite
+schedule](#declared-launch-flags-for-a-suite-schedule)).
+
+`add` takes one positional argument, the schedule `<id>`, and it can appear
+anywhere in the argv. A second positional argument refuses with `unexpected
+argument '<arg>'` (`addPositional`). So unquoted launch flags after an
+attached value refuse: `--flags=--ctx-size 4096 -fa` refuses with `unexpected
+argument '4096'`. Quote the list instead: `--flags="--ctx-size 4096 -fa"`.
+
+`--kind` must be `preset` or `suite`. Any other value, including an empty
+`--kind=`, refuses with `--kind must be one of preset, suite` (`validateKind`).
+
+Coverage: `packages/cli/test/bench-schedule-add-argv.test.ts`.
+
 ### Comparing perf runs for an arm
 
 `perf.sqlite` rows from `llamactl eval perf` and from scheduled suites can
@@ -2042,6 +2266,13 @@ direction is reported `unavailable` with `no direction for metric <name>`.
 The verdicts are `improved`, `regressed`, `unchanged` and `unavailable`.
 
 `--tolerance <fraction>` defaults to 0 and must be a finite number >= 0.
+It must be a plain decimal such as `0.05` or `.5`
+(`parseTolerance`, `packages/eval/src/perf/diff.ts`): a hex, binary or
+octal literal such as `0x10`, a leading sign, and blank or space-padded
+values exit 1 with the same message, so a typo such as `0x10` can no
+longer widen the band to 16 times the baseline and turn a regression into
+`unchanged`; an exponent such as `5e-2` is refused too, so the flag keeps
+one canonical spelling.
 It is a fraction of the baseline value, not an absolute delta: a change no
 larger than `abs(baseline) * <fraction>` is `unchanged` (`compareMetric`,
 `packages/eval/src/matrix/diff.ts`). When either side is `unavailable`,
@@ -2077,6 +2308,14 @@ candidate values, verdict and reason; an unavailable side is null there
 (`renderPerfDiffJson`). Provenance never changes the exit code: a pair of
 runs whose only difference is provenance exits 0, so a `differs` row
 explains a metric change but is not a regression.
+
+After the provenance table, the Markdown output lists every field whose
+verdict is `unavailable` under an `Unavailable provenance:` line, one line
+per field in table order, giving the field name and its reason, so the
+reason the table cell leaves out is readable without the JSON output. The
+list is omitted when no field is `unavailable`. Unavailable metric reasons
+have their own `Unavailable metrics:` list, which comes before the
+provenance table.
 
 ### Load and prefill metrics for an arm
 
@@ -2172,13 +2411,39 @@ Validation refuses, in order, with
 `--launch starts llama-server through the eval matrix lifecycle and supports only --engine llamacpp (got <engine>)`,
 `--launch does not support an IPv6 --url (got <host>); use 127.0.0.1 or localhost`,
 `--launch needs a loopback --url (got <host>); the engine is started on this machine`,
+`--launch needs an http:// --url (got <scheme>); the eval matrix lifecycle starts and probes llama-server over plain HTTP`,
 `--launch needs an explicit port in --url`,
 `--launch needs --binary <path> and --gguf <path>`,
 `--launch needs an existing --binary (not found: <path>)`,
 `--launch needs an existing --gguf (not found: <path>)`,
-`--pid cannot be combined with --launch; the launched engine's PID is not known before the suite starts`, and
-`--ctx cannot be combined with --launch; the launched engine's context size comes from --ctx-size/-c in --flags`.
+`--pid cannot be combined with --launch; the launched engine's PID is not known before the suite starts`,
+`--ctx cannot be combined with --launch; the launched engine's context size comes from --ctx-size/-c in --flags`, and
+`--flags cannot carry <flag> with --launch; the launched llama-server takes its model from --gguf and its plain-HTTP listen address from --url`.
 Giving the boolean a value refuses with `--launch takes no value`.
+
+The scheme check runs before the explicit-port check, and `<scheme>` is the
+URL protocol with its trailing colon, so `https://127.0.0.1:18443` refuses
+with `(got https:)`. The `--flags` check exists because `buildLlamaCppBootCommand`
+(`packages/eval/src/matrix/lifecycle.ts`) passes `-m <--gguf> --host <host>
+--port <port>` ahead of the `--flags` list, and llama.cpp keeps the last
+value of a repeated flag: a model source in `--flags` would launch an
+artifact the residency gate and the gguf provenance never checked, and a
+listener override would move or TLS-wrap `/health` so the plain-HTTP boot
+probe never answers. The owned names are `-m`, `--model`, `-mu`,
+`--model-url`, `-hf`, `-hfr`, `--hf-repo`, `-dr`, `--docker-repo`, `--host`,
+`--port`, `--api-prefix`, `--ssl-key-file` and `--ssl-cert-file`
+(`LAUNCH_OWNED_FLAGS` and `launchOwnedFlag`,
+`packages/cli/src/commands/eval-perf-launch.ts`). Each token matches by
+exact name, in the separate form and, for `--` names, the inline
+`--flag=value` form; `_` is normalised to `-` in `--` tokens the way
+llama.cpp does, so `--hf_repo` refuses as `--hf-repo`. The first owned token
+is reported, and the scan is token-wise, so a value spelled like an owned
+flag (`--alias --port`) refuses too. Look-alikes stay legal: `--model-draft`,
+`-md`, `-ngl`, `--ssl-ciphers` and `--alias`. Both refusals come from
+`validateLaunch`, which `prepareLaunch` (`packages/cli/src/commands/eval-perf.ts`)
+runs before the residency gate and the `/health` preflight, so a refused
+launch never reads residency rows or probes the port. Coverage:
+`packages/cli/test/eval-perf-launch-owned-flags.test.ts`.
 
 Before launching, `preflightLaunch` (`packages/cli/src/commands/eval-perf-launch.ts`)
 probes `GET /health`. Any resolved response, even a non-2xx response, means
@@ -2366,3 +2631,31 @@ lists flag tokens keeps them as declared flags. A `managed: true` spec keeps
 its list even when it is empty, because eval boots the engine from that
 spec. Provenance is collected before boot, so a `managed: true` spec whose
 port is already answering still records its declared list.
+
+### Declared HF revision in matrix provenance
+
+A matrix `ModelSpec` (`packages/eval/src/matrix/types.ts`) can declare the HF
+commit its weights were pulled at with the optional field `hf_revision`.
+`loadModels` reads the `--models` file and refuses a value that is not a string
+matching `HF_COMMIT_RE` (`packages/eval/src/perf/provenance.ts`), via
+`validateModelSpec` (`packages/eval/src/matrix/cli.ts`), with
+`invalid ModelSpec: hf_revision must be a 40-character lowercase hex commit
+hash`. The refusal happens while the specs are parsed, before the matrix db is
+opened and before any model is booted. It is the same 40-character lowercase
+hex shape that `--hf-revision` requires on eval perf and bench schedule add.
+
+The runner copies a declared hash into the provenance input
+(`matrixProvenanceInput`, `packages/eval/src/matrix/runner.ts`), and
+`collectHfRevision` records it before it looks at the gguf path. So the
+declared value wins over a revision derived from a `snapshots/<rev>/` path and
+is never checked against that path: a spec with no GGUF path (omlx), or with a
+gguf path outside the HF cache, still records `hf_revision`.
+
+Without the field the fallback is unchanged. The revision is derived from the
+last `snapshots/<rev>/` segment that is a 40-character commit. Otherwise it is
+null with a reason: `gguf path is not under an HF snapshots/<rev>/ directory`,
+the snapshot-directory reason, or `no GGUF path supplied; HF revision cannot be
+derived`. The `## Provenance` table of the matrix report then renders
+`unavailable (<reason>)`.
+
+Coverage: `packages/eval/test/matrix-provenance-declared-hf-revision.test.ts`.

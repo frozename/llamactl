@@ -23,6 +23,7 @@ import {
   EVAL_ENGINES,
   lastCtxSize,
   listPerfRuns,
+  mdCell,
   probeEngineSlots,
   resolvePerfSuite,
   runPerfSuite,
@@ -363,7 +364,9 @@ function printPerfTable(rows: readonly PerfRunRow[]): void {
   for (const row of rows) {
     const value = row.metric.status === "ok" ? String(row.metric.value) : "unavailable";
     const reason = row.metric.status === "unavailable" ? row.metric.reason : "";
-    process.stdout.write(`| ${row.metric_name} | ${row.metric.status} | ${value} | ${reason} |\n`);
+    process.stdout.write(
+      `| ${mdCell(row.metric_name)} | ${row.metric.status} | ${value} | ${mdCell(reason)} |\n`,
+    );
   }
 }
 

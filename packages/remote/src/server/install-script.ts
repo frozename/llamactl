@@ -18,8 +18,12 @@
  * engine can join the agent cgroup while the binary downloads and the node
  * registers. A refusal exits the script: at the first check nothing has been
  * written or registered, at the second the node stays registered and the
- * existing unit keeps its KillMode. Without mixed the script keeps the
- * KillMode=process unit and renders byte-identically to before.
+ * existing unit keeps its KillMode. The re-check fails closed: a unit that was
+ * loaded at the first check and cannot be re-read afterwards (a failed show, a
+ * not-found unit, an empty ControlGroup, or no systemctl at all) is refused
+ * rather than installed mixed on an unconfirmed cgroup. Without mixed the
+ * script keeps the KillMode=process unit and renders byte-identically to
+ * before.
  *
  * Tests exercise `generateInstallScript` as a pure function; the
  * handler wires it to a live Bun.serve route that looks up the
@@ -68,16 +72,21 @@ function killModeGuardBlock(killMode: "process" | "mixed", cgroupRoot?: string):
 }
 
 /** The same mixed-mode guard re-emitted inside the Linux) case, right before
- *  the unit write (#806). Empty for process, whose render stays byte-identical;
- *  a refusal there leaves the node registered and the existing unit untouched. */
+ *  the unit write (#806), in its fail-closed form: a unit the first check saw
+ *  loaded has to still be readable, or the cgroup guard is unconfirmed and the
+ *  write is refused. Empty for process, whose render stays byte-identical; a
+ *  refusal there leaves the node registered and the existing unit untouched. */
 function killModeRecheckBlock(killMode: "process" | "mixed", cgroupRoot?: string): string {
   if (killMode !== "mixed") return "";
   const guard = renderSystemdKillModeGuard({
     unitName: SYSTEMD_UNIT_NAME,
     ...(cgroupRoot !== undefined ? { cgroupRoot } : {}),
+    recheck: true,
   });
   return `\n# Re-check the cgroup guard right before the unit write: an engine can
-# join the agent cgroup during the download, init and register steps.
+# join the agent cgroup during the download, init and register steps, and a unit
+# that was loaded at the first check must still be readable — a unit that cannot
+# be re-read now fails closed instead of installing mixed unguarded.
 ${guard}`;
 }
 

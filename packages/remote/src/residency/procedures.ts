@@ -102,7 +102,7 @@ import type { OmlxNativeStatusRow } from "./omlx-capability.js";
 import type { ResidencyStateRecord, ResidencyStoreSnapshot } from "./store.js";
 
 import { residencyRankingReadout } from "../proxy/residency-ranking.js";
-import { nodeRunKnobScopeMismatch } from "../workload/noderun-schema.js";
+import { nodeRunInertKnobWarnings, nodeRunKnobScopeMismatch } from "../workload/noderun-schema.js";
 import { buildProfileSwitchRequest, type ObservedWorkloadState } from "./coordinator.js";
 import { profileSwitchOperationKey } from "./profile-transition.js";
 
@@ -585,6 +585,9 @@ export type ResidencyStatus = {
   // Omitted when no invalid NodeRun file matches `node`, so older payloads
   // and fixtures still type (Part of #519).
   invalidNodeRunWarnings?: string[];
+  // Omitted when the NodeRun selected by `node` sets no inert knob, so older
+  // payloads and fixtures still type (Part of #519).
+  inertKnobWarnings?: string[];
   leases: ResidencyStatusLeases;
   omlxNative?: { scope: "serving-process"; workloads: OmlxNativeStatusRow[] };
   sessions?: ResidencyStatusSessions;
@@ -625,6 +628,9 @@ export function buildResidencyStatus(input: {
     input.invalidNodeRuns ?? [],
     input.ownerNodeId,
   );
+  // Only the name-selected NodeRun: those are the knobs admission and the
+  // planner actually read (Part of #519).
+  const inertWarnings = input.nodeRun !== undefined ? nodeRunInertKnobWarnings(input.nodeRun) : [];
   return {
     node: input.node,
     nodeRun: { present: input.nodeRun !== undefined },
@@ -662,6 +668,7 @@ export function buildResidencyStatus(input: {
     ...(sessions !== undefined ? { sessions } : {}),
     ...warnings,
     ...(invalidWarnings.length > 0 ? { invalidNodeRunWarnings: invalidWarnings } : {}),
+    ...(inertWarnings.length > 0 ? { inertKnobWarnings: inertWarnings } : {}),
   };
 }
 
@@ -1046,7 +1053,11 @@ export function buildRankingSnapshot(input: {
 // marks not-due but still inside its minimum residency (its
 // `minResidencyUntilMs` is set) is skipped `MinResidency` rather than `NotDue`,
 // in both the dry run and a targeted wet run, so a resident that is idle-due
-// but has not yet been ready for `minResidencySeconds` is never stopped. Both
+// but has not yet been ready for `minResidencySeconds` is never stopped. A NotDue
+// or MinResidency skip carries `dueAtMs`, the later of the idle window and the
+// min-residency hold, only while that instant is still ahead of `nowMs`; it is the
+// earliest instant the resident could be evicted, not a promise, because new lease
+// activity moves it. Both
 // the dry run and the wet pre-stop re-check consult the session registry
 // (#520): a bound session, idle within its timeout or in flight, is skipped
 // SessionsActive with the ids as detail, a registry whose checkUnload throws is
@@ -1089,6 +1100,18 @@ type IdleEvictSessionProbe = Pick<SessionRefcounts, "checkUnload">;
 
 function idleEvictSkipped(workload: string, reason: string, detail?: string): IdleEvictRow {
   return { workload, action: "skipped", reason, ...(detail !== undefined ? { detail } : {}) };
+}
+
+function idleEvictHeld(row: ResidencyStatusIdleEvictionRow, nowMs: number): IdleEvictRow {
+  const reason = row.minResidencyUntilMs !== undefined ? "MinResidency" : "NotDue";
+  const dueAtMs = row.dueAtMs;
+  const carry = dueAtMs !== null && Number.isFinite(dueAtMs) && dueAtMs > nowMs;
+  return {
+    workload: row.workload,
+    action: "skipped",
+    reason,
+    ...(carry ? { dueAtMs } : {}),
+  };
 }
 
 function idleEvictWouldEvict(row: ResidencyStatusIdleEvictionRow): IdleEvictRow {
@@ -1196,10 +1219,7 @@ async function idleEvictTarget(
   },
 ): Promise<IdleEvictRow> {
   if (!row.due) {
-    return idleEvictSkipped(
-      row.workload,
-      row.minResidencyUntilMs !== undefined ? "MinResidency" : "NotDue",
-    );
+    return idleEvictHeld(row, input.nowMs);
   }
   if (!idleStillConfirmed(row, input.leaseRegistry, input.nowMs)) {
     return idleEvictSkipped(row.workload, "NoLongerIdle");
@@ -1245,10 +1265,7 @@ export async function runIdleEviction(input: {
       rows: snapshot.workloads.map((row) =>
         row.due
           ? (idleEvictSessionHold(row.workload, input.sessions) ?? idleEvictWouldEvict(row))
-          : idleEvictSkipped(
-              row.workload,
-              row.minResidencyUntilMs !== undefined ? "MinResidency" : "NotDue",
-            ),
+          : idleEvictHeld(row, input.nowMs),
       ),
     };
   }

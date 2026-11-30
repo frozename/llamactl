@@ -105,7 +105,7 @@ function registerResidencyStatus(server: McpServer): void {
     {
       title: "Node residency status",
       description:
-        "Read-only. Mirrors the remote residencyStatus procedure. nodeRun/policy/budget come from the NodeRun matched by metadata.name, while the store section is always the serving process's own node-local residency store (scope \"serving-process\"), not `node`'s coordinator state. The leases section is this serving process's lease/drain registry snapshot: per-workload phase, epoch, active lease count, waiters and recent forced-unload audit. It reports status \"unavailable\" when no lease registry is installed. The omlxNative section reports, for each oMLX ModelHost on `node`, whether the native residency contract is used (native), the whole-process path is declared (process-fallback), or the state is unknown with a reason; it is probed and cached only on the serving process. The idleEviction section is an advisory read-out of the NodeRun idle-evict window against this serving process's ready lifecycle rows and lease activity, reported only when `node` is the serving node; nothing is evicted. The switchGates section is an advisory read-out of the NodeRun switchCooldownSeconds (from the last succeeded profile switch in this serving process's store) and minResidencySeconds (per ready lifecycle row), reported only when `node` is the serving node; a `held` resident would block a switch only if the target profile evicts it, and nothing is refused or switched. The ranking section is an advisory read-out of the ranking signals the unified proxy applies on the serving node (resident set, drain charge, cooldown/min-residency charge, in-flight load credit loadCredited, drain and degraded tiers); it is disabled when every ranking knob is 0 and never ranks anything. The effectivePolicy section lists every residency knob as resolved for `node`, in policy key order, with its value and whether it came from the defaults (defaulted), whether or not a NodeRun exists; it never changes anything. The sessions section is this serving process's session registry snapshot: idle timeout plus per-session workload, refs, idleMs and expiresInMs; it reports status \"unavailable\" when no session registry is installed, the registry cannot be read, or it has no snapshot. The optional `knobScopeWarnings` field lists, sorted by NodeRun metadata.name, the nodeRunKnobScopeMismatch text for each NodeRun whose metadata.name equals `node` or whose spec.node equals `node` and whose spec.budget/spec.residency are keyed by a metadata.name that differs from spec.node; the field is omitted when there are none; nothing is refused.",
+        "Read-only. Mirrors the remote residencyStatus procedure. nodeRun/policy/budget come from the NodeRun matched by metadata.name, while the store section is always the serving process's own node-local residency store (scope \"serving-process\"), not `node`'s coordinator state. The leases section is this serving process's lease/drain registry snapshot: per-workload phase, epoch, active lease count, waiters and recent forced-unload audit. It reports status \"unavailable\" when no lease registry is installed. The omlxNative section reports, for each oMLX ModelHost on `node`, whether the native residency contract is used (native), the whole-process path is declared (process-fallback), or the state is unknown with a reason; it is probed and cached only on the serving process. The idleEviction section is an advisory read-out of the NodeRun idle-evict window against this serving process's ready lifecycle rows and lease activity, reported only when `node` is the serving node; nothing is evicted. The switchGates section is an advisory read-out of the NodeRun switchCooldownSeconds (from the last succeeded profile switch in this serving process's store) and minResidencySeconds (per ready lifecycle row), reported only when `node` is the serving node; a `held` resident would block a switch only if the target profile evicts it, and nothing is refused or switched. The ranking section is an advisory read-out of the ranking signals the unified proxy applies on the serving node (resident set, drain charge, cooldown/min-residency charge, in-flight load credit loadCredited, drain and degraded tiers); it is disabled when every ranking knob is 0 and never ranks anything. The effectivePolicy section lists every residency knob as resolved for `node`, in policy key order, with its value and whether it came from the defaults (defaulted), whether or not a NodeRun exists; it never changes anything. The sessions section is this serving process's session registry snapshot: idle timeout plus per-session workload, refs, idleMs and expiresInMs; it reports status \"unavailable\" when no session registry is installed, the registry cannot be read, or it has no snapshot. The optional `knobScopeWarnings` field lists, sorted by NodeRun metadata.name, the nodeRunKnobScopeMismatch text for each NodeRun whose metadata.name equals `node` or whose spec.node equals `node` and whose spec.budget/spec.residency are keyed by a metadata.name that differs from spec.node; the field is omitted when there are none; nothing is refused. The optional `inertKnobWarnings` field lists the nodeRunInertKnobWarnings text when the NodeRun selected by metadata.name sets spec.budget.memoryGiB next to spec.residency.safetyMarginRatio (the explicit budget makes the ratio inert); it is omitted when there is none; nothing is refused.",
       inputSchema: {
         node: z.string().min(1).describe("Name of the NodeRun to inspect."),
       },
@@ -222,7 +222,7 @@ function registerResidencyEvictIdle(server: McpServer): void {
     {
       title: "Idle eviction preview (dry run)",
       description:
-        "Read-only. Mirrors the dry run of the remote residencyEvictIdle mutation: it takes `node` only and never sends targets, so it never stamps the idle hold or stops a workload; the wet run stays `llamactl residency evict-idle --node <name> --yes`, which stamps the durable llamactl.io/idle-evicted-at hold first. Returns the idle-evict window and one row per ready resident (would-evict with kind, or skipped NotDue / MinResidency / SessionsActive / SessionsUnknown), or ok:false with Disabled, NotServingNode, LeasesUnavailable, StoreUnreadable or LifecycleUnreadable. It is process-local: it reads the lease registry, session registry and node-local residency store of the MCP server's own process.",
+        "Read-only. Mirrors the dry run of the remote residencyEvictIdle mutation: it takes `node` only and never sends targets, so it never stamps the idle hold or stops a workload; the wet run stays `llamactl residency evict-idle --node <name> --yes`, which stamps the durable llamactl.io/idle-evicted-at hold first. Returns the idle-evict window and one row per ready resident (would-evict with kind, or skipped NotDue / MinResidency / SessionsActive / SessionsUnknown); a NotDue or MinResidency row whose window is still ahead carries dueAtMs, the earliest instant it could be evicted, or ok:false with Disabled, NotServingNode, LeasesUnavailable, StoreUnreadable or LifecycleUnreadable. It is process-local: it reads the lease registry, session registry and node-local residency store of the MCP server's own process.",
       inputSchema: {
         node: z
           .string()
@@ -282,15 +282,33 @@ function registerResidencyCancelOperation(server: McpServer): void {
     {
       title: "Cancel an in-flight residency profile switch",
       description:
-        "Mirrors the remote residencyCancelOperation mutation. The id comes from llamactl.residency.applyProfile (operationId / busy.operationId / inFlightOperationId) or residency status. Returns cancel-requested / not-found / already-terminal / not-owned-by-this-process. cancel-requested means the abort was delivered and the switch stops at its next step boundary; the recorded outcome lives on the operation. It is process-local: it reaches only switches running in this MCP server process. `confirm: true` is required.",
+        "Mirrors the remote residencyCancelOperation mutation. The id comes from llamactl.residency.applyProfile (operationId / busy.operationId / inFlightOperationId) or residency status. Returns cancel-requested / not-found / already-terminal / not-owned-by-this-process. cancel-requested means the abort was delivered and the switch stops at its next step boundary; the recorded outcome lives on the operation. It is process-local: it reaches only switches running in this MCP server process. `confirm: true` is required. `dryRun: true` previews the cancel without `confirm` through the read-only residencyCancelOperationPreview query: it returns would-request-cancel / not-found / already-terminal / not-owned-by-this-process with `dryRun: true` (isError unless would-request-cancel) and never delivers the abort.",
       inputSchema: {
         operationId: z.string().min(1).describe("Id of the in-flight profile-switch operation."),
         confirm: z.boolean().default(false).describe("Must be true to request the cancel."),
+        dryRun: z
+          .boolean()
+          .default(false)
+          .describe(
+            "Preview what the cancel would answer without delivering the abort; confirm is not required.",
+          ),
       },
       annotations: { destructiveHint: true, readOnlyHint: false },
     },
     async (input) => {
-      const { operationId, confirm } = input;
+      const { operationId, confirm, dryRun } = input;
+      if (dryRun) {
+        const caller = router.createCaller({});
+        const result = await caller.residencyCancelOperationPreview({ operationId });
+        appendAudit({
+          server: SERVER_SLUG,
+          tool: "llamactl.residency.cancelOperation",
+          input: { operationId, dryRun: true },
+          dryRun: true,
+          result,
+        });
+        return { ...toTextContent(result), ...(result.ok ? {} : { isError: true }) };
+      }
       if (!confirm) {
         return {
           isError: true,
@@ -316,13 +334,87 @@ function registerResidencyCancelOperation(server: McpServer): void {
   );
 }
 
+function previewReleaseSession(sessionId: string, force: boolean): Record<string, unknown> {
+  const registry = currentSessionRefcounts();
+  if (registry === null) {
+    return {
+      ok: false,
+      dryRun: true,
+      reason: "Unavailable",
+      sessionId,
+      detail: "no session registry installed; nothing to release",
+    };
+  }
+  try {
+    if (registry.releaseSession === undefined) {
+      return {
+        ok: false,
+        dryRun: true,
+        reason: "Unavailable",
+        sessionId,
+        detail: "the installed session registry does not support per-session release",
+      };
+    }
+    if (registry.snapshot === undefined) {
+      return {
+        ok: false,
+        dryRun: true,
+        reason: "SessionsUnknown",
+        sessionId,
+        detail: `session registry could not preview ${sessionId} (no snapshot)`,
+      };
+    }
+    const row = registry.snapshot().sessions.find((s) => s.sessionId === sessionId);
+    if (row === undefined) {
+      return {
+        ok: false,
+        dryRun: true,
+        reason: "SessionNotFound",
+        sessionId,
+        detail: `no live session ${sessionId} (unknown or idled out)`,
+      };
+    }
+    if (row.refs > 0 && !force) {
+      return {
+        ok: false,
+        dryRun: true,
+        reason: "SessionInFlight",
+        sessionId,
+        workload: row.workload,
+        refs: row.refs,
+        detail: `session ${sessionId} has ${String(row.refs)} in-flight request(s) on ${row.workload}; retry once they settle or pass force`,
+      };
+    }
+    return {
+      ok: true,
+      dryRun: true,
+      sessionId,
+      workload: row.workload,
+      refs: row.refs,
+      forced: row.refs > 0,
+      source: "operator",
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      dryRun: true,
+      reason: "SessionsUnknown",
+      sessionId,
+      // Same wording as releaseResidencySession, so a registry that throws the
+      // same error from snapshot() and releaseSession previews identically.
+      detail: `session registry could not release ${sessionId} (${msg})`,
+    };
+  }
+}
+
 function registerResidencyReleaseSession(server: McpServer): void {
   server.registerTool(
     "llamactl.residency.releaseSession",
     {
       title: "Release one residency session binding",
       description:
-        "Mirrors the remote residencyReleaseSession mutation (#520). Drops one session binding by id and nothing else: it never drains, revokes leases or stops a workload, so the DF-05 leases of in-flight requests stay held and LeasesActive still fences their stop. An idle binding (refs 0) is dropped; a binding with in-flight requests refuses SessionInFlight unless `force: true`. Other refusals: Unavailable (no session registry), SessionNotFound, SessionsUnknown. It is process-local: it reaches only the session registry installed in this MCP server process. `confirm: true` is required.",
+        "Mirrors the remote residencyReleaseSession mutation (#520). Drops one session binding by id and nothing else: it never drains, revokes leases or stops a workload, so the DF-05 leases of in-flight requests stay held and LeasesActive still fences their stop. An idle binding (refs 0) is dropped; a binding with in-flight requests refuses SessionInFlight unless `force: true`. Other refusals: Unavailable (no session registry), SessionNotFound, SessionsUnknown. It is process-local: it reaches only the session registry installed in this MCP server process. `confirm: true` is required. `dryRun: true` previews the release without `confirm`: it reads the session registry snapshot instead of releasing and never drops the binding. The preview returns the real call's payload plus `dryRun: true` (isError on a refusal) for an idle, in-flight or unknown id, no session registry, a registry without per-session release, and a registry that throws the same error from snapshot and releaseSession. It differs in two cases: a registry with releaseSession but no snapshot refuses the preview as SessionsUnknown ('could not preview <id> (no snapshot)') while the real call releases, and a registry whose snapshot throws refuses the preview as SessionsUnknown with the snapshot error whatever its releaseSession would do.",
       inputSchema: {
         sessionId: z
           .string()
@@ -334,12 +426,27 @@ function registerResidencyReleaseSession(server: McpServer): void {
           .boolean()
           .default(false)
           .describe("Drop the binding even with in-flight requests; their leases stay held."),
+        dryRun: z
+          .boolean()
+          .default(false)
+          .describe("Preview the release without dropping the binding; confirm is not required."),
         confirm: z.boolean().default(false).describe("Must be true to release the binding."),
       },
       annotations: { destructiveHint: true, readOnlyHint: false },
     },
     async (input) => {
-      const { sessionId, force, confirm } = input;
+      const { sessionId, force, dryRun, confirm } = input;
+      if (dryRun) {
+        const preview = previewReleaseSession(sessionId, force);
+        appendAudit({
+          server: SERVER_SLUG,
+          tool: "llamactl.residency.releaseSession",
+          input: { sessionId, force, dryRun: true },
+          dryRun: true,
+          result: preview,
+        });
+        return { ...toTextContent(preview), ...(preview["ok"] === true ? {} : { isError: true }) };
+      }
       if (!confirm) {
         return {
           isError: true,

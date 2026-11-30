@@ -19,18 +19,7 @@ import {
 import { toTextContent } from "@novaproto/mcp-shared";
 import { z } from "zod";
 
-/** Adds `qualificationStage` only for rels the router treats as risky, so an
- *  unflagged row serialises byte-identically to before (#518). Stage lookup
- *  and overlay rules stay in core (`catalogQualificationStages`). */
-function withQualificationStage<Row extends { rel: string }>(
-  row: Row,
-  stages: ReadonlyMap<string, string>,
-): Row | (Row & { qualificationStage: string }) {
-  const stage = stages.get(row.rel);
-  return stage === "experimental" || stage === "degraded"
-    ? { ...row, qualificationStage: stage }
-    : row;
-}
+import { withQualificationStage } from "./shared.js";
 
 export function registerReadTools(server: McpServer): void {
   server.registerTool(
@@ -38,7 +27,7 @@ export function registerReadTools(server: McpServer): void {
     {
       title: "List curated models",
       description:
-        "Read the llamactl curated-models catalog on the control plane. Returns one entry per (rel, scope).",
+        "Read the llamactl curated-models catalog on the control plane. Returns one entry per (rel, scope). Rows whose rel's routing stage (catalog stage with qualification pin/applied overrides, #518) is experimental or degraded carry `qualificationStage`: an experimental rel is served only on an exact model pin and a degraded one is served but ranked behind healthy routes. Other rows are returned unchanged.",
       inputSchema: {
         scope: z
           .enum(["all", "builtin", "custom"])
@@ -46,7 +35,12 @@ export function registerReadTools(server: McpServer): void {
           .describe("Which catalog tier to include."),
       },
     },
-    ({ scope }) => toTextContent(catalog.listCatalog(scope)),
+    ({ scope }) => {
+      const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+      return toTextContent(
+        catalog.listCatalog(scope).map((entry) => withQualificationStage(entry, stages)),
+      );
+    },
   );
 
   server.registerTool(
@@ -169,7 +163,7 @@ export function registerReadTools(server: McpServer): void {
     {
       title: "Node workload budget rollup",
       description:
-        "Return the current budget, reserved GiB, and declared workloads for a node. Mirrors the node budget rollup used by `llamactl describe node` and the remote nodeBudget procedure. Read-only. It also reports budgetSource (noderun when NodeRun spec.budget.memoryGiB is set, otherwise computed) and safetyMarginRatio ({ value, defaulted }) as resolved by effectiveResidencyPolicy. A computed budget is the total memory of the process that answers this query x that ratio, which equals the node's own memory only when that node's agent answers.",
+        "Return the current budget, reserved GiB, and declared workloads for a node. Mirrors the node budget rollup used by `llamactl describe node` and the remote nodeBudget procedure. Read-only. It also reports budgetSource (noderun when NodeRun spec.budget.memoryGiB is set, otherwise computed) and safetyMarginRatio ({ value, defaulted }) as resolved by effectiveResidencyPolicy. A computed budget is the total memory of the process that answers this query x that ratio, which equals the node's own memory only when that node's agent answers. The optional inertKnobWarnings field lists the nodeRunInertKnobWarnings text when the NodeRun selected by metadata.name sets spec.budget.memoryGiB next to spec.residency.safetyMarginRatio (the explicit budget makes the ratio inert); it is omitted when there is none; nothing is refused.",
       inputSchema: {
         node: z.string().min(1).describe("Name of the node to inspect."),
       },

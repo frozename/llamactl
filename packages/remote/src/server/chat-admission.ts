@@ -43,7 +43,15 @@ import {
 
 export const CHAT_INGRESS_MODEL = { name: "chat-completions", revision: "agent" } as const;
 
-const CHAT_MAX_QUEUED_BYTES = 33_554_432;
+/**
+ * #367: the queue-policy enqueue bytes step (4) refuses any single request
+ * larger than maxQueuedBytes as QueueBytesExceeded (413) before anything is
+ * queued, so this same number also bounds how much of a chat body
+ * admitChatCompletions will buffer: a body the admission would have refused
+ * is now refused while it is still on the wire instead of after it is held
+ * in memory.
+ */
+export const CHAT_MAX_QUEUED_BYTES = 33_554_432;
 const CHAT_MAX_QUEUE_WAIT_MS = 30_000;
 const CHAT_STARVATION_BOUND_MS = 30_000;
 const CHAT_RETRY_AFTER_MS = 1_000;
@@ -245,17 +253,69 @@ export async function acquireChatSlot(
   return done;
 }
 
+/** A bounded chat-body read: the buffered bytes, an over-cap body, or a failed stream. */
+type ChatBodyRead =
+  | { readonly kind: "ok"; readonly body: ArrayBuffer }
+  | { readonly kind: "too-large" }
+  | { readonly kind: "failed" };
+
+/**
+ * Reads a request body up to `maxBytes` without buffering more than the cap
+ * allows: a declared content-length is refused unread, and a streamed body is
+ * refused the moment its running byte count passes the cap, cancelling the
+ * stream so the client stops sending. Mirrors readRegisterBody and
+ * readBoundedRelayBody.
+ */
+async function readBoundedChatBody(req: Request, maxBytes: number): Promise<ChatBodyRead> {
+  const declared = Number(req.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) return { kind: "too-large" };
+  if (req.body === null) return { kind: "ok", body: new ArrayBuffer(0) };
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      total += chunk.value.byteLength;
+      if (total > maxBytes) {
+        void reader.cancel().catch(() => undefined);
+        return { kind: "too-large" };
+      }
+      chunks.push(chunk.value);
+    }
+  } catch {
+    return { kind: "failed" };
+  }
+
+  const body = new ArrayBuffer(total);
+  const view = new Uint8Array(body);
+  let offset = 0;
+  for (const chunk of chunks) {
+    view.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { kind: "ok", body };
+}
+
 export async function admitChatCompletions(
   req: Request,
   admission: RequestAdmission,
   forward: (req: Request) => Promise<Response>,
 ): Promise<Response> {
-  let body: ArrayBuffer;
-  try {
-    body = await req.arrayBuffer();
-  } catch {
+  const read = await readBoundedChatBody(req, CHAT_MAX_QUEUED_BYTES);
+  if (read.kind === "failed") {
     return invalidRequestResponse("failed to read chat request body");
   }
+  if (read.kind === "too-large") {
+    // Byte-for-byte the 413 the admission's own bytes step would have produced,
+    // and it never acquires a slot.
+    return admissionErrorResponse(
+      new RequestAdmissionError("QueueBytesExceeded", null, crypto.randomUUID()),
+    );
+  }
+  const body = read.body;
 
   let done: Release;
   try {

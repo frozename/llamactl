@@ -78,7 +78,7 @@ import { appendUsageBackground } from "@novaproto/mcp-shared";
 import { createTRPCClient } from "@trpc/client";
 import { initTRPC, TRPCError } from "@trpc/server";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
 import { z } from "zod";
 
 import type { CompositeApplyEvent } from "./composite/types.js";
@@ -118,9 +118,11 @@ import { resolveRagNode } from "./rag/resolve.js";
 import {
   applyResidencyProfile,
   cancelResidencyProfileOperation,
+  previewCancelResidencyProfileOperation,
   type ProfileExecutionGuard,
   residencyApplyProfileRefusal,
   type ResidencyApplyProfileResult,
+  type ResidencyCancelOperationPreviewResult,
   type ResidencyCancelOperationResult,
 } from "./residency/apply-profile.js";
 import { residencyGroupLabelOf } from "./residency/coordinator.js";
@@ -134,9 +136,11 @@ import {
 } from "./residency/direct-lifecycle.js";
 import {
   type ForceUnloadKind,
+  type ForceUnloadPreview,
   type ForceUnloadResult,
   type ForceUnloadStop,
   forceUnloadWorkload,
+  previewForceUnload,
   releaseResidencySession,
   type ReleaseSessionResult,
 } from "./residency/force-unload.js";
@@ -215,6 +219,7 @@ import {
   specForEngine,
 } from "./workload/modelhost-schema.js";
 import * as modelHostStoreMod from "./workload/modelhost-store.js";
+import { nodeRunInertKnobWarnings } from "./workload/noderun-schema.js";
 import * as nodeRunStoreMod from "./workload/noderun-store.js";
 import * as reconcileLoopMod from "./workload/reconcileLoop.js";
 import {
@@ -1030,8 +1035,9 @@ function residencyPlanFor(
 // load failure means no group, so a deleted manifest never aborts the dep.
 // Only a start passes `start` (#517): an unlabelled start then falls back to
 // the catalog `residencyGroup` of its first hosted rel, the inline rel winning
-// over the stored rel; an uncatalogued rel means no group. Stops pass no
-// `start` and keep the label-only group.
+// over the stored rel, with the canonical rel looked up first and the raw
+// spelling as the fallback (#1151); no row under either spelling means no
+// group. Stops pass no `start` and keep the label-only group.
 export function directResidencyGroup(
   workload: string,
   labels: Readonly<Record<string, string>> | undefined,
@@ -1057,7 +1063,13 @@ export function directResidencyGroup(
     return undefined;
   }
   try {
-    return catalog.findByRel(rel)?.residencyGroup;
+    for (const candidate of directStartGroupRels(rel)) {
+      const entry = catalog.findByRel(candidate);
+      if (entry !== null) {
+        return entry.residencyGroup;
+      }
+    }
+    return undefined;
   } catch {
     return undefined;
   }
@@ -1154,6 +1166,14 @@ export function directWorkloadProvenDown(model: string): boolean {
   return keepAliveWorkloadProvenDown(model);
 }
 
+function forceUnloadKindOf(name: string): ForceUnloadKind | null {
+  return workloadStoreMod.listWorkloads().some((m) => m.metadata.name === name)
+    ? "modelrun"
+    : modelHostStoreMod.listModelHosts().some((h) => h.metadata.name === name)
+      ? "modelhost"
+      : null;
+}
+
 function directResidencyOpts(
   workload: string,
   labels: Readonly<Record<string, string>> | undefined,
@@ -1183,12 +1203,18 @@ function directModelRunOpts(workload: string): DirectLifecycleOpts {
 }
 
 // The catalog residencyGroup of the rel resolveTarget returns for a ModelRun
-// start's target (#517); an unresolvable target, an uncatalogued rel or a
-// throwing resolver means no group, so a start never aborts on it.
+// start's target (#517), with the canonical rel looked up first and the raw
+// spelling as the fallback (#1151); an unresolvable target, a rel with no row
+// under either spelling or a throwing resolver means no group, so a start never
+// aborts on it.
 function catalogTargetGroup(target: string): string | undefined {
   try {
-    const rel = targetMod.resolveTarget(target);
-    return rel === null ? undefined : catalog.findByRel(rel)?.residencyGroup;
+    const resolved = targetMod.resolveTarget(target);
+    if (resolved === null) return undefined;
+    const rel = directStartGroupRels(resolved).find(
+      (candidate) => catalog.findByRel(candidate) !== null,
+    );
+    return rel === undefined ? undefined : catalog.findByRel(rel)?.residencyGroup;
   } catch {
     return undefined;
   }
@@ -1221,46 +1247,91 @@ function directModelRunStartOpts(
 }
 
 /**
+ * Canonical rel under the models root for a resolved agent bench target (#517),
+ * mirroring the CLI's `benchLaunchGateRel` (#1116). Deliberately lexical with no
+ * realpath: `./`, `//` and interior `..` spellings that stay inside the root
+ * collapse to the canonical rel; a spelling that escapes the root keeps its raw
+ * form. Serves the agent keep-alive gate too, mirroring the CLI's
+ * `keepAliveGateRel` (#1125), and the direct-start residency-group fallback
+ * below (#517).
+ */
+function agentBenchGateRel(rel: string): string {
+  const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
+  if (!root) return rel;
+  const canon = relative(resolvePath(root), resolvePath(join(root, rel)));
+  return canon !== "" && canon !== ".." && !canon.startsWith(`..${sep}`) && !isAbsolute(canon)
+    ? canon
+    : rel;
+}
+
+/**
+ * Catalog lookup order for a direct-start residency-group fallback (#517),
+ * mirroring the gates above (#1151): the canonical spelling under
+ * `LLAMA_CPP_MODELS` first, so the builtin row a raw spelling hides wins, then
+ * the raw spelling, so a custom row keyed on that form still matches.
+ */
+function directStartGroupRels(rel: string): string[] {
+  const gateRel = agentBenchGateRel(rel);
+  return gateRel === rel ? [rel] : [gateRel, rel];
+}
+
+/**
  * Read-only exclusive-group gate for an agent-side bench launch (#517). Resolves
- * `<target>` with `resolveTarget`, reads the rel's `residencyGroup` and delegates
- * to `exclusiveGroupLaunchRefusal` with the local store, using the rel as the
- * refusal id. An unresolvable target or a rel with no catalog row returns null, so
- * the bench launches as before; a node with no store file launches as before.
+ * `<target>` with `resolveTarget`, canonicalizes that rel under `LLAMA_CPP_MODELS`
+ * before the catalog lookup and delegates to `exclusiveGroupLaunchRefusal` with
+ * the local store, so the refusal names the canonical rel. A canonical spelling
+ * that misses still falls back to the raw spelling, so a custom catalog row keyed
+ * on the raw form matches. An unresolvable target or a rel with no catalog row
+ * returns null, so the bench launches as before; a node with no store file
+ * launches as before.
  */
 function benchLaunchRefusal(target: string): string | null {
   const rel = targetMod.resolveTarget(target);
   if (rel === null) return null;
-  const entry = catalog.findByRel(rel);
-  if (!entry) return null;
-  return exclusiveGroupLaunchRefusal({
-    id: rel,
-    group: entry.residencyGroup,
-    storePath: defaultResidencyStorePath(),
-  });
+  const gateRel = agentBenchGateRel(rel);
+  for (const candidate of gateRel === rel ? [rel] : [gateRel, rel]) {
+    const entry = catalog.findByRel(candidate);
+    if (entry) {
+      return exclusiveGroupLaunchRefusal({
+        id: candidate,
+        group: entry.residencyGroup,
+        storePath: defaultResidencyStorePath(),
+      });
+    }
+  }
+  return null;
 }
 
 /**
  * Read-only, unfenced pre-spawn gate for the agent keep-alive supervisor launch
  * (#517), mirroring the CLI's `keepAliveLaunchRefusal` (#813). Resolves
- * `<target>` with `resolveTarget`, reads the rel's `residencyGroup` and delegates
- * to `exclusiveGroupLaunchRefusal` with the local store, using the rel as the
- * refusal id and `ignoreModel: target`, because the worker records its row under
- * that target and the fenced start that follows adopts or walks it. Callers run
- * this after their duplicate-supervisor checks, so ignoring that row never hides
- * a live supervisor. An unresolvable target, an uncatalogued rel, or a missing
- * store file returns null, so the supervisor spawns as before.
+ * `<target>` with `resolveTarget`, canonicalizes that rel under `LLAMA_CPP_MODELS`
+ * before the catalog lookup and delegates to `exclusiveGroupLaunchRefusal` with
+ * the local store, so the refusal names the canonical rel. A canonical spelling
+ * that misses still falls back to the raw spelling, so a custom catalog row keyed
+ * on the raw form matches. The catalog rel is the refusal id while `ignoreModel`
+ * stays the raw `<target>`, because the worker records its row under that target
+ * and the fenced start that follows adopts or walks it. Callers run this after
+ * their duplicate-supervisor checks, so ignoring that row never hides a live
+ * supervisor. An unresolvable target, an uncatalogued rel, or a missing store
+ * file returns null, so the supervisor spawns as before.
  */
 function keepAliveStartRefusal(target: string): string | null {
   const rel = targetMod.resolveTarget(target);
   if (rel === null) return null;
-  const entry = catalog.findByRel(rel);
-  if (!entry) return null;
-  return exclusiveGroupLaunchRefusal({
-    id: rel,
-    group: entry.residencyGroup,
-    storePath: defaultResidencyStorePath(),
-    ignoreModel: target,
-  });
+  const gateRel = agentBenchGateRel(rel);
+  for (const candidate of gateRel === rel ? [rel] : [gateRel, rel]) {
+    const entry = catalog.findByRel(candidate);
+    if (entry) {
+      return exclusiveGroupLaunchRefusal({
+        id: candidate,
+        group: entry.residencyGroup,
+        storePath: defaultResidencyStorePath(),
+        ignoreModel: target,
+      });
+    }
+  }
+  return null;
 }
 
 // The fenced ModelRun/ModelHost stop the idle-evict mutation drives (#519): a
@@ -3507,6 +3578,9 @@ export const router = t.router({
     const ratioKnob = effectiveResidencyPolicy(node?.spec.residency).knobs.find(
       (k) => k.name === "safetyMarginRatio",
     );
+    // Part of #519: advisory only — an explicit spec.budget.memoryGiB makes
+    // safetyMarginRatio inert; nothing is refused and the budget is unchanged.
+    const inertKnobWarnings = node !== undefined ? nodeRunInertKnobWarnings(node) : [];
     return {
       budget,
       budgetSource:
@@ -3517,6 +3591,7 @@ export const router = t.router({
         value: ratioKnob?.value ?? DEFAULT_RESIDENCY_POLICY.safetyMarginRatio,
         defaulted: ratioKnob?.defaulted ?? true,
       },
+      ...(inertKnobWarnings.length > 0 ? { inertKnobWarnings } : {}),
       reserved,
       workloads,
     };
@@ -3729,6 +3804,20 @@ export const router = t.router({
     .mutation(
       ({ input }): ResidencyCancelOperationResult =>
         cancelResidencyProfileOperation({
+          operationId: input.operationId,
+          storePath: defaultResidencyStorePath(),
+        }),
+    ),
+
+  // #284 (DF-11): read-only twin of residencyCancelOperation. It reports what
+  // the cancel would answer without delivering the abort, so it needs no
+  // confirm; like the cancel it is process-local and reaches only a switch
+  // whose controller is registered in this serving process.
+  residencyCancelOperationPreview: t.procedure
+    .input(z.object({ operationId: z.string().min(1) }))
+    .query(
+      ({ input }): ResidencyCancelOperationPreviewResult =>
+        previewCancelResidencyProfileOperation({
           operationId: input.operationId,
           storePath: defaultResidencyStorePath(),
         }),
@@ -4632,13 +4721,7 @@ export const router = t.router({
     .mutation(async ({ input }): Promise<ForceUnloadResult> => {
       refuseLegacyManagedMutation("ManagedForceUnloadRequiresOwner");
       const name = input.workload;
-      const kind: ForceUnloadKind | null = workloadStoreMod
-        .listWorkloads()
-        .some((m) => m.metadata.name === name)
-        ? "modelrun"
-        : modelHostStoreMod.listModelHosts().some((h) => h.metadata.name === name)
-          ? "modelhost"
-          : null;
+      const kind = forceUnloadKindOf(name);
       const registry = getResidencyLeaseRegistry();
       // The wrapper never refuses a stop: forceUnloadWorkload calls stop() only
       // after commitUnload, so the engine still stops while the fence drains and
@@ -4697,6 +4780,26 @@ export const router = t.router({
         stop,
       });
     }),
+
+  // #284: read-only twin of residencyForceUnload; never drains, revokes,
+  // releases sessions or stops. It takes no confirm because it only reads
+  // snapshots and the current session bindings.
+  residencyForceUnloadPreview: t.procedure
+    .input(
+      z.object({
+        workload: z.string().min(1),
+        reason: z.string().trim().min(1).max(200),
+      }),
+    )
+    .query(
+      ({ input }): ForceUnloadPreview =>
+        previewForceUnload({
+          workload: input.workload,
+          reason: input.reason,
+          kind: forceUnloadKindOf(input.workload),
+          registry: getResidencyLeaseRegistry(),
+        }),
+    ),
 
   // #520: per-session explicit release. Unlike residencyForceUnload this
   // never drains, revokes leases or stops anything — it drops only the
@@ -4891,6 +4994,8 @@ export const router = t.router({
               : `pid identity unknown for recorded keep-alive pid ${String(existing.pid)} — refusing to start a duplicate`,
         };
       }
+      // Gate on the canonical rel with a raw-spelling fallback, so a `./`-prefixed
+      // target refuses an occupied group instead of spawning beside it.
       const groupRefusal = keepAliveStartRefusal(input.target);
       if (groupRefusal !== null) {
         return { ok: false, pid: null, error: `keep-alive start: ${groupRefusal}` };

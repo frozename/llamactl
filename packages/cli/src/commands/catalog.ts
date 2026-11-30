@@ -106,6 +106,20 @@ async function fetchCatalogEntries(scope: Scope): Promise<CuratedModel[] | null>
   }
 }
 
+/** Mirrors MCP withQualificationStage (#1133) and workload stageFlag
+ *  (#1126): a consumer signal only (#518). It never changes routing, row
+ *  order or the exit code, and the stage map is node-local. An unflagged
+ *  entry is returned as-is so it serialises byte-identically. */
+function withListQualificationStage(
+  entry: CuratedModel,
+  stages: ReadonlyMap<string, string>,
+): CuratedModel | (CuratedModel & { qualificationStage: "experimental" | "degraded" }) {
+  const stage = stages.get(entry.rel);
+  return stage === "experimental" || stage === "degraded"
+    ? { ...entry, qualificationStage: stage }
+    : entry;
+}
+
 async function runList(args: string[]): Promise<number> {
   const parsed = parseList(args);
   if ("error" in parsed) {
@@ -121,7 +135,17 @@ async function runList(args: string[]): Promise<number> {
   if (entries === null) return 1;
 
   if (parsed.format === "json") {
-    process.stdout.write(`${JSON.stringify(entries, null, 2)}\n`);
+    // The stage map is node-local, so a remote `--node <node>` result (the
+    // router's catalogList rows, which carry `installed`) stays unannotated,
+    // as in runPromotions. Part of #518.
+    const stages = isLocalDispatch()
+      ? workloadRuntime.catalogQualificationStages(envMod.resolveEnv())
+      : undefined;
+    const rows =
+      stages === undefined
+        ? entries
+        : entries.map((entry) => withListQualificationStage(entry, stages));
+    process.stdout.write(`${JSON.stringify(rows, null, 2)}\n`);
     return 0;
   }
 
@@ -137,6 +161,10 @@ const USAGE = `Usage: llamactl catalog <subcommand>
 Subcommands:
   list [all|builtin|custom] [--json|--tsv]
       Print catalog rows. Default scope: all. Default format: tsv.
+      With --json on the local node, a row whose rel's routing stage
+      (catalog stage with qualification pin/applied overrides, #518) is
+      experimental or degraded carries qualificationStage; the TSV is
+      unchanged.
 
   status <rel> [--json]
       Inspect a rel: catalog membership, layered class resolution
@@ -158,7 +186,10 @@ Subcommands:
   promote <profile> <best|vision|balanced|fast> <rel-or-alias>
       Write a preset override so <profile>:<preset> resolves to the
       given rel. Updates in place when a row for (profile, preset)
-      already exists.
+      already exists. When the promoted rel's routing stage (catalog
+      stage with qualification pin/applied overrides, #518) is
+      degraded, a third line 'qualification=degraded' follows: the rel
+      is still served, demoted. Local node only.
 
   promotions
       Print the active preset-override rows. A row whose rel's routing
@@ -481,7 +512,21 @@ async function runPromote(args: string[]): Promise<number> {
 
   process.stdout.write(`Promoted ${rel}\n`);
   process.stdout.write(`profile=${normalized} preset=${preset}\n`);
+  const stageLine = promotedStageLine(rel);
+  if (stageLine) process.stdout.write(stageLine);
   return 0;
+}
+
+/** Part of #518: the routing stage line a successful promote may append.
+ *  The stage map is node-local, so a --node promote is not annotated
+ *  (same rule as runPromotions), and the line is a consumer signal only:
+ *  it never changes resolution or the TSV row. Experimental cannot
+ *  normally get here, because writePresetOverride refuses it first; the
+ *  check keeps parity with formatPromotionsList and flagPromotionStages. */
+function promotedStageLine(rel: string): string {
+  if (!isLocalDispatch()) return "";
+  const stage = workloadRuntime.catalogQualificationStages(envMod.resolveEnv()).get(rel);
+  return stage === "experimental" || stage === "degraded" ? `qualification=${stage}\n` : "";
 }
 
 function resolvePromoteRel(targetArg: string | undefined): string | { error: string } {

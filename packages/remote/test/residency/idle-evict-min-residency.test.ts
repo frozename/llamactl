@@ -403,8 +403,8 @@ describe("buildIdleEvictionSnapshot minResidencySeconds (#519)", () => {
 
 describe("runIdleEviction MinResidency (#519)", () => {
   test("E1: a dry run reports a min-residency-held row skipped MinResidency", async () => {
-    // kills: runIdleEviction ignoring minResidencyUntilMs — on base the row
-    // is NotDue.
+    // kills: a MinResidency skip that drops the hold instant — on base the row
+    // is MinResidency but carries no dueAtMs.
     const run = requireRun();
     const stops: [string, IdleEvictKind][] = [];
     const result = await run({
@@ -419,13 +419,14 @@ describe("runIdleEviction MinResidency (#519)", () => {
       workload: "w",
       action: "skipped",
       reason: "MinResidency",
+      dueAtMs: MIN_UNTIL_MS,
     });
     expect(stops).toEqual([]);
   });
 
   test("E2: a targeted wet run skips MinResidency without calling stop", async () => {
-    // kills: a wet path that stops a resident still inside
-    // minResidencySeconds — on base the row is NotDue.
+    // kills: a wet path that drops the min-residency hold instant — on base the
+    // row is MinResidency but carries no dueAtMs.
     const run = requireRun();
     const stops: [string, IdleEvictKind][] = [];
     const result = await run({
@@ -440,13 +441,14 @@ describe("runIdleEviction MinResidency (#519)", () => {
       workload: "w",
       action: "skipped",
       reason: "MinResidency",
+      dueAtMs: MIN_UNTIL_MS,
     });
     expect(stops).toEqual([]);
   });
 
   test("E3: a not-due row without the hold field is still NotDue", async () => {
-    // kills: reporting MinResidency for a row that carries no hold field —
-    // guard, passes on base.
+    // kills: a NotDue skip that drops a still-ahead dueAtMs — on base the row
+    // is NotDue but carries no dueAtMs.
     const run = requireRun();
     const stops: [string, IdleEvictKind][] = [];
     const result = await run({
@@ -461,6 +463,7 @@ describe("runIdleEviction MinResidency (#519)", () => {
       workload: "w",
       action: "skipped",
       reason: "NotDue",
+      dueAtMs: 120_000,
     });
     expect(stops).toEqual([]);
   });
