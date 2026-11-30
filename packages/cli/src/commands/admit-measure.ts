@@ -12,6 +12,7 @@ import {
 } from "@llamactl/remote";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:net";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import yaml from "yaml";
 
 import { required } from "../required.js";
@@ -146,16 +147,32 @@ interface LaunchConfig {
   residencyGroup?: string;
 }
 
+function admitMeasureGateRel(modelRel: string, modelsDir: string): string {
+  if (!modelsDir) return modelRel;
+  const canon = relative(resolve(modelsDir), resolve(join(modelsDir, modelRel)));
+  if (canon === "" || canon === ".." || canon.startsWith(`..${sep}`) || isAbsolute(canon)) {
+    return modelRel;
+  }
+  return canon;
+}
+
+function admitMeasureResidencyRels(modelRel: string, modelsDir: string): readonly string[] {
+  const gateRel = admitMeasureGateRel(modelRel, modelsDir);
+  return gateRel === modelRel ? [modelRel] : [gateRel, modelRel];
+}
+
 // Membership comes from the shared residency normalizer (remote
 // residencyGroupLabelOf, #517) so `llamactl admit measure` sees the same group
 // as the planner and the lifecycle decorator: a trimmed non-empty label wins
 // even when it names an undeclared group, and a missing, blank or
-// whitespace-only label hands membership to the catalog fallback. yaml.parse
-// can yield non-string label values, and the normalizer trims what it reads,
-// so the record is filtered to strings first.
+// whitespace-only label hands membership to the catalog fallback. The ModelRun
+// catalog fallback canonicalizes the rel under LLAMA_CPP_MODELS first (#517)
+// and keeps the raw spelling as a fallback. yaml.parse can yield non-string
+// label values, and the normalizer trims what it reads, so the record is
+// filtered to strings first.
 function resolveResidencyGroup(
   meta: Record<string, unknown>,
-  modelRel: string,
+  rels: readonly string[],
 ): string | undefined {
   const labels: Record<string, string> = {};
   for (const [key, value] of Object.entries((meta["labels"] ?? {}) as Record<string, unknown>)) {
@@ -163,7 +180,13 @@ function resolveResidencyGroup(
       labels[key] = value;
     }
   }
-  return residencyGroupLabelOf(labels) ?? catalog.findByRel(modelRel)?.residencyGroup;
+  const labelGroup = residencyGroupLabelOf(labels);
+  if (labelGroup !== undefined) return labelGroup;
+  for (const candidate of rels) {
+    const entry = catalog.findByRel(candidate);
+    if (entry) return entry.residencyGroup;
+  }
+  return undefined;
 }
 
 function readLaunchConfig(target: string, manifestPath: string): LaunchConfig | { error: string } {
@@ -200,7 +223,7 @@ function readLaunchConfig(target: string, manifestPath: string): LaunchConfig | 
     launchArgs = ["--model", resolvedModel, ...extraArgs];
     healthPath = "/health";
     timeoutSecs = (spec["timeoutSeconds"] as number | undefined) ?? 60;
-    residencyGroup = resolveResidencyGroup(meta, modelRel);
+    residencyGroup = resolveResidencyGroup(meta, admitMeasureResidencyRels(modelRel, modelsDir));
   } else if (kind === "ModelHost") {
     const engine = spec["engine"] as string | undefined;
     if (engine !== "omlx") {
@@ -218,7 +241,7 @@ function readLaunchConfig(target: string, manifestPath: string): LaunchConfig | 
     launchArgs = ["serve", modelRel, ...extraArgs];
     healthPath = "/v1/models";
     timeoutSecs = (spec["timeoutSeconds"] as number | undefined) ?? 60;
-    residencyGroup = resolveResidencyGroup(meta, modelRel);
+    residencyGroup = resolveResidencyGroup(meta, [modelRel]);
   } else {
     return { error: `admit measure: unsupported manifest kind '${kind ?? "none"}'` };
   }
