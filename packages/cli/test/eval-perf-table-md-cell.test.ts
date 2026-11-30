@@ -1,4 +1,9 @@
-import { type EngineVersionInfo, listPerfRuns } from "@llamactl/eval";
+import {
+  type EngineVersionInfo,
+  type EvalProvenance,
+  insertPerfRun,
+  listPerfRuns,
+} from "@llamactl/eval";
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
@@ -23,6 +28,7 @@ interface EvalPerfProvenanceReaders {
 }
 
 interface EvalPerfTestSeams {
+  runPerfSuite?: (db: Database, opts: unknown) => Promise<unknown>;
   fetchImpl?: typeof fetch;
   provenanceReaders?: EvalPerfProvenanceReaders;
   platform?: NodeJS.Platform;
@@ -63,12 +69,13 @@ function provenanceReaders(): EvalPerfProvenanceReaders {
   };
 }
 
-function installSeams(): void {
+function installSeams(extra: Pick<EvalPerfTestSeams, "runPerfSuite"> = {}): void {
   perfSeams()({
     platform: "freebsd",
     clock: { now: (): number => 0 },
     provenanceReaders: provenanceReaders(),
     fetchImpl: badGatewayFetch(),
+    ...extra,
   });
 }
 
@@ -100,8 +107,10 @@ interface PerfScenario {
   dbPath: string;
 }
 
-async function runPerfScenario(): Promise<PerfScenario> {
-  installSeams();
+async function runPerfScenario(
+  extra: Pick<EvalPerfTestSeams, "runPerfSuite"> = {},
+): Promise<PerfScenario> {
+  installSeams(extra);
   const dbPath = join(tmp, "perf.sqlite");
   const { result, stdout } = await captureProcessStreams(() =>
     runEval([
@@ -163,4 +172,47 @@ test("markdown escaping is display-only and the stored unavailable reason stays 
   } finally {
     db.close();
   }
+});
+
+const HOSTILE_METRIC_NAME = "decode|tps \n  second line\\x";
+const HOSTILE_METRIC_ROW = String.raw`| decode\|tps second line\\x | ok | 1 |  |`;
+
+function provenance(): EvalProvenance {
+  return {
+    engine: "gufo",
+    engine_version: "b9000",
+    engine_commit: "abc1234",
+    binary_sha256: null,
+    gguf_sha256: null,
+    hf_revision: null,
+    quant: null,
+    ctx: null,
+    flags: null,
+    host: "h1",
+  };
+}
+
+function hostileMetricNameRunner(db: Database): Promise<unknown> {
+  insertPerfRun(db, {
+    run_id: "r1",
+    model_name: "m",
+    suite_name: "perf-quick",
+    metric_name: HOSTILE_METRIC_NAME,
+    metric: { value: 1, status: "ok" },
+    provenance: provenance(),
+    started_at: "2026-11-01T00:00:00Z",
+    host_machine: "h1",
+  });
+  return Promise.resolve([]);
+}
+
+test("markdown table folds and escapes a metric_name holding a pipe and a newline into one cell (kills: raw metric_name interpolation)", async () => {
+  const scenario = await runPerfScenario({ runPerfSuite: hostileMetricNameRunner });
+
+  expect(scenario.result).toBe(0);
+  const stdoutLines = scenario.stdout.split("\n");
+  const runLineIndex = stdoutLines.indexOf("run_id: r1");
+  expect(runLineIndex).toBeGreaterThanOrEqual(0);
+  const tableLines = stdoutLines.slice(runLineIndex + 1).filter((line) => line !== "");
+  expect(tableLines).toEqual(["| metric | status | value | reason |", HOSTILE_METRIC_ROW]);
 });
