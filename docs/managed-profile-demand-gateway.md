@@ -96,7 +96,10 @@ Do not use discovery to build the Pi list of cold aliases.
 
 Defaults are 1 MiB of JSON, 5 seconds to read the body, 8 waiters per owner
 including the initiating request, and up to 90 seconds to wait for activation
-and readiness. The activation wait does not include the response stream.
+and readiness. Set `activationWaitMs` on an individual alias binding when its
+qualified cold load takes longer. An explicit binding is limited to 600,000 ms
+and does not extend other aliases' wait budgets. The activation wait does not
+include the response stream.
 Configure the outer gateway and client request timeout with that distinction
 in mind. The single-flight and uncertain-response state is process-local,
 so another gateway instance does not share its queue. The owner V1 protocol

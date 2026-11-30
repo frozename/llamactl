@@ -351,6 +351,48 @@ test("accepts Pi's initial tools and follow-up reasoning and tool-result turns u
   expect(f.calls).toEqual(["switch:alpha", "listed:alpha-id", "chat", "listed:alpha-id", "chat"]);
 });
 
+test("a long cold-start allowance applies to the exact alias only", async () => {
+  const f = fixture();
+  const gate = Promise.withResolvers<boolean>();
+  const betaOwner = fixture();
+  betaOwner.setState({ ...selected(beta.profile, beta.workload), ownerNodeId: "z13" });
+  const gateway = createManagedProfileDemandGateway({
+    bindings: [
+      { ...alpha, activationWaitMs: 480_000 },
+      { ...beta, ownerNodeId: "z13" },
+    ],
+    ownerFor: (node) => ({
+      ...(node === "mac" ? f.owner : betaOwner.owner),
+      hasServingModel: (): Promise<boolean> => gate.promise,
+    }),
+    fallback: () => new Response(null, { status: 501 }),
+    limits: { waitMs: 5 },
+  });
+  const cold = gateway(request());
+  const other = await gateway(request(beta.alias));
+  expect(await code(other)).toBe("managed_profile_warming");
+  gate.resolve(true);
+  const served = await cold;
+  expect(served.status).toBe(200);
+  expect((await served.json()) as { model: string }).toMatchObject({ model: alpha.alias });
+  expect(f.calls.filter((call) => call === "chat")).toHaveLength(1);
+  expect(betaOwner.calls).toHaveLength(0);
+});
+
+test("rejects out-of-range explicit cold-start allowances before settling any owner", () => {
+  const f = fixture();
+  for (const activationWaitMs of [0, 1.5, 600_001]) {
+    expect(() =>
+      createManagedProfileDemandGateway({
+        bindings: [{ ...alpha, activationWaitMs }],
+        ownerFor: () => f.owner,
+        fallback: () => new Response(null, { status: 501 }),
+      }),
+    ).toThrow(RangeError);
+  }
+  expect(f.calls).toHaveLength(0);
+});
+
 test("caps the wait for owner model availability, and a late probe cannot dispatch", async () => {
   const probe = Promise.withResolvers<boolean>();
   const f = fixture({ hasServingModel: () => probe.promise });

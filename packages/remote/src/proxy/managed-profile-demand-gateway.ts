@@ -9,6 +9,7 @@ export interface ManagedProfileDemandBinding {
   ownerNodeId: string;
   profile: string;
   workload: string;
+  activationWaitMs?: number;
 }
 export interface ManagedProfileDemandState {
   ownerNodeId: string;
@@ -37,6 +38,7 @@ export interface ManagedProfileDemandGatewayOptions {
 
 const CHAT_PATH = "/v1/chat/completions";
 const MAX_OWNER_PROBE_MS = 5_000;
+const MAX_BINDING_ACTIVATION_WAIT_MS = 600_000;
 const MAX_RETRY_SECONDS = 30;
 
 const chatMessage = z.strictObject({
@@ -390,16 +392,17 @@ function rebuild(req: Request, body: string): Request {
   });
 }
 
+function bound(value: number | undefined, fallback: number, max: number): number {
+  if (value === undefined) return fallback;
+  if (!Number.isSafeInteger(value) || value < 1 || value > max) {
+    throw new RangeError("invalid managed profile demand gateway limit");
+  }
+  return value;
+}
+
 function checkLimits(
   limits: ManagedProfileDemandGatewayOptions["limits"],
 ): Required<NonNullable<ManagedProfileDemandGatewayOptions["limits"]>> {
-  function bound(value: number | undefined, fallback: number, max: number): number {
-    if (value === undefined) return fallback;
-    if (!Number.isSafeInteger(value) || value < 1 || value > max) {
-      throw new RangeError("invalid managed profile demand gateway limit");
-    }
-    return value;
-  }
   return {
     maxBodyBytes: bound(limits?.maxBodyBytes, 1024 * 1024, 10 * 1024 * 1024),
     bodyReadMs: bound(limits?.bodyReadMs, 5_000, 30_000),
@@ -422,6 +425,9 @@ function mappedBindings(
       throw new Error(
         "managed profile demand bindings must have unique exact aliases and named owners",
       );
+    }
+    if (binding.activationWaitMs !== undefined) {
+      bound(binding.activationWaitMs, 90_000, MAX_BINDING_ACTIVATION_WAIT_MS);
     }
     map.set(binding.alias, { ...binding });
   }
@@ -530,7 +536,8 @@ export function createManagedProfileDemandGateway(
       lane = {};
       lanes.set(binding.ownerNodeId, lane);
     }
-    const signal = AbortSignal.any([req.signal, AbortSignal.timeout(limits.waitMs)]);
+    const waitMs = binding.activationWaitMs ?? limits.waitMs;
+    const signal = AbortSignal.any([req.signal, AbortSignal.timeout(waitMs)]);
     const activation = await activationFor(
       owner,
       lane,
