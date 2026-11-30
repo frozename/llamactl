@@ -354,7 +354,7 @@ same harness.
   model hosts.
 - `docs/dynamic-fleet-models.md`: dynamic fleet models, qualification
   and promotion, exclusive-window runbook.
-- `docs/agent-runtime-memory.md` — per-role agent runtime memory series,
+- `docs/agent-runtime-memory.md`: per-role agent runtime memory series,
   budgets and bounded retained state.
 - `docs/` gains more as features stabilize.
 

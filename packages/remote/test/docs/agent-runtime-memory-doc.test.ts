@@ -1,5 +1,10 @@
 // Part of #367
 // Pins docs/agent-runtime-memory.md to the agent runtime memory source names.
+import {
+  evaluateRuntimeMemoryBudget,
+  type MemoryReading,
+  type RuntimeMemorySample,
+} from "@llamactl/core/resources/memory";
 import { PEER_FETCH_MAX_BODY_BYTES } from "@llamactl/fleet-supervisor/peer-fetch";
 import { describe, expect, test } from "bun:test";
 import { join, resolve } from "node:path";
@@ -136,7 +141,70 @@ describe("docs/agent-runtime-memory.md (#367)", () => {
     expect(procMemSrc).toContain("linux:/proc/self/status RssAnon+VmSwap");
     expect(coreMemSrc).toContain('basis: "footprint",');
     expect(coreMemSrc).toContain('basis: "rss",');
-    expect(coreMemSrc).toContain("withinBudget: chargedBytes <= budget.maxBytes");
+    const withinBudgetLine = "withinBudget: chargedBytes <= budget.maxBytes";
+    expect(coreMemSrc.split(withinBudgetLine).length - 1).toBe(2);
+  });
+
+  test("a charge exactly equal to the budget is within it on both bases", () => {
+    const nowMs = 1_000;
+    const ok = (bytes: number, source: string): MemoryReading => ({
+      bytes,
+      observedAtMs: nowMs,
+      source,
+      status: "ok",
+    });
+    const unsupported: MemoryReading = {
+      bytes: null,
+      observedAtMs: null,
+      source: "",
+      status: "unsupported",
+    };
+    const sample = (footprint: MemoryReading): RuntimeMemorySample => ({
+      role: "agent",
+      rss: ok(4096, "process.memoryUsage"),
+      footprint,
+      jsHeapUsed: unsupported,
+      external: unsupported,
+      device: { ...unsupported, scope: "unknown" },
+    });
+    const options = { nowMs, maxAgeMs: 0 };
+
+    for (const [footprint, basis] of [
+      [ok(4096, "test-footprint"), "footprint"],
+      [unsupported, "rss"],
+    ] as const) {
+      const atBudget = evaluateRuntimeMemoryBudget(
+        sample(footprint),
+        { role: "agent", maxBytes: 4096 },
+        options,
+      );
+      expect(atBudget).toMatchObject({
+        known: true,
+        basis,
+        chargedBytes: 4096,
+        withinBudget: true,
+      });
+      const overBudget = evaluateRuntimeMemoryBudget(
+        sample(footprint),
+        { role: "agent", maxBytes: 4095 },
+        options,
+      );
+      expect(overBudget).toMatchObject({ known: true, basis, withinBudget: false, overBytes: 1 });
+    }
+  });
+
+  test("the scrape coerces a malformed ok footprint to unsupported rather than refusing", () => {
+    expect(doc).toContain(
+      'On the scrape, a footprint read that reports ok but carries negative or NaN bytes is treated as unsupported before the charge is computed (`footprintMemoryReading` in `packages/remote/src/server/metrics.ts`): no `footprint` kind is published for it and the charge falls back to `basis="rss"`.',
+    );
+    expect(doc).toContain(
+      "applies only to a caller that passes it such a reading directly; the scrape never does.",
+    );
+    expect(doc).not.toContain("refuses the verdict outright");
+    expect(metricsSrc).toContain(
+      'if (footprint?.status !== "ok" || !finiteNonnegativeByteCount(footprint.bytes)) {',
+    );
+    expect(coreMemSrc).toContain('if (footprintVerdict.refusal === "invalid-input") {');
   });
 
   test("bounded retained state from earlier #367 slices is tabled with the live values", () => {
