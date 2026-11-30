@@ -158,12 +158,108 @@ ${pad}exit 1
 `;
 }
 
+/** First-check drop-in Environment= scan. The shell is deliberately the
+ *  fail-closed subset of install-systemd's parser: quotes are stripped only
+ *  when they surround a whole whitespace-separated token, and EnvironmentFile=
+ *  is not read. */
+function dropInScopeBlock(): string {
+  return [
+    '  KM_DROPINS=""',
+    '  KM_DROPIN=""',
+    '  KM_SCOPE=""',
+    '  KM_SCOPE_FROM=""',
+    "  KM_IN_SVC=0",
+    '  KM_LINE=""',
+    '  KM_KEY=""',
+    '  KM_VAL=""',
+    '  KM_TOK=""',
+    '  if [ "$LLAMACTL_KM_LOAD" = "loaded" ]; then',
+    "    KM_DROPINS=$(printf '%s\\n' \"$LLAMACTL_KM_SHOW\" | sed -n 's/^DropInPaths=//p')",
+    '    if [ -n "$KM_DROPINS" ]; then',
+    "      set -f",
+    "      for KM_DROPIN in $KM_DROPINS; do",
+    '        if [ ! -r "$KM_DROPIN" ] || ! cat "$KM_DROPIN" >/dev/null 2>&1; then',
+    '          echo "llamactl install-agent: refusing KillMode=mixed: cannot read drop-in $KM_DROPIN listed by systemd; reinstall with killMode=process" >&2',
+    "          exit 1",
+    "        fi",
+    "        KM_IN_SVC=0",
+    '        while IFS= read -r KM_LINE || [ -n "$KM_LINE" ]; do',
+    "          KM_LINE=$(printf '%s\\n' \"$KM_LINE\" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')",
+    '          case "$KM_LINE" in',
+    '            ""|\\#*|\\;*) continue ;;',
+    "          esac",
+    '          case "$KM_LINE" in',
+    "            \\[*\\])",
+    '              if [ "$KM_LINE" = "[Service]" ]; then',
+    "                KM_IN_SVC=1",
+    "              else",
+    "                KM_IN_SVC=0",
+    "              fi",
+    "              continue",
+    "              ;;",
+    "          esac",
+    '          if [ "$KM_IN_SVC" != 1 ]; then',
+    "            continue",
+    "          fi",
+    '          case "$KM_LINE" in',
+    "            *=*) ;;",
+    "            *) continue ;;",
+    "          esac",
+    "          KM_KEY=${KM_LINE%%=*}",
+    "          KM_VAL=${KM_LINE#*=}",
+    "          KM_KEY=$(printf '%s\\n' \"$KM_KEY\" | sed 's/[[:space:]]*$//')",
+    "          KM_VAL=$(printf '%s\\n' \"$KM_VAL\" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')",
+    '          if [ "$KM_KEY" != "Environment" ]; then',
+    "            continue",
+    "          fi",
+    '          if [ -z "$KM_VAL" ]; then',
+    '            KM_SCOPE=""',
+    '            KM_SCOPE_FROM=""',
+    "            continue",
+    "          fi",
+    "          for KM_TOK in $KM_VAL; do",
+    '            case "$KM_TOK" in',
+    '              \\"*\\")',
+    '                KM_TOK=${KM_TOK#\\"}',
+    '                KM_TOK=${KM_TOK%\\"}',
+    "                ;;",
+    "              \\'*\\')",
+    "                KM_TOK=${KM_TOK#\\'}",
+    "                KM_TOK=${KM_TOK%\\'}",
+    "                ;;",
+    "            esac",
+    '            case "$KM_TOK" in',
+    "              *=*)",
+    "                KM_KEY=${KM_TOK%%=*}",
+    '                if [ "$KM_KEY" = "LLAMACTL_ENGINE_SCOPE" ]; then',
+    "                  KM_SCOPE=${KM_TOK#*=}",
+    '                  KM_SCOPE_FROM="$KM_DROPIN"',
+    "                fi",
+    "                ;;",
+    "            esac",
+    "          done",
+    '        done < "$KM_DROPIN"',
+    "      done",
+    "      set +f",
+    "    fi",
+    '    if [ "$KM_SCOPE" = "off" ]; then',
+    '      echo "llamactl install-agent: refusing KillMode=mixed: LLAMACTL_ENGINE_SCOPE=off (set by drop-in $KM_SCOPE_FROM) makes engines fall back to a direct spawn inside the agent cgroup, and the unit\'s stop would kill them; reinstall with killMode=process" >&2',
+    "      exit 1",
+    "    fi",
+    "  fi",
+    "",
+  ].join("\n");
+}
+
 /**
  * #806 phase 4: POSIX sh fragment mirroring `agent install-systemd`
  * --kill-mode=mixed's cgroup guard, for hosts wired up by the install script
  * instead of the CLI. Kills every process in the unit's cgroup, so it refuses
  * the install while anything other than the agent (typically an engine spawned
- * before engines moved into their own scopes) still sits in it.
+ * before engines moved into their own scopes) still sits in it. The first
+ * check reads systemd's drop-in list first and refuses when one is unreadable
+ * or their ordered Environment= settings leave LLAMACTL_ENGINE_SCOPE=off; the
+ * re-check stays cgroup-only.
  *
  * Both modes record in KM_SEEN whether the unit was loaded with a non-empty
  * ControlGroup. `recheck: true` mirrors checkKillModeCgroupRecheck in
@@ -195,19 +291,20 @@ export function renderSystemdKillModeGuard(opts: {
   const seenInit = recheck ? "" : `${SEEN_FLAG}=0\n`;
   const unloadedBranch = recheck ? couldNotReReadBranch("  elif", "    ") : "";
   const missingSystemctlBranch = recheck ? couldNotReReadBranch("elif", "  ") : "";
+  const dropInCheck = recheck ? "" : `${dropInScopeBlock()}\n`;
   return `# #806 phase 4: KillMode=mixed kills every process in the unit's cgroup.
 # Refuse the install while anything other than the agent runs in there.
 LLAMACTL_KM_UNIT='${unitName}'
 LLAMACTL_KM_CGROUP_ROOT='${cgroupRoot}'
 ${seenInit}if command -v systemctl >/dev/null 2>&1; then
-  LLAMACTL_KM_SHOW=$(systemctl --user show -p LoadState -p ActiveState -p MainPID -p ControlGroup "$LLAMACTL_KM_UNIT" 2>/dev/null) || LLAMACTL_KM_SHOW=""
+  LLAMACTL_KM_SHOW=$(systemctl --user show -p LoadState -p ActiveState -p MainPID -p ControlGroup -p DropInPaths "$LLAMACTL_KM_UNIT" 2>/dev/null) || LLAMACTL_KM_SHOW=""
   LLAMACTL_KM_LOAD=$(printf '%s\\n' "$LLAMACTL_KM_SHOW" | sed -n 's/^LoadState=//p')
   LLAMACTL_KM_MAIN=$(printf '%s\\n' "$LLAMACTL_KM_SHOW" | sed -n 's/^MainPID=//p')
   LLAMACTL_KM_CG=$(printf '%s\\n' "$LLAMACTL_KM_SHOW" | sed -n 's/^ControlGroup=//p')
   case "$LLAMACTL_KM_MAIN" in
     ''|*[!0-9]*) LLAMACTL_KM_MAIN=0 ;;
   esac
-  if [ "$LLAMACTL_KM_LOAD" = "loaded" ] && [ -n "$LLAMACTL_KM_CG" ]; then
+${dropInCheck}  if [ "$LLAMACTL_KM_LOAD" = "loaded" ] && [ -n "$LLAMACTL_KM_CG" ]; then
     ${SEEN_FLAG}=1
     if ! LLAMACTL_KM_PROCS=$(cat "$LLAMACTL_KM_CGROUP_ROOT$LLAMACTL_KM_CG/cgroup.procs" 2>/dev/null); then
       echo "llamactl install-agent: refusing KillMode=mixed: cannot read $LLAMACTL_KM_UNIT's cgroup.procs ($LLAMACTL_KM_CG); reinstall with killMode=process" >&2
