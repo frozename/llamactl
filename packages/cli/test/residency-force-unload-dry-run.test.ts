@@ -211,6 +211,27 @@ describe("residency force-unload --dry-run", () => {
     expect(rec.inputs).toEqual([{ workload: "ghost", reason: "drill" }]);
   });
 
+  test("CD4b: --dry-run --json with a typed refusal prints the payload and exits 1", async () => {
+    const payload: PreviewPayload = {
+      ok: false,
+      dryRun: true,
+      reason: "UnknownWorkload",
+      workload: "ghost",
+      detail: "x",
+    };
+    const { code, stdout, stderr, rec } = await runWithRecorder(
+      ["force-unload", "ghost", "--reason", "drill", "--dry-run", "--node", "gpu1", "--json"],
+      previewHandler(payload),
+    );
+
+    expect(code).toBe(1);
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual(payload);
+    expect(rec.nodes).toEqual(["gpu1"]);
+    expect(rec.calls).toEqual(["residencyForceUnloadPreview.query"]);
+    expect(rec.inputs).toEqual([{ workload: "ghost", reason: "drill" }]);
+  });
+
   test("CD5: empty predictions render as none", async () => {
     const payload: PreviewPayload = {
       ...PREVIEW_OK,
