@@ -223,7 +223,14 @@ restarted normally. New agent units still default to `KillMode=process`. To
 opt in, use `llamactl agent install-systemd --kill-mode=mixed`. It is for user
 units only: it refuses `--scope=system`, `LLAMACTL_ENGINE_SCOPE=off` in
 `--env` or `--env-file`, and an existing unit whose cgroup holds other
-processes. It checks the cgroup again right before it writes the unit, and
+processes.
+A reinstall rewrites only the main unit file, so the unit's existing drop-ins
+keep applying: before it installs anything, it reads the drop-ins systemd lists
+for a loaded unit and refuses when their `Environment=` and `EnvironmentFile=`
+settings, applied in drop-in order, leave `LLAMACTL_ENGINE_SCOPE=off`, or when
+a drop-in that systemd lists cannot be read. `--dry-run` skips the drop-in and
+cgroup checks.
+It checks the cgroup again right before it writes the unit, and
 refuses when a unit that was loaded at the first check can no longer be read
 from systemd. On hosts set up with the install script, use
 `install-agent.sh?token=<token>&killMode=mixed` instead, which checks the same

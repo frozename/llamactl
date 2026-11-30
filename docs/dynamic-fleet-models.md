@@ -166,6 +166,9 @@ node's `catalogList` procedure (`packages/remote/src/router.ts`), which adds an
 field. `--node all --json` prints the fan-out results instead of an entries
 array: one element per node, `{ node, ok, data }` with that node's entries in
 `data`, or `{ node, ok, error }` when the node failed (`runListFanOut`).
+A local `--json` row carries `qualificationStage` only when its rel's routing
+stage is `experimental` or `degraded` (`withListQualificationStage`), and a
+`--node <node>` row is never annotated, because the stage map is node-local.
 
 These exit 1: `Unknown flag for catalog list: <flag>`, `Unexpected extra
 argument: <arg>`, `Unknown scope: <arg> (expected all | builtin | custom)`,
@@ -1221,6 +1224,36 @@ Covered by `packages/mcp/test/promotions-list-qualification-tool.test.ts`,
 `packages/mcp/test/bench-history-qualification-tool.test.ts` and
 `packages/remote/test/ops-chat-qualification-stage.test.ts`.
 
+### Qualification flag in the MCP catalog.list tool
+
+`llamactl.catalog.list` (`packages/mcp/src/tools/reads.ts`, Part of
+#518, PR #1133) reads rows on the control plane through
+`catalog.listCatalog` (`packages/core/src/catalog.ts`) and takes no node
+argument. Its one input `scope` is `all`, `builtin` or `custom`, default
+`all`. It returns one entry per (rel, scope), builtin rows first.
+
+The stage comes from the `catalogQualificationStages` map
+(`packages/core/src/workloadRuntime.ts`), built from `envMod.resolveEnv()`.
+It starts from the catalog row's `qualification` stage, then every
+`applied` row overrides it, then every `pin` row, so pin rows win; freeze
+rows do not change the stage.
+
+`withQualificationStage` (`packages/mcp/src/tools/shared.ts`) adds
+`qualificationStage` only when that stage is `experimental` or `degraded`.
+Any other stage, or a rel with no stage, returns the entry itself, so its
+JSON, the row count and order are unchanged. The tool description names
+`qualificationStage`. An experimental rel is served only on an exact model
+pin, and a degraded one is served but ranked behind healthy routes. The
+key is a signal only and never changes routing.
+
+MCP entries carry no `installed` field. The Ops Chat tool of the same name
+(`packages/remote/src/ops-chat/dispatch.ts`) maps to the router's
+`catalogList` procedure (`packages/remote/src/router.ts`), with `scope`
+coerced to `all` unless it is `builtin` or `custom`. That procedure adds
+`installed` and carries no `qualificationStage`.
+
+Covered by `packages/mcp/test/catalog-list-qualification-tool.test.ts`.
+
 ## Exclusive-window runbook
 
 Manual procedure, before DF-06 / #279 automates the swap.
@@ -2154,6 +2187,14 @@ candidate values, verdict and reason; an unavailable side is null there
 runs whose only difference is provenance exits 0, so a `differs` row
 explains a metric change but is not a regression.
 
+After the provenance table, the Markdown output lists every field whose
+verdict is `unavailable` under an `Unavailable provenance:` line, one line
+per field in table order, giving the field name and its reason, so the
+reason the table cell leaves out is readable without the JSON output. The
+list is omitted when no field is `unavailable`. Unavailable metric reasons
+have their own `Unavailable metrics:` list, which comes before the
+provenance table.
+
 ### Load and prefill metrics for an arm
 
 `load_cold_ms` and `load_warm_ms` are measured only when the caller injects
@@ -2450,3 +2491,31 @@ lists flag tokens keeps them as declared flags. A `managed: true` spec keeps
 its list even when it is empty, because eval boots the engine from that
 spec. Provenance is collected before boot, so a `managed: true` spec whose
 port is already answering still records its declared list.
+
+### Declared HF revision in matrix provenance
+
+A matrix `ModelSpec` (`packages/eval/src/matrix/types.ts`) can declare the HF
+commit its weights were pulled at with the optional field `hf_revision`.
+`loadModels` reads the `--models` file and refuses a value that is not a string
+matching `HF_COMMIT_RE` (`packages/eval/src/perf/provenance.ts`), via
+`validateModelSpec` (`packages/eval/src/matrix/cli.ts`), with
+`invalid ModelSpec: hf_revision must be a 40-character lowercase hex commit
+hash`. The refusal happens while the specs are parsed, before the matrix db is
+opened and before any model is booted. It is the same 40-character lowercase
+hex shape that `--hf-revision` requires on eval perf and bench schedule add.
+
+The runner copies a declared hash into the provenance input
+(`matrixProvenanceInput`, `packages/eval/src/matrix/runner.ts`), and
+`collectHfRevision` records it before it looks at the gguf path. So the
+declared value wins over a revision derived from a `snapshots/<rev>/` path and
+is never checked against that path: a spec with no GGUF path (omlx), or with a
+gguf path outside the HF cache, still records `hf_revision`.
+
+Without the field the fallback is unchanged. The revision is derived from the
+last `snapshots/<rev>/` segment that is a 40-character commit. Otherwise it is
+null with a reason: `gguf path is not under an HF snapshots/<rev>/ directory`,
+the snapshot-directory reason, or `no GGUF path supplied; HF revision cannot be
+derived`. The `## Provenance` table of the matrix report then renders
+`unavailable (<reason>)`.
+
+Coverage: `packages/eval/test/matrix-provenance-declared-hf-revision.test.ts`.
