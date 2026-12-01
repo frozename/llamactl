@@ -1797,6 +1797,95 @@ The bulk form `llamactl pull <hf-repo> [target-dir]` runs `hf download <repo> --
 
 The `hf` binary resolves through `resolveHfBin` (`packages/core/src/pull.ts`): `LOCAL_AI_HF_BIN` wins when set, then `hf` or `huggingface-cli` on `PATH`, then the literal `hf`; the token resolves from `HF_TOKEN`, then `HUGGING_FACE_HUB_TOKEN`, then `$HF_HOME/token` (default `~/.cache/huggingface/token`).
 
+### Reading `llamactl pull` output and refusals
+
+Every success line goes to stdout (`packages/cli/src/commands/pull.ts`).
+`llamactl pull file` prints `Pulled <rel> (wasMissing=<true|false>)`, with
+`, mmproj=<mmproj>` added inside the parentheses when the repo's mmproj
+sidecar was fetched along with the requested file. `llamactl pull candidate`
+prints
+`Pulled <rel> (source=<requested|picked>, profile=<profile>, wasMissing=<true|false>)`,
+with the same optional `, mmproj=<mmproj>` part. The bulk form prints
+`Pulled <repo> into <target>`, and only when `hf download` exited 0.
+
+Unless `--no-tune` is given, a tune summary follows the `pull file` or
+`pull candidate` line on the human-readable path (`printTuneSummary`,
+`packages/cli/src/commands/pull.ts`). Its first line is either
+`Auto-tuned <rel>: profile=<profile> gen_tps=<gen_ts> prompt_tps=<prompt_ts>`
+for a preset bench that ran, or `Auto-tune skipped: <message>` for one that
+did not. Its second line is either
+`Auto vision bench: prompt_tps=<prompt_tps> gen_tps=<gen_tps> load_ms=<load_ms>`
+or `Auto vision bench skipped: <message>`, and that second line is printed
+only when the preset bench ran: a skipped preset prints its skip line alone
+and never a vision line.
+
+`<message>` is the reason `maybeTuneAfterPull` (`packages/core/src/autotune.ts`)
+returns, and it checks the skip conditions in a fixed order:
+
+- `Model was already on disk`, when the file existed before the pull;
+- `LLAMA_CPP_AUTO_TUNE_ON_PULL=off`, when auto-tune is disabled in the environment;
+- `llama-bench binary not found: <path>`, where `<path>` is `$LLAMA_CPP_BIN/llama-bench`;
+- `Tuned launch profile already exists for <rel> (mode=<mode> ctx=<ctx> build=<build>)`, when this machine already has a tuned record for that rel, mode, ctx and build;
+- the read-only residency gate's refusal, wired in as `launchRefusal: benchLaunchRefusal` (`packages/cli/src/commands/pull.ts`, `packages/cli/src/commands/bench.ts`);
+- otherwise the bench error text, when the preset bench itself failed.
+
+The binary check runs before the gate, so a missing `llama-bench` is reported
+as `llama-bench binary not found: <path>` even while the exclusive group is
+busy. The gate is consulted before the bench spawns, and the skip message is
+the gate's refusal text verbatim, whichever refusal it is:
+
+- `residency lifecycle refused <rel> downloaded -> loading: ExclusiveGroupOccupied: exclusive group <group> is held by <member> in state <state>`
+- `residency lifecycle refused <rel>: profile switch in flight on this node; retry after it settles`
+- `residency lifecycle refused <rel>: store unavailable (<error>)`
+
+The gate canonicalizes the rel under `LLAMA_CPP_MODELS` before the catalog
+lookup (`benchLaunchGateRel`, `packages/cli/src/commands/bench.ts`), so `<rel>`
+can be spelled differently from the argument that was typed. This is the
+read-only pre-launch gate described in
+[Residency states and exclusion](#residency-states-and-exclusion), and the
+vision step consults that same gate after its own checks, so after a
+successful preset `Auto vision bench skipped:` can carry the same refusal.
+
+Argument refusals are usage messages, never partial work: an unknown argument
+that starts with `--` prints the full usage on stderr and exits 1, and it does
+not name the flag — the parser builds `Unknown flag: <arg>` and no path prints
+it. A lone `--` is refused the same way, and any other argument that starts
+with a single dash (except `-h`) is taken as a positional,
+so `llamactl pull candidate <repo> -j` uses `-j` as the gguf-file, and a
+trailing `-x` after both `pull file` positionals is ignored. `-h` or `--help`
+prints the same usage on stdout and exits 0. A bare `llamactl pull` prints the
+usage on stdout but exits 1, while `llamactl pull help` exits 0.
+
+A missing positional exits 1 with its own one-line usage on stderr:
+`Usage: llamactl pull file <hf-repo> <gguf-file> [--json] [--no-tune]`,
+`Usage: llamactl pull candidate <hf-repo> [gguf-file] [profile] [--json] [--no-tune]`
+and `Usage: llamactl pull <hf-repo> [target-dir] [--json]`. When no candidate
+file resolves, `pull candidate` exits 1 with
+`Unable to resolve a candidate file for <repo>` (`pullCandidate`,
+`packages/core/src/pull.ts`) on stderr, or as `{"error": ...}` on stdout under
+`--json`.
+
+With a non-local `--node`, `pull file` and `pull candidate` are agent calls,
+and a failed one prints `pull file: remote call to '<node>' failed: <message>`
+or `pull candidate: remote call to '<node>' failed: <message>` and exits 1. A
+failed remote auto-tune prints `autotune: remote call to '<node>' failed: <message>`,
+but the pull still exits 0 with no tune lines, and `--json` reports
+`"tune": null`. The bulk form never dispatches remotely.
+
+When `hf download` exits non-zero, no auto-tune runs: `llamactl pull file`
+exits 1 and prints nothing on stdout, and so does `pull candidate`; under
+`--json` each prints the pull result with no `tune` key, and `hf`'s own stderr
+has already streamed by then. The bulk form prints nothing on stdout without
+`--json`, and with `--json` it always prints `{repo, target, code}`. With
+`--json`, a successful `pull file` or `pull candidate` prints the pull result
+plus a `tune` key — `{ ...result, tune }` — and `tune` is `null` under
+`--no-tune`.
+
+Child output never lands on stdout: `forwardStream`
+(`packages/cli/src/commands/pull.ts`) writes the `$ hf download ...` start
+line, `hf`'s own lines, and the `-- profile=<profile> --` bench progress lines
+to stderr, so `--json` leaves stdout with a single JSON summary.
+
 ### Rolling back a promotion or a pulled candidate
 
 A promotion is one row in one file, and a rollback is one more write to
