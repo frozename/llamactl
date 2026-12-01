@@ -227,4 +227,15 @@ describe("#557 libosmos worker doc", () => {
       expect(osFlags()).toContain(flag);
     }
   });
+
+  test("L-osmos-serve", () => {
+    const start = DOC.indexOf("## Binary and endpoint");
+    const fromHeading = start === -1 ? "" : DOC.slice(start);
+    const nextHeading = fromHeading.indexOf("\n## ", 1);
+    const section = flat(nextHeading === -1 ? fromHeading : fromHeading.slice(0, nextHeading));
+    expect(section).toContain("`osmos-serve`");
+    expect(section).toContain("symlink");
+    expect(section).toContain("validateSpec");
+    expect(SRC).toContain('"osmos-serve"');
+  });
 });
