@@ -17,12 +17,13 @@ describe("#517 ModelRun catalog residency-group fallback", () => {
     expect(section).toContain(DOC_SENTENCE);
   });
 
-  test("catalogTargetGroup resolves the input target before reading the catalog row", () => {
+  test("catalogTargetGroup normalizes the pinned or resolved target before reading the catalog row", () => {
     const routerSrc = readOrEmpty(join(REPO, "packages/remote/src/router.ts"));
     const groupBody = enclosingBody(routerSrc, "function catalogTargetGroup(");
 
     expect(groupBody).not.toBe("");
-    expect(groupBody).toContain("targetMod.resolveTarget(target)");
+    expect(groupBody).toContain("const resolved = pinnedRel ?? targetMod.resolveTarget(target);");
+    expect(groupBody).toContain("directStartGroupRels(resolved)");
     expect(groupBody).toContain("catalog.findByRel(rel)");
     expect(groupBody).toContain("?.residencyGroup");
   });
@@ -34,7 +35,7 @@ describe("#517 ModelRun catalog residency-group fallback", () => {
     expect(startOpts).not.toBe("");
     expect(startOpts).toContain("directModelRunOpts(workload)");
     expect(startOpts).toContain("residencyGroupLabelOf(labels)");
-    expect(startOpts).toContain("catalogTargetGroup(target)");
+    expect(startOpts).toContain("catalogTargetGroup(target, pinnedRel)");
   });
 
   test("the direct start section documents the forwarded serverStart label", () => {
@@ -49,7 +50,14 @@ describe("#517 ModelRun catalog residency-group fallback", () => {
     const end = start === -1 ? -1 : routerSrc.indexOf("lmstudioScan: t.procedure", start);
     const block = start === -1 || end === -1 ? "" : routerSrc.slice(start, end);
 
-    expect(block).toContain("directModelRunStartOpts(input.workload, input.target, input.labels)");
-    expect(block).not.toContain("directModelRunOpts(input.workload)");
+    expect(block).toContain("runModelRunStart(input, sig, emit, managed)");
+    const runStart = enclosingBody(routerSrc, "async function runModelRunStart(");
+    expect(runStart).toContain(
+      "directModelRunStartOpts(input.workload, input.target, input.labels)",
+    );
+    expect(flat(runStart)).toContain(
+      "directModelRunStartOpts( input.workload, input.target, undefined, prepared.launch.rel, )",
+    );
+    expect(runStart).not.toContain("directModelRunOpts(input.workload)");
   });
 });
