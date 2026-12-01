@@ -98,6 +98,8 @@ export interface UnifiedProxy {
 }
 
 const UNIFIED_PROXY_FLAG = "LLAMACTL_UNIFIED_PROXY";
+// Matches core openaiProxy's MAX_JSON_BODY_BYTES so the flag does not change accepted JSON body sizes (#367).
+export const UNIFIED_PROXY_MAX_BODY_BYTES = 10 * 1024 * 1024;
 const DEFAULT_DEADLINE_MS = 300_000;
 const EMBEDDED_SCOPE = "local";
 const SEMANTIC_HEADER_ALLOWLIST = ["content-type", "anthropic-version", "anthropic-beta"];
@@ -157,10 +159,48 @@ function capabilityError(
   );
 }
 
-interface GateInput {
-  bodyText: string | null;
-  body: Record<string, unknown> | null;
-  model: string | null;
+type GateInput =
+  | { kind: "too-large" }
+  | {
+      bodyText: string | null;
+      body: Record<string, unknown> | null;
+      model: string | null;
+    };
+
+async function readBoundedGateText(
+  req: Request,
+  maxBytes: number,
+): Promise<{ kind: "ok"; text: string } | { kind: "too-large" }> {
+  const contentLength = req.headers.get("content-length");
+  if (contentLength) {
+    const parsedContentLength = Number.parseInt(contentLength, 10);
+    if (Number.isFinite(parsedContentLength) && parsedContentLength > maxBytes) {
+      return { kind: "too-large" };
+    }
+  }
+  if (req.body === null) return { kind: "ok", text: "" };
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) break;
+    total += next.value.byteLength;
+    if (total > maxBytes) {
+      void reader.cancel().catch(() => undefined);
+      return { kind: "too-large" };
+    }
+    chunks.push(next.value);
+  }
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { kind: "ok", text: new TextDecoder().decode(bytes) };
 }
 
 async function readGateInput(req: Request): Promise<GateInput> {
@@ -170,7 +210,9 @@ async function readGateInput(req: Request): Promise<GateInput> {
   if (!isJsonContentType(req.headers.get("content-type"))) {
     return { bodyText: null, body: null, model: null };
   }
-  const bodyText = await req.text();
+  const read = await readBoundedGateText(req, UNIFIED_PROXY_MAX_BODY_BYTES);
+  if (read.kind === "too-large") return { kind: "too-large" };
+  const bodyText = read.text;
   let body: Record<string, unknown> | null = null;
   try {
     const parsed: unknown = JSON.parse(bodyText);
@@ -325,6 +367,9 @@ async function gatedExecute(
 async function handleUnifiedRequest(deps: UnifiedDeps, req: Request): Promise<Response> {
   const url = new URL(req.url);
   const gate = await readGateInput(req);
+  if ("kind" in gate) {
+    return new Response("Payload Too Large", { status: 413 });
+  }
   const forwarded = rebuildRequest(req, gate.bodyText);
   const operation = operationFor(url.pathname);
   const protocol = ingressFor(url.pathname);
