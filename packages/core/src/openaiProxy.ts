@@ -81,9 +81,14 @@ import {
 } from "./responses/index.js";
 import {
   type CapabilityRejection,
+  checkRouteCapabilities,
+  deriveRequestFeatures,
+  type InferenceOperation,
+  type IngressProtocol,
   isDegradedRoute,
   isExperimentalRoute,
   legacyQualificationTier,
+  proxyCapabilitiesForEngine,
   type QualificationStage,
 } from "./routing/capabilities.js";
 import {
@@ -4099,6 +4104,81 @@ function sanitizeLibosmosGreedyFromBody(routed: ProxyContext): void {
   );
 }
 
+/**
+ * #557: the ingress protocol a request arrived on, mirroring the unified
+ * path's classification (translation happens later, so the native body and
+ * the protocol stay the client's own).
+ */
+function proxyIngressProtocol(context: ProxyContext): IngressProtocol {
+  if (context.isAnthropic === true) return "anthropic-messages";
+  if (context.isResponsesApi === true) return "openai-responses";
+  return "openai-chat";
+}
+
+/**
+ * #557: the inference operation the request asked for, read off the client's
+ * original pathname (the anthropic/responses contexts rewrite `pathname` to
+ * /v1/chat/completions, so it cannot be used here).
+ */
+function proxyInferenceOperation(reqUrl: string): InferenceOperation {
+  const pathname = new URL(reqUrl).pathname;
+  if (pathname.includes("/embeddings")) return "embed";
+  if (pathname.endsWith("/tokenize")) return "count-tokens";
+  return "generate";
+}
+
+function parseJsonRecordOrNull(bodyText: string | undefined): unknown {
+  if (bodyText === undefined) return null;
+  try {
+    return JSON.parse(bodyText) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+/** The client's untranslated body, the only shape the feature derivation reads. */
+function nativeRequestBody(context: ProxyContext): Record<string, unknown> {
+  const native: unknown =
+    context.isAnthropic === true
+      ? context.anthropicRequest
+      : context.isResponsesApi === true
+        ? context.responsesRequest
+        : parseJsonRecordOrNull(context.bodyText);
+  return isRecord(native) ? native : {};
+}
+
+/**
+ * #557: the legacy (non-unified) path enforces the same
+ * LIBOSMOS_PROXY_CAPABILITIES surface the unified gate filters on, because a
+ * residency-exclusive libosmos arm has no other arm to fall through to: an
+ * unsupported request would reach osmos-api, which would silently ignore
+ * structured-output constraints (osmos-api never reads response_format, grammar
+ * or json_schema) instead of reporting what the route cannot do.
+ */
+function libosmosCapabilityRefusal(context: ProxyContext): Response | undefined {
+  const { route } = context;
+  if (route?.engine !== "libosmos") return undefined;
+  const nativeBody = nativeRequestBody(context);
+  const rejection = checkRouteCapabilities(
+    deriveRequestFeatures({
+      operation: proxyInferenceOperation(context.req.url),
+      ingressProtocol: proxyIngressProtocol(context),
+      stream: nativeBody["stream"] === true,
+      hasSession: false,
+      nativeBody,
+    }),
+    proxyCapabilitiesForEngine("libosmos"),
+  );
+  if (rejection === null) return undefined;
+  const message = `libosmos route ${route.workload} does not support the request: ${rejection.reason}`;
+  return Response.json(
+    context.isAnthropic === true
+      ? { type: "error", error: { type: "invalid_request_error", message } }
+      : { error: { type: "invalid_request_error", code: rejection.reason, message } },
+    { status: 400 },
+  );
+}
+
 function warnKvStageFailure(stage: "lookup" | "persist", error: unknown): void {
   console.warn(
     `[openaiProxy] kv ${stage} failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -4493,6 +4573,8 @@ function prepareProxyForward(context: ProxyContext): Promise<Response> | undefin
       Response.json({ error: "cross-node slot ops not supported" }, { status: 400 }),
     );
   }
+  const refused = libosmosCapabilityRefusal(context);
+  if (refused !== undefined) return Promise.resolve(refused);
   sanitizeForwardBody(context);
   const { trustedColdOwner, coldRoute, route } = context;
   if (trustedColdOwner === undefined) return undefined;
