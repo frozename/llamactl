@@ -65,6 +65,7 @@ export function computeModelHostSpecHash(spec: {
   timeoutSeconds: number;
   env?: Record<string, string> | undefined;
   apiKeyRef?: string | undefined;
+  artifactPrefetch?: unknown;
   omlxCacheEpoch?: number | undefined;
   omlxNativeResidency?: "v0.8.4" | undefined;
   omlxReclaimCheckpointCache?: boolean | undefined;
@@ -81,6 +82,7 @@ export function computeModelHostSpecHash(spec: {
     timeoutSeconds: spec.timeoutSeconds,
     env: spec.env ?? null,
     ...(spec.apiKeyRef !== undefined ? { apiKeyRef: spec.apiKeyRef } : {}),
+    ...(spec.artifactPrefetch !== undefined ? { artifactPrefetch: spec.artifactPrefetch } : {}),
     ...(spec.omlxCacheEpoch !== undefined ? { omlxCacheEpoch: spec.omlxCacheEpoch } : {}),
     ...(spec.omlxNativeResidency !== undefined
       ? { omlxNativeResidency: spec.omlxNativeResidency }

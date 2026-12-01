@@ -774,6 +774,20 @@ function unavailableApplyModelRun(): Promise<unknown> {
   throw new Error("applyModelRun is required for a wet profile switch");
 }
 
+function artifactPrefetchTarget(
+  workloadsDir: string,
+  replacements: readonly string[],
+): string | undefined {
+  return replacements.find((workload) => {
+    try {
+      const manifest = loadWorkloadByNameAny(workload, workloadsDir);
+      return manifest.kind === "ModelHost" && manifest.spec.artifactPrefetch !== undefined;
+    } catch {
+      return false;
+    }
+  });
+}
+
 export async function applyResidencyProfile(
   args: ApplyResidencyProfileArgs,
 ): Promise<ResidencyApplyProfileResult> {
@@ -795,6 +809,22 @@ export async function applyResidencyProfile(
       await executeProfileSwitch(plan, steps, { dryRun: true, registry: args.registry }),
     );
   }
+  const prefetchRefusal = (): string | undefined => {
+    const target = artifactPrefetchTarget(args.workloadsDir, plan.replacements);
+    return target === undefined
+      ? undefined
+      : `ModelHost ${target} requires direct activation for artifact prefetch`;
+  };
+  const unsupported = prefetchRefusal();
+  if (unsupported !== undefined) {
+    return residencyApplyProfileRefusal({
+      reason: "ArtifactPrefetchRequiresDirectStart",
+      detail: unsupported,
+      node: plan.node,
+      to: plan.to,
+      from: plan.from,
+    });
+  }
   const stale = checkDesiredProfile(plan, args);
   if (stale !== null) {
     return residencyApplyProfileRefusal({
@@ -812,7 +842,7 @@ export async function applyResidencyProfile(
       if (lost !== undefined) return lost;
       if (args.registry === null) return "managed profiles require a target lease registry";
       if (managed.preflightProfile === undefined) return "managed profile preflight is unavailable";
-      return managed.preflightProfile(plan);
+      return prefetchRefusal() ?? managed.preflightProfile(plan);
     };
     const refusal = preflight();
     if (refusal !== undefined) {
@@ -826,7 +856,14 @@ export async function applyResidencyProfile(
     }
     return await runWet(plan, { ...steps, beforeTeardown: preflight }, args);
   }
-  return await runWet(plan, steps, args);
+  return await runWet(
+    plan,
+    {
+      ...steps,
+      beforeTeardown: () => prefetchRefusal() ?? steps.beforeTeardown?.(),
+    },
+    args,
+  );
 }
 
 type CancelStoreLookup = { absent: boolean; record: ResidencyOperationRecord | null };
