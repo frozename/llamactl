@@ -25,6 +25,10 @@ describe("#519 apply workload knob-scope warnings", () => {
     const text = paragraph ?? "";
     expect(text).toMatch(/exit code\b[^.]*\bunchanged|\bunchanged\b[^.]*\bexit code/);
     expect(text).toMatch(/stdout\b[^.]*\bunchanged|\bunchanged\b[^.]*\bstdout/);
+    // Kills: the docs dropping the local ModelHost hand-off exception.
+    expect(text).toMatch(
+      /`spec\.node: local`[^.]*\bhands off\b[^.]*`handoffOrRefuseLocalModelHost`[^.]*: it returns before the warning and prints no such line\./,
+    );
   });
 
   test("D2: source pins apply warnings to the shared helper and its remote export", () => {

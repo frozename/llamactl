@@ -65,7 +65,7 @@ function withCapturedIo<T>(
     });
 }
 
-function writeManifest(): string {
+function writeManifest(options?: { enabled?: boolean }): string {
   const binary = join(tmp, "omlx");
   writeFileSync(binary, "", "utf8");
   const manifestPath = join(tmp, "mlx-host.yaml");
@@ -77,7 +77,7 @@ function writeManifest(): string {
       "metadata:",
       "  name: mlx-host",
       "spec:",
-      "  enabled: true",
+      `  enabled: ${String(options?.enabled ?? true)}`,
       "  node: gpu1",
       "  engine: omlx",
       `  binary: ${binary}`,
@@ -97,7 +97,7 @@ function writeManifest(): string {
   return manifestPath;
 }
 
-function writeModelRunManifest(options?: { enabled?: boolean }): string {
+function writeModelRunManifest(options?: { enabled?: boolean; gateway?: boolean }): string {
   const manifestPath = join(tmp, "gemma-qa.yaml");
   writeFileSync(
     manifestPath,
@@ -109,6 +109,7 @@ function writeModelRunManifest(options?: { enabled?: boolean }): string {
       "spec:",
       "  node: gpu1",
       `  enabled: ${String(options?.enabled ?? true)}`,
+      ...(options?.gateway === true ? ["  gateway: true"] : []),
       "  target:",
       "    kind: rel",
       "    value: fake-org/fake-model.gguf",
@@ -186,14 +187,22 @@ function stubStartClient(
   return { startCalls: () => calls };
 }
 
-function stubModelRunClient(): { startCalls: () => number } {
+function stubModelRunClient(onClientCall?: () => void): { startCalls: () => number } {
   let calls = 0;
   __setWorkloadTestSeams({
     getNodeClientByName: () =>
       ({
         serverStatus: {
-          query: () =>
-            Promise.resolve({ state: "down", rel: null, extraArgs: [], pid: null, endpoint: null }),
+          query: () => {
+            onClientCall?.();
+            return Promise.resolve({
+              state: "down",
+              rel: null,
+              extraArgs: [],
+              pid: null,
+              endpoint: null,
+            });
+          },
         },
         serverStart: {
           subscribe: () => {
@@ -202,7 +211,10 @@ function stubModelRunClient(): { startCalls: () => number } {
           },
         },
         nodeFacts: {
-          query: () => Promise.resolve({ memBytes: 64 * 1024 ** 3 }),
+          query: () => {
+            onClientCall?.();
+            return Promise.resolve({ memBytes: 64 * 1024 ** 3 });
+          },
         },
       }) as unknown as NodeClient,
   });
@@ -213,7 +225,15 @@ test("MR1: ModelRun apply warns about a mis-scoped budget NodeRun before refusin
   writeNodeRunFile("gpu1.yaml", "gpu1", "gpu1", { memoryGiB: 0.5 });
   writeNodeRunFile("gpu1-tuning.yaml", "gpu1-tuning", "gpu1", { memoryGiB: 48 });
   const manifestPath = writeModelRunManifest();
-  const { startCalls } = stubModelRunClient();
+  // Marks the first node-client call (admission reads node facts and server
+  // status) on the captured stderr so the warning can be ordered against it.
+  const CLIENT_CALL_MARKER = "<first node-client call>\n";
+  let markerWritten = false;
+  const { startCalls } = stubModelRunClient(() => {
+    if (markerWritten) return;
+    markerWritten = true;
+    process.stderr.write(CLIENT_CALL_MARKER);
+  });
 
   const { result: code, stderr } = await withCapturedIo(() => runApply(["-f", manifestPath]));
 
@@ -225,6 +245,18 @@ test("MR1: ModelRun apply warns about a mis-scoped budget NodeRun before refusin
   expect(warningIndex).toBeGreaterThanOrEqual(0);
   expect(refusalIndex).toBeGreaterThanOrEqual(0);
   expect(warningIndex).toBeLessThan(refusalIndex);
+  // The warning precedes the first refusal line (the budget error), not only
+  // the trailing `apply: admission refused` line.
+  const lines = stderr.split("\n");
+  const firstRefusalLine = lines.findIndex(
+    (line) => line.startsWith("apply: ") && !line.startsWith("apply: warning:"),
+  );
+  expect(lines[firstRefusalLine]).toContain("Budget is 0.5 GiB");
+  expect(lines.indexOf(GPU1_BUDGET_SCOPE_WARNING)).toBeLessThan(firstRefusalLine);
+  // ...and admission itself: it is written before apply touches the node client.
+  const clientCallIndex = stderr.indexOf(CLIENT_CALL_MARKER);
+  expect(clientCallIndex).toBeGreaterThanOrEqual(0);
+  expect(warningIndex).toBeLessThan(clientCallIndex);
   expect(startCalls()).toBe(0);
 });
 
@@ -370,5 +402,47 @@ test("G4: a disabled ModelRun stops without admission or a knob-scope warning", 
   expect(stopCalls).toBe(1);
   expect(startCalls).toBe(0);
   expect(factsCalls).toBe(0);
+  expect(stderr).not.toContain("apply: warning:");
+});
+
+test("G5: a gateway ModelRun prints no knob-scope warning", async () => {
+  // Kills: dropping the !spec.gateway guard on the ModelRun warning.
+  writeNodeRunFile("gpu1-tuning.yaml", "gpu1-tuning", "gpu1", { memoryGiB: 48 });
+  const manifestPath = writeModelRunManifest({ gateway: true });
+  stubModelRunClient();
+
+  const { stderr } = await withCapturedIo(() => runApply(["-f", manifestPath]));
+
+  expect(stderr).not.toContain("apply: warning:");
+});
+
+test("G6: a disabled ModelHost stops without a knob-scope warning", async () => {
+  // Kills: dropping the spec.enabled guard on the ModelHost warning.
+  writeNodeRunFile("gpu1-tuning.yaml", "gpu1-tuning", "gpu1", { ratio: 0.5 });
+  const manifestPath = writeManifest({ enabled: false });
+  let stopCalls = 0;
+  let startCalls = 0;
+  __setWorkloadTestSeams({
+    getNodeClientByName: () =>
+      ({
+        modelHostStop: {
+          mutate: () => {
+            stopCalls++;
+            return Promise.resolve({ stopped: true });
+          },
+        },
+        modelHostStart: {
+          subscribe: () => {
+            startCalls++;
+            throw new Error("modelHostStart must not be called");
+          },
+        },
+      }) as unknown as NodeClient,
+  });
+
+  const { stderr } = await withCapturedIo(() => runApply(["-f", manifestPath]));
+
+  expect(stopCalls).toBe(1);
+  expect(startCalls).toBe(0);
   expect(stderr).not.toContain("apply: warning:");
 });
