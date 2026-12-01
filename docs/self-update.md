@@ -260,6 +260,15 @@ reads the agent unit, including `--agent-only`. It matches only exactly `off`
 `LLAMACTL_ENGINE_SCOPE=off` from the unit, drop-in or environment file, or set
 `KillMode=process` on the agent unit.
 
+`--check` and `--apply` also warn, without refusing, when the controller unit
+has `KillMode=mixed` or `KillMode=control-group`, even when its cgroup holds
+only its main process and the update goes ahead: the controller never launches
+model hosts in their own systemd scopes, so every host it starts after the
+restart lives in its cgroup, its next stop or restart would kill them, and
+`llamactl update` refuses at that point. This warning does not depend on the
+controller's environment. `--agent-only` drops the controller unit, so it never
+gives this warning. To clear it, set `KillMode=process` on the controller unit.
+
 **launchd (macOS)**: default labels `com.llamactl.controller` and
 `com.llamactl.agent` in `gui/<uid>`. The controller is stopped with
 `launchctl bootout` and started with `launchctl bootstrap` from the plist

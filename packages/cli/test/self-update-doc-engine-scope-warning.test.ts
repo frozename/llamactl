@@ -43,6 +43,10 @@ describe("docs/self-update.md engine-scope KillMode warning", () => {
     );
     expect(managersSection()).toContain("sets `LLAMACTL_ENGINE_SCOPE=off`");
     expect(managersSection()).toContain("its next stop or restart would kill them");
+    expect(managersSection()).toContain(
+      "engines the agent launches after the restart are direct spawns inside its cgroup",
+    );
+    expect(managersSection()).toContain("or set `KillMode=process` on the agent unit");
   });
 
   test("documents --agent-only coverage and the exact off spelling", () => {
@@ -66,7 +70,30 @@ describe("docs/self-update.md engine-scope KillMode warning", () => {
     expect(killsChildren(unit(null))).toBe(false);
   });
 
-  test("does not document the unmerged controller-unit warning", () => {
-    expect(managersSection()).not.toContain("controller unit has `KillMode=mixed`");
+  test("documents the controller-unit KillMode warning", () => {
+    const section = managersSection();
+    expect(section).toContain(
+      "`--check` and `--apply` also warn, without refusing, when the controller unit has `KillMode=mixed` or `KillMode=control-group`",
+    );
+    expect(section).toContain(
+      "even when its cgroup holds only its main process and the update goes ahead",
+    );
+    expect(section).toContain(
+      "the controller never launches model hosts in their own systemd scopes, so every host it starts after the restart lives in its cgroup",
+    );
+    expect(section).toContain("This warning does not depend on the controller's environment.");
+    expect(section).toContain(
+      "`--agent-only` drops the controller unit, so it never gives this warning",
+    );
+    expect(section).toContain("set `KillMode=process` on the controller unit");
+    const session = readFileSync(
+      resolve(REPO, "packages/cli/src/commands/update/session.ts"),
+      "utf8",
+    );
+    expect(session).toContain("...controllerKillModeWarnings(services)");
+    expect(session).toContain(
+      "but the controller never launches model hosts in their own systemd scopes: every host it starts after this restart lives in its cgroup",
+    );
+    expect(session).toContain("state.controller = null;");
   });
 });
