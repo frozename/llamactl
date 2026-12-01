@@ -3,8 +3,13 @@
 // prune and build-agent *refusals* run here, so no case can reach
 // infraArtifactsFetch, git or `bun build`. The /tmp paths below are joined
 // into output strings only — nothing under them is created, listed or removed.
+// As a guard against a regression that lets a refusal fall through, every
+// test starts with both artifacts-dir env vars pointed at a fresh scratch dir
+// (so a stray prune can never reach ~/.llamactl/artifacts) and with the
+// global fetch replaced by one that records the call and rejects.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { homedir, arch as nodeArch, platform as nodePlatform } from "node:os";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { homedir, arch as nodeArch, platform as nodePlatform, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { ALLOWED_PLATFORMS, runArtifacts } from "../src/commands/artifacts.js";
@@ -20,18 +25,38 @@ const ENV_KEYS = ["LLAMACTL_ARTIFACTS_DIR", "DEV_STORAGE"] as const;
 type EnvKey = (typeof ENV_KEYS)[number];
 
 let saved = new Map<EnvKey, string | undefined>();
+let scratch = "";
+let fetchCalls = 0;
+const realFetch = globalThis.fetch;
 
 beforeEach(() => {
   saved = new Map();
   for (const key of ENV_KEYS) saved.set(key, process.env[key]);
+  scratch = mkdtempSync(join(tmpdir(), "llamactl-artifacts-cli-flags-"));
+  process.env["LLAMACTL_ARTIFACTS_DIR"] = scratch;
+  process.env["DEV_STORAGE"] = scratch;
+  fetchCalls = 0;
+  globalThis.fetch = ((): Promise<never> => {
+    fetchCalls += 1;
+    return Promise.reject(new Error("artifacts-cli-flags.test: network is forbidden"));
+  }) as unknown as typeof fetch;
 });
 
 afterEach(() => {
+  globalThis.fetch = realFetch;
   for (const [key, value] of saved) {
     if (value === undefined) Reflect.deleteProperty(process.env, key);
     else process.env[key] = value;
   }
+  rmSync(scratch, { recursive: true, force: true });
 });
+
+/** Nothing reached the network and nothing was written to the scratch dir. */
+function expectUntouched(): void {
+  expect(fetchCalls).toBe(0);
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Path is a fresh mkdtemp dir created by this test.
+  expect(readdirSync(scratch)).toEqual([]);
+}
 
 async function run(argv: string[]): Promise<{ code: number; out: string; err: string }> {
   const { result, stdout, stderr } = await captureProcessStreams(() => runArtifacts(argv));
@@ -187,12 +212,13 @@ describe("artifacts show-path refusals", () => {
 
 describe("artifacts fetch refusals", () => {
   test("--verify-sig only takes skip, best-effort or require", async () => {
-    const { code, out, err } = await run(["fetch", "--verify-sig=always"]);
+    const { code, out, err } = await run(["fetch", "--verify-sig=always", `--dir=${scratch}`]);
     expect(code).toBe(1);
     expect(out).toBe("");
     expect(err).toBe(
       "artifacts fetch: --verify-sig must be skip|best-effort|require (got always)\n",
     );
+    expectUntouched();
   });
 
   test("a mistyped flag name is refused before any download", async () => {
@@ -200,6 +226,7 @@ describe("artifacts fetch refusals", () => {
     expect(code).toBe(1);
     expect(out).toBe("");
     expect(err).toBe("artifacts fetch: unknown flag --reop\n");
+    expectUntouched();
   });
 
   test("a bare version value is refused, not fetched", async () => {
@@ -207,6 +234,7 @@ describe("artifacts fetch refusals", () => {
     expect(code).toBe(1);
     expect(out).toBe("");
     expect(err).toBe("artifacts fetch: flags must be --key=value (v0.4.0)\n");
+    expectUntouched();
   });
 
   test("--execute belongs to prune, not fetch", async () => {
@@ -214,17 +242,23 @@ describe("artifacts fetch refusals", () => {
     expect(code).toBe(1);
     expect(out).toBe("");
     expect(err).toBe("artifacts fetch: flags must be --key=value (--execute)\n");
+    expectUntouched();
   });
 });
 
 describe("artifacts prune refusals", () => {
   test("an unsupported --target lists the allowed platforms in order", async () => {
-    const { code, out, err } = await runRefusal(["prune", "--target=windows-x64"]);
+    const { code, out, err } = await runRefusal([
+      "prune",
+      "--target=windows-x64",
+      `--dir=${scratch}`,
+    ]);
     expect(code).toBe(1);
     expect(out).toBe("");
     expect(err).toBe(
       `artifacts prune: unsupported --target windows-x64 (allowed: ${ALLOWED_LIST})\n`,
     );
+    expectUntouched();
   });
 
   test("the exported ALLOWED_PLATFORMS order is the order the message lists", () => {
@@ -246,24 +280,27 @@ describe("artifacts prune refusals", () => {
   });
 
   test("a mistyped flag name is refused", async () => {
-    const { code, out, err } = await runRefusal(["prune", "--keeep=2"]);
+    const { code, out, err } = await runRefusal(["prune", "--keeep=2", `--dir=${scratch}`]);
     expect(code).toBe(1);
     expect(out).toBe("");
     expect(err).toBe("artifacts prune: unknown flag --keeep\n");
+    expectUntouched();
   });
 
   test("--execute takes no value", async () => {
-    const { code, out, err } = await runRefusal(["prune", "--execute=yes"]);
+    const { code, out, err } = await runRefusal(["prune", "--execute=yes", `--dir=${scratch}`]);
     expect(code).toBe(1);
     expect(out).toBe("");
     expect(err).toBe("artifacts prune: unknown flag --execute\n");
+    expectUntouched();
   });
 
   test("a bare value with no --key= is refused", async () => {
-    const { code, out, err } = await runRefusal(["prune", "linux-x64"]);
+    const { code, out, err } = await runRefusal(["prune", "linux-x64", `--dir=${scratch}`]);
     expect(code).toBe(1);
     expect(out).toBe("");
     expect(err).toBe("artifacts prune: flags must be --key=value (linux-x64)\n");
+    expectUntouched();
   });
 });
 
