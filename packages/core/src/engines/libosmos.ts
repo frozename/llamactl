@@ -20,10 +20,12 @@
 // manifest is saved or a prior host is reaped; existence is still checked
 // at launch. osmos.json is replaced atomically through a same-dir 0600 temp
 // file and a rename, so it is never written through a symlink or hard link
-// and a concurrent capacity reader never sees a torn config. osmos-api serves
-// the model through an `osmos-serve` it execs from the directory of its own
-// resolved binary, so that sibling must be an executable regular file beside
-// the real `osmos-api` before a host is accepted.
+// and a concurrent capacity reader never sees a torn config. A `.osmos` that
+// is already a symlink or non-directory at launch is refused before anything
+// is chmodded or written. A concurrent swap after that check is out of scope.
+// osmos-api serves the model through an `osmos-serve` it execs from the
+// directory of its own resolved binary, so that sibling must be an executable
+// regular file beside the real `osmos-api` before a host is accepted.
 
 import { randomBytes } from "node:crypto";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
@@ -41,6 +43,7 @@ import {
   chmodSync,
   constants,
   existsSync,
+  lstatSync,
   mkdirSync,
   realpathSync,
   renameSync,
@@ -409,6 +412,21 @@ function buildOsmosConfig(
   return cfg;
 }
 
+function ensureOsmosHome(home: string): void {
+  let st;
+  try {
+    st = lstatSync(home);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    st = lstatSync(home);
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`libosmos refuses a symlinked or non-directory runtime dir: ${home}`);
+  }
+  chmodSync(home, 0o700);
+}
+
 function writeOsmosJson(spec: ModelHostSpecForEngine, bootEnv: EngineBootEnv): void {
   const modelsDir = bootEnv.LLAMACTL_MODELS_DIR ?? bootEnv.LLAMA_CPP_MODELS;
   if (!modelsDir) {
@@ -424,8 +442,7 @@ function writeOsmosJson(spec: ModelHostSpecForEngine, bootEnv: EngineBootEnv): v
   const fullPath = resolveModelFile(modelsDir, model.rel);
 
   const home = runtimeHome(bootEnv);
-  mkdirSync(home, { recursive: true, mode: 0o700 });
-  chmodSync(home, 0o700);
+  ensureOsmosHome(home);
 
   const cfg = buildOsmosConfig(parsed.args, modelsDir, model.rel, fullPath);
   const configPath = join(home, "osmos.json");

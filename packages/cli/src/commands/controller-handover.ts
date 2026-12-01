@@ -120,12 +120,15 @@ are handed over and the still-running local controller skips them. After the
 stop the unit is disabled so it does not start again at the next boot.
 
 The hand-over refuses up front, before anything is written, when the local
-controller unit cannot be stopped without taking its engines down: a unit with
-KillMode=control-group or KillMode=mixed is accepted only when its cgroup holds
-only its main process, for example when engines run in their own systemd scopes
-(LLAMACTL_ENGINE_SCOPE). The hand-over refuses when other processes are in the
-cgroup or the cgroup cannot be read; set KillMode=process on the unit in that
-case. It also refuses a loaded systemd unit whose KillMode cannot be read.
+controller unit cannot be stopped without taking its engines down. The local
+controller starts its ModelHosts in-process, and the controller never launches
+model hosts in their own systemd scopes: LLAMACTL_ENGINE_SCOPE applies only to
+the node agent, so it does not move them out. It follows that a
+KillMode=control-group or KillMode=mixed unit is accepted only when its cgroup
+holds only its main process, for example once no host it started is still
+running there. Otherwise it refuses: set KillMode=process on the unit. The
+hand-over refuses when other processes are in the cgroup or the cgroup cannot
+be read. It also refuses a loaded systemd unit whose KillMode cannot be read.
 `;
 
 function flagValue(arg: string, prefix: string): string {
@@ -555,16 +558,30 @@ export async function waitForLockRelease(
   }
 }
 
+/** Tail every hand-over kill-mode refusal ends with, so the rule goes before it. */
+const KILL_MODE_REMEDY = "; set KillMode=process on the unit first";
+
+/** Why no hand-over refusal can excuse the unit's cgroup as engine-free. */
+const CONTROLLER_SCOPE_RULE =
+  "the controller never launches model hosts in their own systemd scopes, so every host it started lives in that cgroup";
+
+function withControllerScopeRule(problem: string): string {
+  const base = problem.endsWith(KILL_MODE_REMEDY)
+    ? problem.slice(0, -KILL_MODE_REMEDY.length)
+    : problem;
+  return `${base}; ${CONTROLLER_SCOPE_RULE}${KILL_MODE_REMEDY}`;
+}
+
 /**
  * Why stopping this controller unit would take the engines it spawned down, or
  * null when it is safe. The same guard 'llamactl update' applies: a KillMode
  * that kills the unit's whole cgroup (control-group, mixed) refuses, naming the
- * other processes when the cgroup is readable. Engines run in their own systemd
- * scopes (#806), so they live outside the unit cgroup: a mixed or control-group
- * unit whose readable cgroup holds only its main process can be stopped safely.
- * The guard still refuses when other processes are present or the cgroup cannot
- * be read. A loaded systemd unit whose KillMode cannot be read at all is
- * refused separately by lookupControllerUnit, mirroring 'llamactl update's
+ * other processes when the cgroup is readable. The controller direct-spawns its
+ * model hosts into its own cgroup (#806), so a mixed or control-group unit is
+ * safe only when its readable cgroup holds just its main process, and it keeps
+ * refusing when other processes are present or the cgroup cannot be read. A
+ * loaded systemd unit whose KillMode cannot be read at all is refused
+ * separately by lookupControllerUnit, mirroring 'llamactl update's
  * killModeRecheck (#1035): this guard cannot be evaluated without a KillMode,
  * so it stays silent for a null one and launchd jobs, which carry none, pass.
  * lookupControllerUnit re-describes the unit inside stopLocalController right
@@ -574,9 +591,12 @@ export async function waitForLockRelease(
 export function handoverKillModeProblem(info: ServiceInfo): string | null {
   if (!killsChildren(info)) return null;
   if (info.cgroupProcs === null) {
-    return `${info.name} has KillMode=${String(info.killMode)} and its cgroup cannot be read, so the hand-over cannot confirm that no ModelHost engine runs in it; set KillMode=process on the unit first`;
+    return withControllerScopeRule(
+      `${info.name} has KillMode=${String(info.killMode)} and its cgroup cannot be read, so the hand-over cannot confirm that no ModelHost engine runs in it${KILL_MODE_REMEDY}`,
+    );
   }
-  return killModeProblem(info);
+  const problem = killModeProblem(info);
+  return problem === null ? null : withControllerScopeRule(problem);
 }
 
 interface ControllerUnit {
