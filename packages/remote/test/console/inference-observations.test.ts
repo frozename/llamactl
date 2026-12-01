@@ -184,3 +184,119 @@ test("reads completion frames across chunks and stops replay at the observed run
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+function kapitsaStatusJson(): string {
+  const runId = "a496bb2cb631c8d4";
+  return JSON.stringify({
+    protocol: 1,
+    config: { port: 18200 },
+    model: { id: "kapitsa-production", slots: 2, context_length: 131072 },
+    requests: [],
+    run_id: runId,
+    last_event_id: `${runId}.1`,
+  });
+}
+
+function paddedKapitsaStatus(size: number): string {
+  const json = kapitsaStatusJson();
+  const body = `${json}${" ".repeat(size - Buffer.byteLength(json))}`;
+  expect(Buffer.byteLength(body)).toBe(size);
+  return body;
+}
+
+test("refuses a Kapitsa /status body over 256 KiB", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "k-"));
+  const run = join(directory, ".kapitsa", "run");
+  mkdirSync(run, { recursive: true });
+  const body = paddedKapitsaStatus(256 * 1024 + 1);
+  const server = Bun.serve({
+    unix: join(run, "default.sock"),
+    fetch(request) {
+      expect(request.method).toBe("GET");
+      expect(new URL(request.url).pathname).toBe("/status");
+      return new Response(body, { headers: { "content-type": "application/json" } });
+    },
+  });
+  try {
+    expect(await readKapitsaObservation(directory, 18200, "kapitsa-production")).toBeNull();
+  } finally {
+    await server.stop(true);
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("accepts a Kapitsa /status body of exactly 256 KiB", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "k-"));
+  const run = join(directory, ".kapitsa", "run");
+  mkdirSync(run, { recursive: true });
+  const body = paddedKapitsaStatus(256 * 1024);
+  const server = Bun.serve({
+    unix: join(run, "default.sock"),
+    fetch(request) {
+      expect(request.method).toBe("GET");
+      expect(new URL(request.url).pathname).toBe("/status");
+      return new Response(body, { headers: { "content-type": "application/json" } });
+    },
+  });
+  try {
+    const activity = await readKapitsaObservation(directory, 18200, "kapitsa-production");
+    expect(activity).toMatchObject({
+      capacity: { slots: 2, context: 131072 },
+      runs: [],
+    });
+  } finally {
+    await server.stop(true);
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("stops reading a streamed Kapitsa /status body once it passes the cap", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "k-"));
+  const run = join(directory, ".kapitsa", "run");
+  mkdirSync(run, { recursive: true });
+  const encoder = new TextEncoder();
+  const json = kapitsaStatusJson();
+  const padding = new Uint8Array(16 * 1024).fill(32);
+  let prefixSent = false;
+  let pulled = 0;
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller): void {
+      if (!prefixSent) {
+        prefixSent = true;
+        const bytes = encoder.encode(json);
+        pulled += bytes.byteLength;
+        controller.enqueue(bytes);
+        return;
+      }
+      const remaining = 4 * 1024 * 1024 - pulled;
+      if (remaining <= 0) {
+        controller.close();
+        return;
+      }
+      const chunk = remaining < padding.byteLength ? padding.subarray(0, remaining) : padding;
+      pulled += chunk.byteLength;
+      controller.enqueue(chunk);
+    },
+    cancel(): void {
+      cancelled = true;
+    },
+  });
+  const server = Bun.serve({
+    unix: join(run, "default.sock"),
+    fetch(request) {
+      expect(request.method).toBe("GET");
+      expect(new URL(request.url).pathname).toBe("/status");
+      return new Response(stream, { headers: { "content-type": "application/json" } });
+    },
+  });
+  try {
+    expect(await readKapitsaObservation(directory, 18200, "kapitsa-production")).toBeNull();
+    await Bun.sleep(50);
+    expect(pulled).toBeLessThan(4 * 1024 * 1024);
+    expect(cancelled).toBe(true);
+  } finally {
+    await server.stop(true);
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

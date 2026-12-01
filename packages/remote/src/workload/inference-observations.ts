@@ -16,6 +16,7 @@ import { isAbsolute, join, relative } from "node:path";
 import { z } from "zod";
 
 import { constants, open, realpath } from "../safe-fs.js";
+import { readBoundedJson } from "./bounded-json.js";
 import { readKapitsaObservation } from "./kapitsa-observations.js";
 import { type ObservedModels, readObservedModels } from "./observed-models.js";
 
@@ -64,6 +65,8 @@ const MAX_LOG_BYTES = 256 * 1024;
 const MAX_RUNS = 50;
 // osmos-api's CONFIG_MAX is 1 << 20 and it refuses configs at or above it.
 const MAX_OSMOS_CONFIG_BYTES = 1 << 20;
+// /v1/models answers one model record, so a valid body is a few hundred bytes.
+export const KAPITSA_MODEL_MAX_BODY_BYTES = 64 * 1024;
 const KAPITSA_RUN =
   /^\[kapitsa\] chat: prompt (\d+) \(cached (\d+)\) in ([\d.]+) ms[^\n]*?, (\d+) tokens in [\d.]+ ms \(([\d.]+) tok\/s\), ([a-z_]+)/;
 const GUFO_RUN =
@@ -176,8 +179,9 @@ async function readKapitsaCapacity(endpoint: URL, model: string): Promise<ModelC
       redirect: "error",
       signal: AbortSignal.timeout(1200),
     });
-    if (!response.ok) return null;
-    const data = KapitsaModel.safeParse(await response.json());
+    const body = await readBoundedJson(response, KAPITSA_MODEL_MAX_BODY_BYTES);
+    if (!body.ok) return null;
+    const data = KapitsaModel.safeParse(body.value);
     return data.success ? { slots: data.data.slots, context: data.data.context_length } : null;
   } catch {
     return null;
