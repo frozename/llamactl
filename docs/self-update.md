@@ -51,6 +51,10 @@ stderr.
 `llamactl update` reports resident native oMLX workloads that require the
 owner's private transport. It refuses to restart the owner while those
 workloads remain resident, and checks again immediately before restart.
+The scan uses the runtime resolved from the agent unit's declared environment.
+When a wrapper sets its own runtime directory, expose that same setting in
+the unit environment or verify the wrapper's actual runtime before using
+the updater.
 
 Before restarting a managed owner, use `llamactl residency status --node
 <owner> --json` and the owner's workload configuration to identify resident
