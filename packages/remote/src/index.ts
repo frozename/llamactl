@@ -140,6 +140,19 @@ export {
   type UnifiedProxyOptions,
 } from "./proxy/create-proxy.js";
 export {
+  createManagedProfileDemandGateway,
+  type ManagedProfileDemandBinding,
+  type ManagedProfileDemandGatewayOptions,
+  type ManagedProfileDemandOwner,
+  type ManagedProfileDemandState,
+  type ManagedProfileParkingEvent,
+} from "./proxy/managed-profile-demand-gateway.js";
+export { createPinnedManagedProfileDemandOwner } from "./proxy/managed-profile-demand-owner.js";
+export {
+  createManagedProfileParkingCapture,
+  type ManagedProfileParkingSnapshot,
+} from "./proxy/managed-profile-parking-capture.js";
+export {
   type BenchReport,
   type PerQueryResult,
   type RagBenchManifest,
@@ -186,6 +199,7 @@ export {
   writeLastRun,
 } from "./rag/pipeline/store.js";
 export type { CapturedRequest, RequestSummary } from "./request-capture/store.js";
+export type { ResidencyApplyProfileResult } from "./residency/apply-profile.js";
 export { RESIDENCY_GROUP_LABEL, residencyGroupLabelOf } from "./residency/coordinator.js";
 export {
   type DirectLifecycleOpts,
@@ -194,11 +208,23 @@ export {
   runDirectResidencyStop,
 } from "./residency/direct-lifecycle.js";
 export {
+  RESIDENCY_CALIBRATION_KEY_TOOL,
+  RESIDENCY_CONTROL_TOOL,
+  residencyCalibrationKeyInput,
+  residencyControlInput,
+  type ResidencyControlResult,
+} from "./residency/managed-operator-control.js";
+export {
   effectiveResidencyPolicy,
   RESIDENCY_POLICY_KNOBS,
   type ResidencyPolicyKnob,
   type ResidencyStatusEffectivePolicy,
 } from "./residency/procedures.js";
+export {
+  MANAGED_PROFILE_PROTOCOL_VERSION,
+  RESIDENCY_APPLY_PROFILE_TOOL,
+  residencyApplyProfileToolInput,
+} from "./residency/profile-protocol.js";
 export {
   type AdmissionRejectCode,
   type AdmissionRequest,
@@ -209,6 +235,11 @@ export {
   type RequestAdmissionOptions,
 } from "./residency/request-admission.js";
 export { defaultResidencyStorePath } from "./residency/store.js";
+export {
+  type NodeManagedAdmissionOptions,
+  openNodeManagedAdmission,
+  type VerifiedNodeCapacity,
+} from "./residency/target-admission-policy.js";
 export {
   type AppRouter,
   BUILT_IN_PLANNER_TOOLS,
@@ -248,7 +279,13 @@ export {
   CHAT_INGRESS_MODEL,
   createChatCompletionsAdmission,
 } from "./server/chat-admission.js";
-export { type RunningAgent, type StartAgentOptions, startAgentServer } from "./server/serve.js";
+export {
+  residencyLeasesEnabled,
+  type RunningAgent,
+  type StartAgentOptions,
+  startAgentServer,
+} from "./server/serve.js";
+export { startManagedAgentServer } from "./server/start-managed-agent.js";
 export * as tls from "./server/tls.js";
 export * as tunnel from "./tunnel/index.js";
 export * as workloadApply from "./workload/apply.js";

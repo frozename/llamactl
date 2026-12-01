@@ -2,20 +2,14 @@
 
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join } from "node:path";
 
 import type { ResolvedEnv } from "../../../src/types.js";
 
 import { BUILTIN_CATALOG } from "../../../src/catalog.js";
 import { resolveEnv } from "../../../src/env.js";
 import { openaiProxy } from "../../../src/index.js";
-import {
-  existsSync,
-  mkdtempSync,
-  readdirSync,
-  rmSync,
-  writeFileSync,
-} from "../../../src/safe-fs.js";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "../../../src/safe-fs.js";
 import { doc, enclosingBody, flat, readOrEmpty, REPO, sectionBody } from "./helpers.js";
 
 const RAW = sectionBody(/^### What declared availability does at the proxy/);
@@ -101,29 +95,6 @@ type ProxyErrorBody = {
   };
 };
 
-function collectSourceFiles(dir: string, files: string[]): void {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === "node_modules" || entry.name === "dist") continue;
-    const path = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      collectSourceFiles(path, files);
-    } else if (entry.isFile() && entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts")) {
-      files.push(path);
-    }
-  }
-}
-
-function packageSourceFiles(): string[] {
-  const files: string[] = [];
-  const packagesDir = join(REPO, "packages");
-  for (const pkg of readdirSync(packagesDir, { withFileTypes: true })) {
-    if (!pkg.isDirectory()) continue;
-    const src = join(packagesDir, pkg.name, "src");
-    if (existsSync(src)) collectSourceFiles(src, files);
-  }
-  return files;
-}
-
 describe("#522 declared availability at the proxy", () => {
   test("places the declared-availability proxy section", () => {
     section();
@@ -138,7 +109,7 @@ describe("#522 declared availability at the proxy", () => {
     );
   });
 
-  test("pins the proxy as the sole actor on availability", () => {
+  test("identifies the legacy proxy reading declared catalog metadata", () => {
     const s = section();
     for (const needle of [
       "declaredUnavailableModels",
@@ -149,14 +120,10 @@ describe("#522 declared availability at the proxy", () => {
     ]) {
       expect(s, needle).toContain(needle);
     }
-    expect(lower()).toContain("no other code acts on `availability`");
-    expect(lower()).toContain("only prints it");
-
-    const availabilityReaders = packageSourceFiles()
-      .filter((path) => /\.availability(?![A-Za-z])/.test(readOrEmpty(path)))
-      .map((path) => relative(REPO, path))
-      .sort();
-    expect(availabilityReaders).toEqual(["packages/core/src/openaiProxy.ts"]);
+    expect(s).toContain("Worker RPC reports live deployment availability");
+    const reader = enclosingBody(proxySrc, "function declaredUnavailableModels(");
+    expect(reader).toContain("row.availability");
+    expect(reader).toContain('availability.declared === "available"');
 
     expect(
       enclosingBody(
@@ -334,9 +301,17 @@ describe("#522 declared availability at the proxy", () => {
     expect(s).toContain("LLAMACTL_UNIFIED_PROXY");
     expect(s).toContain("packages/remote/src/proxy/create-proxy.ts");
 
-    expect(readOrEmpty(join(REPO, "packages/remote/src/proxy/create-proxy.ts"))).toContain(
-      "if (!unifiedProxyEnabled()) return openaiProxy.proxyOpenAI(req);",
+    const dispatch = enclosingBody(
+      readOrEmpty(join(REPO, "packages/remote/src/proxy/create-proxy.ts")),
+      "export function dispatchProxyRequest(",
     );
+    const legacy = dispatch.indexOf("if (!unifiedProxyEnabled())");
+    expect(legacy).toBeGreaterThanOrEqual(0);
+    const unified = dispatch.indexOf("sharedProxy ??=", legacy);
+    expect(unified).toBeGreaterThan(legacy);
+    const legacyBranch = dispatch.slice(legacy, unified);
+    expect(legacyBranch).toContain("openaiProxy.proxyOpenAI(req)");
+    expect(legacyBranch).toContain("openaiProxy.proxyOpenAI(req, undefined, { trustedColdOwner })");
   });
 
   test("pins every source path the section cites", () => {

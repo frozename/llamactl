@@ -103,6 +103,20 @@ describe("agent /metrics endpoint", () => {
       ...({ tls: { ca: caPem } } as Record<string, unknown>),
     });
     expect(res.status).toBe(401);
+    expect(res.headers.get("x-llamactl-metrics-generation")).toBeNull();
+  });
+
+  test("authenticated metrics scrapes carry the registry generation", async () => {
+    const first = await pinnedFetch("/metrics");
+    const second = await pinnedFetch("/metrics");
+    const generation = first.headers.get("x-llamactl-metrics-generation");
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(generation).not.toBeNull();
+    expect(generation).toMatch(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/);
+    expect(second.headers.get("x-llamactl-metrics-generation")).toBe(generation);
+    expect(first.headers.get("cache-control")).toBe("no-store");
+    await Promise.all([first.text(), second.text()]);
   });
 
   test("returns Prometheus text and core llamactl_* series", async () => {
