@@ -3613,7 +3613,7 @@ export const router = t.router({
   // drain charges as the unified proxy's ranker sees them), reported only on
   // the serving node with the unified proxy on; it never ranks anything.
   residencyStatus: t.procedure
-    .input(z.object({ node: z.string().min(1) }))
+    .input(z.object({ node: z.string().min(1), includeGenerations: z.boolean().optional() }))
     .query(async ({ ctx, input }) => {
       const owner = profileOwner(input.node, ctx.managedLaunchAdmission);
       const ownerNode = owner?.ownerNodeId ?? input.node;
@@ -3683,8 +3683,11 @@ export const router = t.router({
         ownerNodeId: ownerNode,
       });
       const managed = owner?.readStatus?.();
+      const generations =
+        input.includeGenerations === true ? owner?.readNativeGenerationStatus?.() : undefined;
       return {
         ...status,
+        ...generations,
         ...(managed === undefined
           ? {}
           : { managed: { ...managed, execution: ownerExecutionStatus() } }),

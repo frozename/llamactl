@@ -11,6 +11,7 @@ import type {
   AdmissionAuthority,
   AdmitRequest,
   AuthorityClaimRow,
+  CurrentManagedGeneration,
   GenerationRecord,
   NativeRuntimeGeneration,
 } from "./admission-authority.js";
@@ -78,6 +79,11 @@ export interface ManagedCalibrationReadout {
   measured: boolean;
 }
 
+export interface ManagedNativeGenerationStatus {
+  nativeGenerationsObservedAtMs: number;
+  nativeGenerations: Omit<CurrentManagedGeneration, "pid">[];
+}
+
 export interface ManagedLaunchAdmission {
   prepareStopRelease?: AdmissionAuthority["prepareStopRelease"];
   storeInactiveModelHost?: (workload: string, signal?: AbortSignal) => Promise<string | undefined>;
@@ -85,6 +91,7 @@ export interface ManagedLaunchAdmission {
   ownsNode?: (name: string) => boolean;
   ownerNodeId?: string;
   readStatus?: () => ManagedAdmissionReadout;
+  readNativeGenerationStatus?: () => ManagedNativeGenerationStatus | undefined;
   readCalibration?: (workload: string) => ManagedCalibrationReadout | undefined;
   allowsProfileServing?: (workload: string) => boolean;
   allowsManagedServing?: (workload: string) => boolean;

@@ -50,7 +50,7 @@ import { withNodeQueryDeadline } from "./workload.js";
 const USAGE = `Usage: llamactl residency <subcommand>
 
 Subcommands:
-  status --node <name> [--json]   Read-only residency status: NodeRun policy, memory budget, the serving process's residency store, its per-model lifecycle rows and exclusive-group violations, its per-workload lease/drain state, its bound sessions (refs, idle-timeout expiry), the advisory idle-eviction window, and the read-only ranking read-out (resident preference, resident set and drain charges). Never wakes a model or mutates state.
+  status --node <name> [--json [--include-generations]]   Read-only residency status: NodeRun policy, memory budget, the serving process's residency store, its per-model lifecycle rows and exclusive-group violations, its per-workload lease/drain state, its bound sessions (refs, idle-timeout expiry), the advisory idle-eviction window, and the read-only ranking read-out (resident preference, resident set and drain charges). Never wakes a model or mutates state. With --include-generations, the JSON includes verified generations from a managed owner.
   plan --node <name> --to <profile> [--from <profile>] [--json]   Read-only dry-run profile switch: budget source, victims, replacements, protected workloads or refusal. Never starts, stops, loads or writes the store.
   profiles --node <name> [--json]   Read-only listing of declared residency profiles (the --to targets for plan/apply-profile), their members (protected/disabled), pinned workloads and duplicate names. Manifests only; never reads the store, wakes a model or mutates.
   apply-profile --node <name> --to <profile> [--from <profile>] [--managed] [--json]   Dry-run by default. Use --managed on a managed owner. Add --execute --yes to run the switch and record an operation.
@@ -64,6 +64,7 @@ Subcommands:
 
 Example:
   llamactl residency status --node <name> [--json]
+  llamactl residency status --node <name> --json --include-generations
   llamactl residency plan --node <name> --to <profile> [--json]
   llamactl residency profiles --node <name> [--json]
   llamactl residency apply-profile --node <name> --to <profile> [--from <profile>] [--managed] [--execute --yes]
@@ -558,32 +559,40 @@ export function formatRefusalRetry(retryAfterMs: number | null | undefined): str
   return formatMs(Math.ceil(retryAfterMs));
 }
 
-type StatusFlags = { json: boolean; node: string | undefined } | { exit: number };
+type StatusFlags =
+  | { json: boolean; node: string | undefined; includeGenerations: boolean }
+  | { exit: number };
 
 function parseStatusArgs(args: string[]): StatusFlags {
   let json = false;
+  let includeGenerations = false;
   let node: string | undefined;
   let i = 0;
   while (i < args.length) {
     const arg = required(args[i]);
-    if (arg === "--json") {
-      json = true;
-      i += 1;
-      continue;
-    }
-    if (arg === "-h" || arg === "--help") {
-      process.stdout.write(USAGE);
-      return { exit: 0 };
-    }
-    if (arg === "--node") {
-      const value = args[i + 1];
-      if (value === undefined) {
-        process.stderr.write("residency status: --node requires a value\n");
-        return { exit: 1 };
+    switch (arg) {
+      case "--json":
+        json = true;
+        i += 1;
+        continue;
+      case "--include-generations":
+        includeGenerations = true;
+        i += 1;
+        continue;
+      case "-h":
+      case "--help":
+        process.stdout.write(USAGE);
+        return { exit: 0 };
+      case "--node": {
+        const value = args[i + 1];
+        if (value === undefined) {
+          process.stderr.write("residency status: --node requires a value\n");
+          return { exit: 1 };
+        }
+        node = value;
+        i += 2;
+        continue;
       }
-      node = value;
-      i += 2;
-      continue;
     }
     if (arg.startsWith("--node=")) {
       node = arg.slice("--node=".length);
@@ -593,7 +602,11 @@ function parseStatusArgs(args: string[]): StatusFlags {
     process.stderr.write(`residency status: unknown argument ${arg}\n`);
     return { exit: 1 };
   }
-  return { json, node };
+  if (includeGenerations && !json) {
+    process.stderr.write("residency status: --include-generations requires --json\n");
+    return { exit: 1 };
+  }
+  return { json, node, includeGenerations };
 }
 
 async function runResidencyStatus(args: string[], deps: ResidencyDeps): Promise<number> {
@@ -610,7 +623,11 @@ async function runResidencyStatus(args: string[], deps: ResidencyDeps): Promise<
   }
   try {
     const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
-    const status = await withNodeQueryDeadline(node, () => client.residencyStatus.query({ node }));
+    const status = await withNodeQueryDeadline(node, () =>
+      client.residencyStatus.query(
+        parsed.includeGenerations ? { node, includeGenerations: true } : { node },
+      ),
+    );
     if (parsed.json) {
       process.stdout.write(`${JSON.stringify(status, null, 2)}\n`);
       return 0;
