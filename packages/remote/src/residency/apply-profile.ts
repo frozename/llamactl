@@ -14,8 +14,9 @@
  * transaction before the executor can run steps. The wet run also passes
  * `operation.lifecycle` (the operation store plus a `groupOf` that reads the
  * `llamactl.io/residency-group` manifest label, falling back to the catalog
- * `residencyGroup` of the resolved target rel or the first hosted rel) into the
- * executor, so each stop
+ * `residencyGroup` of the resolved target rel or the first hosted rel through
+ * a canonical-first, then raw, `catalogResidencyGroupOf` lookup (#517), so the
+ * executor agrees with the planner) into the executor, so each stop
  * and start drives its `residency_states` row, a corroborated exclusive-group
  * occupant refuses the start, and a stale same-group occupant is reconciled only
  * when it is a `ready` row that `args.isProvenDown` proves down.
@@ -37,7 +38,6 @@ import { server as serverMod } from "@llamactl/core";
 import { omitUndefined } from "@llamactl/core/object";
 import { randomUUID } from "node:crypto";
 
-import type { ManagedLaunchAdmission } from "./managed-launch-admission.js";
 import type { ResidencyPlan } from "./procedures.js";
 
 import { existsSync } from "../safe-fs.js";
@@ -51,6 +51,10 @@ import {
   withWorkloadsMutex,
 } from "../workload/store.js";
 import { catalogResidencyGroupOf, residencyGroupLabelOf } from "./coordinator.js";
+import {
+  ManagedApplyBudgetUnavailableError,
+  type ManagedLaunchAdmission,
+} from "./managed-launch-admission.js";
 import {
   managedProfileTargetState,
   withManagedProfilePermit,
@@ -132,6 +136,8 @@ export type ResidencyApplyProfileResult = {
   operationId?: string | null;
   inFlightOperationId?: string | null;
   controllerPid?: number;
+  // Part of #519: copied from the plan when its noderun budget makes safetyMarginRatio inert; omitted otherwise
+  inertKnobWarnings?: string[];
 };
 
 export type ResidencyCancelOperationOutcome =
@@ -152,7 +158,6 @@ export interface ProfileExecutionGuard {
   signal: AbortSignal;
   check: () => string | undefined;
   trackActuator: (actuator: Promise<ProfileSwitchStepOutcome>) => void;
-  didActuate: () => boolean;
 }
 
 export type ResidencyCancelOperationPreviewOutcome =
@@ -378,7 +383,15 @@ async function startWorkload(
       ? { ok: true }
       : { ok: false, detail: started.error ?? "modelHost start failed" };
   }
-  const applied = await opts.applyModelRun(manifest, signal);
+  let applied: unknown;
+  try {
+    applied = await opts.applyModelRun(manifest, signal);
+  } catch (error: unknown) {
+    if (error instanceof ManagedApplyBudgetUnavailableError) {
+      return { ok: false, detail: error.message, unstarted: true };
+    }
+    throw error;
+  }
   if (!isRecord(applied)) {
     return { ok: false, detail: "apply returned a non-object result" };
   }
@@ -737,7 +750,6 @@ async function runFencedSwitch(
             : {
                 checkBeforePublish: args.guard.check,
                 trackActuator: args.guard.trackActuator,
-                didActuate: args.guard.didActuate,
               }),
           lifecycle: {
             store,
@@ -774,11 +786,21 @@ function unavailableApplyModelRun(): Promise<unknown> {
   throw new Error("applyModelRun is required for a wet profile switch");
 }
 
+function withInertKnobWarnings(
+  result: ResidencyApplyProfileResult,
+  warnings: readonly string[] | undefined,
+): ResidencyApplyProfileResult {
+  if (warnings === undefined || warnings.length === 0) {
+    return result;
+  }
+  return { ...result, inertKnobWarnings: [...warnings] };
+}
+
 export async function applyResidencyProfile(
   args: ApplyResidencyProfileArgs,
 ): Promise<ResidencyApplyProfileResult> {
   if (!args.plan.ok) {
-    return plannerRefusal(args.plan, args);
+    return withInertKnobWarnings(plannerRefusal(args.plan, args), args.plan.inertKnobWarnings);
   }
   const plan = args.plan;
   const steps = resolveResidencyApplyProfileSteps(() =>
@@ -791,19 +813,23 @@ export async function applyResidencyProfile(
     }),
   );
   if (args.dryRun) {
-    return mapReport(
-      await executeProfileSwitch(plan, steps, { dryRun: true, registry: args.registry }),
+    return withInertKnobWarnings(
+      mapReport(await executeProfileSwitch(plan, steps, { dryRun: true, registry: args.registry })),
+      plan.inertKnobWarnings,
     );
   }
   const stale = checkDesiredProfile(plan, args);
   if (stale !== null) {
-    return residencyApplyProfileRefusal({
-      node: plan.node,
-      to: plan.to,
-      from: plan.from,
-      reason: "DesiredStateChanged",
-      detail: stale,
-    });
+    return withInertKnobWarnings(
+      residencyApplyProfileRefusal({
+        node: plan.node,
+        to: plan.to,
+        from: plan.from,
+        reason: "DesiredStateChanged",
+        detail: stale,
+      }),
+      plan.inertKnobWarnings,
+    );
   }
   const managed = args.managedLaunchAdmission;
   if (managed !== undefined) {
@@ -816,17 +842,23 @@ export async function applyResidencyProfile(
     };
     const refusal = preflight();
     if (refusal !== undefined) {
-      return residencyApplyProfileRefusal({
-        reason: "ManagedProfilePreflight",
-        detail: refusal,
-        node: plan.node,
-        from: plan.from,
-        to: plan.to,
-      });
+      return withInertKnobWarnings(
+        residencyApplyProfileRefusal({
+          reason: "ManagedProfilePreflight",
+          detail: refusal,
+          node: plan.node,
+          from: plan.from,
+          to: plan.to,
+        }),
+        plan.inertKnobWarnings,
+      );
     }
-    return await runWet(plan, { ...steps, beforeTeardown: preflight }, args);
+    return withInertKnobWarnings(
+      await runWet(plan, { ...steps, beforeTeardown: preflight }, args),
+      plan.inertKnobWarnings,
+    );
   }
-  return await runWet(plan, steps, args);
+  return withInertKnobWarnings(await runWet(plan, steps, args), plan.inertKnobWarnings);
 }
 
 type CancelStoreLookup = { absent: boolean; record: ResidencyOperationRecord | null };
