@@ -18,12 +18,12 @@ function section(): string {
 const cliPullPath = join(REPO, "packages/cli/src/commands/pull.ts");
 const autotunePath = join(REPO, "packages/core/src/autotune.ts");
 const pullPath = join(REPO, "packages/core/src/pull.ts");
-const lifecyclePath = join(REPO, "packages/core/src/residency/lifecycle.ts");
+const directLifecyclePath = join(REPO, "packages/remote/src/residency/direct-lifecycle.ts");
 
 const cliPull = readOrEmpty(cliPullPath);
 const autotuneSrc = readOrEmpty(autotunePath);
 const pullSrc = readOrEmpty(pullPath);
-const lifecycleSrc = readOrEmpty(lifecyclePath);
+const directLifecycleSrc = readOrEmpty(directLifecyclePath);
 
 const tmp = mkdtempSync(join(tmpdir(), "llamactl-522-pull-output-"));
 afterAll(() => {
@@ -54,7 +54,7 @@ function expectNeedles(body: string, needles: readonly string[]): void {
 
 describe("#522 pull output and refusals", () => {
   test("T1: subsection sits between candidate rows and rollback", () => {
-    for (const path of [cliPullPath, autotunePath, pullPath, lifecyclePath]) {
+    for (const path of [cliPullPath, autotunePath, pullPath, directLifecyclePath]) {
       expect(existsSync(path), `cited path exists: ${path}`).toBe(true);
     }
 
@@ -102,6 +102,7 @@ describe("#522 pull output and refusals", () => {
       wasMissing: true,
       env: {},
       resolved,
+      launchRefusal: () => "REFUSED",
     });
     expect(missingBench.preset).toEqual({
       ran: false,
@@ -130,8 +131,15 @@ describe("#522 pull output and refusals", () => {
     expect(refused.vision.ran).toBe(false);
     expect(seen).toEqual([rel]);
 
-    expect(lifecycleSrc).toContain(
-      "exclusive group ${group} is held by ${peer.id} in state ${peer.state}",
+    const gate = enclosingBody(directLifecycleSrc, "export function exclusiveGroupLaunchRefusal(");
+    expect(gate).toContain(
+      "`residency lifecycle refused ${opts.id} downloaded -> loading: ExclusiveGroupOccupied: exclusive group ${group} is held by ${holder.model} in state ${holder.state}`",
+    );
+    expect(gate).toContain(
+      "`residency lifecycle refused ${opts.id}: profile switch in flight on this node; retry after it settles`",
+    );
+    expect(gate).toContain(
+      "`residency lifecycle refused ${opts.id}: store unavailable (${snapshot.error})`",
     );
     expect(enclosingBody(autotuneSrc, "async function maybeVisionBenchAfterPull(")).toContain(
       'kind: "exclusive-group-occupied", message: refusal',
