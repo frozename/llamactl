@@ -2721,7 +2721,14 @@ With `--launch`, the suite `ctx` is the launch flags' context size instead of
 `--ctx` (see Measured load with --launch).
 With no context, each of `prefill_4k_tps`, `prefill_16k_tps`,
 `prefill_32k_tps` and `prefill_64k_tps` is recorded `unavailable` with
-`model context unknown`. Otherwise each size builds a token-exact prompt
+`model context unknown`. When the `/v1/models` request itself fails, each
+size instead records `model context unknown: /v1/models failed: <message>`
+with the request's error, for example
+`model context unknown: /v1/models failed: listModels HTTP 503: <body>`, so a
+failed request is not reported the same way as an entry with no context
+field; the prefill reason from a scheduled suite still wins over either
+(`resolveModelCtx`, `packages/eval/src/perf/runner.ts`). Otherwise each size
+builds a token-exact prompt
 through the engine's `/tokenize` endpoint (the `tokenizePath` default in
 `createHttpPerfEngineClient`, `packages/eval/src/perf/client.ts`) before the
 context guard, so a missing tokenize endpoint is reported the same way at
