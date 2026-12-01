@@ -343,7 +343,7 @@ describe("llamactl.residency.applyProfile Ops Chat dispatch", () => {
     const caller = router.createCaller({});
 
     const d = await dispatchApply(caller, {
-      arguments: { node: "local", to: "code" },
+      arguments: { node: "local", to: "code", confirm: true },
       dryRun: false,
     });
 
@@ -364,6 +364,21 @@ describe("llamactl.residency.applyProfile Ops Chat dispatch", () => {
     expect(stepCalls).toContain("start:code-b");
   });
 
+  test("a wet profile switch requires explicit confirmation", async () => {
+    seedRouterFixture();
+    const stepCalls: string[] = [];
+    installSteps(recordingSteps(stepCalls));
+    const d = await dispatchApply(router.createCaller({}), {
+      arguments: { node: "local", to: "code" },
+      dryRun: false,
+    });
+
+    expect(d.ok).toBe(false);
+    expect(d.error?.code).toBe("ConfirmationRequired");
+    expect(stepCalls).toEqual([]);
+    expect(existsSync(storePath)).toBe(false);
+  });
+
   test("AP4 wet refusal when this process does not serve the node", async () => {
     process.env["LLAMACTL_NODE_NAME"] = "other";
     seedRouterFixture();
@@ -372,7 +387,7 @@ describe("llamactl.residency.applyProfile Ops Chat dispatch", () => {
     const caller = router.createCaller({});
 
     const d = await dispatchApply(caller, {
-      arguments: { node: "local", to: "code" },
+      arguments: { node: "local", to: "code", confirm: true },
       dryRun: false,
     });
 
@@ -398,7 +413,7 @@ describe("llamactl.residency.applyProfile Ops Chat dispatch", () => {
     try {
       for (const dryRun of [true, false]) {
         const d = await dispatchApply(caller, {
-          arguments: { node: "local", to: "code" },
+          arguments: { node: "local", to: "code", confirm: true },
           dryRun,
         });
 
@@ -424,11 +439,11 @@ describe("llamactl.residency.applyProfile Ops Chat dispatch", () => {
 
   test("AP6 missing or empty node/to is rejected before the procedure", async () => {
     const caller = router.createCaller({});
-    const cases: { arguments: Record<string, unknown>; message: string }[] = [
-      { arguments: {}, message: "missing required argument: node" },
-      { arguments: { node: "" }, message: "missing required argument: node" },
-      { arguments: { node: "local" }, message: "missing required argument: to" },
-      { arguments: { node: "local", to: "" }, message: "missing required argument: to" },
+    const cases: { arguments: Record<string, unknown>; path: "node" | "to" }[] = [
+      { arguments: {}, path: "node" },
+      { arguments: { node: "" }, path: "node" },
+      { arguments: { node: "local" }, path: "to" },
+      { arguments: { node: "local", to: "" }, path: "to" },
     ];
 
     for (const dryRun of [true, false]) {
@@ -437,31 +452,32 @@ describe("llamactl.residency.applyProfile Ops Chat dispatch", () => {
 
         expect(d.tier).toBe("mutation-destructive");
         expect(d.ok).toBe(false);
-        expect(d.error?.message).toBe(c.message);
+        expect(d.error?.code).toBe("dispatch_error");
+        expect(d.error?.message).toContain(`"${c.path}"`);
       }
     }
     expect(existsSync(storePath)).toBe(false);
   });
 
-  test("AP7 optional from is forwarded only when it is a non-empty string", async () => {
+  test("AP7 optional from is forwarded when present and validated", async () => {
     seedRouterFixture();
     const caller = router.createCaller({});
-    const cases: { from: unknown; expected: string | null }[] = [
-      { from: "chat", expected: "chat" },
-      { from: "", expected: null },
-      { from: 42, expected: null },
-    ];
-
-    for (const c of cases) {
+    for (const from of [undefined, "chat"]) {
       const d = await dispatchApply(caller, {
-        arguments: { node: "local", to: "code", from: c.from },
+        arguments: { node: "local", to: "code", ...(from === undefined ? {} : { from }) },
         dryRun: true,
       });
-
       expect(d.tier).toBe("mutation-destructive");
       expect(d.ok).toBe(true);
-      const r = applyPayload(d);
-      expect(r?.from).toBe(c.expected);
+      expect(applyPayload(d)?.from).toBe(from ?? null);
+    }
+    for (const from of ["", 42]) {
+      const d = await dispatchApply(caller, {
+        arguments: { node: "local", to: "code", from },
+        dryRun: true,
+      });
+      expect(d.ok).toBe(false);
+      expect(d.error?.message).toContain('"from"');
     }
   });
 
@@ -481,7 +497,7 @@ describe("llamactl.residency.applyProfile Ops Chat dispatch", () => {
     const caller = router.createCaller({});
 
     const d = await dispatchApply(caller, {
-      arguments: { node: "local", to: "code" },
+      arguments: { node: "local", to: "code", confirm: true },
       dryRun: false,
     });
 
@@ -517,7 +533,7 @@ describe("llamactl.residency.applyProfile Ops Chat dispatch", () => {
     const blocking = blockingSteps();
     installSteps(blocking.steps);
     const pending = dispatchApply(caller, {
-      arguments: { node: "local", to: "code" },
+      arguments: { node: "local", to: "code", confirm: true },
       dryRun: false,
     });
     let id: string | undefined;
