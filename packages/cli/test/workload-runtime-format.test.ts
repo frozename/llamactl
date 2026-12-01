@@ -284,6 +284,26 @@ test("D3: the local history age comes from the newest stamp, not from an older c
   expect(stdout).toContain("  ReconcileError=True ApplyFailed x7 first");
 });
 
+test("D3b: the local history age comes from a condition stamp newer than the last restart", async () => {
+  writeModelHostOn("mlx-host", "local");
+  seamHostStatus({
+    state: "Stopped",
+    runtime: hostRuntime({
+      restarts: 5,
+      lastRestartAt: "2026-11-05T09:00:00.000Z",
+      lastRestartReason: "EngineExited",
+      conditions: [condition({ lastSeen: "2026-11-05T10:30:00.000Z" })],
+    }),
+  });
+
+  const { result, stdout } = await withCapturedIo(() => runDescribe(["workload", "mlx-host"]));
+
+  expect(result).toBe(0);
+  expect(stdout).toContain(
+    "Source:     modelhost.conditions.json on local (newest 2026-11-05T10:30:00.000Z, 1h ago)\n",
+  );
+});
+
 test("D4: controller history with an unparseable update stamp prints it without an age", async () => {
   writeModelHostOn("z13-host", "z13");
   seedControllerHistory("z13", "z13-host", {
