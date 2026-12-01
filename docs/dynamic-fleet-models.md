@@ -1013,6 +1013,21 @@ or any file. `get workloads --help` and `describe workload --help` describe it.
 Coverage: `packages/cli/test/workload-get-qualification.test.ts` and
 `packages/cli/test/workload-describe-qualification.test.ts`.
 
+### Reading the qualification flag in server status
+
+`llamactl server status` (Part of #518) reads the routing stage through
+`catalogQualificationStages` (`packages/core/src/workloadRuntime.ts`): the catalog stage,
+then `applied` rows, then `pin` rows.
+
+For an `experimental` or `degraded` running rel, text output prints `qualification=<stage>`
+right after `rel=`, and `--json` adds `qualificationStage`. Every other stage, and no rel,
+leave the output byte-identical.
+
+The stage comes from this node's catalog and overrides file, even with `--node` pointing
+at another node. The flag is a signal only: it never changes routing or the exit code.
+MCP and Ops Chat `llamactl.server.status` return the status unchanged and carry no flag.
+Coverage is `packages/cli/test/server-status-qualification.test.ts`.
+
 ### Demotion
 
 The optional `demotion` block on the promotion policy carries the floors
