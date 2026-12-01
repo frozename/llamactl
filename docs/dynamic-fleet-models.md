@@ -2670,6 +2670,21 @@ its list even when it is empty, because eval boots the engine from that
 spec. Provenance is collected before boot, so a `managed: true` spec whose
 port is already answering still records its declared list.
 
+### Context size in matrix provenance
+
+`matrixProvenanceInput` (`packages/eval/src/matrix/runner.ts`) reads a context
+size for the `llamacpp` and `gufo` engines only, through `lastCtxSize`: the
+last `--ctx-size N`, `--ctx-size=N` or `-c N` in the spec's `start_args` then
+its `extra_args`. A missing or non-positive value, for example `-c 0`, where
+llama-server takes the context size from the model, records `ctx` null with
+`ModelSpec <name> flags declare no positive --ctx-size/-c`. The `omlx` and
+`kapitsa` flags are never parsed for a context size and record
+`engine <engine> context size is not read from ModelSpec flags; eval parses
+--ctx-size/-c only for llamacpp and gufo`, even when they list `--ctx-size`
+(`ctxUnavailableReason`, `packages/eval/src/matrix/runner.ts`).
+
+Coverage: `packages/eval/test/matrix-provenance-ctx-reasons.test.ts`.
+
 ### Declared HF revision in matrix provenance
 
 A matrix `ModelSpec` (`packages/eval/src/matrix/types.ts`) can declare the HF
@@ -2693,7 +2708,11 @@ Without the field the fallback is unchanged. The revision is derived from the
 last `snapshots/<rev>/` segment that is a 40-character commit. Otherwise it is
 null with a reason: `gguf path is not under an HF snapshots/<rev>/ directory`,
 the snapshot-directory reason, or `no GGUF path supplied; HF revision cannot be
-derived`. The `## Provenance` table of the matrix report then renders
-`unavailable (<reason>)`.
+derived`. An `omlx` spec without the field records
+`engine omlx serves an MLX model directory, not a GGUF file; declare
+hf_revision on the ModelSpec to record it` instead of the no-GGUF-path reason,
+because omlx serves an MLX model directory rather than a GGUF file. The
+`## Provenance` table of the matrix report then renders `unavailable
+(<reason>)`.
 
 Coverage: `packages/eval/test/matrix-provenance-declared-hf-revision.test.ts`.
