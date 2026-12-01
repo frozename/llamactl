@@ -133,4 +133,13 @@ describe("controllerLogSource", () => {
       { kind: "file", path: "/srv/ctl.log" },
     );
   });
+
+  test("an override wins over a stdout path the unit reported", () => {
+    expect(
+      controllerLogSource(info({ stdoutPath: "/var/log/c.log", journal: true }), "/srv/ctl.log"),
+    ).toEqual({ kind: "file", path: "/srv/ctl.log" });
+    expect(
+      controllerLogSource(info({ stdoutPath: "/var/log/c.log", journal: false }), "/srv/ctl.log"),
+    ).toEqual({ kind: "file", path: "/srv/ctl.log" });
+  });
 });
