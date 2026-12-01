@@ -170,6 +170,26 @@ describe("residencyEvictIdle knobScopeWarnings (#519)", () => {
     });
   });
 
+  test("E5: an unavailable refusal carries knob-scope warnings", async () => {
+    const gpu = nodeRunManifest({
+      name: "gpu",
+      node: "local",
+      residency: { idleEvictSeconds: WINDOW_SECONDS },
+    });
+
+    const result = await runWithKnobScope({
+      idleEviction: { status: "unavailable", scope: "serving-process", reason: "NotServingNode" },
+      targets: null,
+      nodeRuns: [gpu],
+    });
+
+    expect(result).toEqual({
+      ok: false,
+      reason: "NotServingNode",
+      knobScopeWarnings: [mismatch(gpu)],
+    });
+  });
+
   test("E2: a dry ok result carries sorted knob-scope warnings", async () => {
     const fixture = knobScopeFixtures();
 

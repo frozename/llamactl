@@ -271,6 +271,32 @@ describe("residency evict-idle knob-scope warnings", () => {
     );
   });
 
+  test("C6: an ok:false wet result prints the refusal before its warnings", async () => {
+    writeRun("w1");
+    const dryRows: EvictIdleRow[] = [
+      {
+        workload: "w1",
+        action: "would-evict",
+        kind: "modelrun",
+        idleSinceMs: NOW_MS - 660_000,
+        dueAtMs: NOW_MS - 60_000,
+      },
+    ];
+
+    const { code, stdout, stderr, rec } = await runEvictIdle(
+      ["evict-idle", "--node", "local", "--yes"],
+      {
+        dry: dryResult(dryRows),
+        wet: { ok: false, reason: "NotServingNode", knobScopeWarnings: ["W1"] },
+      },
+    );
+
+    expect(rec.calls).toEqual(["residencyEvictIdle.mutate", "residencyEvictIdle.mutate"]);
+    expect(code).toBe(1);
+    expect(stdout).toBe("");
+    expect(stderr).toBe("residency evict-idle: NotServingNode\nWarning: W1\n");
+  });
+
   test("C5: results without the field print no warnings and omit the JSON key", async () => {
     const rows: EvictIdleRow[] = [{ workload: "w2", action: "skipped", reason: "NotDue" }];
 
