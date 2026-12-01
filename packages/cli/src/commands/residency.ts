@@ -734,6 +734,13 @@ function renderPlanDeadlineLines(plan: ResidencyPlanView): string[] {
   return [];
 }
 
+// Part of #519: both advisory lists print as `Warning:` lines under `Budget:`,
+// knob-scope first so the mis-scoped knob reads before the knob it makes inert.
+function renderPlanWarningLines(plan: ResidencyPlanView): string[] {
+  const warnings = [...(plan.knobScopeWarnings ?? []), ...(plan.inertKnobWarnings ?? [])];
+  return warnings.map((w) => renderResidencyPlanLabel("Warning:", w));
+}
+
 export function renderResidencyPlan(
   req: { node: string; to: string; from: string | null },
   plan: ResidencyPlanView,
@@ -751,10 +758,7 @@ export function renderResidencyPlan(
         `${plan.budget.memoryGiB.toFixed(1)} GiB (source: ${plan.budget.source})`,
       ),
     );
-    // Part of #519: render inert-knob warnings alongside the budget line
-    for (const w of plan.inertKnobWarnings ?? []) {
-      lines.push(renderResidencyPlanLabel("Warning:", w));
-    }
+    lines.push(...renderPlanWarningLines(plan));
   }
   lines.push(...renderPlanInFlightLines(plan));
   lines.push(...renderPlanReservationLines(plan));
