@@ -62,15 +62,16 @@ native oMLX ModelHosts. A running host can still require its private owner
 transport after its desired manifest changes. The existing runtime record
 marks that requirement as `requiresOwnerTransport`.
 
-A detached native oMLX engine can keep its PID through an owner restart. The
-replacement owner still needs the launch-time private transport to publish the
-host in its authenticated serving catalog. Plan a verified managed relaunch
-of the affected ModelHost in a drained window, then check that its exact model
-alias is present in the owner's serving catalog before resuming traffic.
-Defer an owner restart that requires preserving that engine incarnation until
-transport reattachment is supported. See the
-[native oMLX contract](dynamic-residency.md#model-artifact-and-cache-identity)
-and [reattachment tracking](https://github.com/frozename/llamactl/issues/1217).
+A detached native oMLX engine can keep its PID through an owner restart.
+Both owner versions must support reattachment, and the incumbent must have a
+valid launch receipt and pass the
+[native oMLX checks](dynamic-residency.md#model-artifact-and-cache-identity).
+The updater still refuses these restarts because its preflight cannot verify
+that the target or rollback build will recover this binding. For a host
+launched without a receipt, plan a verified managed relaunch in a drained
+window. Check that its exact alias is present in the owner's authenticated
+serving catalog before resuming traffic. See
+[reattachment tracking](https://github.com/frozename/llamactl/issues/1217).
 
 ## `--apply`
 
@@ -274,7 +275,10 @@ and checks it again on Linux right before it writes the unit file. Like
 `agent install-systemd`, the script also reads the drop-ins systemd lists for
 a loaded unit before the download, and refuses when their `Environment=`
 settings, applied in drop-in order, leave `LLAMACTL_ENGINE_SCOPE=off`, or when
-a listed drop-in cannot be read; it does not read `EnvironmentFile=` settings.
+a listed drop-in cannot be read. It also reads the files those drop-ins name in
+`EnvironmentFile=` settings, after every `Environment=` setting, and refuses
+when one of them leaves `LLAMACTL_ENGINE_SCOPE=off`; it skips a file it cannot
+read, like `agent install-systemd`.
 A refusal at that second check leaves the node registered and the existing
 unit with its current KillMode. The second check fails closed: when a unit
 that was loaded at the first check can no longer be read from systemd, or

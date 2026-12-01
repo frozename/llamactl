@@ -699,15 +699,14 @@ async function executeMutationDestructiveTool(
     case "llamactl.residency.cancelOperation": {
       // #284 (DF-11): the cancel is process-local — it reaches only profile
       // switches running in the process that hosts this router caller. The dry
-      // run previews the intent and never reaches the procedure, so no abort
-      // is delivered and no operation store is opened.
+      // run sends the read-only residencyCancelOperationPreview query in that
+      // process; it never delivers the abort or creates the store, and it
+      // reports the same outcomes as the CLI --dry-run and MCP dryRun preview.
       const operationId = requireString(args, "operationId");
-      return await dryRunOr(
-        dryRun,
-        { dryRun: true, wouldCancel: { operationId } },
-        async (): Promise<unknown> =>
-          await caller.residencyCancelOperation({ operationId, confirm: true }),
-      );
+      if (dryRun) {
+        return await caller.residencyCancelOperationPreview({ operationId });
+      }
+      return await caller.residencyCancelOperation({ operationId, confirm: true });
     }
     case RESIDENCY_CONTROL_TOOL:
       return await runResidencyControl(caller, args, dryRun);
