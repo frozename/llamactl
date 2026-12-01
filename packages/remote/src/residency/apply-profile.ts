@@ -37,7 +37,6 @@ import { server as serverMod } from "@llamactl/core";
 import { omitUndefined } from "@llamactl/core/object";
 import { randomUUID } from "node:crypto";
 
-import type { ManagedLaunchAdmission } from "./managed-launch-admission.js";
 import type { ResidencyPlan } from "./procedures.js";
 
 import { existsSync } from "../safe-fs.js";
@@ -51,6 +50,10 @@ import {
   withWorkloadsMutex,
 } from "../workload/store.js";
 import { catalogResidencyGroupOf, residencyGroupLabelOf } from "./coordinator.js";
+import {
+  ManagedApplyBudgetUnavailableError,
+  type ManagedLaunchAdmission,
+} from "./managed-launch-admission.js";
 import {
   managedProfileTargetState,
   withManagedProfilePermit,
@@ -152,7 +155,6 @@ export interface ProfileExecutionGuard {
   signal: AbortSignal;
   check: () => string | undefined;
   trackActuator: (actuator: Promise<ProfileSwitchStepOutcome>) => void;
-  didActuate: () => boolean;
 }
 
 export type ResidencyCancelOperationPreviewOutcome =
@@ -378,7 +380,15 @@ async function startWorkload(
       ? { ok: true }
       : { ok: false, detail: started.error ?? "modelHost start failed" };
   }
-  const applied = await opts.applyModelRun(manifest, signal);
+  let applied: unknown;
+  try {
+    applied = await opts.applyModelRun(manifest, signal);
+  } catch (error: unknown) {
+    if (error instanceof ManagedApplyBudgetUnavailableError) {
+      return { ok: false, detail: error.message, unstarted: true };
+    }
+    throw error;
+  }
   if (!isRecord(applied)) {
     return { ok: false, detail: "apply returned a non-object result" };
   }
@@ -737,7 +747,6 @@ async function runFencedSwitch(
             : {
                 checkBeforePublish: args.guard.check,
                 trackActuator: args.guard.trackActuator,
-                didActuate: args.guard.didActuate,
               }),
           lifecycle: {
             store,
