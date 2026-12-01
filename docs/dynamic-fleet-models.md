@@ -564,7 +564,17 @@ reads stages through `embersynthQualificationStages`
 `catalogQualificationStages` with pin overrides applied. `llamactl
 embersynth promote-private <rel>` exits 1 for an experimental rel, with
 stderr "experimental models are served only on an exact model pin and
-never under fusion-private-first" (#725). Under #728/#729 the ranked
+never under fusion-private-first" (#725). (Part of #518): a degraded rel is
+not refused. `llamactl embersynth promote-private <rel>` still exits 0 and
+prints the routable text, then a final line `qualification=degraded: still
+served, but embersynth ranks a node whose model is a degraded rel behind
+nodes serving a healthy one`. The reason: the bench scorer gives a fusion
+node whose `modelId` fell back to a degraded rel `DEGRADED_NODE_PRIORITY`
+(`packages/remote/src/config/embersynth.ts`), which sits behind every healthy
+bench band. The stage comes from `embersynthQualificationStages`, so
+`applied` and `pin` rows count. Any other stage, or a rel with no stage,
+leaves the output unchanged. The line is a signal only and never changes
+routing, the YAML or the exit code. Under #728/#729 the ranked
 replica hint never lifts an experimental replica over a non-experimental
 one, and a session already bound to an experimental workload stays on it.
 
