@@ -45,6 +45,13 @@ type StartManagedLaunch<T> = (
   checkSpawn?: () => string | undefined,
 ) => Promise<DirectLifecycleOutcome<T>>;
 
+// This refusal comes from desired-manifest admission before the launch callback.
+export class ManagedApplyBudgetUnavailableError extends Error {
+  constructor() {
+    super("BudgetUnknown: managed apply requires a finite target budget");
+  }
+}
+
 export interface ManagedApplyBudget {
   ok: true;
   budget: number;

@@ -73,6 +73,7 @@ import {
   createManagedLaunchAdmission,
   type ManagedAdmissionReadout,
   type ManagedApplyBudget,
+  ManagedApplyBudgetUnavailableError,
   type ManagedCalibrationReadout,
   type ManagedLaunchAdmission,
   type ManagedLaunchRequest,
@@ -692,7 +693,7 @@ function checkManagedApply(
 ): ManagedApplyBudget | undefined {
   if (!manifest.spec.enabled) return undefined;
   if (budgetGiB === undefined || !Number.isFinite(budgetGiB) || budgetGiB <= 0) {
-    throw new Error("BudgetUnknown: managed apply requires a finite target budget");
+    throw new ManagedApplyBudgetUnavailableError();
   }
   const approved = compile(manifest);
   if (approved === undefined)

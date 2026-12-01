@@ -827,15 +827,12 @@ export async function runIdleProfileMutation(
   const pause = tryPause();
   if (pause === undefined) return refuse("OwnerNotIdle", "no exclusive idle ingress proof");
   const actuators = new Set<Promise<unknown>>();
-  let didActuate = false;
   try {
     const guard: ProfileExecutionGuard = {
       signal: AbortSignal.any([signal, pause.signal]),
       check: () =>
         signal.aborted || !pause.isCurrent() ? "IdleProfileAuthorizationLost" : undefined,
-      didActuate: () => didActuate,
       trackActuator: (actuator) => {
-        didActuate = true;
         actuators.add(actuator);
         const settled = (): void => {
           actuators.delete(actuator);
