@@ -10,6 +10,64 @@ import { z } from "zod";
 
 export const LOCAL_NODE_ID = "local" as const;
 
+const ArtifactPrefetchSchema = z
+  .strictObject({
+    port: z.int().min(1).max(65535),
+    tokenRef: z.string().regex(/^(?:file:|env:|keychain:|\$).+$/),
+    manifestSha256: z.string().regex(/^[a-f0-9]{64}$/),
+    timeoutMs: z.int().positive().max(30_000),
+    maxBytes: z
+      .int()
+      .min(4096)
+      .max(512 * 1024 * 1024),
+    blocks: z
+      .array(
+        z.strictObject({
+          path: z
+            .string()
+            .max(256)
+            .regex(/^\/[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/),
+          index: z.int().nonnegative(),
+        }),
+      )
+      .min(1)
+      .max(64),
+  })
+  .refine(
+    ({ blocks }) =>
+      new Set(blocks.map(({ path, index }) => `${path}:${String(index)}`)).size === blocks.length,
+    {
+      path: ["blocks"],
+      message: "prefetch blocks must be unique",
+    },
+  );
+
+export type ArtifactPrefetch = z.infer<typeof ArtifactPrefetchSchema>;
+
+const MODEL_SOURCE_FLAGS = new Set([
+  "-m",
+  "--model",
+  "-mu",
+  "--model-url",
+  "-hf",
+  "-hfr",
+  "--hf-repo",
+  "-hff",
+  "--hf-file",
+]);
+
+function allowsArtifactPrefetch(spec: {
+  engine: string;
+  extraArgs: string[];
+  env?: Record<string, string> | undefined;
+}): boolean {
+  return (
+    spec.engine === "llamacpp" &&
+    !spec.extraArgs.some((arg) => MODEL_SOURCE_FLAGS.has(arg.split("=", 1)[0] ?? "")) &&
+    !Object.keys(spec.env ?? {}).some((key) => /^LLAMA_ARG_(?:MODEL|HF_REPO|HF_FILE)/.test(key))
+  );
+}
+
 // #282 DF-09: the managed oMLX per-model settings. Every key is optional and
 // deliberately carries NO .default(): the document codec in
 // @llamactl/core/engines/omlx-model-settings writes only the keys the manifest
@@ -396,12 +454,23 @@ export const ModelHostSpecSchema = z
     // readiness.path is restricted to llama-server's unauthenticated
     // endpoints (enforced by apiKeyRefIssues above).
     apiKeyRef: z.string().min(1).optional(),
+    artifactPrefetch: ArtifactPrefetchSchema.optional(),
     omlxCacheEpoch: z.int().nonnegative().optional(),
     omlxNativeResidency: z.literal("v0.8.4").optional(),
     omlxReclaimCheckpointCache: z.boolean().optional(),
     omlxReclaimPrefixCacheOnStop: z.boolean().optional(),
   })
   .strict()
+  .superRefine((spec, ctx) => {
+    if (spec.artifactPrefetch !== undefined && !allowsArtifactPrefetch(spec)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["artifactPrefetch"],
+        message:
+          "artifactPrefetch requires a llama.cpp hosted model without a model source override",
+      });
+    }
+  })
   .superRefine((spec, ctx) => {
     const cacheIssue = omlxCacheIssue(spec);
     if (spec.resources?.diskBackedGiB !== undefined && spec.resources.residentGiB === undefined) {
@@ -466,6 +535,16 @@ export const ModelHostManifestSchema = z
   .superRefine((manifest, ctx) => {
     const annotations = manifest.metadata.annotations;
     if (annotations === undefined) return;
+    if (
+      manifest.spec.artifactPrefetch !== undefined &&
+      annotations["llamactl.io/evict"] !== undefined
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["metadata", "annotations", "llamactl.io/evict"],
+        message: "artifactPrefetch activation cannot evict another workload",
+      });
+    }
     // llamactl.io/evict is legal ModelHost metadata (DF-02): a ModelHost can
     // name eviction victims. force-admit stays ModelRun-only because
     // ModelHost admission has no force override path. The evicted-by /
