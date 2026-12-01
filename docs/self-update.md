@@ -46,6 +46,33 @@ Runs `git fetch` and changes nothing else. It reports:
 `--json` prints the same as one JSON object on stdout; progress lines go to
 stderr.
 
+### Native oMLX owner restart preflight
+
+`llamactl update` reports resident native oMLX workloads that require the
+owner's private transport. It refuses to restart the owner while those
+workloads remain resident, and checks again immediately before restart.
+The scan uses the runtime resolved from the agent unit's declared environment.
+When a wrapper sets its own runtime directory, expose that same setting in
+the unit environment or verify the wrapper's actual runtime before using
+the updater.
+
+Before restarting a managed owner, use `llamactl residency status --node
+<owner> --json` and the owner's workload configuration to identify resident
+native oMLX ModelHosts. A running host can still require its private owner
+transport after its desired manifest changes. The existing runtime record
+marks that requirement as `requiresOwnerTransport`.
+
+A detached native oMLX engine can keep its PID through an owner restart.
+Both owner versions must support reattachment, and the incumbent must have a
+valid launch receipt and pass the
+[native oMLX checks](dynamic-residency.md#model-artifact-and-cache-identity).
+The updater still refuses these restarts because its preflight cannot verify
+that the target or rollback build will recover this binding. For a host
+launched without a receipt, plan a verified managed relaunch in a drained
+window. Check that its exact alias is present in the owner's authenticated
+serving catalog before resuming traffic. See
+[reattachment tracking](https://github.com/frozename/llamactl/issues/1217).
+
 ## `--apply`
 
 `--apply` refuses, and changes nothing, when:

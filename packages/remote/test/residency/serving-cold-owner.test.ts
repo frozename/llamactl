@@ -498,6 +498,200 @@ spec:
   }
 });
 
+test("an authenticated reserved apply waits behind active owner leases and fences the selected generation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "llamactl-reserved-profile-"));
+  const restore = isolate(dir);
+  const path = join(dir, "operations.sqlite");
+  let running: RunningAgent | undefined;
+  const entered = Promise.withResolvers<undefined>();
+  const terminal = Promise.withResolvers<Response>();
+  let release: (() => void) | undefined;
+  try {
+    const manifest = parseWorkload(`
+apiVersion: llamactl/v1
+kind: ModelRun
+metadata:
+  name: ${WORKLOAD}
+  annotations: { llamactl.io/residency-profiles: 'interactive,maintenance' }
+spec:
+  node: local
+  enabled: false
+  target: { kind: rel, value: ${MODEL} }
+  resources: { expectedMemoryGiB: 1 }
+`);
+    const workloadsDir = join(dir, "workloads");
+    saveWorkload(manifest, workloadsDir);
+    const opts = await ownerFixtureOptions(dir, () =>
+      fixtureOwner(() => Promise.resolve("refused")),
+    );
+    const ownerActivity = { verifyExclusiveIngress: (): boolean => true };
+    running = await startManagedAgentServer(opts, NODE, { ...capacity, ownerActivity });
+    const call = (
+      procedure: string,
+      body: Record<string, unknown>,
+      signal?: AbortSignal,
+      authenticated = true,
+    ): Promise<Response> => {
+      if (running?.handleRequest === undefined) throw new Error("fixture owner handler missing");
+      return running.handleRequest(
+        new Request(`${running.url}/trpc/${procedure}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(authenticated ? { authorization: `Bearer ${TOKEN}` } : {}),
+          },
+          body: JSON.stringify(body),
+          ...(signal === undefined ? {} : { signal }),
+        }),
+      );
+    };
+    const selected = await call("residencyApplyManagedProfile", {
+      version: 1,
+      node: NODE,
+      to: "interactive",
+      dryRun: false,
+      confirm: true,
+    });
+    expect(await selected.json()).toMatchObject({ result: { data: { ok: true } } });
+    const initial = readManagedProfileSelection(path, NODE);
+    if (initial.kind !== "selected") throw new Error("fixture initial profile missing");
+    const reserve = (
+      changes: Record<string, unknown> = {},
+      signal?: AbortSignal,
+      authenticated = true,
+    ): Promise<Response> =>
+      call(
+        "residencyApplyManagedProfileReserved",
+        {
+          version: 1,
+          node: NODE,
+          from: "interactive",
+          to: "maintenance",
+          expectedOperationId: initial.operationId,
+          deadlineMs: Date.now() + 2_000,
+          confirm: true,
+          ...changes,
+        },
+        signal,
+        authenticated,
+      );
+
+    expect((await reserve()).status).toBe(403);
+    await running.stop();
+    running = await startManagedAgentServer(opts, NODE, {
+      ...capacity,
+      ownerActivity: { ...ownerActivity, enableReservedProfileApply: true },
+    });
+    expect((await reserve({}, undefined, false)).status).toBe(401);
+    expect((await reserve({ version: 2 })).status).toBe(400);
+    expect(await (await reserve({ node: "foreign-owner" })).json()).toMatchObject({
+      result: { data: { ok: false, refusal: { reason: "ManagedOwnerRequired" } } },
+    });
+    expect(await (await reserve({ deadlineMs: Date.now() + 31_000 })).json()).toMatchObject({
+      result: { data: { ok: false, refusal: { reason: "ReservationInvalidDeadline" } } },
+    });
+    expect(
+      await (await reserve({ expectedOperationId: crypto.randomUUID() })).json(),
+    ).toMatchObject({
+      result: { data: { ok: false, refusal: { reason: "ProfileSelectionChanged" } } },
+    });
+    expect(await (await reserve({ deadlineMs: Date.now() - 1 })).json()).toMatchObject({
+      result: { data: { ok: false, refusal: { reason: "ReservationDeadlineExceeded" } } },
+    });
+
+    const active = getResidencyLeaseRegistry()?.acquire("active-client");
+    if (active?.ok !== true) throw new Error("fixture active lease missing");
+    release = (): void => {
+      active.lease.release();
+    };
+    const aborter = new AbortController();
+    const waiting = reserve({}, aborter.signal);
+    await Bun.sleep(30);
+    expect(await (await reserve()).json()).toMatchObject({
+      result: { data: { ok: false, refusal: { reason: "NodeBusy" } } },
+    });
+    expect(readManagedProfileSelection(path, NODE)).toEqual(initial);
+    saveWorkload({ ...manifest, spec: { ...manifest.spec, enabled: true } }, workloadsDir);
+    expect(
+      (await dispatchWarm(() => Promise.resolve(new Response(null, { status: 204 })))).status,
+    ).toBe(204);
+    saveWorkload(manifest, workloadsDir);
+    aborter.abort();
+    expect(await (await waiting).json()).toMatchObject({
+      result: { data: { ok: false, refusal: { reason: "ReservationCancelled" } } },
+    });
+    expect(await (await reserve({ deadlineMs: Date.now() + 75 })).json()).toMatchObject({
+      result: { data: { ok: false, refusal: { reason: "ReservationDeadlineExceeded" } } },
+    });
+    expect(readManagedProfileSelection(path, NODE)).toEqual(initial);
+
+    saveWorkload({ ...manifest, spec: { ...manifest.spec, enabled: true } }, workloadsDir);
+    const inference = dispatchWarm(() => {
+      entered.resolve(undefined);
+      return terminal.promise;
+    });
+    await entered.promise;
+    const approved = reserve();
+    await Bun.sleep(30);
+    expect(readManagedProfileSelection(path, NODE)).toEqual(initial);
+    release();
+    release = undefined;
+    expect(await (await reserve()).json()).toMatchObject({
+      result: { data: { ok: false, refusal: { reason: "NodeBusy" } } },
+    });
+    expect(readManagedProfileSelection(path, NODE)).toEqual(initial);
+    saveWorkload(manifest, workloadsDir);
+    terminal.resolve(new Response(null, { status: 204 }));
+    expect((await inference).status).toBe(204);
+    expect(await (await approved).json()).toMatchObject({
+      result: { data: { ok: true, from: "interactive", to: "maintenance" } },
+    });
+    const applied = readManagedProfileSelection(path, NODE);
+    expect(applied).toMatchObject({ kind: "selected", profile: "maintenance" });
+    expect(applied).not.toEqual(initial);
+    if (applied.kind !== "selected") throw new Error("fixture reservation did not publish");
+    const untilRepublish = getResidencyLeaseRegistry()?.acquire("client-during-republish");
+    if (untilRepublish?.ok !== true) throw new Error("fixture republish lease missing");
+    release = (): void => {
+      untilRepublish.lease.release();
+    };
+    const oldGeneration = reserve({
+      from: "maintenance",
+      to: "interactive",
+      expectedOperationId: applied.operationId,
+    });
+    await Bun.sleep(30);
+    const republished = await call("residencyApplyManagedProfile", {
+      version: 1,
+      node: NODE,
+      to: "maintenance",
+      dryRun: false,
+      confirm: true,
+    });
+    expect(await republished.json()).toMatchObject({ result: { data: { ok: true } } });
+    expect(await (await oldGeneration).json()).toMatchObject({
+      result: { data: { ok: false, refusal: { reason: "ProfileSelectionChanged" } } },
+    });
+    expect(readManagedProfileSelection(path, NODE)).toMatchObject({
+      kind: "selected",
+      profile: "maintenance",
+    });
+    expect(readManagedProfileSelection(path, NODE)).not.toEqual(applied);
+    release();
+    release = undefined;
+
+    const pause = running.tryQuiesceOwnerAdmissions?.();
+    expect(pause?.isCurrent()).toBe(true);
+    pause?.release();
+  } finally {
+    terminal.resolve(new Response(null, { status: 204 }));
+    release?.();
+    await running?.stop();
+    restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 20_000);
+
 test("a mounted owner fence excludes warm and cold admissions until its exact handle releases", async () => {
   const dir = mkdtempSync(join(tmpdir(), "llamactl-owner-activity-"));
   const restore = isolate(dir);

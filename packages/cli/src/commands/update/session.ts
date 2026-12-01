@@ -6,9 +6,9 @@ import { sourceRevision } from "@llamactl/core";
 import { infraServices, workloadStore } from "@llamactl/remote";
 import { join } from "node:path";
 
-import type { UpdateDeps } from "./deps.js";
 import type { UpdateFlags } from "./flags.js";
 
+import { ownerTransportRestartRefusal, type UpdateDeps } from "./deps.js";
 import {
   type CheckoutState,
   fetchArgs,
@@ -379,6 +379,11 @@ export async function openSession(flags: UpdateFlags, deps: UpdateDeps): Promise
   const settingEnv = { ...managerEnv, ...deps.env };
   const stateEnv = { ...deps.env, ...managerEnv };
   const hosts = await snapshotHosts(deps, stateEnv);
+  if (services.agent?.loaded === true) {
+    const ownerHosts = deps.listPrivateOwnerHosts(services.agent.env);
+    const refusal = ownerTransportRestartRefusal(ownerHosts);
+    if (refusal !== null) services.problems.push(refusal);
+  }
   services.problems.push(
     ...killModeProblems(deps, services, hosts),
     ...hostUnitProblems(services, hosts),

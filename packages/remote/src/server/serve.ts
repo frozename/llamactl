@@ -77,6 +77,10 @@ import {
   type SelectOwnerTransport,
 } from "../residency/owner-admission.js";
 import {
+  type ApplyReservedProfile,
+  createReservedProfileApply,
+} from "../residency/owner-reserved-profile.js";
+import {
   PEER_CHAT_ROUTE,
   PEER_COLD_ROUTE,
   type PeerColdCredential,
@@ -84,6 +88,8 @@ import {
 import {
   MANAGED_PROFILE_APPLY_PROCEDURE,
   MANAGED_PROFILE_APPLY_TIMEOUT_MS,
+  MANAGED_PROFILE_RESERVATION_MAX_MS,
+  MANAGED_PROFILE_RESERVED_APPLY_PROCEDURE,
 } from "../residency/profile-protocol.js";
 import {
   createResidencyLeaseAuditSink,
@@ -402,7 +408,10 @@ export interface StartAgentOptions {
   selectManagedEngineTransport?: SelectOwnerTransport | undefined;
   selectManagedEngineReadiness?: Parameters<typeof installLocalEngineForwarder>[1];
   /** Trusted programmatic owner wiring. The host must verify that no ingress bypasses these admissions. */
-  managedOwnerActivity?: { verifyExclusiveIngress: () => unknown };
+  managedOwnerActivity?: {
+    verifyExclusiveIngress: () => unknown;
+    enableReservedProfileApply?: boolean;
+  };
   /**
    * Per-role runtime memory budget. Sets the identity (role + optional
    * memory budget) so the Prometheus gauges emit per-role series. When
@@ -1026,6 +1035,7 @@ type InferenceClaims = inferenceRpc.InferenceServiceClaimsV1;
 function requestContext(
   opts: StartAgentOptions,
   claims: InferenceClaims | null,
+  applyReservedProfile?: ApplyReservedProfile,
 ): AgentRouterContext & InferenceRpcContext {
   // Assigned field by field so a renamed context field fails to compile.
   const context: AgentRouterContext & InferenceRpcContext = {};
@@ -1040,6 +1050,7 @@ function requestContext(
     context.managedLaunchAdmission = opts.managedLaunchAdmission;
   }
   if (claims !== null) context.inferenceClaims = claims;
+  if (applyReservedProfile !== undefined) context.applyReservedProfile = applyReservedProfile;
   return context;
 }
 
@@ -1069,12 +1080,27 @@ function setManagedProfileApplyTimeout(
   }
 }
 
+function directReservedProfileApply(
+  req: Request,
+  url: URL,
+  endpoint: string,
+  apply: ApplyReservedProfile | undefined,
+): ApplyReservedProfile | undefined {
+  if (
+    req.method === "POST" &&
+    url.pathname === `${endpoint}/${MANAGED_PROFILE_RESERVED_APPLY_PROCEDURE}` &&
+    url.search === ""
+  )
+    return apply;
+}
+
 function createAgentFetchHandler(args: {
   opts: ServingAgentOptions;
   endpoint: string;
   tunnelServer: TunnelServer | null;
   gate: NoAuthGate;
   workerRpc: WorkerRpcServing | null;
+  applyReservedProfile?: ApplyReservedProfile | undefined;
 }): AgentFetchHandler {
   const { opts, endpoint, tunnelServer, gate, workerRpc } = args;
   scheduleCaptureExpiry();
@@ -1103,11 +1129,19 @@ function createAgentFetchHandler(args: {
       if (denied) return denied;
     }
     setManagedProfileApplyTimeout(req, url.pathname, endpoint, server);
+    const reservedProfile = directReservedProfileApply(
+      req,
+      url,
+      endpoint,
+      args.applyReservedProfile,
+    );
+    if (reservedProfile !== undefined)
+      server.timeout?.(req, MANAGED_PROFILE_RESERVATION_MAX_MS / 1000 + 10);
     return fetchRequestHandler({
       req,
       endpoint,
       router: appRouter,
-      createContext: () => requestContext(opts, claims),
+      createContext: () => requestContext(opts, claims, reservedProfile),
     });
   };
 }
@@ -2035,6 +2069,7 @@ function ownerAdmissionPause(
 ): {
   methods: Pick<RunningAgent, "tryQuiesceOwnerAdmissions" | "tryApplyIdleProfile">;
   whenIdle: (() => Promise<void>) | undefined;
+  applyReservedProfile?: ApplyReservedProfile;
 } {
   const { owner, activity } = execution;
   const managed = opts.managedLaunchAdmission;
@@ -2084,12 +2119,24 @@ function ownerAdmissionPause(
   const trackSettlement = (task: Promise<void>): void => {
     void track(task);
   };
+  const apply = (window: IdleProfileWindow): Promise<ResidencyApplyProfileResult> =>
+    track(runIdleProfileMutation(nodeName, window, managed, tryPause, trackSettlement));
+  const enabled =
+    proof.enableReservedProfileApply === true && opts.tls !== undefined && opts.noAuth !== true;
+  const reserve = enabled
+    ? createReservedProfileApply(nodeName, apply, activity.shutdown)
+    : undefined;
   return {
     methods: {
       tryQuiesceOwnerAdmissions: tryPause,
-      tryApplyIdleProfile: (window) =>
-        track(runIdleProfileMutation(nodeName, window, managed, tryPause, trackSettlement)),
+      tryApplyIdleProfile: apply,
     },
+    ...(reserve === undefined
+      ? {}
+      : {
+          applyReservedProfile: (input, signal): Promise<ResidencyApplyProfileResult> =>
+            track(reserve(input, signal)),
+        }),
     async whenIdle(): Promise<void> {
       await cold.whenIdle();
       while (pending.size > 0) await Promise.allSettled(pending);
@@ -2183,6 +2230,7 @@ function startAgentServerAfterHandlers(
   const execution = prepareExecutionHooks(opts);
   const cold = prepareServingColdOwner(opts, execution.owner);
   const workerRpc = maybePublishWorkerRpc(opts, leases?.registry ?? null, execution.owner);
+  const idleProfile = ownerAdmissionPause(opts, nodeName, execution, cold, leases?.registry);
 
   const started: {
     server?: { stop(closeActive?: boolean): unknown };
@@ -2199,6 +2247,7 @@ function startAgentServerAfterHandlers(
       tunnelServer,
       gate,
       workerRpc,
+      applyReservedProfile: idleProfile.applyReservedProfile,
     });
     const servedRequests =
       opts.declaredModels === true ? trackServedRequests(baseFetchHandler) : null;
@@ -2230,7 +2279,6 @@ function startAgentServerAfterHandlers(
     const unregisterDeclaredModels = maybeRegisterDeclaredModels(opts);
     started.unregisterDeclaredModels = unregisterDeclaredModels;
 
-    const scheme = opts.tls && !allowPlainHttp ? "https" : "http";
     const listenPort = server.port ?? port;
 
     const mdns = maybePublishAgentMdns(opts, listenPort, fingerprint);
@@ -2240,9 +2288,8 @@ function startAgentServerAfterHandlers(
       started.tunnelClient = client;
     });
 
-    const idleProfile = ownerAdmissionPause(opts, nodeName, execution, cold, leases?.registry);
     return {
-      url: `${scheme}://${bindHost}:${String(listenPort)}`,
+      url: `${opts.tls && !allowPlainHttp ? "https" : "http"}://${bindHost}:${String(listenPort)}`,
       port: listenPort,
       fingerprint,
       ...idleProfile.methods,
