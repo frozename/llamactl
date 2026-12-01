@@ -191,11 +191,16 @@ silently. Meta keys that are not in `curatedMetaFields` are dropped on load
 and `hf_enabled=`, plus `hf_repo=` and `hf_pipeline=` when known
 (`printStatusReport`). `catalog=builtin` is reported whenever a builtin row has
 the rel. It reports no candidate metadata: neither the text nor `--json`
-(`StatusReport`) carries availability, qualification or residency group. Read
-those with `llamactl catalog list --json`, and the effective stage with
-`llamactl qualification status <rel>`. A missing rel prints
-`Usage: llamactl catalog status <rel> [--json]` and exits 1. `catalog status`
-has no node dispatch: it always reads the local catalog and the local
+(`StatusReport`) carries availability, the catalog `qualification` meta or
+residency group. When the rel's routing stage (the catalog stage with
+qualification `applied` and `pin` overrides, from
+`catalogQualificationStages`) is `experimental` or `degraded`, the text ends
+with a `qualification=<stage>` line and `--json` adds `qualificationStage`.
+Any other stage leaves both outputs unchanged, and the flag never changes
+routing or the exit code. Read those with `llamactl catalog list --json`, and
+the effective stage with `llamactl qualification status <rel>`. A missing rel
+prints `Usage: llamactl catalog status <rel> [--json]` and exits 1. `catalog
+status` has no node dispatch: it always reads the local catalog and the local
 `$LLAMA_CPP_MODELS`.
 
 ### What declared availability does at the proxy
@@ -1174,6 +1179,77 @@ gate's re-parse of the policy refuses it; and, for `apply` only,
 row or the write fails. Only the Zod refusal guarantees that nothing was
 written; an IO failure says nothing about the file.
 
+### Argument refusals for qualification evidence
+
+Before `evidenceCommand` runs, the node-local refusal applies, as described
+above. Every refusal below goes to stderr and exits 1
+(`packages/cli/src/commands/qualification.ts`), and `parseArgs` reads the
+whole argv before any file or database is opened.
+
+The argument checks run in a fixed order. Any positional argument refuses
+with `qualification evidence: unexpected positional argument '<arg>'`,
+followed by the usage; `<arg>` is the first one, and a later one is never
+named. Then `--db`, `--model` and `--map` are checked in that order by
+`requiredFlag`, and each missing flag refuses with
+`qualification evidence: --db is required` (likewise `--model`, `--map`),
+without the usage. That helper is where an empty value counts as missing:
+`--db=` refuses, and so does `--db` as the last token.
+
+Then a non-empty `--baseline-model` without a non-empty `--baseline-run-id`
+refuses with
+`qualification evidence: --baseline-model needs --baseline-run-id`.
+
+Then the map file is read (`readJsonFile`): an unreadable file refuses with
+`qualification evidence: cannot read map file '<path>'`, and a file that is
+not JSON refuses with
+`qualification evidence: invalid JSON in map file '<path>'`. A map that
+parses but fails the mapping schema keeps the existing
+`invalid map file '<path>': <issues>`, under the same prefix, where the
+issues are key-path-prefixed and joined by `; `. All of these happen before
+the matrix db is opened, so a bad map is reported even when the db path is
+wrong.
+
+Then the db is opened read-only and `readMatrixCellRows`
+(`packages/eval/src/qualification/evidence.ts`) queries `matrix_runs`. A
+failed open and a failed query share one refusal, where `<message>` is the
+SQLite error:
+`qualification evidence: cannot read matrix db '<path>': <message>`
+So a db without a `matrix_runs` table reads exactly like a db file that
+cannot be opened. The cell refusals come next, and every line is printed,
+one per entry, before the single exit 1:
+
+- `qualification evidence: no matrix cell for model <model> workload <workload> (metric <metric>)`
+  for a candidate cell the map asks for that the matrix does not have, or
+  has with `n_rows` of 0 or less;
+- `qualification evidence: no baseline matrix cell for model <model> run <run-id> workload <workload>`
+  for a baseline cell that is missing or has no rows, reported only for a
+  workload that has a candidate cell;
+- `qualification evidence: baseline run <run-id> is the candidate cell for model <model> workload <workload>`
+  for each workload whose baseline run is the candidate run.
+
+Missing cells and a baseline that is the candidate never print together:
+missing cells are checked first, and any refuse before the baseline-is-candidate
+check. Last, when every cell is present, the computed evidence goes through
+`parsePromotionEvidence`, and a value it refuses gives
+`qualification evidence: invalid evidence from matrix cells: <issues>`.
+
+`parseArgs` is shared by every `qualification` subcommand, and its
+`VALUE_FLAGS` set has ten entries: `--reason`, `--author`, `--evidence`,
+`--policy`, `--db`, `--model`, `--map`, `--run-id`, `--baseline-run-id` and
+`--baseline-model`. `evidence` reads only the last six. Each valued flag takes
+`--<flag> <value>` or `--<flag>=<value>` (`consumeFlagToken`), and consumes
+the next token even when it starts with `--`: `--db --model m-a` sets `--db`
+to `--model` and refuses with `unexpected positional argument 'm-a'`. The
+other four, `--reason`, `--author`, `--evidence` and `--policy`, also consume
+the next token as their value, and `evidence` then silently ignores them:
+`--policy p.json` is accepted, and `p.json` is not a positional argument. A
+flag outside `VALUE_FLAGS` is also silently ignored, not refused, but it
+does not consume the next token, so a value after it becomes a positional
+argument and is refused; `--<flag>=<value>` of such a flag is ignored whole.
+`--json` is accepted and ignored, because `evidence` always prints JSON. An
+empty value reads as absent everywhere, so an empty `--run-id` or
+`--baseline-run-id` gives no run restriction and no baseline.
+
 ### Qualification flags in the MCP promotions and bench history tools
 
 Both tools read this machine's files and take no node argument (Part of
@@ -1217,8 +1293,10 @@ the rows through `flagPromotionStages`, as the MCP tool does. Ops Chat
 `llamactl.bench.history` flags each row by its rel and leaves order, filter
 and limit to the procedure. `benchHistory` also returns the legacy rows, each
 marked `kind: "legacy"`, sorts them oldest first and returns the last
-`limit` rows, so in Ops Chat a legacy row is flagged like a current one. No
-other Ops Chat tool carries the flag.
+`limit` rows, so in Ops Chat a legacy row is flagged like a current one. Ops
+Chat `llamactl.catalog.list` and `llamactl.workload.list` carry it as well, as
+the Ops Chat catalog.list and workload.list section below describes. No other
+Ops Chat tool carries the flag.
 
 Covered by `packages/mcp/test/promotions-list-qualification-tool.test.ts`,
 `packages/mcp/test/bench-history-qualification-tool.test.ts` and
@@ -1250,9 +1328,78 @@ MCP entries carry no `installed` field. The Ops Chat tool of the same name
 (`packages/remote/src/ops-chat/dispatch.ts`) maps to the router's
 `catalogList` procedure (`packages/remote/src/router.ts`), with `scope`
 coerced to `all` unless it is `builtin` or `custom`. That procedure adds
-`installed` and carries no `qualificationStage`.
+`installed` and carries no `qualificationStage`. The Ops Chat dispatch adds the
+flag afterwards, as the next section describes.
 
 Covered by `packages/mcp/test/catalog-list-qualification-tool.test.ts`.
+
+### Reading the qualification flag in the audit-fleet runbook
+
+`llamactl runbook run audit-fleet` (`packages/cli/src/commands/runbook.ts`,
+Part of #518, PR #1088) runs the read-only runbook in
+`packages/agents/src/runbooks/audit-fleet.ts` through the in-process MCP
+tools. It prints the result as pretty JSON on stdout and exits 0 when `ok`
+is true.
+
+The runbook calls the fleet reads in a fixed order: `llamactl.node.ls`,
+then `llamactl.promotions.list`, then `llamactl.workload.list`, then
+`llamactl.server.status`, and finally `llamactl.bench.compare` with
+`classFilter: "all"` and `scopeFilter: "all"`. It does no stage lookup of
+its own: every stage comes from those tools, and so from the control
+plane's catalog and qualification overrides file.
+
+Bench rows need interpretation. `benchCompare`
+(`packages/core/src/bench/compare.ts`) carries every stage on
+`qualificationStage`, including a pinned `validated`; the narrowing happens
+in the runbook. There `routingFlag` keeps only `experimental` and
+`degraded`. `installedAndBenched` keeps only rows that are installed,
+tuned, and have `gen_tps` above 0. Each `installedAndBenched` summary entry
+is `rel`, `class` and `genTps`, plus `qualificationStage` only for those
+two stages.
+
+The `llamactl.bench.compare` step result is `inspected`,
+`installedAndBenched`, `experimental` and `degraded`; the two stage counts
+cover installed+benched rows only. The `llamactl.promotions.list` step
+result is `count`, `experimental` and `degraded`. `summary.promotions`
+passes the tool rows through unchanged, with the `qualificationStage` that
+`flagPromotionStages` (`packages/core/src/presets.ts`) set. The
+`llamactl.workload.list` step result is `{ count }` only, with no stage
+counts. `summary.workloads` passes the rows through with the key that
+`withQualificationStage` (`packages/mcp/src/tools/shared.ts`, applied in
+`packages/mcp/src/tools/reads.ts`) added.
+
+The stderr log line `audit-fleet: <n> nodes, <n> promotions, <n> workloads, <n> benched models`
+carries no stage counts. The flag is a signal only and never changes
+routing. The runbook mutates nothing, and `ok` and the exit code are
+unchanged.
+
+Covered by `packages/agents/test/audit-fleet-qualification.test.ts`.
+
+### Qualification flags in the Ops Chat catalog.list and workload.list tools
+
+Ops Chat `llamactl.catalog.list` and `llamactl.workload.list` map to the
+router's `catalogList` and `workloadList` procedures
+(`packages/remote/src/router.ts`). Both procedures return their rows without
+`qualificationStage`.
+
+`packages/remote/src/ops-chat/dispatch.ts` adds the key per row afterwards,
+matched by `rel`, from the same `catalogQualificationStages` map
+(`packages/core/src/workloadRuntime.ts`): the catalog row's stage first, then
+every `applied` row, then every `pin` row, so `pin` rows win; `freeze` rows do
+not change the stage. The key is added only when that stage is `experimental`
+or `degraded`.
+
+Every other row, the row count and the order are unchanged, and catalog rows
+keep `installed`, which only the router procedure adds. A ModelHost row is
+flagged by its first hosted rel.
+
+The key matches the row's `rel` exactly. A ModelRun that targets an alias
+carries the alias string in `rel` and is not flagged, the same as MCP
+`workload.list`. The key is a signal for the consumer only and never changes
+routing.
+
+Covered by
+`packages/remote/test/ops-chat-catalog-workload-qualification.test.ts`.
 
 ## Exclusive-window runbook
 
@@ -1773,6 +1920,14 @@ drafted tokens records `no draft tokens proposed`. An engine that reports more
 accepted than drafted tokens records `unavailable` with
 `engine reported <accepted> accepted draft tokens of <drafted> drafted; acceptance
 cannot exceed 1`, and the ratio is never clamped to 1.
+
+`decode_tps` needs at least 2 completion tokens from the decode stream
+(`runDecodePhase`, `packages/eval/src/perf/runner.ts`). One generated token has
+no inter-token interval, so an engine-reported rate for it is not a measurement.
+When the stream's completion-token count is below 2 or not finite,
+`decode_tps` records `unavailable` as `decode_tps needs at least 2 completion
+tokens; the decode stream produced <n>`, and the engine's rate is not stored.
+`ttft_ms` and `spec_acceptance` are still read from the same stream.
 
 `--binary` gives the engine version, the engine commit and the `binary_sha256`.
 `--gguf` gives `gguf_sha256`. `hf_revision` is derived from an HF

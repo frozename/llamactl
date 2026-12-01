@@ -1,0 +1,338 @@
+// Part of #806: install-script KillMode=mixed guard reads unit drop-ins for LLAMACTL_ENGINE_SCOPE=off
+import { afterEach, describe, expect, test } from "bun:test";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "../src/safe-fs.js";
+import { generateInstallScript } from "../src/server/install-script.js";
+import * as templates from "../src/server/service-templates.js";
+
+const UNIT_NAME = "llamactl-agent.service";
+const CONTROL_GROUP = `/user.slice/x/${UNIT_NAME}`;
+const DROP_IN_REFUSAL = "llamactl install-agent: refusing KillMode=mixed";
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeDropIn(dir: string, name: string, contents: string): string {
+  const path = join(dir, name);
+  writeFileSync(path, contents);
+  return path;
+}
+
+function writeSingleDropIn(name: string, contents: string): string {
+  return writeDropIn(makeTempDir("llamactl-killmode-dropins-"), name, contents);
+}
+
+function fakeShow(dropInPaths: string[], loadState = "loaded"): string {
+  const activeState = loadState === "loaded" ? "active" : "inactive";
+  const mainPid = loadState === "loaded" ? "4242" : "0";
+  return [
+    `LoadState=${loadState}`,
+    `ActiveState=${activeState}`,
+    `MainPID=${mainPid}`,
+    `ControlGroup=${CONTROL_GROUP}`,
+    `DropInPaths=${dropInPaths.join(" ")}`,
+  ].join("\n");
+}
+
+interface KillModeGuardRun {
+  dropInPaths: string[];
+  loadState?: string;
+  recheck?: boolean;
+}
+
+function runKillModeGuard(opts: KillModeGuardRun): {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  argsLog: string;
+} {
+  const cgroupRoot = makeTempDir("llamactl-killmode-cgroup-");
+  const fakeBin = makeTempDir("llamactl-killmode-bin-");
+  const argsLog = join(cgroupRoot, "systemctl-args.log");
+  const systemctlPath = join(fakeBin, "systemctl");
+  // Like systemctl show, only print DropInPaths when it is one of the
+  // requested properties, so the guard has to ask for it.
+  writeFileSync(
+    systemctlPath,
+    [
+      "#!/bin/sh",
+      'printf \'%s\\n\' "$*" >> "$FAKE_ARGS_LOG"',
+      "want=0",
+      'prev=""',
+      'for arg in "$@"; do',
+      '  props=""',
+      '  if [ "$prev" = "-p" ] || [ "$prev" = "--property" ]; then props=$arg; fi',
+      '  case "$arg" in --property=*) props=${arg#--property=} ;; esac',
+      '  case ",$props," in *,DropInPaths,*) want=1 ;; esac',
+      "  prev=$arg",
+      "done",
+      'if [ "$want" = 1 ]; then',
+      "  printf '%s\\n' \"$FAKE_SHOW\"",
+      "else",
+      "  printf '%s\\n' \"$FAKE_SHOW\" | grep -v '^DropInPaths=' || true",
+      "fi",
+      'exit "${FAKE_SHOW_CODE:-0}"',
+      "",
+    ].join("\n"),
+  );
+  chmodSync(systemctlPath, 0o755);
+
+  const cgroupDir = join(cgroupRoot, "user.slice", "x", UNIT_NAME);
+  mkdirSync(cgroupDir, { recursive: true });
+  writeFileSync(join(cgroupDir, "cgroup.procs"), "4242\n");
+
+  const guard = templates.renderSystemdKillModeGuard({
+    unitName: UNIT_NAME,
+    cgroupRoot,
+    ...(opts.recheck !== undefined ? { recheck: opts.recheck } : {}),
+  });
+  const proc = Bun.spawnSync(["sh", "-c", "set -eu\n" + guard + "\necho GUARD_PASSED"], {
+    env: {
+      PATH: `${fakeBin}:/usr/bin:/bin`,
+      FAKE_SHOW: fakeShow(opts.dropInPaths, opts.loadState),
+      FAKE_SHOW_CODE: "0",
+      FAKE_ARGS_LOG: argsLog,
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  return {
+    exitCode: proc.exitCode,
+    stdout: proc.stdout.toString(),
+    stderr: proc.stderr.toString(),
+    argsLog: existsSync(argsLog) ? readFileSync(argsLog, "utf8") : "",
+  };
+}
+
+// The guard must request the DropInPaths property; the fake systemctl only
+// reports it when asked.
+function expectDropInPathsRequested(result: ReturnType<typeof runKillModeGuard>): void {
+  expect(result.argsLog).toMatch(/(^|\s)-p (\S*,)?DropInPaths(,\S*)?(\s|$)/m);
+}
+
+function expectScopeRefusal(result: ReturnType<typeof runKillModeGuard>, dropInPath: string): void {
+  expectDropInPathsRequested(result);
+  expect(result.exitCode).toBe(1);
+  expect(result.stdout).not.toContain("GUARD_PASSED");
+  expect(result.stderr).toContain("refusing KillMode=mixed");
+  expect(result.stderr).toContain("LLAMACTL_ENGINE_SCOPE=off");
+  expect(result.stderr).toContain(dropInPath);
+}
+
+function expectGuardPassed(result: ReturnType<typeof runKillModeGuard>): void {
+  expect(result.exitCode).toBe(0);
+  expect(result.stdout).toContain("GUARD_PASSED");
+}
+
+describe("renderSystemdKillModeGuard unit drop-ins (#806)", () => {
+  test("R1: refuses a drop-in setting LLAMACTL_ENGINE_SCOPE=off", () => {
+    const dropIn = writeSingleDropIn(
+      "engine-scope.conf",
+      "[Service]\nEnvironment=LLAMACTL_ENGINE_SCOPE=off\n",
+    );
+
+    expectScopeRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), dropIn);
+  });
+
+  test("R2: refuses a quoted multi-assignment Environment line containing scope off", () => {
+    const dropIn = writeSingleDropIn(
+      "engine-scope.conf",
+      '[Service]\nEnvironment="FOO=a b" "LLAMACTL_ENGINE_SCOPE=off"\n',
+    );
+
+    expectScopeRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), dropIn);
+  });
+
+  test("R3: refuses a spaced Environment assignment containing scope off", () => {
+    const dropIn = writeSingleDropIn(
+      "engine-scope.conf",
+      "[Service]\nEnvironment = LLAMACTL_ENGINE_SCOPE=off\n",
+    );
+
+    expectScopeRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), dropIn);
+  });
+
+  test("R4: applies drop-ins in DropInPaths order and reports the final off setting", () => {
+    const dir = makeTempDir("llamactl-killmode-dropins-");
+    const first = writeDropIn(dir, "a.conf", "[Service]\nEnvironment=LLAMACTL_ENGINE_SCOPE=on\n");
+    const last = writeDropIn(dir, "b.conf", "[Service]\nEnvironment=LLAMACTL_ENGINE_SCOPE=off\n");
+
+    const result = runKillModeGuard({ dropInPaths: [first, last] });
+
+    expectDropInPathsRequested(result);
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).not.toContain("GUARD_PASSED");
+    expect(result.stderr).toContain(DROP_IN_REFUSAL);
+    expect(result.stderr).toContain(last);
+    expect(result.stderr).not.toContain(first);
+  });
+
+  test("R5: refuses when systemd lists a drop-in that cannot be read", () => {
+    const dir = makeTempDir("llamactl-killmode-dropins-");
+    const missing = join(dir, "missing.conf");
+
+    const result = runKillModeGuard({ dropInPaths: [missing] });
+
+    expectDropInPathsRequested(result);
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).not.toContain("GUARD_PASSED");
+    expect(result.stderr).toContain("cannot read drop-in");
+    expect(result.stderr).toContain(missing);
+  });
+
+  test("R7: a scope token inside a quoted multi-assignment does not override an earlier off", () => {
+    const dropIn = writeSingleDropIn(
+      "engine-scope.conf",
+      '[Service]\nEnvironment=LLAMACTL_ENGINE_SCOPE=off\nEnvironment="X=a LLAMACTL_ENGINE_SCOPE=on"\n',
+    );
+
+    expectScopeRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), dropIn);
+  });
+
+  test("R8: refuses a scope token opening a quoted multi-assignment", () => {
+    const dropIn = writeSingleDropIn(
+      "engine-scope.conf",
+      '[Service]\nEnvironment="LLAMACTL_ENGINE_SCOPE=on X=a"\n',
+    );
+
+    expectScopeRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), dropIn);
+  });
+
+  test("R6: the mixed install script checks drop-ins once, before the download and re-check", () => {
+    const mixed = generateInstallScript({
+      token: "t",
+      centralUrl: "https://c",
+      nodeName: "n",
+      killMode: "mixed",
+    });
+    const message = "cannot read drop-in";
+    const firstMessage = mixed.indexOf(message);
+    const download = mixed.indexOf("/artifacts/agent/");
+    const recheck = mixed.indexOf("# Re-check the cgroup guard right before the unit write");
+
+    expect(firstMessage).toBeGreaterThanOrEqual(0);
+    expect(mixed.indexOf(message, firstMessage + message.length)).toBe(-1);
+    expect(firstMessage).toBeLessThan(download);
+    expect(firstMessage).toBeLessThan(recheck);
+
+    const processMode = generateInstallScript({
+      token: "t",
+      centralUrl: "https://c",
+      nodeName: "n",
+      killMode: "process",
+    });
+    expect(processMode).not.toContain("DropInPaths");
+  });
+
+  test("G1: a later drop-in setting scope on overrides an earlier off", () => {
+    const dir = makeTempDir("llamactl-killmode-dropins-");
+    const first = writeDropIn(dir, "a.conf", "[Service]\nEnvironment=LLAMACTL_ENGINE_SCOPE=off\n");
+    const last = writeDropIn(dir, "b.conf", "[Service]\nEnvironment=LLAMACTL_ENGINE_SCOPE=on\n");
+
+    expectGuardPassed(runKillModeGuard({ dropInPaths: [first, last] }));
+  });
+
+  test("G2: a later empty Environment assignment resets an earlier scope off", () => {
+    const dropIn = writeSingleDropIn(
+      "engine-scope.conf",
+      "[Service]\nEnvironment=LLAMACTL_ENGINE_SCOPE=off\nEnvironment=\n",
+    );
+
+    expectGuardPassed(runKillModeGuard({ dropInPaths: [dropIn] }));
+  });
+
+  test("G3: ignores a scope off assignment outside the Service section", () => {
+    const dropIn = writeSingleDropIn(
+      "engine-scope.conf",
+      "[Unit]\nEnvironment=LLAMACTL_ENGINE_SCOPE=off\n",
+    );
+
+    expectGuardPassed(runKillModeGuard({ dropInPaths: [dropIn] }));
+  });
+
+  test("G4: ignores commented scope off assignments", () => {
+    const dropIn = writeSingleDropIn(
+      "engine-scope.conf",
+      "[Service]\n#Environment=LLAMACTL_ENGINE_SCOPE=off\n;Environment=LLAMACTL_ENGINE_SCOPE=off\n",
+    );
+
+    expectGuardPassed(runKillModeGuard({ dropInPaths: [dropIn] }));
+  });
+
+  test("G5: matches only exact lowercase off", () => {
+    const dropIn = writeSingleDropIn(
+      "engine-scope.conf",
+      "[Service]\nEnvironment=LLAMACTL_ENGINE_SCOPE=OFF\n",
+    );
+
+    expectGuardPassed(runKillModeGuard({ dropInPaths: [dropIn] }));
+  });
+
+  test("G6: does not read drop-ins for a unit systemd does not report as loaded", () => {
+    const dir = makeTempDir("llamactl-killmode-dropins-");
+    const missing = join(dir, "missing.conf");
+
+    expectGuardPassed(runKillModeGuard({ dropInPaths: [missing], loadState: "not-found" }));
+  });
+
+  test("G7: the re-check remains cgroup-only and ignores scope off drop-ins", () => {
+    const dropIn = writeSingleDropIn(
+      "engine-scope.conf",
+      "[Service]\nEnvironment=LLAMACTL_ENGINE_SCOPE=off\n",
+    );
+
+    expectGuardPassed(runKillModeGuard({ dropInPaths: [dropIn], recheck: true }));
+  });
+
+  test("G8: does not match a longer variable name merely containing the scope key", () => {
+    const dropIn = writeSingleDropIn(
+      "engine-scope.conf",
+      "[Service]\nEnvironment=XLLAMACTL_ENGINE_SCOPE=off\n",
+    );
+
+    expectGuardPassed(runKillModeGuard({ dropInPaths: [dropIn] }));
+  });
+});
+
+function serviceManagersSection(): string {
+  const doc = readFileSync(resolve(import.meta.dir, "../../../docs/self-update.md"), "utf8");
+  const start = doc.indexOf("## Service managers");
+  const end = doc.indexOf("## Configuration", start);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  return doc.slice(start, end).replaceAll(/\s+/g, " ");
+}
+
+describe("install-script drop-in documentation (#806)", () => {
+  test("D1: documents that the install script reads drop-ins before the download", () => {
+    expect(serviceManagersSection()).toContain(
+      "the script also reads the drop-ins systemd lists for a loaded unit before the download",
+    );
+  });
+
+  test("D2: documents that EnvironmentFile settings are outside the install-script check", () => {
+    expect(serviceManagersSection()).toContain("it does not read `EnvironmentFile=` settings");
+  });
+});

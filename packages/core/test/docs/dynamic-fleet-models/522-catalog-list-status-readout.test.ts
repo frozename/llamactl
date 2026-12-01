@@ -222,8 +222,10 @@ describe("#522 catalog list and status readout", () => {
     const end = cli.indexOf("\n}\n", start);
     expect(end, "StatusReport closing brace present").toBeGreaterThan(start);
     const reportInterface = cli.slice(start, end);
-    for (const absent of ["availability", "qualification", "residencyGroup"]) {
+    for (const absent of ["availability", "residencyGroup"]) {
       expect(reportInterface, absent).not.toContain(absent);
     }
+    expect(reportInterface).toContain('qualificationStage?: "experimental" | "degraded";');
+    expect(reportInterface).not.toMatch(/\bqualification:/);
   });
 });

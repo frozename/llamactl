@@ -73,6 +73,18 @@ function parseJsonRecord(text: string): Record<string, unknown> | null {
   }
 }
 
+/** True when a streamed error value names nothing: null, a blank string, an
+ *  array of detail-less elements, or a record whose values all carry no
+ *  detail. Numbers and booleans are detail, so they stay in the JSON. */
+function carriesNoErrorDetail(value: unknown): boolean {
+  if (value === null) return true;
+  if (typeof value === "string") return value.trim().length === 0;
+  if (Array.isArray(value)) return (value as unknown[]).every(carriesNoErrorDetail);
+  const record = asRecord(value);
+  if (record !== null) return Object.values(record).every(carriesNoErrorDetail);
+  return false;
+}
+
 function streamErrorMessage(value: unknown): string {
   if (typeof value === "string") {
     const trimmed = value.trim();
@@ -86,8 +98,10 @@ function streamErrorMessage(value: unknown): string {
       if (trimmed.length > 0) return trimmed;
     }
   }
-  const fallback = JSON.stringify(value);
-  return fallback.length > 0 ? fallback : "engine reported an error without a message";
+  // JSON.stringify never yields "" for a parsed value, so the old fallback
+  // length guard was unreachable (#521).
+  if (carriesNoErrorDetail(value)) return "engine reported an error without a message";
+  return JSON.stringify(value);
 }
 
 function jsonPostInit(body: Record<string, unknown>): RequestInit & { timeout?: boolean } {
