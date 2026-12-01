@@ -300,3 +300,29 @@ test("stops reading a streamed Kapitsa /status body once it passes the cap", asy
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("rejects a non-ok Kapitsa /status response with a valid status body", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "k-"));
+  const run = join(directory, ".kapitsa", "run");
+  mkdirSync(run, { recursive: true });
+  const paths: string[] = [];
+  const server = Bun.serve({
+    unix: join(run, "default.sock"),
+    fetch(request) {
+      const { pathname } = new URL(request.url);
+      paths.push(pathname);
+      if (pathname !== "/status") return new Response("", { status: 404 });
+      return new Response(kapitsaStatusJson(), {
+        status: 503,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+  try {
+    expect(await readKapitsaObservation(directory, 18200, "kapitsa-production")).toBeNull();
+    expect(paths).toEqual(["/status"]);
+  } finally {
+    await server.stop(true);
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
