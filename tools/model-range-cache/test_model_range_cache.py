@@ -89,7 +89,7 @@ class RangeCacheTest(unittest.TestCase):
         self.manifest_path.write_text(json.dumps(manifest))
         self.manifest = load_manifest(self.manifest_path)
 
-    def test_authenticated_activation_prefetch_and_mount_witness(self):
+    def test_loopback_bind_preserves_authenticated_prefetch_and_mount_witness(self):
         token = "isolated-fixture-secret"
         status_path = "/__llamactl_fast_load/status"
         prefetch_path = "/__llamactl_fast_load/prefetch-block"
@@ -97,7 +97,13 @@ class RangeCacheTest(unittest.TestCase):
         with serving(self.make_origin()) as origin:
             with BlockArena(self.cache, self.block, self.cap) as arena:
                 reader = ArtifactReader(self.manifest, origin, arena)
-                with serving(range_server(reader, control_token=token)) as address:
+                with patch(
+                    "socket.gethostbyaddr", side_effect=AssertionError("unexpected reverse lookup")
+                ) as resolve:
+                    server = range_server(reader, control_token=token)
+                with serving(server) as address:
+                    resolve.assert_not_called()
+                    self.assertEqual(server.server_address[0], "127.0.0.1")
                     self.assertEqual(exchange(address, status_path)[0], 401)
                     self.assertNotIn("secret", exchange(address, status_path, token="wrong")[2].decode())
                     status = json.loads(exchange(address, status_path, token=token)[2])
@@ -126,8 +132,8 @@ class RangeCacheTest(unittest.TestCase):
                     self.assertEqual(json.loads(prefetch()[2])["outcome"], "cached")
                     self.assertEqual(json.loads(prefetch(path=self.b)[2])["outcome"], "stored")
                     self.assertEqual(json.loads(prefetch(index=1)[2])["outcome"], "budget_full")
-                    self.assertEqual(exchange(address, self.a, byte_range=f"bytes=0-{self.block - 1}")[2],
-                                     self.payloads[self.a][:self.block])
+                    self.assertEqual(exchange(address, self.a, byte_range=f"bytes=0-{self.block - 1}")[::2],
+                                     (206, self.payloads[self.a][:self.block]))
                     self.assertEqual(len(self.origin_ranges), 3)
                     self.assertEqual(json.loads(exchange(address, status_path, token=token)[2])["storedBlocks"], 2)
 

@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from urllib.parse import urlsplit
 
 
@@ -368,6 +369,11 @@ class BoundedRangeServer(ThreadingHTTPServer):
         self._active = set()
         self._active_lock = threading.Lock()
         super().__init__(address, handler)
+
+    def server_bind(self):
+        # HTTPServer's reverse lookup can stall startup of a numeric loopback listener.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def process_request(self, request, client_address):
         if not self._slots.acquire(blocking=False):
