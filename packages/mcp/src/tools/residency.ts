@@ -178,15 +178,33 @@ function registerResidencyCancelOperation(server: McpServer): void {
     {
       title: "Cancel an in-flight residency profile switch",
       description:
-        "Mirrors the remote residencyCancelOperation mutation. The id comes from llamactl.residency.applyProfile (operationId / busy.operationId / inFlightOperationId) or residency status. Returns cancel-requested / not-found / already-terminal / not-owned-by-this-process. cancel-requested means the abort was delivered and the switch stops at its next step boundary; the recorded outcome lives on the operation. It is process-local: it reaches only switches running in this MCP server process. `confirm: true` is required.",
+        "Mirrors the remote residencyCancelOperation mutation. The id comes from llamactl.residency.applyProfile (operationId / busy.operationId / inFlightOperationId) or residency status. Returns cancel-requested / not-found / already-terminal / not-owned-by-this-process. cancel-requested means the abort was delivered and the switch stops at its next step boundary; the recorded outcome lives on the operation. It is process-local: it reaches only switches running in this MCP server process. `confirm: true` is required. `dryRun: true` previews the cancel without `confirm` through the read-only residencyCancelOperationPreview query: it returns would-request-cancel / not-found / already-terminal / not-owned-by-this-process with `dryRun: true` (isError unless would-request-cancel) and never delivers the abort.",
       inputSchema: {
         operationId: z.string().min(1).describe("Id of the in-flight profile-switch operation."),
         confirm: z.boolean().default(false).describe("Must be true to request the cancel."),
+        dryRun: z
+          .boolean()
+          .default(false)
+          .describe(
+            "Preview what the cancel would answer without delivering the abort; confirm is not required.",
+          ),
       },
       annotations: { destructiveHint: true, readOnlyHint: false },
     },
     async (input) => {
-      const { operationId, confirm } = input;
+      const { operationId, confirm, dryRun } = input;
+      if (dryRun) {
+        const caller = router.createCaller({});
+        const result = await caller.residencyCancelOperationPreview({ operationId });
+        appendAudit({
+          server: SERVER_SLUG,
+          tool: "llamactl.residency.cancelOperation",
+          input: { operationId, dryRun: true },
+          dryRun: true,
+          result,
+        });
+        return { ...toTextContent(result), ...(result.ok ? {} : { isError: true }) };
+      }
       if (!confirm) {
         return {
           isError: true,
