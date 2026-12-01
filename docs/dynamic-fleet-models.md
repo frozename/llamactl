@@ -704,7 +704,17 @@ reads stages through `embersynthQualificationStages`
 `catalogQualificationStages` with pin overrides applied. `llamactl
 embersynth promote-private <rel>` exits 1 for an experimental rel, with
 stderr "experimental models are served only on an exact model pin and
-never under fusion-private-first" (#725). Under #728/#729 the ranked
+never under fusion-private-first" (#725). (Part of #518): a degraded rel is
+not refused. `llamactl embersynth promote-private <rel>` still exits 0 and
+prints the routable text, then a final line `qualification=degraded: still
+served, but embersynth ranks a node whose model is a degraded rel behind
+nodes serving a healthy one`. The reason: the bench scorer gives a fusion
+node whose `modelId` fell back to a degraded rel `DEGRADED_NODE_PRIORITY`
+(`packages/remote/src/config/embersynth.ts`), which sits behind every healthy
+bench band. The stage comes from `embersynthQualificationStages`, so
+`applied` and `pin` rows count. Any other stage, or a rel with no stage,
+leaves the output unchanged. The line is a signal only and never changes
+routing, the YAML or the exit code. Under #728/#729 the ranked
 replica hint never lifts an experimental replica over a non-experimental
 one, and a session already bound to an experimental workload stays on it.
 
@@ -1002,6 +1012,21 @@ The flag is a signal only: in both commands it never changes routing, row order,
 or any file. `get workloads --help` and `describe workload --help` describe it.
 Coverage: `packages/cli/test/workload-get-qualification.test.ts` and
 `packages/cli/test/workload-describe-qualification.test.ts`.
+
+### Reading the qualification flag in server status
+
+`llamactl server status` (Part of #518) reads the routing stage through
+`catalogQualificationStages` (`packages/core/src/workloadRuntime.ts`): the catalog stage,
+then `applied` rows, then `pin` rows.
+
+For an `experimental` or `degraded` running rel, text output prints `qualification=<stage>`
+right after `rel=`, and `--json` adds `qualificationStage`. Every other stage, and no rel,
+leave the output byte-identical.
+
+The stage comes from this node's catalog and overrides file, even with `--node` pointing
+at another node. The flag is a signal only: it never changes routing or the exit code.
+MCP and Ops Chat `llamactl.server.status` return the status unchanged and carry no flag.
+Coverage is `packages/cli/test/server-status-qualification.test.ts`.
 
 ### Demotion
 
@@ -1797,6 +1822,95 @@ The bulk form `llamactl pull <hf-repo> [target-dir]` runs `hf download <repo> --
 
 The `hf` binary resolves through `resolveHfBin` (`packages/core/src/pull.ts`): `LOCAL_AI_HF_BIN` wins when set, then `hf` or `huggingface-cli` on `PATH`, then the literal `hf`; the token resolves from `HF_TOKEN`, then `HUGGING_FACE_HUB_TOKEN`, then `$HF_HOME/token` (default `~/.cache/huggingface/token`).
 
+### Reading `llamactl pull` output and refusals
+
+Every success line goes to stdout (`packages/cli/src/commands/pull.ts`).
+`llamactl pull file` prints `Pulled <rel> (wasMissing=<true|false>)`, with
+`, mmproj=<mmproj>` added inside the parentheses when the repo's mmproj
+sidecar was fetched along with the requested file. `llamactl pull candidate`
+prints
+`Pulled <rel> (source=<requested|picked>, profile=<profile>, wasMissing=<true|false>)`,
+with the same optional `, mmproj=<mmproj>` part. The bulk form prints
+`Pulled <repo> into <target>`, and only when `hf download` exited 0.
+
+Unless `--no-tune` is given, a tune summary follows the `pull file` or
+`pull candidate` line on the human-readable path (`printTuneSummary`,
+`packages/cli/src/commands/pull.ts`). Its first line is either
+`Auto-tuned <rel>: profile=<profile> gen_tps=<gen_ts> prompt_tps=<prompt_ts>`
+for a preset bench that ran, or `Auto-tune skipped: <message>` for one that
+did not. Its second line is either
+`Auto vision bench: prompt_tps=<prompt_tps> gen_tps=<gen_tps> load_ms=<load_ms>`
+or `Auto vision bench skipped: <message>`, and that second line is printed
+only when the preset bench ran: a skipped preset prints its skip line alone
+and never a vision line.
+
+`<message>` is the reason `maybeTuneAfterPull` (`packages/core/src/autotune.ts`)
+returns, and it checks the skip conditions in a fixed order:
+
+- `Model was already on disk`, when the file existed before the pull;
+- `LLAMA_CPP_AUTO_TUNE_ON_PULL=off`, when auto-tune is disabled in the environment;
+- `llama-bench binary not found: <path>`, where `<path>` is `$LLAMA_CPP_BIN/llama-bench`;
+- `Tuned launch profile already exists for <rel> (mode=<mode> ctx=<ctx> build=<build>)`, when this machine already has a tuned record for that rel, mode, ctx and build;
+- the read-only residency gate's refusal, wired in as `launchRefusal: benchLaunchRefusal` (`packages/cli/src/commands/pull.ts`, `packages/cli/src/commands/bench.ts`);
+- otherwise the bench error text, when the preset bench itself failed.
+
+The binary check runs before the gate, so a missing `llama-bench` is reported
+as `llama-bench binary not found: <path>` even while the exclusive group is
+busy. The gate is consulted before the bench spawns, and the skip message is
+the gate's refusal text verbatim, whichever refusal it is:
+
+- `residency lifecycle refused <rel> downloaded -> loading: ExclusiveGroupOccupied: exclusive group <group> is held by <member> in state <state>`
+- `residency lifecycle refused <rel>: profile switch in flight on this node; retry after it settles`
+- `residency lifecycle refused <rel>: store unavailable (<error>)`
+
+The gate canonicalizes the rel under `LLAMA_CPP_MODELS` before the catalog
+lookup (`benchLaunchGateRel`, `packages/cli/src/commands/bench.ts`), so `<rel>`
+can be spelled differently from the argument that was typed. This is the
+read-only pre-launch gate described in
+[Residency states and exclusion](#residency-states-and-exclusion), and the
+vision step consults that same gate after its own checks, so after a
+successful preset `Auto vision bench skipped:` can carry the same refusal.
+
+Argument refusals are usage messages, never partial work: an unknown argument
+that starts with `--` prints the full usage on stderr and exits 1, and it does
+not name the flag — the parser builds `Unknown flag: <arg>` and no path prints
+it. A lone `--` is refused the same way, and any other argument that starts
+with a single dash (except `-h`) is taken as a positional,
+so `llamactl pull candidate <repo> -j` uses `-j` as the gguf-file, and a
+trailing `-x` after both `pull file` positionals is ignored. `-h` or `--help`
+prints the same usage on stdout and exits 0. A bare `llamactl pull` prints the
+usage on stdout but exits 1, while `llamactl pull help` exits 0.
+
+A missing positional exits 1 with its own one-line usage on stderr:
+`Usage: llamactl pull file <hf-repo> <gguf-file> [--json] [--no-tune]`,
+`Usage: llamactl pull candidate <hf-repo> [gguf-file] [profile] [--json] [--no-tune]`
+and `Usage: llamactl pull <hf-repo> [target-dir] [--json]`. When no candidate
+file resolves, `pull candidate` exits 1 with
+`Unable to resolve a candidate file for <repo>` (`pullCandidate`,
+`packages/core/src/pull.ts`) on stderr, or as `{"error": ...}` on stdout under
+`--json`.
+
+With a non-local `--node`, `pull file` and `pull candidate` are agent calls,
+and a failed one prints `pull file: remote call to '<node>' failed: <message>`
+or `pull candidate: remote call to '<node>' failed: <message>` and exits 1. A
+failed remote auto-tune prints `autotune: remote call to '<node>' failed: <message>`,
+but the pull still exits 0 with no tune lines, and `--json` reports
+`"tune": null`. The bulk form never dispatches remotely.
+
+When `hf download` exits non-zero, no auto-tune runs: `llamactl pull file`
+exits 1 and prints nothing on stdout, and so does `pull candidate`; under
+`--json` each prints the pull result with no `tune` key, and `hf`'s own stderr
+has already streamed by then. The bulk form prints nothing on stdout without
+`--json`, and with `--json` it always prints `{repo, target, code}`. With
+`--json`, a successful `pull file` or `pull candidate` prints the pull result
+plus a `tune` key — `{ ...result, tune }` — and `tune` is `null` under
+`--no-tune`.
+
+Child output never lands on stdout: `forwardStream`
+(`packages/cli/src/commands/pull.ts`) writes the `$ hf download ...` start
+line, `hf`'s own lines, and the `-- profile=<profile> --` bench progress lines
+to stderr, so `--json` leaves stdout with a single JSON summary.
+
 ### Rolling back a promotion or a pulled candidate
 
 A promotion is one row in one file, and a rollback is one more write to
@@ -1912,6 +2026,80 @@ Only `--force` also prunes the preset-override rows whose rel matches, and
 it reports `pruned promotion overrides for <rel>`. Without it those rows
 survive and still name the removed rel, so `catalog promotions` keeps
 listing a rel that is no longer on disk.
+
+### What `llamactl uninstall` prints and refuses
+
+Part of #522. On success `llamactl uninstall <rel> [--force]`
+(`packages/cli/src/commands/uninstall.ts`) prints one line per action on
+stdout and exits 0. On refusal it prints the report's `error` on stderr and
+returns the report's `code`, which is 1 for every refusal below, and no
+action line is printed — the two outputs never mix.
+
+The argv scan (`parseUninstallArgs`,
+`packages/cli/src/commands/uninstall.ts`) walks the arguments left to right,
+so an earlier bad argument wins: `-f`/`--force` sets force, and `-h`/`--help`
+prints the usage on stdout and exits 0. Any other argument that starts with
+`-` — a bare `--` too — prints `Unknown flag: <arg>` on stderr and exits 1.
+A second positional prints `Unexpected extra argument: <arg>` on stderr and
+exits 1. With no rel the usage is printed on stdout and the command exits 1,
+so help and a bare `llamactl uninstall` differ only in the exit code.
+
+Every refusal comes from `uninstall` (`packages/core/src/uninstall.ts`) and
+runs before any disk write, so a refusal leaves the model file, the repo
+dir, the bench files and the catalog untouched. A rel must name a directory
+and a file: when the first `/` sits at index 0, is the last character, or is
+absent, the error is
+`Expected rel of form <repo-dir>/<file.gguf>, got: <rel>`. There is no
+`.gguf` suffix check, so `Repo/prompt.bin` clears this gate and is judged by
+the two checks below.
+
+Next the rel is resolved under `LLAMA_CPP_MODELS`, and one that lands outside
+that root is refused with `Invalid rel: path traversal not allowed` —
+`sub/../../x.gguf` is refused even when the file it points at exists. Then a
+rel that is in no catalog row and has no file on disk is refused with
+`No catalog entry and no file on disk for <rel>`.
+
+The last check is the scope guard: a catalog row — builtin or custom —
+carrying any scope other than `candidate` is refused unless `--force` was
+given, with `Refusing to uninstall <rel>: scope=<scope> (use --force to
+override)`. The rule is that comparison, not a list; the non-candidate
+builtin scopes today are `balanced`, `compact`, `compact-fit-16g`, `fast`,
+`legacy-balanced` and `quality`, and a custom row is held to its own scope
+string the same way. An on-disk rel with no catalog row has no scope at all,
+so nothing refuses it.
+
+A success report starts with `Uninstalling <rel> (scope=<scope>,
+force=<0|1>)`, where force prints as `1` or `0` and an on-disk rel with no
+catalog row reports `scope=unknown`. Every line after it is indented.
+`removed <models-root>/<rel>` prints only when the file was there, and it
+carries the absolute path under `LLAMA_CPP_MODELS` rather than the bare rel.
+`removed empty dir <models-root>/<repo-dir> (including mmproj + hf cache)`
+is also an absolute path, and it prints only when the dir is really gone:
+the sweep that decides it is a case-insensitive `.gguf` suffix check that
+ignores names containing `mmproj`, a dir it cannot read is kept, and the
+line follows a re-check that the dir is gone.
+
+Then come the prune sweeps: `pruned bench profile rows for <rel>`,
+`pruned bench history rows for <rel>`, `pruned vision bench rows for <rel>`
+and `pruned custom catalog entries for <rel>`. Each one prints whenever its
+file exists — `llama-bench-profiles.tsv`, `llama-bench-history.tsv` and
+`bench-vision.tsv` under the runtime dir (`packages/core/src/bench/store.ts`)
+and `LOCAL_AI_CUSTOM_CATALOG_FILE` — even when no row matched, because the
+line reports the sweep rather than a match count; a file that is absent stays
+silent. Each sweep drops the rows naming the rel, rewrites the rest without
+blank lines, and deletes the file when nothing is left. Only under
+`--force`, and only when the overrides file exists, can the line
+`pruned promotion overrides for <rel>` follow; what survives without it is
+covered by
+[Rolling back a promotion or a pulled candidate](#rolling-back-a-promotion-or-a-pulled-candidate).
+
+With `--node <name>` the CLI calls the `uninstall` procedure
+(`packages/remote/src/router.ts`) instead. Its input requires a non-empty
+`rel` (`rel: z.string().min(1)`) and takes an optional `force`, and it
+returns the same report, so every refusal and every line above is the same
+with the paths resolved on that node. A transport failure prints
+`uninstall: remote call to '<node>' failed: <message>`
+on stderr and exits 1.
 
 ### Qualification flags in catalog promote results
 
@@ -2637,7 +2825,14 @@ With `--launch`, the suite `ctx` is the launch flags' context size instead of
 `--ctx` (see Measured load with --launch).
 With no context, each of `prefill_4k_tps`, `prefill_16k_tps`,
 `prefill_32k_tps` and `prefill_64k_tps` is recorded `unavailable` with
-`model context unknown`. Otherwise each size builds a token-exact prompt
+`model context unknown`. When the `/v1/models` request itself fails, each
+size instead records `model context unknown: /v1/models failed: <message>`
+with the request's error, for example
+`model context unknown: /v1/models failed: listModels HTTP 503: <body>`, so a
+failed request is not reported the same way as an entry with no context
+field; the prefill reason from a scheduled suite still wins over either
+(`resolveModelCtx`, `packages/eval/src/perf/runner.ts`). Otherwise each size
+builds a token-exact prompt
 through the engine's `/tokenize` endpoint (the `tokenizePath` default in
 `createHttpPerfEngineClient`, `packages/eval/src/perf/client.ts`) before the
 context guard, so a missing tokenize endpoint is reported the same way at
