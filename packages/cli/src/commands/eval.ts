@@ -292,17 +292,12 @@ function evalSandboxLaunchRel(model: string): string {
 // first so the builtin row wins, the raw spelling second so a custom row keyed on it
 // still matches, and the first candidate that has a row decides even when its
 // residencyGroup is undefined. Lexical only, no realpath — a spelling that escapes
-// the root stays raw, which evalSandboxLaunchRel already guarantees. A throw from an
-// unreadable catalog falls back to the canonical rel instead of aborting the run.
+// the root stays raw, which evalSandboxLaunchRel already guarantees.
 function evalSandboxLaunchCatalogRel(model: string): string {
   const canon = evalSandboxLaunchRel(model);
   const candidates = canon === model ? [model] : [canon, model];
-  try {
-    for (const candidate of candidates) {
-      if (catalog.findByRel(candidate) !== null) return candidate;
-    }
-  } catch {
-    return canon;
+  for (const candidate of candidates) {
+    if (catalog.findByRel(candidate) !== null) return candidate;
   }
   return canon;
 }
