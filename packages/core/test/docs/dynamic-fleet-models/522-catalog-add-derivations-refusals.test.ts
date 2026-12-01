@@ -281,9 +281,15 @@ describe("#522 catalog add derivations and refusals doc", () => {
     ]) {
       expect(s, needle).toContain(needle);
     }
+    expect(s).toContain(
+      "fewer than two positional arguments it prints the catalog usage on stdout, and the command exits 1",
+    );
 
     const runAddBody = enclosingBody(catalogSrc, "async function runAdd(");
     expect(runAddBody).toContain("parsed.positionals.length < 2");
     expect(runAddBody).toContain("process.stdout.write(USAGE)");
+    expect(flat(runAddBody)).toMatch(
+      /parsed\.positionals\.length < 2\) \{ process\.stdout\.write\(USAGE\); return 1; \}/,
+    );
   });
 });
