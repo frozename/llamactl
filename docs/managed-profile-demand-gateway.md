@@ -105,6 +105,33 @@ in mind. The single-flight and uncertain-response state is process-local,
 so another gateway instance does not share its queue. The owner V1 protocol
 remains the authority across gateway processes and operator calls.
 
+## Bounded idle switch request on the owner
+
+A programmatic managed owner that already supplies exclusive-ingress proof
+can opt in with `ownerActivity.enableReservedProfileApply: true`. Use a
+direct authenticated HTTPS POST to `residencyApplyManagedProfileReserved`
+on the physical owner. The strict version-1 input includes `node`,
+`from`, `to`, `expectedOperationId`, `deadlineMs`, and `confirm: true`.
+Use the exact selected operation ID from the owner's apply receipt or
+durable ledger. The deadline is an absolute epoch timestamp and the owner
+accepts a window of at most 30 seconds. The endpoint is available to the
+existing operator credential on the direct link. Batch and tunnel calls
+have no reservation authority.
+
+One waiting request per serving owner can look for a quiescent window. Warm
+and cold admission continue normally while it waits. The same owner proof
+used for local idle maintenance checks execution permits, lease state, and
+durable inference holds before granting a pause. The switch takes the
+existing durable fence and compares the selected operation before dispatch.
+The original deadline and client cancellation govern the window. The owner
+keeps a pause through any unsettled transition actuator after interruption.
+
+Use this operator procedure only with the existing exclusive-ingress proof.
+Worker RPC remains incompatible with that proof. Continuous demand can make
+the idle request expire. Protecting a cold deadline under continuous arrivals
+requires trusted per-turn ordering evidence and a cutoff honored by every
+ingress sharing the owner.
+
 ## Parked queue shadow replay
 
 `observeParking` is an optional synchronous callback on the programmatic
