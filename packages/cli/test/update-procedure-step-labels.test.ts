@@ -112,6 +112,18 @@ describe("controllerLogSource", () => {
     });
   });
 
+  test("a reported stdout path wins over the journal", () => {
+    expect(
+      controllerLogSource(info({ stdoutPath: "/var/log/c.log", journal: true }), null),
+    ).toEqual({
+      kind: "file",
+      path: "/var/log/c.log",
+    });
+    expect(controllerLogSource(info({ stdoutPath: null, journal: true }), null)).toEqual({
+      kind: "journal",
+    });
+  });
+
   test("no stdout path falls back to the journal, then to none", () => {
     expect(controllerLogSource(info({ stdoutPath: null, journal: true }), null)).toEqual({
       kind: "journal",
