@@ -11,10 +11,20 @@ import type { EngineThroughputSnapshot, WorkloadSnapshot } from "./types.js";
 import type { WorkloadTarget } from "./workload-probe.js";
 
 import { countBusySlots, parseEngineMetrics } from "./engine-throughput.js";
+import { readBoundedText } from "./peer-fetch.js";
 import { readSlotProgress } from "./slot-progress.js";
 import { InvalidEndpointError, redactEndpoint, validateProbeEndpoint } from "./workload-probe.js";
 
 const DEFAULT_TIMEOUT_MS = 5_000;
+
+// #367: a Prometheus exposition is a few tens of kilobytes; this cap is roomy
+// but still bounds what one /metrics read can buffer.
+export const ENGINE_METRICS_MAX_BODY_BYTES = 1024 * 1024;
+
+const METRICS_BODY_LABEL = "/metrics body";
+// readBoundedText prefixes both of its cap errors with the label; network/abort
+// errors never do, which is how an oversized body is told apart from a failed read.
+const OVERSIZED_METRICS_PREFIX = `${METRICS_BODY_LABEL} `;
 
 export interface ReadEngineMetricsOptions {
   fetch?: typeof globalThis.fetch;
@@ -85,9 +95,18 @@ export async function readEngineMetrics(
       ...(redirect === undefined ? {} : { redirect }),
     });
     if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
       return { available: false, reason: `HTTP ${String(res.status)}`, metrics: nullMetrics() };
     }
-    const body = await res.text();
+    let body: string;
+    try {
+      body = await readBoundedText(res, ENGINE_METRICS_MAX_BODY_BYTES, METRICS_BODY_LABEL);
+    } catch (err) {
+      if ((err as Error).message.startsWith(OVERSIZED_METRICS_PREFIX)) {
+        return { available: false, reason: "oversized /metrics body", metrics: nullMetrics() };
+      }
+      throw err;
+    }
     const metrics = parseEngineMetrics(body);
     if (allNull(metrics)) {
       return { available: false, reason: "no llama.cpp counters", metrics: nullMetrics() };
