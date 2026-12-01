@@ -184,12 +184,17 @@ export function effectiveResidencyPolicy(
   };
 }
 
+// Optional so older payloads and fixtures still type; storeWithScope always
+// sets them (Part of #284). updatedAtMs is the step-progress heartbeat boot
+// recovery measures; fence identity stays excluded.
 export type ResidencyStatusNonterminalOperation = {
   operationId: string;
   model: string;
   phase: string;
   targetState: string;
   reservationGiB: number;
+  createdAtMs?: number;
+  updatedAtMs?: number;
 };
 
 export const RESIDENCY_STATUS_AUDIT_LIMIT = 20;
@@ -1301,6 +1306,8 @@ function storeWithScope(store: ResidencyStoreSnapshot): ResidencyStatus["store"]
       phase: record.phase,
       targetState: record.targetState,
       reservationGiB: record.reservationGiB,
+      createdAtMs: record.createdAtMs,
+      updatedAtMs: record.updatedAtMs,
     })),
     scope,
   };
