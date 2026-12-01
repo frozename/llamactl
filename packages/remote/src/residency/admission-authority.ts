@@ -22,6 +22,7 @@ import {
   judgeGeneration,
   type ProcessObservation,
 } from "@llamactl/core/residency/generation-evidence";
+import { createHash } from "node:crypto";
 
 import {
   type AdmissionStore,
@@ -88,6 +89,14 @@ export interface AuthorityClaimRow extends ClaimRow {
   readonly generations: readonly GenerationRecord[];
 }
 
+export interface CurrentManagedGeneration {
+  workload: string;
+  kind: ManagedWorkloadKind;
+  specDigest: string;
+  pid: number;
+  generationId: string;
+}
+
 export type NativeRuntimeGeneration = Readonly<{
   workload: string;
   specDigest: string;
@@ -150,6 +159,7 @@ export interface AdmissionAuthority {
    * snapshot; the authority stays degraded, never legacy.
    */
   snapshot(): readonly AuthorityClaimRow[];
+  readCurrentGenerations(): readonly CurrentManagedGeneration[];
   isOperational(): boolean;
   transitionNative(
     runtime: NativeRuntimeGeneration,
@@ -389,6 +399,60 @@ function matchesRecordedGroup(
   );
 }
 
+function currentManagedGeneration(
+  store: AdmissionStore,
+  row: ClaimRow,
+  readPidFile: AdmissionAuthorityOptions["readPidFile"],
+  observe: ObserveGeneration,
+): CurrentManagedGeneration | undefined {
+  if (
+    row.state !== "resident" ||
+    row.native !== undefined ||
+    row.kind === undefined ||
+    !/^[a-f0-9]{64}$/.test(row.specDigest)
+  ) {
+    return undefined;
+  }
+  const generation = store.generationsOf(row.claimId).at(-1);
+  if (!generation?.birthId || readPidFile(row.runtimeKey) !== generation.pid) return undefined;
+  const observation = observe(generation.pid, generation);
+  if (
+    judgeGeneration({ recorded: generation, observation }).kind !== "same-generation" ||
+    !matchesRecordedGroup(generation, observation) ||
+    readPidFile(row.runtimeKey) !== generation.pid
+  ) {
+    return undefined;
+  }
+  const generationId = createHash("sha256")
+    .update(JSON.stringify([row.claimId, row.generationVersion, generation.birthId]))
+    .digest("hex");
+  return {
+    workload: row.runtimeKey,
+    kind: row.kind,
+    specDigest: row.specDigest,
+    pid: generation.pid,
+    generationId,
+  };
+}
+
+function currentOwnerGenerations(
+  ledger: () => AdmissionStore | null,
+  opts: AdmissionAuthorityOptions,
+): readonly CurrentManagedGeneration[] {
+  const active = ledger();
+  if (active === null) return [];
+  const before = active.inspectOwnership();
+  if (before?.owner === undefined || !ownerIdentityMatches(before.owner, opts.owner)) {
+    return [];
+  }
+  const generations = ledgerRows(active).flatMap((row) => {
+    const current = currentManagedGeneration(active, row, opts.readPidFile, opts.observe);
+    return current === undefined ? [] : [current];
+  });
+  const after = active.inspectOwnership();
+  return after?.epoch === before.epoch ? generations : [];
+}
+
 function isReadableStore(store: AdmissionStore | null): boolean {
   if (store === null) return false;
   try {
@@ -606,6 +670,8 @@ export function openAdmissionAuthority(opts: AdmissionAuthorityOptions): Admissi
         }),
       );
     },
+
+    readCurrentGenerations: currentOwnerGenerations.bind(undefined, ledger, opts),
 
     allowsServing: (runtimeKey) => servingClaimAllows(ledger(), runtimeKey),
     nativeAllocationRefusal: () => checkAuthorityAllocation(ledger(), opts.nativeAllocationFence),
