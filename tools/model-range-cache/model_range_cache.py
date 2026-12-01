@@ -8,21 +8,24 @@ import http.client
 import json
 import os
 import re
+import socket
 import stat
 import struct
 import sys
+import threading
 import uuid
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from html import escape
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
 
 BLOCK_ALIGNMENT = 4096
 MAX_BLOCK_BYTES = 64 * 1024 * 1024
+MAX_CONCURRENT_REQUESTS = 4
 ARTIFACT_PATH = re.compile(r"/(?:[a-zA-Z0-9_.-]+/)*[a-zA-Z0-9_.-]+")
 DIGEST = re.compile(r"[a-f0-9]{64}")
 RANGE = re.compile(r"bytes=([0-9]{0,20})-([0-9]{0,20})")
@@ -104,10 +107,18 @@ class BlockArena:
         self.fd = None
         self.index = {}
         self.free = []
+        self._pending = {}
+        self._changed = threading.Condition()
 
     @property
     def available(self):
-        return bool(self.free)
+        with self._changed:
+            return bool(self.free)
+
+    @property
+    def stored_blocks(self):
+        with self._changed:
+            return len(self.index)
 
     def __enter__(self):
         if not self.slots:
@@ -153,7 +164,7 @@ class BlockArena:
         if os.pwrite(self.fd, data, offset) != len(data):
             raise OSError("short cache write")
 
-    def get(self, key, length):
+    def _get(self, key, length):
         slot = self.index.get(key)
         if slot is None:
             return None
@@ -171,22 +182,43 @@ class BlockArena:
         del self.index[key]
         return None
 
-    def put(self, key, body):
-        if not self.available or key in self.index:
-            return False
-        if not 0 < len(body) <= self.block_bytes:
-            raise ValueError("cache payload exceeds block geometry")
-        slot = self.free.pop()
-        offset = self.offset(slot)
-        try:
-            # A crash or partial write can leave an unverified record, which
-            # get() hashes before any of it is sent to the client.
-            self.write(body, offset + BLOCK_ALIGNMENT)
-            self.write(key, offset)
-        except OSError:
-            return False
-        self.index[key] = slot
-        return True
+    def claim(self, key, length, timeout):
+        with self._changed:
+            if not self._changed.wait_for(lambda: key not in self._pending, timeout):
+                raise OriginError("concurrent block fill timed out")
+            cached = self._get(key, length)
+            if cached is not None or not self.free:
+                return cached, False
+            self._pending[key] = self.free.pop()
+            return None, True
+
+    def _write_block(self, key, body, offset):
+        # Publish the digest only after writing its payload. Recovery always
+        # verifies the payload against that digest, including after a crash.
+        self.write(body, offset + BLOCK_ALIGNMENT)
+        self.write(key, offset)
+
+    def finish(self, key, body):
+        with self._changed:
+            slot = self._pending.pop(key)
+            try:
+                if body is None:
+                    self.free.append(slot)
+                    return False
+                offset = self.offset(slot)
+                try:
+                    self._write_block(key, body, offset)
+                except OSError:
+                    # A failed digest write could have partially published a
+                    # key. Reuse the slot only after clearing its header.
+                    with suppress(OSError):
+                        self.write(self.EMPTY, offset)
+                        self.free.append(slot)
+                    return False
+                self.index[key] = slot
+                return True
+            finally:
+                self._changed.notify_all()
 
 
 class OriginError(Exception):
@@ -199,6 +231,8 @@ class CacheWriteError(Exception):
 
 class ArtifactReader:
     def __init__(self, manifest, origin, arena, timeout=30):
+        if manifest.block_bytes != arena.block_bytes:
+            raise ValueError("manifest and arena must use the same block size")
         parts = urlsplit(origin)
         if (
             parts.scheme not in {"http", "https"}
@@ -213,21 +247,23 @@ class ArtifactReader:
         self.manifest, self.arena = manifest, arena
         self.connection_type = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
         self.host, self.port, self.timeout = parts.hostname, parts.port, timeout
-        self.stats = Counter()
+        self._stats = Counter()
+        self._stats_lock = threading.Lock()
+
+    @property
+    def stats(self):
+        with self._stats_lock:
+            return self._stats.copy()
+
+    def record_stats(self, **delta):
+        with self._stats_lock:
+            self._stats.update(delta)
 
     def connection(self, timeout=None):
         return self.connection_type(self.host, self.port, timeout=self.timeout if timeout is None else timeout)
 
-    def block(self, conn, name, index):
-        entry = self.manifest.artifacts[name]
-        start = index * self.manifest.block_bytes
-        stop = min(start + self.manifest.block_bytes, entry.size)
-        key = entry.blocks[index]
-        cached = self.arena.get(key, stop - start)
-        if cached is not None:
-            self.stats.update(cache_hits=1, cache_hit_bytes=len(cached))
-            return cached
-        self.stats.update(origin_requests=1)
+    def origin_block(self, conn, name, start, stop, size, key):
+        self.record_stats(origin_requests=1)
         try:
             conn.request(
                 "GET",
@@ -235,7 +271,7 @@ class ArtifactReader:
                 headers={"Range": f"bytes={start}-{stop - 1}", "Accept-Encoding": "identity"},
             )
             with conn.getresponse() as reply:
-                expected = f"bytes {start}-{stop - 1}/{entry.size}"
+                expected = f"bytes {start}-{stop - 1}/{size}"
                 if (
                     reply.status != 206
                     or reply.headers.get_all("Content-Range") != [expected]
@@ -245,47 +281,60 @@ class ArtifactReader:
                 ):
                     raise OriginError("origin did not return the requested range")
                 body = reply.read(stop - start)
-                self.stats.update(origin_bytes=len(body))
+                self.record_stats(origin_bytes=len(body))
         except (OSError, http.client.HTTPException) as error:
             raise OriginError("origin transport failed") from error
         if len(body) != stop - start or hashlib.sha256(body).digest() != key:
             raise OriginError("origin block did not match the manifest digest")
-        if self.arena.put(key, body):
-            self.stats.update(cache_stored_blocks=1)
         return body
+
+    def block(self, conn, name, index, *, cache_only=False):
+        entry = self.manifest.artifacts[name]
+        start = index * self.manifest.block_bytes
+        stop = min(start + self.manifest.block_bytes, entry.size)
+        key = entry.blocks[index]
+        cached, reserved = self.arena.claim(key, stop - start, conn.timeout)
+        if cached is not None:
+            if not cache_only:
+                self.record_stats(cache_hits=1, cache_hit_bytes=len(cached))
+            return cached, "cached", 0
+        if cache_only and not reserved:
+            return b"", "budget_full", 0
+
+        body = None
+        try:
+            body = self.origin_block(conn, name, start, stop, entry.size, key)
+        finally:
+            stored = reserved and self.arena.finish(key, body)
+        if stored:
+            self.record_stats(cache_stored_blocks=1)
+        elif cache_only:
+            raise CacheWriteError("artifact prefetch cache write failed")
+        return body, "stored" if stored else "uncached", len(body)
 
     def prefetch(self, name, start, count):
         entry = self.manifest.artifacts[name]
         if start < 0 or count <= 0 or start + count > len(entry.blocks):
             raise ValueError("prefetch block interval lies outside the artifact")
-        before = self.stats["cache_stored_blocks"]
+        stored = 0
         with closing(self.connection()) as conn:
             for index in range(start, start + count):
                 if not self.arena.available:
                     break
-                self.block(conn, name, index)
-        return self.stats["cache_stored_blocks"] - before
+                _, outcome, _ = self.block(conn, name, index)
+                stored += outcome == "stored"
+        return stored
 
     def prefetch_controlled_block(self, name, index):
-        entry = self.manifest.artifacts[name]
-        length = min(self.manifest.block_bytes, entry.size - index * self.manifest.block_bytes)
-        if self.arena.get(entry.blocks[index], length) is not None:
-            return "cached", 0
-        if not self.arena.available:
-            return "budget_full", 0
-        before = self.stats["origin_bytes"]
-        stored = self.stats["cache_stored_blocks"]
         with closing(self.connection(timeout=min(5, self.timeout))) as conn:
-            self.block(conn, name, index)
-        if self.stats["cache_stored_blocks"] == stored:
-            raise CacheWriteError("artifact prefetch cache write failed")
-        return "stored", self.stats["origin_bytes"] - before
+            _, outcome, origin_bytes = self.block(conn, name, index, cache_only=True)
+        return outcome, origin_bytes
 
     def read(self, name, start, stop):
         size = self.manifest.block_bytes
         with closing(self.connection()) as conn:
             for index in range(start // size, (stop - 1) // size + 1):
-                body = self.block(conn, name, index)
+                body, _, _ = self.block(conn, name, index)
                 base = index * size
                 yield body[max(0, start - base) : stop - base]
 
@@ -307,6 +356,56 @@ def interval(raw_range, size):
     if start >= stop:
         raise ValueError("range outside the artifact")
     return start, stop
+
+
+class BoundedRangeServer(ThreadingHTTPServer):
+    # Workers must release their arena reservations before the arena closes.
+    daemon_threads = False
+    request_queue_size = MAX_CONCURRENT_REQUESTS
+
+    def __init__(self, address, handler):
+        self._slots = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
+        self._active = set()
+        self._active_lock = threading.Lock()
+        super().__init__(address, handler)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.setblocking(False)
+                request.send(b"HTTP/1.0 503 Service Unavailable\r\n"
+                             b"Retry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        with self._active_lock:
+            self._active.add(request)
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._release_slot(request)
+            raise
+
+    def _release_slot(self, request):
+        with self._active_lock:
+            self._active.remove(request)
+        self._slots.release()
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._release_slot(request)
+
+    def server_close(self):
+        with self._active_lock:
+            active = tuple(self._active)
+        for request in active:
+            with suppress(OSError):
+                request.shutdown(socket.SHUT_RDWR)
+        super().server_close()
 
 
 def range_server(reader, port=0, control_token=None):
@@ -371,7 +470,7 @@ def range_server(reader, port=0, control_token=None):
                             for name, entry in reader.manifest.artifacts.items()
                         },
                         "arenaBytes": reader.arena.capacity,
-                        "storedBlocks": len(reader.arena.index),
+                        "storedBlocks": reader.arena.stored_blocks,
                         "stats": dict(reader.stats),
                     })
                 return
@@ -405,11 +504,11 @@ def range_server(reader, port=0, control_token=None):
             try:
                 outcome, origin_bytes = reader.prefetch_controlled_block(path, index)
             except OriginError:
-                reader.stats.update(origin_errors=1)
+                reader.record_stats(origin_errors=1)
                 self.send_error(502, "artifact prefetch verification failed")
                 return
             except CacheWriteError:
-                reader.stats.update(cache_write_errors=1)
+                reader.record_stats(cache_write_errors=1)
                 self.send_error(507, "artifact cache write failed")
                 return
             self.reply_json({**request, "outcome": outcome, "originBytes": origin_bytes})
@@ -466,7 +565,7 @@ def range_server(reader, port=0, control_token=None):
                 try:
                     first = next(stream) if send_body else b""
                 except OriginError:
-                    reader.stats.update(origin_errors=1)
+                    reader.record_stats(origin_errors=1)
                     self.send_error(502, "artifact range verification failed")
                     return
                 self.send_response(206 if ranges else 200)
@@ -483,7 +582,7 @@ def range_server(reader, port=0, control_token=None):
                     for data in stream:
                         self.wfile.write(data)
                 except OriginError:
-                    reader.stats.update(origin_errors=1)
+                    reader.record_stats(origin_errors=1)
                     self.close_connection = True
                 except (BrokenPipeError, ConnectionResetError):
                     self.close_connection = True
@@ -491,7 +590,7 @@ def range_server(reader, port=0, control_token=None):
         def log_message(self, *_):
             pass
 
-    return HTTPServer(("127.0.0.1", port), Handler)
+    return BoundedRangeServer(("127.0.0.1", port), Handler)
 
 
 def create_manifest(block_bytes, files):

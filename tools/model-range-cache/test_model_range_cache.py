@@ -6,18 +6,21 @@ import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
 from model_range_cache import (
     BLOCK_ALIGNMENT,
+    MAX_CONCURRENT_REQUESTS,
     ArtifactReader,
     BlockArena,
     load_manifest,
@@ -117,7 +120,7 @@ class RangeCacheTest(unittest.TestCase):
                     event["manifestSha256"] = self.manifest.sha256
                     self.assertEqual(prefetch(index=999)[0], 400)
                     self.assertEqual(self.origin_ranges, [])
-                    with patch.object(arena, "put", return_value=False):
+                    with patch.object(arena, "_write_block", side_effect=OSError("fixture cache write failure")):
                         self.assertEqual(prefetch()[0], 507)
                     self.assertEqual(json.loads(prefetch()[2])["originBytes"], self.block)
                     self.assertEqual(json.loads(prefetch()[2])["outcome"], "cached")
@@ -128,11 +131,12 @@ class RangeCacheTest(unittest.TestCase):
                     self.assertEqual(len(self.origin_ranges), 3)
                     self.assertEqual(json.loads(exchange(address, status_path, token=token)[2])["storedBlocks"], 2)
 
-    def make_origin(self):
+    def make_origin(self, before_body=None):
         test = self
 
         class Origin(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = 5
 
             def log_message(self, *_):
                 pass
@@ -152,9 +156,172 @@ class RangeCacheTest(unittest.TestCase):
                     self.close_connection = True
                 if test.origin_mode == "bad-digest" or (test.origin_mode == "later-bad-digest" and first > 0):
                     body = bytes([body[0] ^ 1]) + body[1:]
+                if before_body is not None:
+                    before_body(self.path, first)
                 self.wfile.write(body)
 
-        return HTTPServer(("127.0.0.1", 0), Origin)
+        return ThreadingHTTPServer(("127.0.0.1", 0), Origin)
+
+    def test_paused_body_does_not_block_another_head_or_range(self):
+        paused = threading.Event()
+        release = threading.Event()
+
+        def before_body(name, start):
+            if name == self.a and start == self.block:
+                paused.set()
+                release.wait(5)
+
+        with serving(self.make_origin(before_body)) as origin:
+            with BlockArena(self.cache, self.block, 0) as arena:
+                with serving(range_server(ArtifactReader(self.manifest, origin, arena))) as proxy:
+                    conn = http.client.HTTPConnection(proxy.removeprefix("http://"), timeout=2)
+                    try:
+                        conn.request("GET", self.a)
+                        response = conn.getresponse()
+                        whole = self.payloads[self.a]
+                        self.assertEqual(response.read(self.block), whole[:self.block])
+                        self.assertTrue(paused.wait(2))
+                        try:
+                            head = exchange(proxy, self.b, method="HEAD")
+                            separate = exchange(proxy, self.b, byte_range="bytes=1-32")
+                        except TimeoutError:
+                            self.fail("an independent HEAD or GET blocked behind the paused body")
+                        self.assertEqual((head[0], int(head[1]["Content-Length"]), head[2]),
+                                         (200, len(self.payloads[self.b]), b""))
+                        self.assertEqual(separate[::2], (206, self.payloads[self.b][1:33]))
+                        release.set()
+                        self.assertEqual(response.read(), whole[self.block:])
+                    finally:
+                        release.set()
+                        conn.close()
+
+    def test_overlapping_prefetch_reserves_the_last_slot_and_reports_own_bytes(self):
+        paused = threading.Event()
+        release = threading.Event()
+        token = "isolated-fixture-secret"
+
+        def before_body(name, _):
+            if name == self.a:
+                paused.set()
+                release.wait(5)
+
+        with serving(self.make_origin(before_body)) as origin:
+            cap = BLOCK_ALIGNMENT + self.block + BLOCK_ALIGNMENT
+            with BlockArena(self.cache, self.block, cap) as arena:
+                reader = ArtifactReader(self.manifest, origin, arena)
+                with serving(range_server(reader, control_token=token)) as proxy:
+                    status_path = "/__llamactl_fast_load/status"
+                    status = json.loads(exchange(proxy, status_path, token=token)[2])
+
+                    def prefetch(name, activation_id):
+                        payload = json.dumps({
+                            "manifestSha256": status["manifestSha256"], "mountId": status["mountId"],
+                            "activationId": activation_id, "path": name, "index": 0,
+                        })
+                        return exchange(proxy, "/__llamactl_fast_load/prefetch-block",
+                                        method="POST", body=payload, token=token)
+
+                    with ThreadPoolExecutor(max_workers=1) as executor:
+                        first = executor.submit(prefetch, self.a, "1" * 32)
+                        try:
+                            self.assertTrue(paused.wait(2))
+                            code, _, body = prefetch(self.b, "2" * 32)
+                            self.assertEqual(code, 200)
+                            self.assertEqual((json.loads(body)["outcome"], json.loads(body)["originBytes"]),
+                                             ("budget_full", 0))
+                            self.assertEqual([row[0] for row in self.origin_ranges], [self.a])
+                        finally:
+                            release.set()
+                        code, _, body = first.result(timeout=2)
+                    self.assertEqual(code, 200)
+                    self.assertEqual((json.loads(body)["outcome"], json.loads(body)["originBytes"]),
+                                     ("stored", self.block))
+                    self.assertEqual(reader.stats["cache_stored_blocks"], 1)
+                    self.assertEqual(reader.stats["origin_bytes"], self.block)
+                    self.assertEqual(self.cache.stat().st_size, cap)
+
+    def test_saturated_server_refuses_extra_work_and_recovers(self):
+        ready = threading.Event()
+        release = threading.Event()
+        arrivals = []
+        arrivals_lock = threading.Lock()
+
+        def before_body(name, start):
+            with arrivals_lock:
+                arrivals.append((name, start))
+                if len(arrivals) == MAX_CONCURRENT_REQUESTS:
+                    ready.set()
+            release.wait(5)
+
+        requests = [(name, offset) for name in self.payloads for offset in (0, self.block)]
+        self.assertEqual(len(requests), MAX_CONCURRENT_REQUESTS)
+        with serving(self.make_origin(before_body)) as origin:
+            with BlockArena(self.cache, self.block, 0) as arena:
+                with serving(range_server(ArtifactReader(self.manifest, origin, arena))) as proxy:
+                    with ThreadPoolExecutor(max_workers=MAX_CONCURRENT_REQUESTS) as executor:
+                        pending = [
+                            executor.submit(exchange, proxy, name, byte_range=f"bytes={offset}-{offset}")
+                            for name, offset in requests
+                        ]
+                        try:
+                            self.assertTrue(ready.wait(2), "independent ranges did not fill the worker cap")
+                            status, headers, body = exchange(proxy, self.b, method="HEAD")
+                            self.assertEqual((status, headers.get("Retry-After"), body), (503, "1", b""))
+                            self.assertCountEqual(arrivals, requests)
+                        finally:
+                            release.set()
+                        for (name, offset), future in zip(requests, pending):
+                            self.assertEqual(future.result(timeout=2)[::2],
+                                             (206, self.payloads[name][offset:offset + 1]))
+                    self.assertEqual(exchange(proxy, self.b, method="HEAD")[0], 200)
+
+    def test_idle_client_socket_times_out_and_releases_its_worker(self):
+        with BlockArena(self.cache, self.block, 0) as arena:
+            reader = ArtifactReader(self.manifest, "http://127.0.0.1:1", arena)
+            server = range_server(reader)
+            with patch.object(server.RequestHandlerClass, "timeout", 0.1):
+                with serving(server) as proxy:
+                    with socket.create_connection(("127.0.0.1", server.server_port), timeout=2) as idle:
+                        idle.sendall(b"HEAD / HTTP/1.0\r\nHost:")
+                        self.assertEqual(idle.recv(1), b"")
+                    self.assertEqual(exchange(proxy, self.a, method="HEAD")[0], 200)
+                    self.assertEqual(reader.stats["origin_requests"], 0)
+
+    def test_overlapping_same_block_prefetch_reuses_verified_bytes(self):
+        paused = threading.Event()
+        release = threading.Event()
+        waiting = threading.Event()
+
+        def before_body(name, _):
+            if name == self.a:
+                paused.set()
+                release.wait(5)
+
+        with serving(self.make_origin(before_body)) as origin:
+            with BlockArena(self.cache, self.block, self.cap) as arena:
+                reader = ArtifactReader(self.manifest, origin, arena)
+                wait_for = arena._changed.wait_for
+
+                def observe_wait(predicate, timeout):
+                    if not predicate():
+                        waiting.set()
+                    return wait_for(predicate, timeout)
+
+                with patch.object(arena._changed, "wait_for", side_effect=observe_wait):
+                    with ThreadPoolExecutor(max_workers=2) as executor:
+                        first = executor.submit(reader.prefetch_controlled_block, self.a, 0)
+                        try:
+                            self.assertTrue(paused.wait(2))
+                            second = executor.submit(reader.prefetch_controlled_block, self.a, 0)
+                            self.assertTrue(waiting.wait(2))
+                            self.assertEqual(len(self.origin_ranges), 1)
+                        finally:
+                            release.set()
+                        self.assertEqual(first.result(timeout=2), ("stored", self.block))
+                        self.assertEqual(second.result(timeout=2), ("cached", 0))
+                self.assertEqual(len(self.origin_ranges), 1)
+                self.assertEqual(reader.stats["origin_bytes"], self.block)
+                self.assertEqual(arena.stored_blocks, 1)
 
     def test_warm_scan_reuses_prefetched_fragments_even_after_larger_scans_and_restart(self):
         with serving(self.make_origin()) as origin:

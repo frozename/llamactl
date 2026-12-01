@@ -4,6 +4,16 @@ This tool keeps selected immutable weight fragments on local disk for a later re
 
 The arena is one fixed-size sparse file. One process holds its lock. A block's SHA-256 digest identifies its bytes and is checked on every origin fill and cached read. The file-size budget includes the arena and record headers. Filesystem metadata and operating-system page caching are outside this budget. When the arena fills, later misses go directly through the verified source path. This preserves the chosen fragments when a loader scans a shard larger than the arena.
 
+The sidecar serves up to four connections at a time. A connection above that
+limit receives HTTP 503 with a one-second retry hint. Client sockets time out
+after ten seconds of inactivity. Origin I/O uses a 30-second socket timeout
+for reads and a five-second timeout for control prefetch. A large read can
+overlap another range request or HEAD. A cache
+fill reserves one slot before origin I/O. Requests for the same block can
+reuse the verified fill, while unrelated blocks keep their own reservations.
+An explicit prefetch with no unreserved slot returns `budget_full` without
+fetching a block from the origin.
+
 ## Reproduce the loopback benchmark
 
 From the repository root, with Python 3.10 or later on macOS or Linux:
