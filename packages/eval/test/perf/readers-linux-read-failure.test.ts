@@ -37,7 +37,7 @@ const stubEngine: PerfEngineClient = {
 async function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
   try {
     await promise;
-    return undefined;
+    return null;
   } catch (err) {
     return err;
   }
@@ -168,7 +168,7 @@ describe("#521 linux perf host reader failures", () => {
     });
   });
 
-  test("guard: darwin rusage failure status still resolves null", async () => {
+  test("guard: darwin rusage failure status rejects with the rc", async () => {
     const { readers } = createPerfHostReaders({
       pid: 4242,
       platform: "darwin",
@@ -178,7 +178,11 @@ describe("#521 linux perf host reader failures", () => {
 
     expect(typeof readers.io).toBe("function");
     expect(typeof readers.peakRss).toBe("function");
-    expect(await readers.io!()).toBeNull();
-    expect(await readers.peakRss!()).toBeNull();
+    const ioErr = await rejectionOf(Promise.resolve().then(() => readers.io!()));
+    const rssErr = await rejectionOf(Promise.resolve().then(() => readers.peakRss!()));
+    expect(ioErr).toBeInstanceOf(Error);
+    expect((ioErr as Error).message).toBe("proc_pid_rusage(4242, RUSAGE_INFO_V2) returned -1");
+    expect(rssErr).toBeInstanceOf(Error);
+    expect((rssErr as Error).message).toBe("proc_pid_rusage(4242, RUSAGE_INFO_V4) returned -1");
   });
 });

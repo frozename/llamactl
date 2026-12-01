@@ -2873,9 +2873,13 @@ engine running as another user that reads
 `I/O reader failed: EACCES: permission denied, open '/proc/<pid>/io'`. /proc
 text it cannot parse still resolves null and records
 `I/O reader returned no sample` or `peak-RSS reader returned no sample`. On
-macOS it turns a non-zero `proc_pid_rusage` return, or a counter above
-`Number.MAX_SAFE_INTEGER`, into null the same way, so `eval perf` records the
-`... returned no sample` reasons there. The GTT probe `probeGpuGtt`
+macOS, `createPerfHostReaders` rejects on a non-zero `proc_pid_rusage` return,
+so `eval perf` records
+`I/O reader failed: proc_pid_rusage(<pid>, RUSAGE_INFO_V2) returned <rc>` or
+`peak-RSS reader failed: proc_pid_rusage(<pid>, RUSAGE_INFO_V4) returned <rc>`;
+a throwing `proc_pid_rusage` call rejects with its own error. A counter above
+`Number.MAX_SAFE_INTEGER`, or a zero lifetime footprint, still resolves null
+and records the `... returned no sample` reasons there. The GTT probe `probeGpuGtt`
 (packages/fleet-supervisor/src/node-probe.ts) reports `denied` when the
 counters are not readable, `unavailable` when no card exposes them, and
 `unsupported` off Linux, and reports an empty source for each of them. On
