@@ -330,6 +330,12 @@ export const CONSOLE_ALLOWLIST: Record<string, ConsoleAllowlistEntry> = {
           message: "residency status must use the console node",
         });
       }
+      if (input["includeGenerations"] === true) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "native generation capture requires the owner's operator endpoint",
+        });
+      }
       return Promise.resolve();
     },
     project: projectResidencyStatus,
