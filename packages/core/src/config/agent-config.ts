@@ -174,6 +174,147 @@ export const AgentBearerTokensSchema = z
   });
 export type AgentBearerTokens = z.infer<typeof AgentBearerTokensSchema>;
 
+const executionPort = z.number().int().min(1).max(65535);
+
+export const ExecutionAdmissionSchema = z
+  .array(
+    z.strictObject({
+      name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/),
+      foregroundPorts: z.array(executionPort).min(1),
+      backgroundPorts: z.array(executionPort).min(1),
+      foregroundConcurrency: z.number().int().min(1).max(64),
+      maxQueued: z.number().int().min(1).max(256),
+      maxQueuedBytes: z.number().int().min(1).max(134_217_728),
+      maxPerPrincipal: z.number().int().min(2).max(320),
+      maxQueueWaitMs: z.number().int().min(1).max(120_000),
+      starvationBoundMs: z.number().int().min(0).max(120_000),
+      maxCompletionTokens: z.number().int().positive().max(16_777_216).optional(),
+      maxContextTokens: z.number().int().positive().max(16_777_216).optional(),
+      cancelDetachedLlamaCppStreams: z.boolean().optional(),
+    }),
+  )
+  .max(16)
+  .refine(
+    (groups) => {
+      const ports = groups.flatMap((group) => [...group.foregroundPorts, ...group.backgroundPorts]);
+      return (
+        new Set(groups.map((group) => group.name)).size === groups.length &&
+        new Set(ports).size === ports.length
+      );
+    },
+    { message: "execution admission group names and engine ports must be unique" },
+  );
+
+export type ExecutionAdmissionConfig = z.infer<typeof ExecutionAdmissionSchema>;
+
+export const ManagedColdModelRunsSchema = z
+  .array(
+    z.strictObject({
+      workload: z.string().regex(/^[a-z0-9][-a-z0-9]{0,62}$/),
+      sha256: z.string().regex(SHA256_HEX),
+      maxArtifactBytes: z.number().int().positive(),
+      chatInputTokens: z
+        .strictObject({
+          binarySha256: z.string().regex(SHA256_HEX),
+          maxBinaryBytes: z.number().int().positive(),
+          ingress: z.enum(["local", "peer"]).optional(),
+          functionTools: z.literal(true).optional(),
+        })
+        .optional(),
+    }),
+  )
+  .refine((entries) => new Set(entries.map(({ workload }) => workload)).size === entries.length, {
+    message: "managed cold workloads must be unique",
+  });
+export type ManagedColdModelRuns = z.infer<typeof ManagedColdModelRunsSchema>;
+
+const peerColdModelId = z
+  .string()
+  .min(1)
+  .max(512)
+  .refine((id) => id.trim() === id && !id.includes("*"), { message: "expected an exact model ID" });
+
+const peerColdCredentialModels = z
+  .array(peerColdModelId)
+  .min(1)
+  .refine((models) => new Set(models).size === models.length, {
+    message: "peer cold model IDs must be unique within a binding",
+  });
+
+const managedPeerColdCredentials = z
+  .array(
+    z
+      .strictObject({
+        name: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+        tokenHash: z.string().regex(SHA256_HEX),
+        models: peerColdCredentialModels,
+        chatModels: peerColdCredentialModels.optional(),
+        toolChatModels: peerColdCredentialModels.optional(),
+      })
+      .refine(
+        ({ models, chatModels, toolChatModels }) =>
+          chatModels?.some((model) => !models.includes(model)) !== true &&
+          toolChatModels?.some((model) => chatModels?.includes(model) !== true) !== true,
+        {
+          message:
+            "peer cold tool aliases must be in the chat scope and chat aliases in the model scope",
+        },
+      ),
+  )
+  .refine((entries) => new Set(entries.map(({ name }) => name)).size === entries.length, {
+    message: "peer cold credential names must be unique",
+  })
+  .refine((entries) => new Set(entries.map(({ tokenHash }) => tokenHash)).size === entries.length, {
+    message: "peer cold credential hashes must be unique",
+  });
+
+const PeerColdGatewayCredentialRefSchema = z
+  .string()
+  .regex(/^(?:env:[a-zA-Z_]\w*|file:\/[^\r\n]+|keychain:[^/\r\n]+\/[^\r\n]+)$/);
+
+export const PeerColdGatewayConfigSchema = z
+  .strictObject({
+    version: z.literal(1),
+    models: z.array(z.string().regex(/^[^\s*?]+$/)).min(1),
+    peers: z
+      .array(
+        z.strictObject({
+          node: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/),
+          credentialRef: PeerColdGatewayCredentialRefSchema,
+        }),
+      )
+      .min(1),
+    countedChat: z
+      .array(
+        z.strictObject({
+          ownerNodeId: z.string(),
+          model: peerColdModelId,
+          functionTools: z.literal(true).optional(),
+        }),
+      )
+      .min(1)
+      .optional(),
+  })
+  .refine(
+    ({ models, peers }) =>
+      new Set(models).size === models.length &&
+      new Set(peers.map(({ node }) => node)).size === peers.length &&
+      new Set(peers.map(({ credentialRef }) => credentialRef)).size === peers.length,
+    { message: "peer cold gateway model IDs, nodes and credential refs must each be unique" },
+  )
+  .refine(
+    ({ models, peers, countedChat }) =>
+      countedChat === undefined ||
+      (new Set(countedChat.map(({ model }) => model)).size === countedChat.length &&
+        countedChat.every(
+          ({ ownerNodeId, model }) =>
+            models.includes(model) && peers.some(({ node }) => node === ownerNodeId),
+        )),
+    { message: "counted chat requires one declared owner per exact configured model ID" },
+  );
+
+export type PeerColdGatewayConfig = z.infer<typeof PeerColdGatewayConfigSchema>;
+
 export const AgentConfigSchema = z.object({
   apiVersion: z.literal("llamactl/v1"),
   kind: z.literal("AgentConfig"),
@@ -203,6 +344,12 @@ export const AgentConfigSchema = z.object({
    * it back as it was read.
    */
   workerRpc: z.unknown().optional(),
+  managedPeerColdGateway: z.unknown().optional(),
+  unmanagedPeerInventory: z.boolean().optional().catch(undefined),
+  executionAdmission: ExecutionAdmissionSchema.optional(),
+  declaredModelScope: z.literal("managed-cold-workloads").optional(),
+  managedColdModelRuns: ManagedColdModelRunsSchema.optional(),
+  managedPeerColdCredentials: managedPeerColdCredentials.optional(),
   /** Central's relay-only credentials; opaque here for the same reason. */
   workerRpcRelay: z.unknown().optional(),
   /**
@@ -216,8 +363,16 @@ export const AgentConfigSchema = z.object({
 
 export type AgentConfig = z.infer<typeof AgentConfigSchema>;
 
+// An invalid edit to the startup-only peer block must not revoke live operator or Worker RPC tokens.
+const LiveCredentialConfigSchema = AgentConfigSchema.omit({ managedPeerColdCredentials: true });
+
 /** The blocks only their readers validate; a re-save keeps their source text. */
-const OPAQUE_BLOCKS = ["workerRpc", "workerRpcRelay", "bearerTokens"] as const;
+const OPAQUE_BLOCKS = [
+  "workerRpc",
+  "workerRpcRelay",
+  "bearerTokens",
+  "managedPeerColdGateway",
+] as const;
 
 interface BlockSource {
   /** The block's value as read, to tell an unchanged block from an edited one. */
@@ -423,12 +578,23 @@ function agentYamlBlockReader<T>(
     if (next === stamp) return value;
     stamp = next;
     try {
-      value = select(AgentConfigSchema.parse(parseYaml(readFileSync(path, "utf8"))));
+      value = select(LiveCredentialConfigSchema.parse(parseYaml(readFileSync(path, "utf8"))));
     } catch {
       value = undefined;
     }
     return value;
   };
+}
+
+export function peerColdGatewayConfigReader(
+  path: string,
+  nodeName: string,
+): () => PeerColdGatewayConfig | undefined {
+  return agentYamlBlockReader(path, (config) => {
+    if (config.nodeName !== nodeName) return undefined;
+    const parsed = PeerColdGatewayConfigSchema.safeParse(config.managedPeerColdGateway);
+    return parsed.success ? parsed.data : undefined;
+  });
 }
 
 /**

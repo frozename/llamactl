@@ -97,6 +97,7 @@ import type { ModelHostManifest } from "../workload/modelhost-schema.js";
 import type { NodeRun } from "../workload/noderun-schema.js";
 import type { InvalidNodeRunFile } from "../workload/noderun-store.js";
 import type { ModelRun } from "../workload/schema.js";
+import type { ManagedLaunchAdmission } from "./managed-launch-admission.js";
 import type { OmlxNativeStatusRow } from "./omlx-capability.js";
 import type { ResidencyStateRecord, ResidencyStoreSnapshot } from "./store.js";
 
@@ -140,19 +141,25 @@ export function nodeRunKnobScopeWarnings(node: string, nodeRuns: readonly NodeRu
 }
 
 // Pure projection: each invalid NodeRun file whose metadata.name, spec.node,
-// or file name matches `node` is mapped to the human-readable failure text.
+// or file name matches the query or owner is mapped to the failure text.
 // Entries are ordered by file with compareStrings. Returns an empty list when
 // nothing matches (Part of #519).
 export function invalidNodeRunWarnings(
   node: string,
   invalid: readonly InvalidNodeRunFile[],
+  ownerNodeId = node,
 ): string[] {
+  const names = [node, ownerNodeId];
   const matches: { file: string; warning: string }[] = [];
   for (const entry of invalid) {
-    if (entry.name === node || entry.node === node || entry.file === `${node}.yaml`) {
+    if (
+      names.some(
+        (name) => entry.name === name || entry.node === name || entry.file === `${name}.yaml`,
+      )
+    ) {
       matches.push({
         file: entry.file,
-        warning: `NodeRun file '${entry.file}' (metadata.name '${entry.name ?? "?"}', spec.node '${entry.node ?? "?"}') failed validation and is ignored: ${entry.error}. Its spec.budget and spec.residency do not apply, so admission, the residency planner and ranking use the defaults; fix the file and re-apply it with llamactl apply -f`,
+        warning: `NodeRun file '${entry.file}' (metadata.name '${entry.name ?? "?"}', spec.node '${entry.node ?? "?"}') failed validation: ${entry.error}. Its declared budget and residency policy are unavailable. Fix the file and re-apply it with llamactl apply -f`,
       });
     }
   }
@@ -184,12 +191,17 @@ export function effectiveResidencyPolicy(
   };
 }
 
+// Optional so older payloads and fixtures still type; storeWithScope always
+// sets them (Part of #284). updatedAtMs is the step-progress heartbeat boot
+// recovery measures; fence identity stays excluded.
 export type ResidencyStatusNonterminalOperation = {
   operationId: string;
   model: string;
   phase: string;
   targetState: string;
   reservationGiB: number;
+  createdAtMs?: number;
+  updatedAtMs?: number;
 };
 
 export const RESIDENCY_STATUS_AUDIT_LIMIT = 20;
@@ -604,6 +616,7 @@ export function buildResidencyStatus(input: {
   unifiedProxy?: boolean | undefined;
   nodeRuns?: readonly NodeRun[] | undefined;
   invalidNodeRuns?: readonly InvalidNodeRunFile[] | undefined;
+  ownerNodeId?: string | undefined;
 }): ResidencyStatus {
   const residency = input.nodeRun?.spec.residency;
   const sessions = buildResidencySessionSnapshot(input.sessionRegistry);
@@ -615,7 +628,11 @@ export function buildResidencyStatus(input: {
   const sessionProbe: IdleEvictSessionProbe | null =
     reg !== null && check !== undefined ? { checkUnload: (w) => check.call(reg, w) } : null;
   const warnings = warningsFor(input.node, input.nodeRuns ?? []);
-  const invalidWarnings = invalidNodeRunWarnings(input.node, input.invalidNodeRuns ?? []);
+  const invalidWarnings = invalidNodeRunWarnings(
+    input.node,
+    input.invalidNodeRuns ?? [],
+    input.ownerNodeId,
+  );
   // Only the name-selected NodeRun: those are the knobs admission and the
   // planner actually read (Part of #519).
   const inertWarnings = input.nodeRun !== undefined ? nodeRunInertKnobWarnings(input.nodeRun) : [];
@@ -1301,6 +1318,8 @@ function storeWithScope(store: ResidencyStoreSnapshot): ResidencyStatus["store"]
       phase: record.phase,
       targetState: record.targetState,
       reservationGiB: record.reservationGiB,
+      createdAtMs: record.createdAtMs,
+      updatedAtMs: record.updatedAtMs,
     })),
     scope,
   };
@@ -1333,12 +1352,20 @@ export function observedFromModelHostStatus(s: ModelHostStatusProbe): ObservedWo
   return s.state === "Running" ? "starting" : "stopped";
 }
 
+function observedAllocation(
+  managed: ReturnType<NonNullable<ManagedLaunchAdmission["observeProfileWorkload"]>>,
+  fallback: () => number | null,
+): number | null {
+  return managed?.state === "running" ? managed.allocationGiB : fallback();
+}
+
 export function collectResidencyObservations(input: {
   node: string;
   servingNode: string | null;
   modelRuns: readonly ModelRun[];
   modelHosts: readonly ModelHostManifest[];
   modelHostStatus: (name: string) => ModelHostStatusProbe;
+  observeManaged?: ManagedLaunchAdmission["observeProfileWorkload"];
   estimateModelRunGiB: (m: ModelRun) => number | null;
   estimateModelHostGiB: (m: ModelHostManifest) => number | null;
 }): {
@@ -1354,23 +1381,32 @@ export function collectResidencyObservations(input: {
 
   for (const m of modelRuns) {
     if (m.spec.node !== input.node) continue;
-    observed.set(m.metadata.name, observedFromModelRun(m));
+    const managed = input.observeManaged?.(m.metadata.name, m.kind);
+    observed.set(m.metadata.name, managed?.state ?? observedFromModelRun(m));
     memoryGiB.set(
       m.metadata.name,
-      m.spec.resources?.expectedMemoryGiB ?? input.estimateModelRunGiB(m),
+      observedAllocation(
+        managed,
+        () => m.spec.resources?.expectedMemoryGiB ?? input.estimateModelRunGiB(m),
+      ),
     );
   }
 
   const hostIsLocal = input.servingNode !== null && input.servingNode === input.node;
+  const observeHost = hostIsLocal ? input.observeManaged : undefined;
   for (const m of input.modelHosts) {
     if (m.spec.node !== input.node) continue;
-    memoryGiB.set(m.metadata.name, input.estimateModelHostGiB(m));
+    const managed = observeHost?.(m.metadata.name, m.kind);
+    memoryGiB.set(
+      m.metadata.name,
+      observedAllocation(managed, () => input.estimateModelHostGiB(m)),
+    );
     // Local pid files say nothing about another node, so leave observed unset
     // (which the coordinator reads as "unknown") unless this node is serving.
     if (hostIsLocal) {
       observed.set(
         m.metadata.name,
-        observedFromModelHostStatus(input.modelHostStatus(m.metadata.name)),
+        managed?.state ?? observedFromModelHostStatus(input.modelHostStatus(m.metadata.name)),
       );
     }
   }
@@ -1392,6 +1428,8 @@ export type ResidencyPlan = ProfileSwitchPlan & {
   storeAppliesToNode?: boolean;
   servingNode?: string | null;
   budget?: ResidencyStatus["budget"];
+  // Part of #519: advisory warnings when a noderun budget makes the ratio inert
+  inertKnobWarnings?: string[];
   store?: ResidencyStatus["store"];
 };
 
@@ -1463,6 +1501,70 @@ function recordedReadySinceMs(
   return readySince;
 }
 
+// Part of #519: build resolved policy from optional residency.
+function buildResidencyPolicy(residency: ResidencyPolicy | null | undefined): {
+  minResidencySeconds?: number;
+  switchCooldownSeconds?: number;
+} {
+  return residency !== null && residency !== undefined
+    ? {
+        ...(residency.minResidencySeconds !== undefined
+          ? { minResidencySeconds: residency.minResidencySeconds }
+          : {}),
+        ...(residency.switchCooldownSeconds !== undefined
+          ? { switchCooldownSeconds: residency.switchCooldownSeconds }
+          : {}),
+      }
+    : {};
+}
+
+// Part of #519: patch a workload through the ready-since logic.
+function patchedWorkload(
+  w: PlannerWorkload,
+  counted: (w: PlannerWorkload) => boolean,
+  readySince: ReadonlyMap<string, number> | undefined,
+  nowMs: number,
+): PlannerWorkload {
+  const memoryPatched =
+    counted(w) || Number.isFinite(w.expectedMemoryGiB) ? w : { ...w, expectedMemoryGiB: 0 };
+  if (
+    readySince === undefined ||
+    memoryPatched.loadedAtMs !== undefined ||
+    !isOccupyingResidencyState(memoryPatched.state)
+  )
+    return memoryPatched;
+  const since = readySince.get(memoryPatched.id);
+  return since === undefined
+    ? memoryPatched
+    : { ...memoryPatched, loadedAtMs: Math.min(since, nowMs) };
+}
+
+// Part of #519: return inert-knob warnings when a noderun budget makes
+// the ratio inert. Returns [] when the budget source is not "noderun".
+function inertKnobWarningsForPlan(
+  node: string,
+  budgetSource: "noderun" | "computed",
+  budgetGiB: number,
+  residency: ResidencyPolicy | null | undefined,
+): string[] {
+  return budgetSource === "noderun"
+    ? nodeRunInertKnobWarnings({
+        metadata: { name: node },
+        spec: { budget: { memoryGiB: budgetGiB }, residency: residency ?? undefined },
+      })
+    : [];
+}
+
+// Part of #519: return counted workloads with unknown (non-finite) memory.
+function unknownMemoryWorkloadsOf(
+  workloads: readonly PlannerWorkload[],
+  counted: (w: PlannerWorkload) => boolean,
+): string[] {
+  return workloads
+    .filter((w) => counted(w) && !Number.isFinite(w.expectedMemoryGiB))
+    .map((w) => w.id);
+}
+
 // When the serving node's lifecycle rows are unreadable and `minResidencySeconds`
 // is above 0, refuse a switch that has victims: the victims' ready-since times
 // cannot be verified (Part of #519). Returns null when the knob is disabled,
@@ -1518,26 +1620,12 @@ export function buildResidencyPlan(input: {
     return withStore;
   }
 
-  const inFlightOperationId =
-    applies && store.present && !("error" in store)
-      ? (store.nonterminal[0]?.operationId ?? null)
-      : null;
-
   const recorded = recordedSwitchAtMs(input.store, applies, profileSwitchOperationKey(input.node));
   const lastSwitchAtMs = clampSwitchAtMs(
     input.lastSwitchAtMs !== undefined ? input.lastSwitchAtMs : recorded,
     input.nowMs,
   );
-
-  const resolvedPolicy = resolveResidencyPolicy({
-    ...(input.residency?.minResidencySeconds !== undefined
-      ? { minResidencySeconds: input.residency.minResidencySeconds }
-      : {}),
-    ...(input.residency?.switchCooldownSeconds !== undefined
-      ? { switchCooldownSeconds: input.residency.switchCooldownSeconds }
-      : {}),
-  });
-
+  const resolvedPolicy = resolveResidencyPolicy(buildResidencyPolicy(input.residency));
   const built = buildProfileSwitchRequest({
     node: input.node,
     to: input.to,
@@ -1554,53 +1642,32 @@ export function buildResidencyPlan(input: {
     },
     ...(lastSwitchAtMs !== undefined ? { lastSwitchAtMs } : {}),
   });
-  if (!built.ok) {
+  if (!built.ok)
     return refusal(built.reason, `residency plan refused: ${built.reason}`, built.workloads);
-  }
-
   const counted = (w: PlannerWorkload): boolean =>
     isOccupyingResidencyState(w.state) ||
     (w.state === "downloaded" && w.disabled !== true && w.profiles.includes(input.to));
-
-  const unknownMemory = built.request.workloads
-    .filter((w) => counted(w) && !Number.isFinite(w.expectedMemoryGiB))
-    .map((w) => w.id);
-  if (unknownMemory.length > 0) {
+  const unknownMemoryWorkloads = unknownMemoryWorkloadsOf(built.request.workloads, counted);
+  if (unknownMemoryWorkloads.length > 0)
     return refusal(
       "UnknownMemory",
-      `${String(unknownMemory.length)} counted workload(s) have unknown memory`,
-      unknownMemory,
+      `${String(unknownMemoryWorkloads.length)} counted workload(s) have unknown memory`,
+      unknownMemoryWorkloads,
     );
-  }
-
   // The planner's checkInvalidMemory validates all workloads, so an uncounted
   // workload with unknown memory is charged 0 rather than refused: it is
   // neither retained nor loaded by this switch. An occupying workload with no
   // loadedAtMs is stamped with the ready-since of its lifecycle row, clamped to
   // nowMs so a future-dated row never yields retryAfterMs above the minimum.
   const readySince = recordedReadySinceMs(input.store, applies);
-  const patched = built.request.workloads.map((w) => {
-    const memoryPatched =
-      counted(w) || Number.isFinite(w.expectedMemoryGiB) ? w : { ...w, expectedMemoryGiB: 0 };
-    if (
-      readySince === undefined ||
-      memoryPatched.loadedAtMs !== undefined ||
-      !isOccupyingResidencyState(memoryPatched.state)
-    ) {
-      return memoryPatched;
-    }
-    const since = readySince.get(memoryPatched.id);
-    return since === undefined
-      ? memoryPatched
-      : { ...memoryPatched, loadedAtMs: Math.min(since, input.nowMs) };
-  });
-
-  const plan = planProfileSwitch({
-    ...built.request,
-    workloads: patched,
-    inFlightOperationId,
-  });
-
+  const patched = built.request.workloads.map((w) =>
+    patchedWorkload(w, counted, readySince, input.nowMs),
+  );
+  const inFlightOperationId =
+    applies && store.present && !("error" in store)
+      ? (store.nonterminal[0]?.operationId ?? null)
+      : null;
+  const plan = planProfileSwitch({ ...built.request, workloads: patched, inFlightOperationId });
   const lifecycleRefusal = minResidencyLifecycleRefusal(
     input.store,
     applies,
@@ -1609,6 +1676,16 @@ export function buildResidencyPlan(input: {
   );
   if (lifecycleRefusal !== null) return { ...lifecycleRefusal, store };
 
+  // Part of #519: router.ts residencyPlanFor selects the NodeRun by
+  // metadata.name === node and passes its declared memoryGiB as budgetGiB
+  // with source "noderun", so the text equals nodeRunInertKnobWarnings(nodeRun).
+  // The warning travels with `budget`, so refusal() paths carry neither.
+  const inertWarnings = inertKnobWarningsForPlan(
+    input.node,
+    input.budgetSource,
+    input.budgetGiB,
+    input.residency,
+  );
   return {
     ...plan,
     dryRun: true,
@@ -1616,6 +1693,7 @@ export function buildResidencyPlan(input: {
     storeAppliesToNode: applies,
     servingNode: input.servingNode,
     budget: { memoryGiB: input.budgetGiB, source: input.budgetSource },
+    ...(inertWarnings.length > 0 ? { inertKnobWarnings: inertWarnings } : {}),
     store,
   };
 }

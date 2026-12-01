@@ -14,9 +14,10 @@
 // surrounding whitespace, the same strictness as the integer flags. A declared
 // readiness may only add conditions to the built-in GET /health 200
 // {"status":"ok"} gate, never replace it with an earlier or weaker signal.
-// The hosted model rel must stay lexically inside the models dir and is
-// refused at validateSpec, so apply and start refuse an escaping rel before
-// the manifest is saved or a prior host is reaped; existence is still checked
+// A split model's rel must name its -00001-of-N first shard. The hosted
+// model rel must stay lexically inside the models dir and is refused at
+// validateSpec, so apply and start refuse an escaping rel before the
+// manifest is saved or a prior host is reaped; existence is still checked
 // at launch. osmos.json is replaced atomically through a same-dir 0600 temp
 // file and a rename, so it is never written through a symlink or hard link
 // and a concurrent capacity reader never sees a torn config.
@@ -60,6 +61,7 @@ const INT_FLAG_RE = /^[1-9]\d*$/;
 const BUDGET_GIB_RE = /^(?:0|[1-9]\d*)(?:\.\d+)?$/;
 const INT_MAX = 10_000_000;
 const PACK_MAX_BYTES = 63;
+const SPLIT_SHARD_RE = /-(\d{5})-of-(\d{5})\.gguf$/;
 const OS_READINESS: ModelHostReadiness = {
   path: "/health",
   expectStatus: 200,
@@ -226,6 +228,22 @@ function assetFlagError(flag: string, value: string | undefined): string | null 
   return null;
 }
 
+// #557: osmos-api 934b51b9 tools/api/main.c reads the tokenizer and
+// general.architecture from the configured model file's own header (gguf_header).
+// include/osmos/model/gguf.h opens a split model through its first shard and
+// finds the siblings by name. So a later shard boots osmos-api into a startup
+// failure after the prior host was reaped.
+function splitShardError(rel: string): string | null {
+  const base = basename(rel);
+  const m = SPLIT_SHARD_RE.exec(base);
+  if (m === null) return null;
+  const index = Number(m[1]);
+  const count = Number(m[2]);
+  return index !== 1 || count < 1
+    ? `libosmos requires the first shard of a split model (-00001-of-NNNNN): ${rel}`
+    : null;
+}
+
 // Same lexical rule as assetFlagError, except absolute rels are refused too:
 // resolveModelFile refuses them at launch, so validation must agree.
 function modelRelError(rel: string): string | null {
@@ -366,6 +384,8 @@ function writeOsmosJson(spec: ModelHostSpecForEngine, bootEnv: EngineBootEnv): v
 
   const model = spec.hostedModels[0];
   if (model === undefined) throw new Error("hostedModels must have exactly one entry");
+  const shardError = splitShardError(model.rel);
+  if (shardError !== null) throw new Error(shardError);
   const fullPath = resolveModelFile(modelsDir, model.rel);
 
   const home = runtimeHome(bootEnv);
@@ -497,6 +517,8 @@ export const libosmosEngine: EngineAdapter = {
     }
     const relError = modelRelError(model.rel);
     if (relError !== null) return { ok: false, error: relError };
+    const shardError = splitShardError(model.rel);
+    if (shardError !== null) return { ok: false, error: shardError };
     return validateArgsAndReadiness(spec);
   },
 

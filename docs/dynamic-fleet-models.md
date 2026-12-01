@@ -139,6 +139,84 @@ in `llamactl qualification status <rel>` (`packages/cli/src/commands/qualificati
 `catalog add` cannot change an existing row: it refuses a rel already in any
 catalog with `Catalog already contains <rel>`.
 
+### What `catalog add` derives and refuses
+
+`runAdd` (`packages/cli/src/commands/catalog.ts`) parses argv with
+`parseAddArgs`. With fewer than two positional arguments it prints the
+catalog usage on stdout, and the command exits 1. A `-h` or `--help` flag
+prints that usage on stdout, and the command exits 0. `--meta=<json>` is
+the inline form of `--meta <json>`, and an empty `--meta=` is refused with
+`catalog add: --meta requires a JSON value`. `writeCuratedEntry` parses the
+`--meta` JSON before `addCurated` runs.
+
+`addCurated` (`packages/core/src/catalogWriter.ts`) derives every field the
+caller left out.
+
+- rel: a file argument containing `/` is used verbatim, so no repo-basename
+  prefix is added. Any other file argument becomes `<repo-basename>/<file>`,
+  where the repo basename is the part of the repo id after its last `/`.
+- label: an omitted or empty label is the file basename without `.gguf`.
+- family: the given value, otherwise `deriveFamily` reads the lower-cased
+  repo id and the first match wins: `gemma-4` gives `gemma4`, `qwen3.6`
+  gives `qwen36`, `qwen3.5` gives `qwen35`, `glm-5.3` gives `glm53`,
+  `deepseek-v4.1` gives `deepseek41`, `mimo-v2.6` gives `mimo26`, and any
+  other id containing `deepseek` gives `deepseek`. Anything else is
+  `custom`.
+- class: the given value, otherwise `resolveClass` reads the HF model info
+  and calls `classifyRepo` (`packages/core/src/discovery.ts`). An explicit
+  class skips that HF lookup. Only `multimodal`, `reasoning`, `general` and
+  `custom` are accepted.
+- scope: the given value, otherwise `candidate`. Any non-empty value is
+  accepted.
+- format: `gguf` when the rel basename ends in `.gguf` in any case,
+  otherwise `mlx`.
+
+A new quant-dir rel, one whose basename has no `.gguf`, is written with
+format `mlx`. Adding `DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF/IQ2_M` writes
+`mlx`, even though the builtin quant-dir row
+`DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF/IQ1_M` carries `gguf`. Re-adding
+that builtin rel is refused with `Catalog already contains <rel>`.
+
+`deriveEntryId` builds the id as `<repo-basename>-<quant>`, lower-cased,
+with every character outside `[a-z0-9._-]` replaced by `-`. The quant comes
+from `quantFromRel` (`packages/core/src/quant.ts`), which matches only fixed
+single-file suffixes. A shard-1 rel `...-00001-of-NNNNN.gguf` therefore
+reads `custom`, and so does every `z13-large-gpu` candidate rel. The id is
+then `<repo-basename>-custom`, so two quants of one repo collide: adding the
+UD-IQ1_S and UD-IQ1_M shard-1 files of
+`unsloth/DeepSeek-V4.1-Flash-1017-GGUF` gives both rows the id
+`deepseek-v4.1-flash-1017-gguf-custom`. The duplicate guard is `findByRel`
+(`packages/core/src/catalog.ts`), which compares the rel only, so the second
+add is accepted. A catalog-id pin then resolves through the last row
+carrying that id (see [What declared availability does at the
+proxy](#what-declared-availability-does-at-the-proxy)). Pin custom candidate
+rows by rel.
+
+Refusals come in this order:
+
+1. `addCurated` returns the `Usage: llamactl catalog add ...` line for an
+   empty repo or file positional.
+2. `Catalog already contains <rel>`.
+3. With no class given, the HF lookup runs next. A duplicate rel never
+   touches the network.
+4. `invalid class '<class>'`.
+5. `catalog field '<field>' contains illegal control character (\t/\n/\r)`,
+   for a tab, newline or CR in any field.
+6. `invalid catalog meta: unrecognized key(s): <keys>` or
+   `invalid catalog meta: <path>: <message>`. Several issues are joined by
+   `; `.
+7. `invalid catalog meta: residencyGroup: group <group> is not declared (declared: z13-large-gpu)`.
+   `RESIDENCY_GROUPS` (`packages/core/src/residency/lifecycle.ts`) declares
+   only `z13-large-gpu`.
+
+Each refusal prints on stderr as-is, with no `catalog add:` prefix, exits 1,
+and writes nothing.
+
+On success `writeCuratedEntry` appends one row to
+`LOCAL_AI_CUSTOM_CATALOG_FILE`, creating its directory when needed. It
+prints `Added curated entry to <file>`, `  id=<id>` and `  model=<rel>` on
+stdout, and the command exits 0.
+
 ### Reading candidate rows with `catalog list` and `catalog status`
 
 `llamactl catalog list [all|builtin|custom] [--json|--tsv]` (the USAGE in
@@ -191,19 +269,25 @@ silently. Meta keys that are not in `curatedMetaFields` are dropped on load
 and `hf_enabled=`, plus `hf_repo=` and `hf_pipeline=` when known
 (`printStatusReport`). `catalog=builtin` is reported whenever a builtin row has
 the rel. It reports no candidate metadata: neither the text nor `--json`
-(`StatusReport`) carries availability, qualification or residency group. Read
-those with `llamactl catalog list --json`, and the effective stage with
-`llamactl qualification status <rel>`. A missing rel prints
-`Usage: llamactl catalog status <rel> [--json]` and exits 1. `catalog status`
-has no node dispatch: it always reads the local catalog and the local
+(`StatusReport`) carries availability, the catalog `qualification` meta or
+residency group. When the rel's routing stage (the catalog stage with
+qualification `applied` and `pin` overrides, from
+`catalogQualificationStages`) is `experimental` or `degraded`, the text ends
+with a `qualification=<stage>` line and `--json` adds `qualificationStage`.
+Any other stage leaves both outputs unchanged, and the flag never changes
+routing or the exit code. Read those with `llamactl catalog list --json`, and
+the effective stage with `llamactl qualification status <rel>`. A missing rel
+prints `Usage: llamactl catalog status <rel> [--json]` and exits 1. `catalog
+status` has no node dispatch: it always reads the local catalog and the local
 `$LLAMA_CPP_MODELS`.
 
 ### What declared availability does at the proxy
 
-Sole actor. Catalog `availability` changes behaviour in one function only:
-`declaredUnavailableModels` (`packages/core/src/openaiProxy.ts`). No other
-code acts on `availability`. `catalog list` only prints it: `formatCatalogRow`
-(`packages/core/src/catalog.ts`) writes it into the TSV meta column.
+Catalog metadata. The legacy proxy reads catalog `availability` in
+`declaredUnavailableModels` (`packages/core/src/openaiProxy.ts`). Worker RPC
+reports live deployment availability through a separate protocol field.
+`catalog list` prints the catalog metadata through `formatCatalogRow`
+(`packages/core/src/catalog.ts`).
 `llamactl pull`, `llamactl apply`, `llamactl enable`, server start, keep-alive,
 eval and bench all treat a declared-unavailable rel like any other row. Once a
 route serves the rel, the proxy stops refusing it.
@@ -395,6 +479,64 @@ Observable signals operators use today:
 - the guard's Running / Starting / Unknown peer states;
 - template readiness probes (e.g. `/ready` flipping to 200).
 
+### Recording a measured memory envelope
+
+`llamactl admit calibrate <local-evidence.json>` imports attributed samples
+collected on the local host into `measured-calibrations.sqlite` under the
+llamactl state directory (`DEV_STORAGE` or `~/.llamactl`). The report has
+three fields.
+
+- Use the owner-provided `key` below for managed launches. A structured
+  `key` contains `artifactRevision`, `engine`, `engineBuild`, `ctx`,
+  `kvType`, `speculative`, `prefillBatch`, and `concurrency`. Set
+  `speculative.mode` to `none`, `mtp`, or `draft`, with the draft
+  `artifactRevision` for `draft`.
+- `samples` contains `status`, `source`, `observedAtMs`, `processBytes`,
+  `processDeviceBytes`, and `sharedDeviceBytes` for each observation. Use
+  epoch milliseconds for sample time and use `null` for unavailable readings.
+  Optional `deviceAccounting` describes the measured coverage. Use `disjoint`
+  when `processBytes` excludes the attributed device allocation. The importer
+  adds the two readings in this mode and uses it when the field is omitted.
+  Use `included` for a process total that already covers its device
+  allocation. A separate device reading can accompany the total for audit.
+  Use `unknown` when coverage or overlap is unverified. The importer refuses
+  such a sample. Shared-device readings never contribute to the model's
+  measured allocation.
+- `options` contains `minSamples` and `overheadFraction`.
+
+For managed admission, obtain the key from the worker that owns the
+workload. The command returns the key, declared charge, charge for the next
+managed launch, and whether fresh evidence matched.
+
+```sh
+llamactl --node <owner> admit calibration-key <workload>
+```
+
+MCP clients can call `llamactl.residency.calibration-key` with `node` and `workload`.
+
+Use the returned `key` object in the report and import it locally on that
+same worker. Measure a launch of the inputs described by the key and
+check the key again afterward. A changed key requires a fresh measurement. The key fingerprints the
+owner's ID, assembled engine arguments and environment plus observed local
+generations of the executable, weights, and supported auxiliary inputs.
+This includes the configured context, KV types, prefill, concurrency,
+and recognized draft, MTP and adapter paths. Select the native engine
+executable directly. Keep the qualified build and its runtime libraries
+immutable during a calibration.
+
+The managed key currently covers local llama.cpp ModelRun and ModelHost
+launches and Kapitsa ModelHosts with supported arguments. Unsupported
+flags, dependency layouts, or engine settings leave the key unavailable.
+The owner rechecks matching evidence during apply, profile preflight and
+launch. Fresh evidence can raise the declared charge. An invalid or
+expired report leaves the declared charge in effect. An unreadable store
+refuses admission for a launch with a supported key. The physical
+capacity gate and host reserve apply to either charge.
+
+The structured key format remains available for reports consumed by
+operators and callers supplying their own verified key resolver. The
+`admit measure` RSS cache remains separate.
+
 ### Residency lifecycle states
 
 `packages/core/src/residency/lifecycle.ts` is pure and synchronous:
@@ -489,8 +631,11 @@ more occupying members.
 Lifecycle-row boot recovery (Part of #517) sweeps interrupted transient
 states (`loading`, `warming`, `draining`, `unloading`) to `failed` under
 the same claimed fence as the profile-switch operation recovery, releasing
-exclusive-group capacity. On a claimed pass, i.e. when a stale profile-switch
-row exists, it sweeps every interrupted row. When the store holds no
+exclusive-group capacity. On a claimed pass for a stale legacy pending switch,
+it sweeps every interrupted row. A nonterminal `committed` switch retains its
+reservation and lifecycle rows across agent restarts because its replacement
+process may still be live. Boot reports a `dispatchUnverified` count for these
+operations. When the store holds no
 nonterminal operation row, it also sweeps lifecycle rows interrupted outside a
 switch, such as a direct start whose agent died in `loading`, once they have
 made no progress for 30 minutes and their workload is proven down, under its
@@ -1174,6 +1319,77 @@ gate's re-parse of the policy refuses it; and, for `apply` only,
 row or the write fails. Only the Zod refusal guarantees that nothing was
 written; an IO failure says nothing about the file.
 
+### Argument refusals for qualification evidence
+
+Before `evidenceCommand` runs, the node-local refusal applies, as described
+above. Every refusal below goes to stderr and exits 1
+(`packages/cli/src/commands/qualification.ts`), and `parseArgs` reads the
+whole argv before any file or database is opened.
+
+The argument checks run in a fixed order. Any positional argument refuses
+with `qualification evidence: unexpected positional argument '<arg>'`,
+followed by the usage; `<arg>` is the first one, and a later one is never
+named. Then `--db`, `--model` and `--map` are checked in that order by
+`requiredFlag`, and each missing flag refuses with
+`qualification evidence: --db is required` (likewise `--model`, `--map`),
+without the usage. That helper is where an empty value counts as missing:
+`--db=` refuses, and so does `--db` as the last token.
+
+Then a non-empty `--baseline-model` without a non-empty `--baseline-run-id`
+refuses with
+`qualification evidence: --baseline-model needs --baseline-run-id`.
+
+Then the map file is read (`readJsonFile`): an unreadable file refuses with
+`qualification evidence: cannot read map file '<path>'`, and a file that is
+not JSON refuses with
+`qualification evidence: invalid JSON in map file '<path>'`. A map that
+parses but fails the mapping schema keeps the existing
+`invalid map file '<path>': <issues>`, under the same prefix, where the
+issues are key-path-prefixed and joined by `; `. All of these happen before
+the matrix db is opened, so a bad map is reported even when the db path is
+wrong.
+
+Then the db is opened read-only and `readMatrixCellRows`
+(`packages/eval/src/qualification/evidence.ts`) queries `matrix_runs`. A
+failed open and a failed query share one refusal, where `<message>` is the
+SQLite error:
+`qualification evidence: cannot read matrix db '<path>': <message>`
+So a db without a `matrix_runs` table reads exactly like a db file that
+cannot be opened. The cell refusals come next, and every line is printed,
+one per entry, before the single exit 1:
+
+- `qualification evidence: no matrix cell for model <model> workload <workload> (metric <metric>)`
+  for a candidate cell the map asks for that the matrix does not have, or
+  has with `n_rows` of 0 or less;
+- `qualification evidence: no baseline matrix cell for model <model> run <run-id> workload <workload>`
+  for a baseline cell that is missing or has no rows, reported only for a
+  workload that has a candidate cell;
+- `qualification evidence: baseline run <run-id> is the candidate cell for model <model> workload <workload>`
+  for each workload whose baseline run is the candidate run.
+
+Missing cells and a baseline that is the candidate never print together:
+missing cells are checked first, and any refuse before the baseline-is-candidate
+check. Last, when every cell is present, the computed evidence goes through
+`parsePromotionEvidence`, and a value it refuses gives
+`qualification evidence: invalid evidence from matrix cells: <issues>`.
+
+`parseArgs` is shared by every `qualification` subcommand, and its
+`VALUE_FLAGS` set has ten entries: `--reason`, `--author`, `--evidence`,
+`--policy`, `--db`, `--model`, `--map`, `--run-id`, `--baseline-run-id` and
+`--baseline-model`. `evidence` reads only the last six. Each valued flag takes
+`--<flag> <value>` or `--<flag>=<value>` (`consumeFlagToken`), and consumes
+the next token even when it starts with `--`: `--db --model m-a` sets `--db`
+to `--model` and refuses with `unexpected positional argument 'm-a'`. The
+other four, `--reason`, `--author`, `--evidence` and `--policy`, also consume
+the next token as their value, and `evidence` then silently ignores them:
+`--policy p.json` is accepted, and `p.json` is not a positional argument. A
+flag outside `VALUE_FLAGS` is also silently ignored, not refused, but it
+does not consume the next token, so a value after it becomes a positional
+argument and is refused; `--<flag>=<value>` of such a flag is ignored whole.
+`--json` is accepted and ignored, because `evidence` always prints JSON. An
+empty value reads as absent everywhere, so an empty `--run-id` or
+`--baseline-run-id` gives no run restriction and no baseline.
+
 ### Qualification flags in the MCP promotions and bench history tools
 
 Both tools read this machine's files and take no node argument (Part of
@@ -1219,8 +1435,9 @@ and limit to the procedure. `benchHistory` also returns the legacy rows, each
 marked `kind: "legacy"`, sorts them oldest first and returns the last
 `limit` rows, so in Ops Chat a legacy row is flagged like a current one. Ops
 Chat `llamactl.catalog.list` and `llamactl.workload.list` carry it as well, as
-the Ops Chat catalog.list and workload.list section below describes. No other
-Ops Chat tool carries the flag.
+the Ops Chat catalog.list and workload.list section below describes. Ops Chat
+`llamactl.catalog.promote` and `llamactl.catalog.promoteDelete` flag their
+result rows too; see the catalog promote results section.
 
 Covered by `packages/mcp/test/promotions-list-qualification-tool.test.ts`,
 `packages/mcp/test/bench-history-qualification-tool.test.ts` and
@@ -1256,6 +1473,48 @@ coerced to `all` unless it is `builtin` or `custom`. That procedure adds
 flag afterwards, as the next section describes.
 
 Covered by `packages/mcp/test/catalog-list-qualification-tool.test.ts`.
+
+### Reading the qualification flag in the audit-fleet runbook
+
+`llamactl runbook run audit-fleet` (`packages/cli/src/commands/runbook.ts`,
+Part of #518, PR #1088) runs the read-only runbook in
+`packages/agents/src/runbooks/audit-fleet.ts` through the in-process MCP
+tools. It prints the result as pretty JSON on stdout and exits 0 when `ok`
+is true.
+
+The runbook calls the fleet reads in a fixed order: `llamactl.node.ls`,
+then `llamactl.promotions.list`, then `llamactl.workload.list`, then
+`llamactl.server.status`, and finally `llamactl.bench.compare` with
+`classFilter: "all"` and `scopeFilter: "all"`. It does no stage lookup of
+its own: every stage comes from those tools, and so from the control
+plane's catalog and qualification overrides file.
+
+Bench rows need interpretation. `benchCompare`
+(`packages/core/src/bench/compare.ts`) carries every stage on
+`qualificationStage`, including a pinned `validated`; the narrowing happens
+in the runbook. There `routingFlag` keeps only `experimental` and
+`degraded`. `installedAndBenched` keeps only rows that are installed,
+tuned, and have `gen_tps` above 0. Each `installedAndBenched` summary entry
+is `rel`, `class` and `genTps`, plus `qualificationStage` only for those
+two stages.
+
+The `llamactl.bench.compare` step result is `inspected`,
+`installedAndBenched`, `experimental` and `degraded`; the two stage counts
+cover installed+benched rows only. The `llamactl.promotions.list` step
+result is `count`, `experimental` and `degraded`. `summary.promotions`
+passes the tool rows through unchanged, with the `qualificationStage` that
+`flagPromotionStages` (`packages/core/src/presets.ts`) set. The
+`llamactl.workload.list` step result is `{ count }` only, with no stage
+counts. `summary.workloads` passes the rows through with the key that
+`withQualificationStage` (`packages/mcp/src/tools/shared.ts`, applied in
+`packages/mcp/src/tools/reads.ts`) added.
+
+The stderr log line `audit-fleet: <n> nodes, <n> promotions, <n> workloads, <n> benched models`
+carries no stage counts. The flag is a signal only and never changes
+routing. The runbook mutates nothing, and `ok` and the exit code are
+unchanged.
+
+Covered by `packages/agents/test/audit-fleet-qualification.test.ts`.
 
 ### Qualification flags in the Ops Chat catalog.list and workload.list tools
 
@@ -1695,14 +1954,20 @@ byte-identical.
 The Ops Chat `llamactl.catalog.promote` and
 `llamactl.catalog.promoteDelete`
 (`packages/remote/src/ops-chat/dispatch.ts`) call the router's `promote`
-and `promoteDelete` procedures (`packages/remote/src/router.ts`) and
-return their rows without `qualificationStage`. Their dry runs echo
-`wouldWrite` and `wouldRemove`. That is consistent with the MCP
-promotions section: there the router procedures return plain rows and
-the dispatch layer adds flags only to the two read surfaces.
+and `promoteDelete` procedures (`packages/remote/src/router.ts`). The
+procedures still return plain rows. The Ops Chat dispatch passes the wet
+`promote` and `promoteDelete` rows through `flagPromotionStages`, so every
+remaining experimental or degraded row is flagged, as in MCP. The
+`wouldWrite` dry-run preview gains `qualificationStage` for an experimental
+or degraded rel. The Ops Chat dry run does not refuse, unlike the MCP
+`refused` field. `wouldRemove` is unchanged because it carries no rel. A wet
+experimental promote still fails in the router. The flag never changes
+resolution or the TSV. See the MCP promotions section for the read-surface
+counterpart.
 
-Covered by `packages/cli/test/catalog-promote-qualification.test.ts` and
-`packages/mcp/test/catalog-promote-qualification-tool.test.ts`.
+Covered by `packages/cli/test/catalog-promote-qualification.test.ts`,
+`packages/mcp/test/catalog-promote-qualification-tool.test.ts` and
+`packages/remote/test/ops-chat-catalog-promote-qualification.test.ts`.
 
 ## GLM-5.3-Flash z13 eval record
 
@@ -2460,6 +2725,24 @@ therefore the status-only form, for example `GTT reader returned no sample
 (status: denied)`. The source clause appears only for an injected reader
 that names a source.
 
+### Supervisor swap observations
+
+The supervisor's fleet snapshot carries host swap-page traffic in
+`node_mem.swap_io`. Linux reads `pswpin` and `pswpout` from
+`/proc/vmstat` and scales them by `getconf PAGESIZE`. macOS reads
+`Swapins` and `Swapouts` from `vm_stat` and scales them by the page size in
+its header. The result contains cumulative bytes, a source, an independent
+observation timestamp in epoch milliseconds, and a status. Missing
+counters or page-size evidence produce unavailable readings with null bytes.
+
+The journal's `swapRate` records bytes per second over the two latest
+consecutive observations from the same source. Each sample must be within
+twice the greater of the supervisor interval and probe timeout. The first
+sample, missing readings, stale readings and reset counters give an unknown
+rate with a reason. This measures host-wide swap traffic in page bytes.
+The existing pressure thresholds and routing decisions keep their existing
+inputs.
+
 ### Unscored matrix cells for an arm
 
 A matrix cell is unscored when its `n_rows` is 0 or less.
@@ -2552,6 +2835,21 @@ its list even when it is empty, because eval boots the engine from that
 spec. Provenance is collected before boot, so a `managed: true` spec whose
 port is already answering still records its declared list.
 
+### Context size in matrix provenance
+
+`matrixProvenanceInput` (`packages/eval/src/matrix/runner.ts`) reads a context
+size for the `llamacpp` and `gufo` engines only, through `lastCtxSize`: the
+last `--ctx-size N`, `--ctx-size=N` or `-c N` in the spec's `start_args` then
+its `extra_args`. A missing or non-positive value, for example `-c 0`, where
+llama-server takes the context size from the model, records `ctx` null with
+`ModelSpec <name> flags declare no positive --ctx-size/-c`. The `omlx` and
+`kapitsa` flags are never parsed for a context size and record
+`engine <engine> context size is not read from ModelSpec flags; eval parses
+--ctx-size/-c only for llamacpp and gufo`, even when they list `--ctx-size`
+(`ctxUnavailableReason`, `packages/eval/src/matrix/runner.ts`).
+
+Coverage: `packages/eval/test/matrix-provenance-ctx-reasons.test.ts`.
+
 ### Declared HF revision in matrix provenance
 
 A matrix `ModelSpec` (`packages/eval/src/matrix/types.ts`) can declare the HF
@@ -2575,7 +2873,11 @@ Without the field the fallback is unchanged. The revision is derived from the
 last `snapshots/<rev>/` segment that is a 40-character commit. Otherwise it is
 null with a reason: `gguf path is not under an HF snapshots/<rev>/ directory`,
 the snapshot-directory reason, or `no GGUF path supplied; HF revision cannot be
-derived`. The `## Provenance` table of the matrix report then renders
-`unavailable (<reason>)`.
+derived`. An `omlx` spec without the field records
+`engine omlx serves an MLX model directory, not a GGUF file; declare
+hf_revision on the ModelSpec to record it` instead of the no-GGUF-path reason,
+because omlx serves an MLX model directory rather than a GGUF file. The
+`## Provenance` table of the matrix report then renders `unavailable
+(<reason>)`.
 
 Coverage: `packages/eval/test/matrix-provenance-declared-hf-revision.test.ts`.
