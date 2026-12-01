@@ -656,48 +656,51 @@ test("cancels an unread non-ok Kapitsa model capacity body", async () => {
   }
 });
 
-test("rejects a non-ok Kapitsa model capacity response with a valid body and cancels it", async () => {
-  useTempRuntime();
-  fixture.routes = [
-    routeFor("kapitsa", {
-      engine: "kapitsa",
-      host: "127.0.0.1",
-      model: "kapitsa-model",
-      port: 18200,
-    }),
-  ];
-  const bytes = new TextEncoder().encode(kapitsaModelJson());
-  let cancelled = false;
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller): void {
-      controller.enqueue(bytes);
-    },
-    pull(controller): void {
-      controller.close();
-    },
-    cancel(): void {
-      cancelled = true;
-    },
-  });
-  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
-    asFetch((input) => {
-      const url = new URL(input instanceof Request ? input.url : input);
-      expect(url.pathname).toBe("/v1/models/kapitsa-model");
-      return Promise.resolve(
-        new Response(stream, { status: 503, headers: { "content-type": "application/json" } }),
-      );
-    }),
-  );
-  try {
-    const observations = await inferenceObservations();
+test.each([404, 429, 503])(
+  "rejects a non-ok (%i) Kapitsa model capacity response with a valid body and cancels it",
+  async (status) => {
+    useTempRuntime();
+    fixture.routes = [
+      routeFor("kapitsa", {
+        engine: "kapitsa",
+        host: "127.0.0.1",
+        model: "kapitsa-model",
+        port: 18200,
+      }),
+    ];
+    const bytes = new TextEncoder().encode(kapitsaModelJson());
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller): void {
+        controller.enqueue(bytes);
+      },
+      pull(controller): void {
+        controller.close();
+      },
+      cancel(): void {
+        cancelled = true;
+      },
+    });
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+      asFetch((input) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        expect(url.pathname).toBe("/v1/models/kapitsa-model");
+        return Promise.resolve(
+          new Response(stream, { status, headers: { "content-type": "application/json" } }),
+        );
+      }),
+    );
+    try {
+      const observations = await inferenceObservations();
 
-    expect(requireWorkload(observations, "kapitsa").capacity).toBeNull();
-    expect(cancelled).toBe(true);
-    expect(fetchSpy.mock.calls).toHaveLength(1);
-  } finally {
-    fetchSpy.mockRestore();
-  }
-});
+      expect(requireWorkload(observations, "kapitsa").capacity).toBeNull();
+      expect(cancelled).toBe(true);
+      expect(fetchSpy.mock.calls).toHaveLength(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  },
+);
 
 test("stops pulling a streamed Kapitsa model capacity body past the cap", async () => {
   useTempRuntime();
