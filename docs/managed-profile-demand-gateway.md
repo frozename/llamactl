@@ -148,3 +148,34 @@ Activation requires a trusted adapter to provide principal-scoped sequencing,
 workload timing estimates, and a shared owner-side reservation that all ingress
 paths honor. The gateway's trace and the replay grant no routing or admission
 authority.
+
+### Capture private gateway observations
+
+For an opt-in bounded collector, pass
+`createManagedProfileParkingCapture(capacity).observeParking` to the gateway.
+Capacity is 1–4,096 events. Save the collector's `snapshot()` from an
+operator-controlled path outside request handling. Each snapshot includes
+a process-instance ID, a monotonic clock origin, a sample timestamp, and the
+number of overwritten events. The observation order is retained. Create one collector per gateway. An overwritten
+prefix can leave events whose corresponding park event was lost.
+
+When a matching pre-apply status read and a validated apply reply exist, the
+parking record carries their local receipt times and the sampled selected
+profile. A later exit may contain the last observed attempt and an operation ID.
+Requests that join the same activation flight can share a sample or an apply
+interval that began before they arrived.
+The apply interval covers the gateway's adapter call, which may include its own
+handoff check. The selected profile is owner status at one observation. Readiness
+still needs the existing serving checks. Use an operation ID to join to the same
+owner's journal for authoritative switch timing. Keep process-relative timings
+on their own clock unless cross-process clock offsets have been measured.
+
+The Penumbra conversation lock serializes handoffs within its dispatcher and
+Pi keeps its ACP session state in its process. The private OpenAI-compatible
+gateway receives the resulting chat request with ordinary provider credentials.
+Conversation authority and explicit independence require a trusted adapter.
+The owner apply RPC separately validates the expected profile and claims a
+durable fenced operation under the owner store. Owner ingress keeps execution
+permits and leases through settlement. An enforceable cutoff would have to join
+those owner admission and switch decisions so direct HTTP and Worker RPC share
+one reservation. The collector supplies evidence for that design.

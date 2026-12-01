@@ -9,6 +9,7 @@ import {
   type ManagedProfileDemandState,
   type ManagedProfileParkingEvent,
 } from "../src/proxy/managed-profile-demand-gateway.js";
+import { createManagedProfileParkingCapture } from "../src/proxy/managed-profile-parking-capture.js";
 
 const alpha = { alias: "alpha-id", ownerNodeId: "mac", profile: "alpha", workload: "alpha-run" };
 const beta = { alias: "beta-id", ownerNodeId: "mac", profile: "beta", workload: "beta-host" };
@@ -604,7 +605,7 @@ test("parks an exact handoff refusal and serves the incumbent's next turn during
       reconsidered.resolve(true);
       await incumbentFinished.promise;
       f.setState(selected(alpha.profile, alpha.workload));
-      return result();
+      return result({ operationId: "qualified-switch-operation" });
     },
     async chat(req) {
       const body = await req.text();
@@ -616,7 +617,14 @@ test("parks an exact handoff refusal and serves the incumbent's next turn during
       });
     },
   });
-  const gateway = f.gateway({ busyRetryWaitMs: 4_000 });
+  const capture = createManagedProfileParkingCapture(8);
+  const gateway = createManagedProfileDemandGateway({
+    bindings: [alpha, beta],
+    ownerFor: () => f.owner,
+    fallback: () => new Response(null, { status: 418 }),
+    limits: { busyRetryWaitMs: 4_000 },
+    observeParking: capture.observeParking,
+  });
   const original = JSON.stringify(piAcpChat, null, 2);
   const queued = gateway(
     new Request(request().url, {
@@ -642,6 +650,13 @@ test("parks an exact handoff refusal and serves the incumbent's next turn during
     "forward:alpha-id",
   ]);
   expect(attempts).toBe(2);
+  const events = capture.snapshot().events;
+  expect(events.map(({ kind }) => kind)).toEqual(["park", "retry", "leave"]);
+  expect(events[0]).toMatchObject({ ownerAttempt: { selectedProfile: beta.profile } });
+  expect(events[2]).toMatchObject({
+    outcome: "activated",
+    ownerAttempt: { selectedProfile: beta.profile, operationId: "qualified-switch-operation" },
+  });
 });
 
 test("the opt-in park cap is per owner and client cancellation releases its slot", async () => {
@@ -746,6 +761,14 @@ test("records repeated busy retries under the original deadline with an isolated
     throw new Error("missing retry observations");
   }
   expect(trace.every(({ requestId }) => requestId === park.requestId)).toBe(true);
+  expect(park.ownerAttempt?.selectedProfile).toBe(beta.profile);
+  const attempt = park.ownerAttempt;
+  if (attempt === undefined) throw new Error("missing owner attempt");
+  expect(attempt.ownerStatusAtMs).toBeGreaterThanOrEqual(park.arrivedAtMs);
+  expect(attempt.applyStartedAtMs).toBeGreaterThanOrEqual(attempt.ownerStatusAtMs);
+  expect(attempt.applySettledAtMs).toBeGreaterThanOrEqual(attempt.applyStartedAtMs);
+  expect(attempt.applySettledAtMs).toBeLessThanOrEqual(park.atMs);
+  expect(leave).toMatchObject({ ownerAttempt: { selectedProfile: beta.profile } });
   expect(first.atMs).toBeLessThan(second.atMs);
   expect(second.atMs).toBeLessThan(park.parkDeadlineMs);
   expect(leave).toMatchObject({ outcome: "expired" });
