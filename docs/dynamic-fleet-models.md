@@ -1219,8 +1219,9 @@ and limit to the procedure. `benchHistory` also returns the legacy rows, each
 marked `kind: "legacy"`, sorts them oldest first and returns the last
 `limit` rows, so in Ops Chat a legacy row is flagged like a current one. Ops
 Chat `llamactl.catalog.list` and `llamactl.workload.list` carry it as well, as
-the Ops Chat catalog.list and workload.list section below describes. No other
-Ops Chat tool carries the flag.
+the Ops Chat catalog.list and workload.list section below describes. Ops Chat
+`llamactl.catalog.promote` and `llamactl.catalog.promoteDelete` flag their
+result rows too; see the catalog promote results section.
 
 Covered by `packages/mcp/test/promotions-list-qualification-tool.test.ts`,
 `packages/mcp/test/bench-history-qualification-tool.test.ts` and
@@ -1695,14 +1696,20 @@ byte-identical.
 The Ops Chat `llamactl.catalog.promote` and
 `llamactl.catalog.promoteDelete`
 (`packages/remote/src/ops-chat/dispatch.ts`) call the router's `promote`
-and `promoteDelete` procedures (`packages/remote/src/router.ts`) and
-return their rows without `qualificationStage`. Their dry runs echo
-`wouldWrite` and `wouldRemove`. That is consistent with the MCP
-promotions section: there the router procedures return plain rows and
-the dispatch layer adds flags only to the two read surfaces.
+and `promoteDelete` procedures (`packages/remote/src/router.ts`). The
+procedures still return plain rows. The Ops Chat dispatch passes the wet
+`promote` and `promoteDelete` rows through `flagPromotionStages`, so every
+remaining experimental or degraded row is flagged, as in MCP. The
+`wouldWrite` dry-run preview gains `qualificationStage` for an experimental
+or degraded rel. The Ops Chat dry run does not refuse, unlike the MCP
+`refused` field. `wouldRemove` is unchanged because it carries no rel. A wet
+experimental promote still fails in the router. The flag never changes
+resolution or the TSV. See the MCP promotions section for the read-surface
+counterpart.
 
-Covered by `packages/cli/test/catalog-promote-qualification.test.ts` and
-`packages/mcp/test/catalog-promote-qualification-tool.test.ts`.
+Covered by `packages/cli/test/catalog-promote-qualification.test.ts`,
+`packages/mcp/test/catalog-promote-qualification-tool.test.ts` and
+`packages/remote/test/ops-chat-catalog-promote-qualification.test.ts`.
 
 ## GLM-5.3-Flash z13 eval record
 
