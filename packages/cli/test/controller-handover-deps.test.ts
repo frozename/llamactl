@@ -26,6 +26,7 @@ import {
   waitForLockRelease,
   type WorkloadDescribeResult,
 } from "../src/commands/controller-handover.js";
+import { killModeProblem } from "../src/commands/update/services.js";
 import { mkdtempSync, rmSync } from "../src/safe-fs.js";
 
 type ModelRun = ReturnType<typeof workloadStore.parseWorkload>;
@@ -475,6 +476,100 @@ describe("handoverKillModeProblem", () => {
   });
 
   test("launchd jobs carry no KillMode and pass", () => {
+    expect(
+      handoverKillModeProblem({
+        role: "controller",
+        name: LABEL,
+        explicit: false,
+        loaded: true,
+        active: true,
+        pid: MAIN_PID,
+        argv: [],
+        cgroup: null,
+        killMode: null,
+        cgroupProcs: null,
+        env: {},
+        stdoutPath: null,
+        journal: false,
+        plistPath: null,
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("#806 controller hand-over never relies on engine scopes", () => {
+  const flat = (s: string | null): string => (s ?? "").replaceAll(/\s+/g, " ");
+  const PHRASE = "the controller never launches model hosts in their own systemd scopes";
+
+  test("R1: the usage names the controller scope rule", () => {
+    expect(flat(HANDOVER_USAGE)).toContain(PHRASE);
+  });
+
+  test("R2: the usage drops the false engine-scope example", () => {
+    expect(flat(HANDOVER_USAGE)).not.toContain(
+      "for example when engines run in their own systemd scopes",
+    );
+    expect(flat(HANDOVER_USAGE)).not.toContain("(LLAMACTL_ENGINE_SCOPE)");
+  });
+
+  for (const killMode of ["mixed", "control-group"] as const) {
+    test(`R3: KillMode=${killMode} with another cgroup pid names the controller scope rule`, async () => {
+      const fake = fakeSystem({ killMode, cgroupProcs: [MAIN_PID, ENGINE_PID] });
+
+      const problem = await checkLocalController(workloadsDir, OPTIONS, fake.system);
+
+      expect(flat(problem)).toContain(PHRASE);
+      expect(flat(problem)).toContain(`KillMode=${killMode}`);
+      expect(flat(problem)).toContain("KillMode=process");
+      expect(flat(problem)).toContain(`pid ${String(ENGINE_PID)}`);
+      expect(flat(problem)).toContain(UNIT);
+    });
+  }
+
+  test("R4: an unreadable cgroup names the controller scope rule", async () => {
+    const fake = fakeSystem({ killMode: "mixed", cgroupProcs: null });
+
+    const problem = await checkLocalController(workloadsDir, OPTIONS, fake.system);
+
+    expect(flat(problem)).toContain(PHRASE);
+    expect(flat(problem)).toContain("cannot be read");
+    expect(flat(problem)).toContain("KillMode=process");
+  });
+
+  test("G1: a mixed unit whose cgroup holds only its main process still passes", async () => {
+    const fake = fakeSystem({ killMode: "mixed", cgroupProcs: [MAIN_PID] });
+
+    expect(await checkLocalController(workloadsDir, OPTIONS, fake.system)).toBeNull();
+    expect(mutatingExecs(fake.execs)).toEqual([]);
+  });
+
+  test("G2: the usage keeps the unwrapped main-process wording", () => {
+    expect(HANDOVER_USAGE).toContain("only its main process");
+  });
+
+  test("G3: the update kill-mode problem does not use controller wording", () => {
+    const problem = killModeProblem({
+      role: "agent",
+      name: "llamactl-agent.service",
+      explicit: false,
+      loaded: true,
+      active: true,
+      pid: MAIN_PID,
+      argv: [],
+      cgroup: CGROUP,
+      killMode: "mixed",
+      cgroupProcs: [MAIN_PID, ENGINE_PID],
+      env: {},
+      stdoutPath: null,
+      journal: false,
+      plistPath: null,
+    });
+
+    expect(problem).not.toBeNull();
+    expect(flat(problem)).not.toContain(PHRASE);
+  });
+
+  test("G4: a launchd-shaped service still has no hand-over kill-mode problem", () => {
     expect(
       handoverKillModeProblem({
         role: "controller",
