@@ -14,8 +14,9 @@
  * `runWet` for the cross-process window that remains). The wet run also passes
  * `operation.lifecycle` (the operation store plus a `groupOf` that reads the
  * `llamactl.io/residency-group` manifest label, falling back to the catalog
- * `residencyGroup` of the resolved target rel or the first hosted rel) into the
- * executor, so each stop
+ * `residencyGroup` of the resolved target rel or the first hosted rel through
+ * a canonical-first, then raw, `catalogResidencyGroupOf` lookup (#517), so the
+ * executor agrees with the planner) into the executor, so each stop
  * and start drives its `residency_states` row, a corroborated exclusive-group
  * occupant refuses the start, and a stale same-group occupant is reconciled only
  * when it is a `ready` row that `args.isProvenDown` proves down.
@@ -33,7 +34,7 @@
 import type { ResidencyLeases } from "@llamactl/core/residency/leases";
 import type { OkPlan } from "@llamactl/core/residency/planner";
 
-import { catalog, server as serverMod, target as targetMod } from "@llamactl/core";
+import { server as serverMod } from "@llamactl/core";
 import { randomUUID } from "node:crypto";
 
 import type { ResidencyPlan } from "./procedures.js";
@@ -48,7 +49,7 @@ import {
   saveWorkload,
   withWorkloadsMutex,
 } from "../workload/store.js";
-import { residencyGroupLabelOf } from "./coordinator.js";
+import { catalogResidencyGroupOf, residencyGroupLabelOf } from "./coordinator.js";
 import {
   executeProfileSwitch,
   type ProfileSwitchExecutionReport,
@@ -465,10 +466,9 @@ function defaultApplyProfileLog(line: string): void {
 
 // The exclusive residency group a workload belongs to: the manifest's
 // `llamactl.io/residency-group` label takes priority; when there is no label,
-// a ModelRun (kind !== "ModelHost") takes the catalog `residencyGroup` of
-// `targetMod.resolveTarget(manifest.spec.target.value)`, and a ModelHost takes
-// the catalog `residencyGroup` of `manifest.spec.hostedModels[0]?.rel`. A null
-// resolve, an uncatalogued rel, a missing manifest or any throw returns
+// the catalog fallback is canonical-first, then raw, via
+// catalogResidencyGroupOf (#517), so the executor agrees with the planner. A
+// null resolve, an uncatalogued rel, a missing manifest or any throw returns
 // undefined, so a switch never aborts on the lookup.
 function residencyGroupOf(workloadsDir: string, workload: string): string | undefined {
   try {
@@ -477,18 +477,11 @@ function residencyGroupOf(workloadsDir: string, workload: string): string | unde
     if (label !== undefined) {
       return label;
     }
-    if (manifest.kind === "ModelHost") {
-      const rel = manifest.spec.hostedModels[0]?.rel;
-      if (rel === undefined) {
-        return undefined;
-      }
-      return catalog.findByRel(rel)?.residencyGroup;
-    }
-    const resolved = targetMod.resolveTarget(manifest.spec.target.value);
-    if (resolved === null) {
-      return undefined;
-    }
-    return catalog.findByRel(resolved)?.residencyGroup;
+    return catalogResidencyGroupOf(
+      manifest.kind === "ModelHost"
+        ? { kind: "ModelHost", manifest }
+        : { kind: "ModelRun", manifest },
+    );
   } catch {
     return undefined;
   }
