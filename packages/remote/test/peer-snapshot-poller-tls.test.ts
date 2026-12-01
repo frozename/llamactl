@@ -137,7 +137,7 @@ describe("peer snapshot native response cleanup", () => {
   });
 
   for (const tls of [false, true]) {
-    test(`consumes successful ${tls ? "TLS" : "HTTP"} snapshots and reuses the connection`, async () => {
+    test(`consumes successful ${tls ? "TLS" : "HTTP"} snapshots on separate connections`, async () => {
       const f = await fixture(tls, 200, false);
       try {
         for (let i = 0; i < 2; i += 1) {
@@ -150,7 +150,7 @@ describe("peer snapshot native response cleanup", () => {
         await settleClosed(f.stats);
         expect(f.stats.completed).toBe(2);
         expect(f.stats.disconnected).toBe(0);
-        expect(f.ports.size).toBe(1);
+        expect(f.ports.size).toBe(2);
       } finally {
         await f.stop();
       }
