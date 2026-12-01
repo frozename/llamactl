@@ -236,6 +236,9 @@ describe("#557 libosmos worker doc", () => {
     expect(section).toContain("`osmos-serve`");
     expect(section).toContain("symlink");
     expect(section).toContain("validateSpec");
+    expect(section).toContain(
+      "so `osmos-serve` must be an executable regular file beside the real `osmos-api`, not merely beside the path a manifest names",
+    );
     expect(SRC).toContain('"osmos-serve"');
   });
 });

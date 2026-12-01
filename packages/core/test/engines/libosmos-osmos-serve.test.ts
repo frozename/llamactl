@@ -130,6 +130,75 @@ describe("libosmos osmos-serve sibling validation", () => {
     });
   });
 
+  test("R5: validateSpec refuses a dangling osmos-serve symlink", () => {
+    const binaryDir = join(dir, "r5-a");
+    const binary = writeOsmosApi(binaryDir);
+    symlinkSync(join(dir, "r5-missing-target"), join(binaryDir, "osmos-serve"));
+
+    expectOsmosServeRefusal(binary);
+  });
+
+  test("G5: validateSpec accepts an osmos-serve symlink to an executable regular file", () => {
+    const binaryDir = join(dir, "g5-a");
+    const targetDir = join(dir, "g5-b");
+    const binary = writeOsmosApi(binaryDir);
+    mkdirSync(targetDir, { recursive: true });
+    const target = join(targetDir, "osmos-serve-real");
+    writeFileSync(target, STUB, { mode: 0o755 });
+    chmodSync(target, 0o755);
+    symlinkSync(target, join(binaryDir, "osmos-serve"));
+
+    expect(adapter!.validateSpec(specFor(binary))).toEqual({ ok: true });
+  });
+
+  test("G6: validateSpec keeps the extraArgs refusal ahead of osmos-serve", () => {
+    const binaryDir = join(dir, "g6-a");
+    const binary = writeOsmosApi(binaryDir);
+
+    const result = adapter!.validateSpec({
+      ...specFor(binary),
+      extraArgs: ["--max-context", "65536", "--overlay", "x"],
+    });
+    expect(result).toEqual({
+      ok: false,
+      error: expect.stringContaining("not an osmos-api setting: --overlay") as string,
+    });
+    if (result.ok) throw new Error("expected validation failure");
+    expect(result.error).not.toContain("osmos-serve");
+  });
+
+  test("G7: validateSpec keeps the readiness refusal ahead of osmos-serve", () => {
+    const binaryDir = join(dir, "g7-a");
+    const binary = writeOsmosApi(binaryDir);
+
+    expect(
+      adapter!.validateSpec({
+        ...specFor(binary),
+        readiness: { path: "/v1/models" },
+      }),
+    ).toEqual({
+      ok: false,
+      error:
+        'libosmos readiness may only add to the built-in GET /health 200 {"status":"ok"} gate, not replace it',
+    });
+  });
+
+  test("G8: validateSpec keeps the split-shard refusal ahead of osmos-serve", () => {
+    const binaryDir = join(dir, "g8-a");
+    const binary = writeOsmosApi(binaryDir);
+    const second =
+      "DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ1_M/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00002-of-00005.gguf";
+
+    const result = adapter!.validateSpec({
+      ...specFor(binary),
+      hostedModels: [{ rel: second }],
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected validation failure");
+    expect(result.error).toContain("first shard");
+    expect(result.error).not.toContain("osmos-serve");
+  });
+
   test("G4: validateSpec keeps the osmos-api binary-name refusal ahead of osmos-serve", () => {
     const binaryDir = join(dir, "g4-a");
     mkdirSync(binaryDir, { recursive: true });
