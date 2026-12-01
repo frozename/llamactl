@@ -22,7 +22,8 @@ import { existsSync } from "../safe-fs.js";
 import { liveLockHolder } from "../workload/lock.js";
 import { listModelHosts } from "../workload/modelhost-store.js";
 import { defaultWorkloadsDir } from "../workload/store.js";
-import { createNativeOmlxOwner } from "./omlx-native-owner.js";
+import { prepareOmlxOwnerReattachment } from "./modelhost.js";
+import { createNativeOmlxOwner, type OmlxOwnerRegistration } from "./omlx-native-owner.js";
 import { registerManagedColdModelRuns } from "./register-managed-cold-modelruns.js";
 import { type RunningAgent, type StartAgentOptions, startAgentServer } from "./serve.js";
 
@@ -152,6 +153,30 @@ async function verifyOwnerActivation(
   if (refusal !== undefined) throw new Error(refusal);
 }
 
+async function stageNativeOmlxReattachments(
+  owner: ReturnType<typeof stageNativeOmlxOwner>,
+  prior: boolean,
+  resolved: ReturnType<typeof resolveEnv>,
+  verify: () => Promise<void>,
+): Promise<() => void> {
+  if (owner === undefined || !prior) return () => undefined;
+  const registrations: OmlxOwnerRegistration[] = [];
+  for (const manifest of listModelHosts(defaultWorkloadsDir(), () => undefined)) {
+    try {
+      const registration = await prepareOmlxOwnerReattachment(manifest, resolved, owner);
+      if (registration !== undefined) registrations.push(registration);
+    } catch {
+      // A missing launch input leaves this private route closed.
+    }
+  }
+  await verify();
+  return () => {
+    for (const registration of registrations) {
+      if (registration.verifyLaunchInputs() && registration.current()) owner.register(registration);
+    }
+  };
+}
+
 export async function startManagedAgentServer(
   opts: StartAgentOptions,
   nodeName: string | undefined,
@@ -203,6 +228,7 @@ export async function startManagedAgentServer(
     authority = runtime.authority;
     nativeOwner?.configureParking({
       authority: runtime.authority,
+      journalIdentity: journals.identity,
       readLimits: () => runtime.readNativeWakeLimits(),
       readInferenceHold: (name) => inferenceHolds.state(name),
       verifyOwner: (workload) =>
@@ -227,6 +253,15 @@ export async function startManagedAgentServer(
       checkOtherWorkloads,
       journals.verify,
     );
+    const attach = await stageNativeOmlxReattachments(
+      nativeOwner,
+      journals.prior,
+      resolved,
+      async () => {
+        checkOtherWorkloads();
+        await verifyOwnerActivation(runtime, checkOtherWorkloads);
+      },
+    );
     const running = startAgentServer({
       ...opts,
       ...cold,
@@ -238,6 +273,7 @@ export async function startManagedAgentServer(
       selectManagedEngineReadiness: nativeOwner?.readiness,
       ...(deps.ownerActivity === undefined ? {} : { managedOwnerActivity: deps.ownerActivity }),
     });
+    attach();
     const swapMonitor = setInterval(runtime.refreshQuietSwapProof, QUIET_SWAP_WINDOW_MS).unref();
     return {
       ...running,

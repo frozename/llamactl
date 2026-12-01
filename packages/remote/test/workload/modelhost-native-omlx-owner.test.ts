@@ -7,6 +7,7 @@ import {
 } from "@llamactl/core/engines/state";
 import { resolveEnv } from "@llamactl/core/env";
 import { getResidencyLeaseRegistry } from "@llamactl/core/residency/leases";
+import { managedRuntimeMarker } from "@llamactl/core/residency/managed-runtime";
 import { expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
@@ -15,6 +16,7 @@ import type { RunningAgent } from "../../src/server/serve.js";
 
 import { envForTemp, makeTempRuntime } from "../../../core/test/helpers.js";
 import { currentWorkerRpcHost } from "../../src/inference/procedures.js";
+import { createDurableInferenceHolds } from "../../src/residency/inference-holds.js";
 import { enterManagedOperatorAction } from "../../src/residency/managed-operator-control.js";
 import {
   existsSync,
@@ -22,7 +24,9 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "../../src/safe-fs.js";
@@ -83,6 +87,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def owner_request(self):
+        if Path(self.server.base, "rotate-inference-key").exists():
+            return False
         return self.headers.get("Authorization") == "Bearer " + self.server.key
 
     def do_GET(self):
@@ -1036,3 +1042,225 @@ test("a persisted private ModelHost cannot signal an unverified replacement PID"
     temp.cleanup();
   }
 });
+
+test.each([
+  { cache: "with prefix cache", extraArgs: [] },
+  { cache: "without prefix cache", extraArgs: ["--no-cache"] },
+])(
+  "replacement owner serves the original private oMLX engine $cache after its launcher exits",
+  async ({ extraArgs }) => {
+    const temp = makeTempRuntime();
+    const desiredDir = join(temp.devStorage, "desired");
+    const managedBase = join(temp.runtimeDir, "workloads", workload, ".omlx", "managed-cache");
+    const loadWitness = join(managedBase, "load-witness");
+    const bootWitness = join(managedBase, "boot-witness");
+    const socket = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const port = Number(socket.url.port);
+    await socket.stop();
+    const operationsPath = join(temp.devStorage, "operations.sqlite");
+    const fixtureEnv = {
+      ...process.env,
+      ...envForTemp(temp),
+      LLAMACTL_MODELS_DIR: temp.modelsDir,
+      LLAMACTL_RUNTIME_DIR: temp.runtimeDir,
+      LLAMACTL_WORKLOADS_DIR: desiredDir,
+      LLAMACTL_RESIDENCY_STORE: operationsPath,
+      LLAMACTL_UNIFIED_PROXY: "0",
+      LLAMA_CPP_HOST: "127.0.0.1",
+      LLAMA_CPP_PORT: String(port),
+    };
+    const runOwner = async (
+      mode: "launch" | "reattach" | "cycle",
+    ): Promise<{
+      ownerPid: number;
+      enginePid: number;
+      generations: unknown;
+      catalog: unknown;
+      status: number;
+      completion: unknown;
+      parked?: unknown;
+      resumed?: unknown;
+    }> => {
+      const fixture = new URL("./modelhost-native-omlx-owner-process.ts", import.meta.url).pathname;
+      const child = Bun.spawn([process.execPath, fixture, mode], {
+        env: fixtureEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [exitCode, stdout, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ]);
+      if (exitCode !== 0) throw new Error(`isolated owner exited ${String(exitCode)}: ${stderr}`);
+      return JSON.parse(stdout) as Awaited<ReturnType<typeof runOwner>>;
+    };
+    try {
+      const binary = makeEngine(temp.devStorage, false);
+      const modelDir = join(temp.modelsDir, model);
+      mkdirSync(modelDir, { recursive: true });
+      writeFileSync(join(modelDir, "weights.safetensors"), "fake weights");
+      const manifest = ModelHostManifestSchema.parse({
+        apiVersion: "llamactl/v1",
+        kind: "ModelHost",
+        metadata: { name: workload },
+        spec: {
+          engine: "omlx",
+          node: "local",
+          binary,
+          endpoint: { host: "127.0.0.1", port },
+          hostedModels: [{ rel: model }],
+          resources: { expectedMemoryGiB: 8 },
+          omlxCacheEpoch: 0,
+          extraArgs,
+          omlxNativeResidency: "v0.8.4",
+          readiness: { path: "/api/status", expectJson: { version: "0.8.4" } },
+          timeoutSeconds: 8,
+        },
+      });
+      saveModelHost(manifest, desiredDir);
+      const initial = await runOwner("launch");
+      const serving = {
+        catalog: { data: [expect.objectContaining({ id: model })] },
+        status: 200,
+        completion: { id: "fixture-private-inference" },
+      };
+      expect(initial).toMatchObject(serving);
+      expect(readFileSync(loadWitness, "utf8")).toBe(String(initial.enginePid));
+      let loadTime = statSync(loadWitness, { bigint: true }).mtimeNs;
+      expect(initial.generations).toEqual([
+        expect.objectContaining({ workload, kind: "ModelHost" }),
+      ]);
+      const checkReattachment = async (): Promise<void> => {
+        const replacement = await runOwner("reattach");
+        expect(replacement.ownerPid).not.toBe(initial.ownerPid);
+        expect(replacement).toMatchObject({
+          ...serving,
+          enginePid: initial.enginePid,
+          generations: initial.generations,
+        });
+        expect(statSync(loadWitness, { bigint: true }).mtimeNs).toBe(loadTime);
+      };
+      const checkRefusal = async (): Promise<void> => {
+        const refused = await runOwner("reattach");
+        expect(refused).toMatchObject({
+          catalog: { data: [] },
+          status: 503,
+          enginePid: initial.enginePid,
+        });
+        expect(statSync(loadWitness, { bigint: true }).mtimeNs).toBe(loadTime);
+      };
+
+      await checkReattachment();
+      const cycle = await runOwner("cycle");
+      expect(cycle).toMatchObject({
+        ...serving,
+        enginePid: initial.enginePid,
+        generations: initial.generations,
+        parked: { kind: "parked", chargedGiB: 8 },
+        resumed: { kind: "loaded" },
+      });
+      loadTime = statSync(loadWitness, { bigint: true }).mtimeNs;
+      expect((await fetch(`http://127.0.0.1:${String(port)}/v1/models`)).status).toBe(401);
+      const receiptPath = join(managedBase, "llamactl-native-owner.json");
+      const originalReceipt = readFileSync(receiptPath, "utf8");
+      rmSync(receiptPath);
+      await checkRefusal();
+      writeFileSync(receiptPath, originalReceipt, { mode: 0o600 });
+      const receipt = JSON.parse(originalReceipt) as Record<string, unknown>;
+      for (const invalidated of ["journal", "generation", "credential", "proof"]) {
+        writeFileSync(receiptPath, JSON.stringify({ ...receipt, [invalidated]: "0".repeat(64) }));
+        await checkRefusal();
+      }
+      writeFileSync(receiptPath, originalReceipt);
+
+      const marker = managedRuntimeMarker(temp.runtimeDir);
+      const originalMarker = marker + ".original";
+      renameSync(marker, originalMarker);
+      try {
+        writeFileSync(marker, readFileSync(originalMarker), { mode: 0o600 });
+        await checkRefusal();
+      } finally {
+        renameSync(originalMarker, marker);
+      }
+      const holds = createDurableInferenceHolds({
+        path: operationsPath,
+        verifyJournal: () => undefined,
+      });
+      const priorHold = holds.begin(workload);
+      if (priorHold === undefined) throw new Error("could not stage a prior fixture hold");
+      try {
+        await checkRefusal();
+      } finally {
+        expect(priorHold.confirmCompletion()).toBe(true);
+      }
+
+      const settingsPath = join(managedBase, "settings.json");
+      const settings = readFileSync(settingsPath, "utf8");
+      writeFileSync(
+        settingsPath,
+        settings.replace(/"secret_key":"[a-f0-9]{64}"/, `"secret_key":"${"0".repeat(64)}"`),
+      );
+      await checkRefusal();
+      writeFileSync(settingsPath, settings);
+      const rotated = join(managedBase, "rotate-inference-key");
+      writeFileSync(rotated, "");
+      await checkRefusal();
+      rmSync(rotated);
+
+      saveModelHost({ ...manifest, spec: { ...manifest.spec, timeoutSeconds: 9 } }, desiredDir);
+      await checkRefusal();
+      saveModelHost(manifest, desiredDir);
+      await checkReattachment();
+
+      const profilesPath = join(managedBase, "model_profiles.json");
+      writeFileSync(profilesPath, "{}");
+      await checkRefusal();
+      rmSync(profilesPath);
+      const views = join(managedBase, "cache-models");
+      const view = readdirSync(views)[0];
+      if (view === undefined) throw new Error("fixture has no isolated model symlink");
+      const link = join(views, view, model);
+      const alternate = join(temp.modelsDir, "alternate");
+      mkdirSync(alternate);
+      writeFileSync(join(alternate, "weights.safetensors"), "modified weights");
+      rmSync(link);
+      symlinkSync(alternate, link);
+      await checkRefusal();
+      rmSync(link);
+      symlinkSync(modelDir, link);
+      await checkReattachment();
+
+      writeFileSync(join(managedBase, "release-listener"), "");
+      const released = join(managedBase, "listener-released");
+      for (let i = 0; i < 100 && !existsSync(released); i++) await Bun.sleep(10);
+      expect(existsSync(released)).toBe(true);
+      const replacementRequests: boolean[] = [];
+      const listener = Bun.serve({
+        hostname: "127.0.0.1",
+        port,
+        fetch(request) {
+          replacementRequests.push(request.headers.has("authorization"));
+          return Response.json({ version: "0.8.4" });
+        },
+      });
+      try {
+        await checkRefusal();
+        expect(replacementRequests).toEqual([]);
+      } finally {
+        await listener.stop(true);
+      }
+    } finally {
+      if (existsSync(bootWitness)) {
+        const pid = Number(readFileSync(bootWitness, "utf8"));
+        try {
+          process.kill(pid, "SIGTERM");
+        } catch {
+          // The isolated owner can already have reaped a refused launch.
+        }
+      }
+      temp.cleanup();
+    }
+  },
+  30000,
+);
