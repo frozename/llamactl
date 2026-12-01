@@ -287,9 +287,10 @@ Part of #522. `runCatalog` in `packages/cli/src/commands/catalog.ts` dispatches
 the five catalog subcommands — `list`, `status`, `add`, `promote` and
 `promotions` — after `extractGlobalFlags` in `packages/cli/src/dispatcher.ts`
 has taken `--node` and `--context` out of argv. The global flags are removed
-wherever they sit, so a subcommand never sees them. That means only `catalog
-list` fans out for `--node all`; `status`, `add`, `promote` and `promotions`
-do not treat `--node all` as a fan-out.
+wherever they sit before any `--`, so a subcommand never sees one placed
+there; the scan stops at `--`, which passes through with everything after it.
+That means only `catalog list` fans out for `--node all`; `status`, `add`,
+`promote` and `promotions` do not treat `--node all` as a fan-out.
 
 `llamactl catalog` with no subcommand, or with `help`, `-h` or `--help`,
 prints the catalog usage on stdout and exits 0. Any other subcommand prints

@@ -58,6 +58,21 @@ describe("#522 catalog subcommand help and argument handling", () => {
     expect(dispatcherSrc).toContain("export function extractGlobalFlags(");
   });
 
+  test("T2b: global flags are removed only before a `--`", () => {
+    const s = section();
+
+    const body = flat(enclosingBody(dispatcherSrc, "export function extractGlobalFlags("));
+    expect(body, "extractGlobalFlags body").not.toBe("");
+    expect(body, "the scan stops at --").toContain(
+      'if (arg === "--") { rest.push(...argv.slice(i)); break; }',
+    );
+
+    expectNeedles(s, [
+      "The global flags are removed wherever they sit before any `--`",
+      "the scan stops at `--`, which passes through with everything after it",
+    ]);
+  });
+
   test("T3: catalog help and unknown subcommand refusals are documented", () => {
     const s = section();
 
@@ -76,12 +91,17 @@ describe("#522 catalog subcommand help and argument handling", () => {
       expect(at, `${needle} before the success return`).toBeLessThan(returnZeroAt);
     }
 
+    const flatBody = flat(body);
+    expect(flatBody, "help writes usage on stdout and exits 0").toContain(
+      'case "help": process.stdout.write(USAGE); return 0;',
+    );
+    expect(flatBody, "unknown subcommand writes on stderr and exits 1").toContain(
+      "default: process.stderr.write(`Unknown catalog subcommand: ${sub}\\n\\n${USAGE}`); return 1;",
+    );
+
     expectNeedles(s, [
-      "`Unknown catalog subcommand: <subcommand>`",
-      "blank line",
-      "on stderr",
-      "exits 0",
-      "exits 1",
+      "with `help`, `-h` or `--help`, prints the catalog usage on stdout and exits 0",
+      "prints `Unknown catalog subcommand: <subcommand>`, a blank line, then the usage, all on stderr, and exits 1",
       "`unpromote`",
       "`remove`",
       "`catalog unpromote`",
@@ -112,12 +132,27 @@ describe("#522 catalog subcommand help and argument handling", () => {
     expect(body).toContain('flags.has("--json")');
     expect(body).not.toContain('"-h"');
 
+    const flatBody = flat(body);
+    expect(flatBody, "single-dash args are positional").toContain(
+      'if (arg.startsWith("--")) flags.add(arg); else if (!rel) rel = arg;',
+    );
+    expect(flatBody, "extra positional on stderr, exit 1").toContain(
+      "process.stderr.write(`Unexpected extra argument: ${arg}\\n`); return 1;",
+    );
+    expect(flatBody, "missing rel usage on stderr, exit 1").toContain(
+      "process.stderr.write(`Usage: llamactl catalog status <rel> [--json]\\n`); return 1;",
+    );
+    expect(flatBody, "text report path exits 0").toContain("printStatusReport(report); return 0;");
+    const printBody = enclosingBody(cliSrc, "function printStatusReport(");
+    expect(printBody, "text report writes on stdout").toContain("process.stdout.write(");
+    expect(printBody, "text report writes on stdout").not.toContain("process.stderr");
+
     expectNeedles(s, [
-      "`catalog status -h`",
-      "`catalog=none`",
-      "silently ignored",
-      "`Unexpected extra argument: <arg>`",
-      "`Usage: llamactl catalog status <rel> [--json]`",
+      "`--help`, `--tsv` and any other `--` flag are therefore silently ignored",
+      "A single-dash argument is positional, so `catalog status -h` reads `-h` as the rel and prints its report: `catalog=none`",
+      "because the rel has no `/`. It then exits 0.",
+      "A second positional prints `Unexpected extra argument: <arg>` on stderr with no `catalog status:` prefix and exits 1",
+      "it prints `Usage: llamactl catalog status <rel> [--json]` on stderr and exits 1",
     ]);
   });
 
@@ -130,8 +165,20 @@ describe("#522 catalog subcommand help and argument handling", () => {
     expect(body).toContain('getGlobals().nodeName ?? ""');
     expect(body).not.toContain('"--json"');
 
+    const flatBody = flat(body);
+    expect(flatBody, "promotions help on stdout, exit 0").toContain(
+      'if (args.includes("-h") || args.includes("--help")) { process.stdout.write(USAGE); return 0; }',
+    );
+    expect(flatBody, "remote failure on stderr, exit 1").toContain(
+      "failed: ${(err as Error).message}\\n`, ); return 1;",
+    );
+    expect(flatBody, "remote failure on stderr").toContain(
+      "process.stderr.write( `promotions: remote call to '",
+    );
+
     expectNeedles(s, [
-      "`promotions: remote call to '<node>' failed: <message>`",
+      "`-h` or `--help` anywhere in its arguments prints the full catalog usage on stdout and exits 0",
+      "prints `promotions: remote call to '<node>' failed: <message>` on stderr and exits 1",
       "`--json`",
       "no JSON form",
       "default node",
