@@ -270,15 +270,20 @@ function ctxFromModelsPayload(payload: unknown, modelName: string): number | nul
   return null;
 }
 
-async function resolveModelCtx(run: PerfSuiteRun): Promise<number | null> {
+async function resolveModelCtx(
+  run: PerfSuiteRun,
+): Promise<{ readonly ctx: number | null; readonly unknownReason?: string }> {
   const explicit = run.opts.ctx ?? null;
-  if (explicit !== null && explicit > 0) return explicit;
+  if (explicit !== null && explicit > 0) return { ctx: explicit };
   const fromProvenance = run.opts.provenance.ctx;
-  if (fromProvenance !== null && fromProvenance > 0) return fromProvenance;
+  if (fromProvenance !== null && fromProvenance > 0) return { ctx: fromProvenance };
   try {
-    return ctxFromModelsPayload(await run.client.listModels(), run.opts.model_name);
-  } catch {
-    return null;
+    return { ctx: ctxFromModelsPayload(await run.client.listModels(), run.opts.model_name) };
+  } catch (err) {
+    return {
+      ctx: null,
+      unknownReason: `model context unknown: /v1/models failed: ${readerErrorMessage(err)}`,
+    };
   }
 }
 
@@ -306,6 +311,7 @@ async function runPrefillSize(
   run: PerfSuiteRun,
   ctx: number | null,
   step: { tokens: number; metricName: string },
+  ctxUnknownReason: string | undefined,
 ): Promise<void> {
   const { tokens, metricName } = step;
   // `tokens` counts content tokens only; BOS/special tokens are excluded
@@ -317,7 +323,7 @@ async function runPrefillSize(
       return;
     }
     if (ctx === null) {
-      run.record(metricName, unavailableMetric("model context unknown"));
+      run.record(metricName, unavailableMetric(ctxUnknownReason ?? "model context unknown"));
       return;
     }
     // The token-exact build runs before the context guard so a missing or
@@ -349,9 +355,12 @@ async function runPrefillSize(
   });
 }
 
-async function runPrefillPhase(run: PerfSuiteRun, ctx: number | null): Promise<void> {
+async function runPrefillPhase(
+  run: PerfSuiteRun,
+  modelCtx: { readonly ctx: number | null; readonly unknownReason?: string },
+): Promise<void> {
   for (const step of PREFILL_STEPS) {
-    await runPrefillSize(run, ctx, step);
+    await runPrefillSize(run, modelCtx.ctx, step, modelCtx.unknownReason);
     run.observeGtt(await readPeakGtt(run.opts.readers, run.opts.readerReasons));
   }
 }
@@ -589,8 +598,8 @@ export async function runPerfSuite(db: Database, opts: PerfSuiteOptions): Promis
   const run = createPerfSuiteRun(db, opts);
   const io0 = await run.sampleIo();
   await runLoadPhase(run);
-  const ctx = await resolveModelCtx(run);
-  await runPrefillPhase(run, ctx);
+  const modelCtx = await resolveModelCtx(run);
+  await runPrefillPhase(run, modelCtx);
   await runDecodePhase(run);
   await runConcurrencyPhase(run);
   await runIoPhase(run, io0);
