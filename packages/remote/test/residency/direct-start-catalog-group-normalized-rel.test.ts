@@ -12,7 +12,9 @@ import { setResidencyLeaseRegistry } from "@llamactl/core/residency/leases";
 import { setSessionRefcountRegistry } from "@llamactl/core/residency/sessions";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+
+import type { ManagedLaunchAdmission } from "../../src/residency/managed-launch-admission.js";
 
 import { RESIDENCY_APPLY_PROFILE_FENCE_OWNER } from "../../src/residency/apply-profile.js";
 import {
@@ -183,8 +185,20 @@ async function startWorkload(workload: string, manifest?: HostManifest): Promise
   return result;
 }
 
-async function startRun(workload: string, target: string): Promise<RunStartResult> {
-  const stream = await router.createCaller({}).serverStart({ workload, target });
+async function startRun(
+  workload: string,
+  target: string,
+  managed?: ManagedLaunchAdmission,
+): Promise<RunStartResult> {
+  const stream = await router
+    .createCaller(managed === undefined ? {} : { managedLaunchAdmission: managed })
+    .serverStart({
+      workload,
+      target,
+      ...(managed === undefined
+        ? {}
+        : { binary: fakeBinary, endpoint: { host: "127.0.0.1", port: nextPort++ } }),
+    });
   let result: RunStartResult | undefined;
   for await (const event of stream) {
     const done = event as { type?: string; result?: RunStartResult } | null;
@@ -360,6 +374,25 @@ describe("direct start catalog residency-group normalized rels", () => {
     expect(result.ok).toBe(false);
     expect(result.error ?? "").toMatch(/^Model file not found:/);
     expect(readState(name)).toMatchObject({ state: "failed", group: GROUP });
+  });
+
+  test("R6: a managed ModelRun uses the canonical catalog group for its pinned target", async () => {
+    const name = "glm-managed-run-dot";
+    const modelPath = join(root, "models", GLM_REL);
+    mkdirSync(dirname(modelPath), { recursive: true });
+    writeFileSync(modelPath, "fixture");
+    writeRun(name, DOT_REL);
+    seed([{ model: "peer-qwen", target: "ready", group: GROUP }]);
+    const managed: ManagedLaunchAdmission = {
+      async run(_request, _signal, start) {
+        return await start(
+          () => undefined,
+          () => "UnexpectedSpawn",
+        );
+      },
+    };
+
+    expectRunRefusal(await startRun(name, DOT_REL, managed), name);
   });
 
   test("F2: the canonical builtin row wins over an ungrouped custom row keyed on the raw spelling", async () => {

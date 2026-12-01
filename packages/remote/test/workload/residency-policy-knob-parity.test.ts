@@ -5,7 +5,9 @@
 // (`RESIDENCY_POLICY_KNOBS` / `effectiveResidencyPolicy`) and the ranking input
 // copy (`toPartialResidencyPolicy`). This pins every list to one canonical set,
 // pins each knob's schema domain against the resolver's domain, and pins the
-// defaults, so a new or retuned knob has to move all four lists at once.
+// defaults, so a new or retuned shared knob has to move all four lists at
+// once. The managed owner's platform swap allowances belong to the schema
+// and managed admission, outside the shared core policy.
 //
 // `Knob` is derived from the core `ResidencyPolicy` interface, so a knob added
 // there breaks the pinned `Record<Knob, number>` tables at typecheck time
@@ -148,8 +150,15 @@ describe("#519 residency knob lists", () => {
     expect(new Set(RESIDENCY_POLICY_KNOBS).size).toBe(KNOBS.length);
   });
 
-  test("the NodeRun schema accepts exactly the canonical knobs and nothing else", () => {
-    expect(sorted(Object.keys(ResidencyPolicySchema.shape))).toEqual(sorted(KNOBS));
+  test("the NodeRun schema accepts the shared knobs and the managed swap allowances", () => {
+    const allowances = { maxQuietSwapMiB: 192, maxQuietDarwinSwapMiB: 3_072 };
+    expect(sorted(Object.keys(ResidencyPolicySchema.shape))).toEqual(
+      sorted([...KNOBS, ...Object.keys(allowances)]),
+    );
+    const parsed = ResidencyPolicySchema.parse(allowances);
+    expect(parsed).toEqual(allowances);
+    expect(rankingPolicy(parsed)).toEqual({});
+    expect(effectiveResidencyPolicy(parsed)).toEqual(effectiveResidencyPolicy(undefined));
     expect(ResidencyPolicySchema.safeParse({ bogusKnob: 1 }).success).toBe(false);
   });
 
