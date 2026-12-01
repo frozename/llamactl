@@ -14,6 +14,13 @@ process identity can corroborate it during status and teardown. The endpoint
 host must be exactly `127.0.0.1`: osmos-api binds IPv4 through `inet_pton`, so
 `localhost` and `::1` are refused even though other engines accept them.
 
+osmos-api starts the model by exec-ing `osmos-serve` from the directory of its
+own resolved binary, with any symlink followed, and `--engine` is adapter-owned,
+so `osmos-serve` must be an executable regular file beside the real `osmos-api`,
+not merely beside the path a manifest names. A missing, non-regular or
+non-executable `osmos-serve` is refused at `validateSpec`, before the manifest is
+saved or a prior host is reaped.
+
 ## Model and identity
 
 - Exactly one hosted model, and its `rel` must name a `.gguf` file.
