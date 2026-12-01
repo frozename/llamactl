@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { saveWorkload } from "../../remote/src/workload/store.js";
 import { mkdtempSync, rmSync } from "../src/safe-fs.js";
 import { buildMcpServer } from "../src/server.js";
 
@@ -100,6 +101,30 @@ function bindIdle(sessionId: string, workload: string): void {
   reg.release(sessionId, acquired.generation);
 }
 
+function seedModelRunFixture(): void {
+  saveWorkload(
+    {
+      apiVersion: "llamactl/v1",
+      kind: "ModelRun",
+      metadata: { name: "gemma4-run-a", labels: {}, annotations: {} },
+      spec: {
+        node: "local",
+        enabled: true,
+        target: { kind: "rel", value: "acme/model-run.gguf" },
+        extraArgs: [],
+        workers: [],
+        restartPolicy: "Always",
+        resources: { expectedMemoryGiB: 12 },
+        endpoint: { host: "127.0.0.1", port: 8183 },
+        timeoutSeconds: 60,
+        gateway: false,
+        allowExternalBind: false,
+      },
+    },
+    join(runtimeDir, "workloads"),
+  );
+}
+
 describe("llamactl.residency.forceUnload session release (#520)", () => {
   test("R1 listing: describes the session release contract", async () => {
     const { client } = await connected();
@@ -110,13 +135,19 @@ describe("llamactl.residency.forceUnload session release (#520)", () => {
     const description = tool?.description ?? "";
     expect(description).toContain("drops every session bound to the workload");
     expect(description).toContain("releasedSessions");
+    expect(description).toContain("residencyForceUnloadPreview");
+    expect(description).toContain("wouldRevoke");
     expect(description).toContain("wouldReleaseSessions");
-    expect(description).toContain("sessionsDetail");
+    expect(description).toContain("Unavailable");
+    expect(description).toContain("UnknownWorkload");
+    expect(description).toContain("DrainInProgress");
+    expect(description).toContain("AlreadyUnloaded");
     expect(description).toContain("llamactl.residency.releaseSession");
-    expect(description).toContain("releases nothing");
+    expect(description).not.toContain("sessionsDetail");
   });
 
   test("R2 dry run: lists bound sessions without releasing them", async () => {
+    seedModelRunFixture();
     const { client } = await connected();
     bindIdle("s1", "gemma4-run-a");
     bindIdle("s2", "other-run");
@@ -129,8 +160,14 @@ describe("llamactl.residency.forceUnload session release (#520)", () => {
 
     expect(result.isError).toBeFalsy();
     const parsed = parsedText(result);
+    expect(parsed["ok"]).toBe(true);
+    expect(parsed["dryRun"]).toBe(true);
+    expect(parsed["kind"]).toBe("modelrun");
+    expect(parsed["source"]).toBe("operator");
+    expect(parsed["reason"]).toBe("drill");
+    expect(parsed["wouldRevoke"]).toEqual([]);
     expect(parsed["wouldReleaseSessions"]).toEqual(["s1"]);
-    expect(parsed["wouldForceUnload"]).toEqual({ workload: "gemma4-run-a", reason: "drill" });
+    expect(parsed["wouldForceUnload"]).toBeUndefined();
     expect(reg.activeSessions("gemma4-run-a")).toEqual(["s1"]);
     expect(reg.activeSessions("other-run")).toEqual(["s2"]);
     const leaseSnapshot = leases.snapshot("gemma4-run-a");
@@ -139,6 +176,7 @@ describe("llamactl.residency.forceUnload session release (#520)", () => {
   });
 
   test("R3 dry run: no session registry previews an empty session list", async () => {
+    seedModelRunFixture();
     const { client } = await connected();
     setSessionRefcountRegistry(null);
 
@@ -149,10 +187,16 @@ describe("llamactl.residency.forceUnload session release (#520)", () => {
     });
 
     expect(result.isError).toBeFalsy();
-    expect(parsedText(result)["wouldReleaseSessions"]).toEqual([]);
+    const parsed = parsedText(result);
+    expect(parsed["ok"]).toBe(true);
+    expect(parsed["dryRun"]).toBe(true);
+    expect(parsed["kind"]).toBe("modelrun");
+    expect(parsed["wouldRevoke"]).toEqual([]);
+    expect(parsed["wouldReleaseSessions"]).toEqual([]);
   });
 
-  test("R4 dry run: a session-listing failure is reported without failing the preview", async () => {
+  test("R4 dry run: a session-listing failure refuses the preview as Unavailable", async () => {
+    seedModelRunFixture();
     const { client } = await connected();
     setSessionRefcountRegistry({
       ...reg,
@@ -167,11 +211,15 @@ describe("llamactl.residency.forceUnload session release (#520)", () => {
       dryRun: true,
     });
 
-    expect(result.isError).toBeFalsy();
+    expect(result.isError).toBe(true);
     const parsed = parsedText(result);
-    expect(parsed["wouldReleaseSessions"]).toBeNull();
-    expect(parsed["sessionsDetail"]).toContain("could not list sessions");
-    expect(parsed["sessionsDetail"]).toContain("boom");
+    expect(parsed["ok"]).toBe(false);
+    expect(parsed["dryRun"]).toBe(true);
+    expect(parsed["reason"]).toBe("Unavailable");
+    expect(String(parsed["detail"])).toContain("could not list sessions");
+    expect(String(parsed["detail"])).toContain("boom");
+    expect(parsed["wouldReleaseSessions"]).toBeUndefined();
+    expect("sessionsDetail" in parsed).toBe(false);
   });
 
   test("R5 listing: residency.status describes the sessions section and missing registry", async () => {

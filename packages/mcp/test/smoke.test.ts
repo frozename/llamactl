@@ -1076,9 +1076,27 @@ describe("llamactl.residency.forceUnload", () => {
         arguments: { workload: "gemma4-run-a", reason: "drill", dryRun: true },
       });
       expect(textOf(result).startsWith("{")).toBe(true);
-      expect(textOf(result)).toContain("wouldForceUnload");
-      const parsed = JSON.parse(textOf(result)) as { wouldForceUnload?: unknown };
-      expect(parsed.wouldForceUnload).toBeDefined();
+      const parsed = JSON.parse(textOf(result)) as {
+        ok?: boolean;
+        dryRun?: boolean;
+        kind?: string;
+        source?: string;
+        reason?: string;
+        currentEpoch?: number;
+        wouldRevoke?: string[];
+        wouldReleaseSessions?: string[];
+        wouldForceUnload?: unknown;
+      };
+      expect(parsed.ok).toBe(true);
+      expect(parsed.dryRun).toBe(true);
+      expect(parsed.kind).toBe("modelrun");
+      expect(parsed.source).toBe("operator");
+      expect(parsed.reason).toBe("drill");
+      expect(parsed.currentEpoch).toBe(reg.snapshot("gemma4-run-a").epoch);
+      expect(parsed.wouldRevoke).toEqual(reg.snapshot("gemma4-run-a").active);
+      expect(parsed.wouldRevoke).toHaveLength(1);
+      expect(parsed.wouldReleaseSessions).toEqual([]);
+      expect(parsed.wouldForceUnload).toBeUndefined();
       expect(lease.signal.aborted).toBe(false);
       expect(reg.snapshot("gemma4-run-a").phase).toBe("open");
     } finally {
