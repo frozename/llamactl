@@ -509,6 +509,37 @@ test("O2: libosmos capacity refuses a .osmos dir symlinked to another workload's
   });
 });
 
+test("O4: libosmos capacity refuses a .osmos dir symlinked to a workload whose name extends its own", async () => {
+  useTempRuntime();
+  writeOsmosConfig("osmos-ab", osmosConfig({ max_context: 32768, parallel: 3 }));
+  const borrower = join(fixture.runtimeRoot, "osmos-a");
+  mkdirSync(borrower, { recursive: true });
+  symlinkSync(join(fixture.runtimeRoot, "osmos-ab", ".osmos"), join(borrower, ".osmos"));
+  fixture.routes = [libosmosRoute("osmos-ab"), libosmosRoute("osmos-a")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-a").capacity).toBeNull();
+  expect(requireWorkload(observations, "osmos-ab").capacity).toEqual({
+    slots: 3,
+    context: 32768,
+  });
+});
+
+test("O5: libosmos capacity refuses a .osmos dir symlinked to a subdirectory of the same workload", async () => {
+  useTempRuntime();
+  const workload = join(fixture.runtimeRoot, "osmos-innerlink");
+  const innerHome = join(workload, "inner-osmos-home");
+  mkdirSync(innerHome, { recursive: true });
+  writeFileSync(join(innerHome, "osmos.json"), osmosConfig({ max_context: 65536, parallel: 2 }));
+  symlinkSync(innerHome, join(workload, ".osmos"));
+  fixture.routes = [libosmosRoute("osmos-innerlink")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-innerlink").capacity).toBeNull();
+});
+
 test("O3: a symlinked .osmos dir falls back to the HTTP slots capacity", async () => {
   const root = useTempRuntime();
   const outsideHome = join(root, "outside-osmos-home");
@@ -528,7 +559,7 @@ test("O3: a symlinked .osmos dir falls back to the HTTP slots capacity", async (
   });
 });
 
-test("G6: a dangling .osmos symlink gives a null capacity (guard, passes at base)", async () => {
+test("G8: a dangling .osmos symlink gives a null capacity (guard, passes at base)", async () => {
   useTempRuntime();
   const workload = join(fixture.runtimeRoot, "osmos-dangling");
   mkdirSync(workload, { recursive: true });
@@ -540,7 +571,7 @@ test("G6: a dangling .osmos symlink gives a null capacity (guard, passes at base
   expect(requireWorkload(observations, "osmos-dangling").capacity).toBeNull();
 });
 
-test("G7: a regular file named .osmos gives a null capacity (guard, passes at base)", async () => {
+test("G9: a regular file named .osmos gives a null capacity (guard, passes at base)", async () => {
   useTempRuntime();
   const workload = join(fixture.runtimeRoot, "osmos-file");
   mkdirSync(workload, { recursive: true });
