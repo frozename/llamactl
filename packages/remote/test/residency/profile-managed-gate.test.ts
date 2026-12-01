@@ -315,6 +315,63 @@ test("the managed window can retain the exact actuator beyond its step deadline"
   }
 });
 
+test.each(["earlier stop", "unclassified start"] as const)(
+  "a managed failure preserves recovery after %s",
+  async (scenario) => {
+    const dir = mkdtempSync(join(tmpdir(), "llamactl-managed-late-budget-refusal-"));
+    const store = openResidencyOperationStore({ path: join(dir, "operations.sqlite") });
+    try {
+      const fence = store.claimOwnership({ ownerId: "fixture", incarnation: "one" });
+      const knownPrelaunch = scenario === "earlier stop";
+      const coldOnly = planProfileSwitch({
+        node: "fixture",
+        to: "new",
+        budgetGiB: 24,
+        groups: [],
+        nowMs: 0,
+        workloads: [{ id: "new", profiles: ["new"], state: "downloaded", expectedMemoryGiB: 16 }],
+      });
+      const calls: string[] = [];
+      const report = await executeProfileSwitch(
+        knownPrelaunch ? plan : coldOnly,
+        {
+          stop: (id) => {
+            calls.push(`stop:${id}`);
+            return Promise.resolve({ ok: true });
+          },
+          start: (id) => {
+            calls.push(`start:${id}`);
+            return Promise.resolve({
+              ok: false,
+              detail: "BudgetUnknown: managed apply requires a finite target budget",
+              ...(knownPrelaunch ? { unstarted: true } : {}),
+            });
+          },
+        },
+        {
+          dryRun: false,
+          registry: createResidencyLeases(),
+          operation: {
+            store,
+            fenceToken: fence.fenceToken,
+            operationId: "budget-refusal",
+            desiredRevision: 0,
+            managed: true,
+          },
+        },
+      );
+      expect(calls).toEqual(knownPrelaunch ? ["stop:old", "start:new"] : ["start:new"]);
+      expect(report.operation).toMatchObject({ outcome: "unknown", recorded: false });
+      expect(store.listNonterminal().map(({ operationId }) => operationId)).toEqual([
+        "budget-refusal",
+      ]);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
 test.each([false, true])(
   "guarded switch handles cancellation around actuation (started=%s)",
   async (started) => {

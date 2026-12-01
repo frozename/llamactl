@@ -89,6 +89,7 @@ import type {
   ManagedLaunchAdmission,
 } from "./residency/managed-launch-admission.js";
 import type { IdleProfileWindow, OwnerAdmissionPause } from "./residency/owner-activity.js";
+import type { ApplyReservedProfile } from "./residency/owner-reserved-profile.js";
 import type { Release, RequestAdmission } from "./residency/request-admission.js";
 import type { RuntimeBackend } from "./runtime/backend.js";
 import type { RuntimeKind } from "./runtime/factory.js";
@@ -175,6 +176,7 @@ import { captureProfileDesired, type ProfileDesiredSnapshot } from "./residency/
 import {
   managedProfileMutationSchema,
   profileMutationSchema,
+  reservedProfileMutationSchema,
   RESIDENCY_APPLY_PROFILE_TOOL,
 } from "./residency/profile-protocol.js";
 import { buildResidencyProfiles } from "./residency/profiles.js";
@@ -808,7 +810,14 @@ type ProfileMutationInput = {
   from?: string | undefined;
   dryRun: boolean;
   confirm: boolean;
+  expectedOperationId?: string;
 };
+
+function idleWindowEnded(window: IdleProfileWindow): boolean {
+  return (
+    window.signal.aborted || (window.deadlineMs !== undefined && Date.now() >= window.deadlineMs)
+  );
+}
 
 export async function runIdleProfileMutation(
   node: string,
@@ -820,22 +829,33 @@ export async function runIdleProfileMutation(
   const { from, to, signal } = window;
   const refuse = (reason: string, detail: string): ResidencyApplyProfileResult =>
     residencyApplyProfileRefusal({ node, from, to, reason, detail });
-  if (signal.aborted) return refuse("IdleProfileCanceled", "the maintenance window ended");
+  if (idleWindowEnded(window)) return refuse("IdleProfileCanceled", "the maintenance window ended");
   if (from.trim() === "" || to.trim() === "" || from === to) {
     return refuse("IdleProfileInvalid", "a window requires distinct source and target profiles");
+  }
+  const input: ProfileMutationInput = {
+    node,
+    from,
+    to,
+    dryRun: false,
+    confirm: true,
+    ...(window.expectedOperationId === undefined
+      ? {}
+      : { expectedOperationId: window.expectedOperationId }),
+  };
+  if (window.expectedOperationId !== undefined) {
+    const prior = managedProfilePredecessor(defaultResidencyStorePath(), node, input);
+    if ("refusal" in prior) return prior.refusal;
   }
   const pause = tryPause();
   if (pause === undefined) return refuse("OwnerNotIdle", "no exclusive idle ingress proof");
   const actuators = new Set<Promise<unknown>>();
-  let didActuate = false;
   try {
     const guard: ProfileExecutionGuard = {
       signal: AbortSignal.any([signal, pause.signal]),
       check: () =>
-        signal.aborted || !pause.isCurrent() ? "IdleProfileAuthorizationLost" : undefined,
-      didActuate: () => didActuate,
+        idleWindowEnded(window) || !pause.isCurrent() ? "IdleProfileAuthorizationLost" : undefined,
       trackActuator: (actuator) => {
-        didActuate = true;
         actuators.add(actuator);
         const settled = (): void => {
           actuators.delete(actuator);
@@ -843,11 +863,7 @@ export async function runIdleProfileMutation(
         void actuator.then(settled, settled);
       },
     };
-    return await runProfileMutation(
-      { node, from, to, dryRun: false, confirm: true },
-      managed,
-      guard,
-    );
+    return await runProfileMutation(input, managed, guard);
   } finally {
     // A step deadline can return a durable unknown while its actuator is still settling.
     if (actuators.size === 0) pause.release();
@@ -931,6 +947,13 @@ function managedProfilePredecessor(
       "ProfileSelectionChanged",
       "the requested source profile is not the verified selection",
     );
+
+  if (
+    input.expectedOperationId !== undefined &&
+    (selection.kind !== "selected" || selection.operationId !== input.expectedOperationId)
+  ) {
+    return refuse("ProfileSelectionChanged", "the selected operation differs from the reservation");
+  }
 
   return { operationId: selection.kind === "selected" ? selection.operationId : null };
 }
@@ -1025,6 +1048,7 @@ function residencyPlanFor(
     memoryGiB: observations.memoryGiB,
     store: readResidencyStoreSnapshot(defaultResidencyStorePath()),
     residency: node?.spec.residency ?? null,
+    nodeRuns,
   });
   return {
     plan,
@@ -1911,6 +1935,7 @@ export interface AgentRouterContext {
    *  pass none because they already hold the outer HTTP slot. */
   chatAdmission?: RequestAdmission;
   managedLaunchAdmission?: ManagedLaunchAdmission;
+  applyReservedProfile?: ApplyReservedProfile;
   ownerStopIntent?: true;
   ownerStopWait?: { timeoutMs: number; signal: AbortSignal | undefined };
 }
@@ -3615,7 +3640,7 @@ export const router = t.router({
   // drain charges as the unified proxy's ranker sees them), reported only on
   // the serving node with the unified proxy on; it never ranks anything.
   residencyStatus: t.procedure
-    .input(z.object({ node: z.string().min(1) }))
+    .input(z.object({ node: z.string().min(1), includeGenerations: z.boolean().optional() }))
     .query(async ({ ctx, input }) => {
       const owner = profileOwner(input.node, ctx.managedLaunchAdmission);
       const ownerNode = owner?.ownerNodeId ?? input.node;
@@ -3685,8 +3710,11 @@ export const router = t.router({
         ownerNodeId: ownerNode,
       });
       const managed = owner?.readStatus?.();
+      const generations =
+        input.includeGenerations === true ? owner?.readNativeGenerationStatus?.() : undefined;
       return {
         ...status,
+        ...generations,
         ...(managed === undefined
           ? {}
           : { managed: { ...managed, execution: ownerExecutionStatus() } }),
@@ -3791,6 +3819,15 @@ export const router = t.router({
         };
       }
       return await runProfileMutation(input, managed);
+    }),
+
+  residencyApplyManagedProfileReserved: t.procedure
+    .input(reservedProfileMutationSchema)
+    .mutation(async ({ ctx, input, signal }): Promise<ResidencyApplyProfileResult> => {
+      if (ctx.applyReservedProfile === undefined) {
+        throw new TRPCError({ code: "FORBIDDEN", message: "reserved profile apply is disabled" });
+      }
+      return await ctx.applyReservedProfile(input, signal);
     }),
 
   // #284 (DF-11): request cancellation of an in-flight profile switch by

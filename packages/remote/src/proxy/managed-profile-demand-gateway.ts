@@ -24,10 +24,39 @@ export interface ManagedProfileDemandOwner {
   hasServingModel(alias: string, signal: AbortSignal): Promise<boolean>;
   chat(req: Request): Promise<Response>;
 }
+interface OwnerAttemptObservation {
+  selectedProfile?: string;
+  ownerStatusAtMs: number;
+  applyStartedAtMs: number;
+  applySettledAtMs: number;
+  operationId?: string;
+}
+
+export type ManagedProfileParkingEvent =
+  | {
+      kind: "park";
+      requestId: number;
+      ownerNodeId: string;
+      profile: string;
+      arrivedAtMs: number;
+      atMs: number;
+      parkDeadlineMs: number;
+      ownerAttempt?: OwnerAttemptObservation;
+    }
+  | { kind: "retry"; requestId: number; atMs: number }
+  | {
+      kind: "leave";
+      requestId: number;
+      atMs: number;
+      outcome: "activated" | "cancelled" | "expired" | "refused";
+      ownerAttempt?: OwnerAttemptObservation;
+    };
+
 export interface ManagedProfileDemandGatewayOptions {
   bindings: readonly ManagedProfileDemandBinding[];
   ownerFor(ownerNodeId: string): ManagedProfileDemandOwner | undefined;
   fallback(req: Request): Promise<Response> | Response;
+  observeParking?: (event: Readonly<ManagedProfileParkingEvent>) => undefined;
   limits?: {
     maxBodyBytes?: number;
     bodyReadMs?: number;
@@ -108,7 +137,9 @@ function requestSupported(req: Request, body: Record<string, unknown>): boolean 
 }
 
 type Failure = { status: number; code: string; retrySeconds?: number; preSwitchBusy?: true };
-type Activation = { state: ManagedProfileDemandState } | Failure;
+type Activation = ({ state: ManagedProfileDemandState } | Failure) & {
+  ownerAttempt?: OwnerAttemptObservation;
+};
 
 const warming = { status: 503, code: "managed_profile_warming", retrySeconds: 1 };
 const unverified = { status: 503, code: "managed_profile_unverified" };
@@ -194,6 +225,7 @@ interface OwnerLane {
   flight?: Flight;
   uncertain?: ManagedProfileDemandBinding;
   parked: number;
+  observeParking: boolean;
 }
 
 function bounded<T>(operation: () => Promise<T>, signal: AbortSignal): Promise<T> {
@@ -259,13 +291,33 @@ function isPreSwitchHandoffBusy(
   );
 }
 
+function observeOwnerAttempt(
+  result: ResidencyApplyProfileResult,
+  selectedProfile: string | undefined,
+  ownerStatusAtMs: number | undefined,
+  applyStartedAtMs: number | undefined,
+): { ownerAttempt?: OwnerAttemptObservation } {
+  if (ownerStatusAtMs === undefined || applyStartedAtMs === undefined) return {};
+  return {
+    ownerAttempt: {
+      ...(selectedProfile === undefined ? {} : { selectedProfile }),
+      ownerStatusAtMs,
+      applyStartedAtMs,
+      applySettledAtMs: performance.now(),
+      ...(typeof result.operationId === "string" ? { operationId: result.operationId } : {}),
+    },
+  };
+}
+
 async function applyOnce(
   owner: ManagedProfileDemandOwner,
   lane: OwnerLane,
   binding: ManagedProfileDemandBinding,
   from: string | undefined,
+  ownerStatusAtMs: number | undefined,
 ): Promise<Activation> {
   let result: ResidencyApplyProfileResult;
+  const applyStartedAtMs = ownerStatusAtMs === undefined ? undefined : performance.now();
   try {
     // Do not tie the owner's wet RPC to an individual HTTP request.
     result = await owner.apply(binding.profile, from);
@@ -278,12 +330,19 @@ async function applyOnce(
     return unverified;
   }
 
+  const observation = observeOwnerAttempt(result, from, ownerStatusAtMs, applyStartedAtMs);
   const failure = switchFailure(result);
   if (failure !== undefined) {
-    return isPreSwitchHandoffBusy(result, from) ? { ...failure, preSwitchBusy: true } : failure;
+    return {
+      ...failure,
+      ...observation,
+      ...(isPreSwitchHandoffBusy(result, from) ? { preSwitchBusy: true } : {}),
+    };
   }
   const fresh = await readOwner(owner, AbortSignal.timeout(MAX_OWNER_PROBE_MS));
-  return fresh === undefined ? unavailable : { state: fresh };
+  return fresh === undefined
+    ? { ...unavailable, ...observation }
+    : { state: fresh, ...observation };
 }
 
 async function activate(
@@ -293,6 +352,7 @@ async function activate(
 ): Promise<Activation> {
   const { binding } = flight;
   const state = await readOwner(owner, AbortSignal.timeout(MAX_OWNER_PROBE_MS));
+  const ownerStatusAtMs = lane.observeParking ? performance.now() : undefined;
   if (state === undefined) return unavailable;
   if (!canReadState(state, binding.ownerNodeId) || state.profile.kind === "unknown") {
     return unverified;
@@ -306,7 +366,7 @@ async function activate(
   const from = selectedProfile(state);
   if (from === binding.profile && !hasClearUnload(state, binding.workload)) return { state };
   if (flight.waiters.size === 0) return cancelled;
-  return await applyOnce(owner, lane, binding, from);
+  return await applyOnce(owner, lane, binding, from, ownerStatusAtMs);
 }
 
 function waitForActivation(
@@ -540,12 +600,57 @@ function waitForRetry(ms: number, signal: AbortSignal): Promise<void> {
 
 type ParsedChat = { body: Record<string, unknown>; text: string } | Failure;
 
+interface ParkingObservation {
+  arrivedAtMs: number;
+  nextId(): number;
+  emit(event: ManagedProfileParkingEvent): void;
+}
+
+function startParkingObservation(
+  observation: ParkingObservation,
+  binding: ManagedProfileDemandBinding,
+  busyRetryWaitMs: number,
+  ownerAttempt: OwnerAttemptObservation | undefined,
+): { retry(): void; leave(activation: Activation, client: AbortSignal, timer: AbortSignal): void } {
+  const requestId = observation.nextId();
+  const atMs = performance.now();
+  observation.emit({
+    kind: "park",
+    requestId,
+    ownerNodeId: binding.ownerNodeId,
+    profile: binding.profile,
+    arrivedAtMs: observation.arrivedAtMs,
+    atMs,
+    parkDeadlineMs: atMs + busyRetryWaitMs,
+    ...(ownerAttempt === undefined ? {} : { ownerAttempt }),
+  });
+  return {
+    retry(): void {
+      observation.emit({ kind: "retry", requestId, atMs: performance.now() });
+    },
+    leave(activation, client, timer): void {
+      let outcome: "activated" | "cancelled" | "expired" | "refused" = "refused";
+      if (client.aborted) outcome = "cancelled";
+      else if (timer.aborted) outcome = "expired";
+      else if ("state" in activation) outcome = "activated";
+      observation.emit({
+        kind: "leave",
+        requestId,
+        atMs: performance.now(),
+        outcome,
+        ...(activation.ownerAttempt === undefined ? {} : { ownerAttempt: activation.ownerAttempt }),
+      });
+    },
+  };
+}
+
 async function activateForRequest(
   owner: ManagedProfileDemandOwner,
   lane: OwnerLane,
   binding: ManagedProfileDemandBinding,
   request: Request,
   limits: CheckedLimits,
+  observation: ParkingObservation | undefined,
 ): Promise<{ activation: Activation; signal: AbortSignal }> {
   const client = request.signal;
   const waitMs = binding.activationWaitMs ?? limits.waitMs;
@@ -573,8 +678,13 @@ async function activateForRequest(
   }
 
   lane.parked += 1;
+  const parkTimer = AbortSignal.timeout(busyRetryWaitMs);
+  const parkedSignal = AbortSignal.any([client, parkTimer]);
+  const trace =
+    observation === undefined
+      ? undefined
+      : startParkingObservation(observation, binding, busyRetryWaitMs, activation.ownerAttempt);
   try {
-    const parkedSignal = AbortSignal.any([client, AbortSignal.timeout(busyRetryWaitMs)]);
     while (!("state" in activation) && activation.preSwitchBusy) {
       await waitForRetry((activation.retrySeconds ?? 1) * 1_000, parkedSignal);
       if (parkedSignal.aborted) return { activation, signal: client };
@@ -588,11 +698,13 @@ async function activateForRequest(
         continue;
       }
       signal = AbortSignal.any([parkedSignal, AbortSignal.timeout(waitMs)]);
+      trace?.retry();
       activation = await activationFor(owner, lane, binding, signal, client, maxWaiting, true);
     }
     return { activation, signal };
   } finally {
     lane.parked -= 1;
+    trace?.leave(activation, client, parkTimer);
   }
 }
 
@@ -629,10 +741,22 @@ export function createManagedProfileDemandGateway(
   const bindings = mappedBindings(opts.bindings);
   const lanes = new Map<string, OwnerLane>();
   const limits = checkLimits(opts.limits);
+  const observeParking = opts.observeParking;
+  let observedRequestId = 0;
+  const nextId = (): number => ++observedRequestId;
+  const emit = (event: ManagedProfileParkingEvent): void => {
+    try {
+      observeParking?.(event);
+    } catch {
+      // Observations never decide whether a request may proceed.
+    }
+  };
   return async (req: Request): Promise<Response> => {
     if (bindings.size === 0 || req.method !== "POST" || new URL(req.url).pathname !== CHAT_PATH) {
       return await opts.fallback(req);
     }
+    const observation =
+      observeParking === undefined ? undefined : { arrivedAtMs: performance.now(), nextId, emit };
     const read = await parseChat(req, limits);
     if (!("text" in read)) return reject(read);
     const alias = read.body["model"];
@@ -647,10 +771,17 @@ export function createManagedProfileDemandGateway(
     if (owner === undefined) return reject(unavailable);
     let lane = lanes.get(binding.ownerNodeId);
     if (lane === undefined) {
-      lane = { parked: 0 };
+      lane = { parked: 0, observeParking: observeParking !== undefined };
       lanes.set(binding.ownerNodeId, lane);
     }
-    const { activation, signal } = await activateForRequest(owner, lane, binding, request, limits);
+    const { activation, signal } = await activateForRequest(
+      owner,
+      lane,
+      binding,
+      request,
+      limits,
+      observation,
+    );
     return await serveActivated(owner, binding, activation, request, signal);
   };
 }

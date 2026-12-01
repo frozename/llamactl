@@ -145,8 +145,13 @@ export {
   type ManagedProfileDemandGatewayOptions,
   type ManagedProfileDemandOwner,
   type ManagedProfileDemandState,
+  type ManagedProfileParkingEvent,
 } from "./proxy/managed-profile-demand-gateway.js";
 export { createPinnedManagedProfileDemandOwner } from "./proxy/managed-profile-demand-owner.js";
+export {
+  createManagedProfileParkingCapture,
+  type ManagedProfileParkingSnapshot,
+} from "./proxy/managed-profile-parking-capture.js";
 export {
   type BenchReport,
   type PerQueryResult,

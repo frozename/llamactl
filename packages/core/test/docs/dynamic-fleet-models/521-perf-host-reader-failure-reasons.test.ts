@@ -30,9 +30,16 @@ describe("#521 perf host reader failure reasons", () => {
     expect(readerErrorBody).toContain("instanceof Error");
   });
 
-  test("guard: shipped host readers still turn a failed /proc read into null", () => {
-    expect(hostReadersBody).toContain("catch {");
-    expect(hostReadersBody).toContain("return null;");
+  test("linux host readers let a failed /proc read reject; darwin still maps failures to null", () => {
+    const linuxPart = hostReadersBody.slice(hostReadersBody.indexOf('if (platform !== "linux")'));
+    expect(linuxPart).not.toContain("catch");
+
+    const darwinPart = hostReadersBody.slice(
+      hostReadersBody.indexOf('if (platform === "darwin")'),
+      hostReadersBody.indexOf('if (platform !== "linux")'),
+    );
+    expect(darwinPart).toContain("catch {");
+    expect(darwinPart).toContain("return null;");
   });
 
   test("doc subsection sits after the load and prefill metrics subsection", () => {
@@ -76,8 +83,9 @@ describe("#521 perf host reader failure reasons", () => {
   test("doc pins the failure-semantics phrases", () => {
     for (const needle of [
       "never recorded as 0",
-      "turns a failed /proc read into null",
-      "only to an injected reader that throws",
+      "lets a failed /proc read reject with the read error",
+      "/proc text it cannot parse still resolves null",
+      "`I/O reader failed: EACCES: permission denied, open '/proc/<pid>/io'`",
       "reports an empty source",
       "status-only form",
     ]) {
