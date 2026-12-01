@@ -382,7 +382,9 @@ describe("matrix engine provenance (#521)", () => {
     const prov = parseProvenance(rows[0]!.provenance_json);
     expect(prov.engine).toBe("kapitsa");
     expect(prov.ctx).toBeNull();
-    expect(prov.unavailable?.ctx).toMatch(/no --ctx-size/);
+    expect(prov.unavailable?.ctx).toBe(
+      "engine kapitsa context size is not read from ModelSpec flags; eval parses --ctx-size/-c only for llamacpp and gufo",
+    );
     expect(db.query("SELECT errors FROM matrix_runs").all()).toEqual([{ errors: 1 }]);
   });
 
