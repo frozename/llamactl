@@ -124,7 +124,7 @@ function registerResidencyPlan(server: McpServer): void {
     {
       title: "Node residency plan (dry run)",
       description:
-        "Read-only. Mirrors the remote residencyPlan query: a dry-run profile switch that returns the budget source, victims, replacements and protected workloads, or a refusal reason. It never starts, stops or loads a workload and never writes the residency store.",
+        "Read-only. Mirrors the remote residencyPlan query: a dry-run profile switch that returns the budget source, victims, replacements and protected workloads, or a refusal reason. It never starts, stops or loads a workload and never writes the residency store. The optional `knobScopeWarnings` field lists, sorted by NodeRun metadata.name, the nodeRunKnobScopeMismatch text for each mis-scoped NodeRun named `node` or with spec.node `node`; the optional `inertKnobWarnings` field lists the nodeRunInertKnobWarnings text for the NodeRun selected by `node`. Both fields travel only with `budget`, so a refusal that stops before sizing carries neither, and each is omitted when there is nothing to warn about; nothing is refused.",
       inputSchema: {
         node: z.string().min(1).describe("Name of the NodeRun to plan against."),
         to: z.string().min(1).describe("Target residency profile to switch to."),
