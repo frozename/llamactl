@@ -76,6 +76,7 @@ import {
   type ManagedCalibrationReadout,
   type ManagedLaunchAdmission,
   type ManagedLaunchRequest,
+  type ManagedNativeGenerationStatus,
   type ManagedProfileWorkloadObservation,
 } from "./managed-launch-admission.js";
 import {
@@ -908,6 +909,21 @@ function managedReadout(
   };
 }
 
+function nativeGenerationStatus(
+  opts: NodeManagedAdmissionOptions,
+  resolved: ReturnType<typeof resolveEnv>,
+  authority: AdmissionAuthority,
+): ManagedNativeGenerationStatus | undefined {
+  if (opts.verifyJournalPair?.() !== undefined || !authority.isOperational()) return undefined;
+  const nativeGenerationsObservedAtMs = (opts.nowMs ?? Date.now)();
+  const nativeGenerations = authority.readCurrentGenerations().flatMap(({ pid, ...row }) => {
+    if (unresolvedInference(opts.inferenceHolds?.state(row.workload))) return [];
+    const routes = readDesired(() => listWorkloadRoutes(resolved, row.workload));
+    return routes?.some((route) => route.kind === row.kind && route.pid === pid) ? [row] : [];
+  });
+  return { nativeGenerationsObservedAtMs, nativeGenerations };
+}
+
 function verifyManagedDesiredOwner(
   manifest: DesiredManifest,
   workloadsDir: string,
@@ -1229,8 +1245,7 @@ export async function openNodeManagedAdmission(
     },
   });
   const { authority } = runtime;
-  const physical =
-    measure === undefined ? undefined : ownerPhysicalPolicy(opts, measure, runtime.authority);
+  const physical = measure && ownerPhysicalPolicy(opts, measure, authority);
   const runOwnedLifecycle = <T>(run: () => T): T =>
     withManagedRuntimeMutation(
       runtimeDir,
@@ -1270,6 +1285,7 @@ export async function openNodeManagedAdmission(
       ownsNode: (name) => aliases.has(name),
       ownerNodeId: opts.nodeName,
       readStatus: () => managedReadout(opts, runtime.authority, budgetGiB),
+      readNativeGenerationStatus: () => nativeGenerationStatus(opts, resolved, authority),
       readCalibration: readOwnedCalibration.bind(null, compile, workloadsDir, aliases),
       allowsManagedServing: (workload) =>
         opts.verifyJournalPair?.() === undefined && authority.allowsServing(workload),
