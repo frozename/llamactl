@@ -9,7 +9,7 @@ import type { ModelSpec } from "../src/index.js";
 import { RESIDENCY_APPLY_PROFILE_FENCE_OWNER } from "../../remote/src/residency/apply-profile.js";
 import { openResidencyOperationStore } from "../../remote/src/residency/store.js";
 import { launchGateRefusal, matrixLaunchRefusal } from "../src/matrix/launch-gate.js";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "../src/safe-fs.js";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "../src/safe-fs.js";
 
 const GLM_REL = "GLM-5.3-Flash-AJ-GGUF/AJ-IQ2_XXS/GLM-5.3-Flash-AJ-IQ2_XXS-00001-of-00002.gguf";
 const GROUP = "z13-large-gpu";
@@ -234,5 +234,45 @@ describe("matrix launch gate canonical name fallback (#517)", () => {
     const gguf = seedNameFallbackFixture(dir);
 
     expect(launchGateRefusal("./unrelated.gguf", gguf)).toBeNull();
+  });
+
+  test("O1 a lexical gguf row with a group decides before a canonical name row", () => {
+    const dir = tempDir();
+    seedOccupiedStore(dir);
+    writeCustomRows(dir, [{ rel: "gguf/a.gguf", residencyGroup: GROUP }, { rel: "custom/x.gguf" }]);
+    const models = join(dir, "models");
+    process.env["LLAMA_CPP_MODELS"] = models;
+    const gguf = join(models, "gguf", "a.gguf");
+    writeEmptyFile(gguf);
+
+    expect(launchGateRefusal("./custom/x.gguf", gguf)).toBe(refusedFor("gguf/a.gguf"));
+  });
+
+  test("O2 a real-path gguf row with a group decides before a canonical name row", () => {
+    const dir = tempDir();
+    seedOccupiedStore(dir);
+    writeCustomRows(dir, [{ rel: "gguf/a.gguf", residencyGroup: GROUP }, { rel: "custom/x.gguf" }]);
+    const models = join(dir, "models");
+    process.env["LLAMA_CPP_MODELS"] = models;
+    const real = join(models, "gguf", "a.gguf");
+    writeEmptyFile(real);
+    const outside = join(dir, "elsewhere");
+    mkdirSync(outside, { recursive: true });
+    const linked = join(outside, "a.gguf");
+    symlinkSync(real, linked);
+
+    expect(launchGateRefusal("./custom/x.gguf", linked)).toBe(refusedFor("gguf/a.gguf"));
+  });
+
+  test("S1 a name that only reaches a catalogued rel through a symlinked subdirectory stays raw", () => {
+    const dir = tempDir();
+    seedOccupiedStore(dir);
+    const gguf = seedNameFallbackFixture(dir);
+    const models = join(dir, "models");
+    const [top = "", ...rest] = GLM_REL.split("/");
+    writeEmptyFile(join(models, GLM_REL));
+    symlinkSync(join(models, top), join(models, "link"));
+
+    expect(launchGateRefusal(`link/${rest.join("/")}`, gguf)).toBeNull();
   });
 });
