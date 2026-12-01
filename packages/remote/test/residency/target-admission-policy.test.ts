@@ -1000,7 +1000,18 @@ test("managed profile settles an exact budget refusal after quiet-swap preflight
         Object.assign(process.env, env);
         setResidencyLeaseRegistry(createResidencyLeases());
         openResidencyOperationStore({ path }).close();
-        setQuietSwapLimit(runtimeDir, 64);
+        saveNodeRun(
+          parseNodeRun(`
+apiVersion: llamactl/v1
+kind: NodeRun
+metadata: { name: ${node} }
+spec:
+  node: ${node}
+  budget: { memoryGiB: 48 }
+  residency: { maxQuietSwapMiB: 64 }
+`),
+          dir,
+        );
         expect(verifyActivation()).toBe("ManagedCapacity: SwapIoWindowPending");
         monotonicAtMs += 1_000;
         expect(verifyActivation()).toBeUndefined();
