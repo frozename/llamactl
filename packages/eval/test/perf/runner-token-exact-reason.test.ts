@@ -140,6 +140,45 @@ describe("#521 perf token-exact prompt refusal reasons", () => {
     expect(result.streamCompletionCalls).toBe(0);
   });
 
+  // Kills: `first.length < tokens` -> `<=` (an exact-length filler split is
+  // usable and must not be refused).
+  test("G2: a filler that tokenizes to exactly the target count runs prefill", async () => {
+    const result = await runWithTokenize("run-token-exact-boundary", (content) => {
+      const pieces = wordPieces(content);
+      const step = PREFILL_STEPS.find((s) => s.fillerWords === pieces.length);
+      return Promise.resolve(step === undefined ? pieces : pieces.slice(0, step.tokens));
+    });
+
+    for (const step of PREFILL_STEPS) {
+      expect(metricOf(result.rows, step.metricName), step.metricName).toEqual({
+        value: 1000,
+        status: "ok",
+      });
+    }
+    expect(result.streamCompletionCalls).toBeGreaterThan(0);
+  });
+
+  // Kills: `second.length !== tokens` -> `>` (a re-tokenize that comes back
+  // short is a mismatch too).
+  test("R3: a round trip that re-tokenizes short records the re-tokenized count", async () => {
+    const result = await runWithTokenize("run-token-exact-round-trip-short", (content) => {
+      const pieces = wordPieces(content);
+      const isFiller = PREFILL_STEPS.some((s) => s.fillerWords === pieces.length);
+      return Promise.resolve(isFiller ? pieces : pieces.slice(0, -1));
+    });
+
+    for (const step of PREFILL_STEPS) {
+      expect(metricOf(result.rows, step.metricName), step.metricName).toEqual({
+        value: null,
+        status: "unavailable",
+        reason: `could not build a token-exact prompt: the first ${String(
+          step.tokens,
+        )} token pieces re-tokenize to ${String(step.tokens - 1)} tokens`,
+      });
+    }
+    expect(result.streamCompletionCalls).toBe(0);
+  });
+
   test("G1: an exact word-piece round trip runs prefill", async () => {
     const result = await runWithTokenize("run-token-exact-green", (content) =>
       Promise.resolve(wordPieces(content)),

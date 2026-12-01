@@ -15,6 +15,7 @@ describe("#521 perf token-exact prompt refusal reasons", () => {
     expect(buildBody).toContain(
       "the first ${String(tokens)} token pieces re-tokenize to ${String(second.length)} tokens",
     );
+    expect(buildBody).toContain("const fillerWords = tokens + 16;");
   });
 
   test("doc pin: load and prefill metrics documents both token-exact failure reasons", () => {
@@ -23,6 +24,7 @@ describe("#521 perf token-exact prompt refusal reasons", () => {
       "`could not build a token-exact prompt: the tokenizer split a <words>-word filler into <n> tokens, fewer than the <target>-token target`",
       "`could not build a token-exact prompt: the first <target> token pieces re-tokenize to <n> tokens`",
       "(`buildTokenExactPrompt`, `packages/eval/src/perf/runner.ts`)",
+      "The filler is the target plus 16 words",
     ]) {
       expect(sec, needle).toContain(needle);
     }
