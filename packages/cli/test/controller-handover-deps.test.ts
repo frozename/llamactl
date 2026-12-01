@@ -500,6 +500,13 @@ describe("handoverKillModeProblem", () => {
 describe("#806 controller hand-over never relies on engine scopes", () => {
   const flat = (s: string | null): string => (s ?? "").replaceAll(/\s+/g, " ");
   const PHRASE = "the controller never launches model hosts in their own systemd scopes";
+  const KILL_MODE_REMEDY = "set KillMode=process on the unit first";
+  const SCOPE_RULE_TAIL = `${PHRASE}, so every host it started lives in that cgroup; ${KILL_MODE_REMEDY}`;
+  const expectScopeRuleBeforeSingleRemedy = (problem: string | null): void => {
+    const text = flat(problem).trimEnd();
+    expect(text.endsWith(SCOPE_RULE_TAIL)).toBe(true);
+    expect(text.split("set KillMode=process")).toHaveLength(2);
+  };
 
   test("R1: the usage names the controller scope rule", () => {
     expect(flat(HANDOVER_USAGE)).toContain(PHRASE);
@@ -523,6 +530,7 @@ describe("#806 controller hand-over never relies on engine scopes", () => {
       expect(flat(problem)).toContain("KillMode=process");
       expect(flat(problem)).toContain(`pid ${String(ENGINE_PID)}`);
       expect(flat(problem)).toContain(UNIT);
+      expectScopeRuleBeforeSingleRemedy(problem);
     });
   }
 
@@ -534,6 +542,7 @@ describe("#806 controller hand-over never relies on engine scopes", () => {
     expect(flat(problem)).toContain(PHRASE);
     expect(flat(problem)).toContain("cannot be read");
     expect(flat(problem)).toContain("KillMode=process");
+    expectScopeRuleBeforeSingleRemedy(problem);
   });
 
   test("G1: a mixed unit whose cgroup holds only its main process still passes", async () => {
