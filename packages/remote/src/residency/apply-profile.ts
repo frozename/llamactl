@@ -155,6 +155,7 @@ export type ResidencyCancelOperationResult = {
 };
 
 export interface ProfileExecutionGuard {
+  claimBeforeMs?: number;
   signal: AbortSignal;
   check: () => string | undefined;
   trackActuator: (actuator: Promise<ProfileSwitchStepOutcome>) => void;
@@ -530,6 +531,15 @@ function refusedProfileReservation(
   registry: ResidencyLeases | null,
   refusal: Extract<ReturnType<ResidencyOperationStore["claimAndBeginOperation"]>, { ok: false }>,
 ): ResidencyApplyProfileResult {
+  if (refusal.reason === "reservation-deadline-exceeded") {
+    return residencyApplyProfileRefusal({
+      node: plan.node,
+      from: plan.from,
+      to: plan.to,
+      reason: "ReservationDeadlineExceeded",
+      detail: "the switch cutoff elapsed before the durable claim",
+    });
+  }
   if (refusal.reason === "profile-selection-changed") {
     return residencyApplyProfileRefusal({
       node: plan.node,
@@ -575,6 +585,9 @@ async function runWet(
         nowMs: Date.now(),
         ...(nodeBudgetGiB === undefined ? {} : { nodeBudgetGiB }),
         expectedManagedProfileOperationId: args.expectedManagedProfileOperationId,
+        ...(args.guard?.claimBeforeMs === undefined
+          ? {}
+          : { claimBeforeMs: args.guard.claimBeforeMs }),
       });
     } catch (error: unknown) {
       const detail = error instanceof Error ? error.message : String(error);

@@ -7,8 +7,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { residencyApplyProfileRefusal } from "../../src/residency/apply-profile.js";
 import { createColdOwnerAdmission } from "../../src/residency/cold-owner-admission.js";
 import { createOwnerAdmission } from "../../src/residency/owner-admission.js";
+import {
+  type OwnerCutoffWork,
+  OwnerProfileCutoff,
+} from "../../src/residency/owner-profile-cutoff.js";
 
 const LIMITS = {
   maxExecutions: 2,
@@ -42,22 +47,29 @@ const DECLARATION: ColdEngineDispatch["declaration"] = {
   autoLoadEligible: true,
 };
 
-function warmOwner(maxCompletionTokens = 8, port = PORT): ReturnType<typeof createOwnerAdmission> {
-  return createOwnerAdmission([
-    {
-      name: "device",
-      foregroundPorts: [port],
-      backgroundPorts: [18210],
-      foregroundConcurrency: 1,
-      maxQueued: 4,
-      maxQueuedBytes: 1000,
-      maxQueueWaitMs: 5000,
-      maxPerPrincipal: 8,
-      starvationBoundMs: 5000,
-      maxCompletionTokens,
-      maxContextTokens: 128,
-    },
-  ]);
+function warmOwner(
+  maxCompletionTokens = 8,
+  port = PORT,
+  options?: Parameters<typeof createOwnerAdmission>[1],
+): ReturnType<typeof createOwnerAdmission> {
+  return createOwnerAdmission(
+    [
+      {
+        name: "device",
+        foregroundPorts: [port],
+        backgroundPorts: [18210],
+        foregroundConcurrency: 1,
+        maxQueued: 4,
+        maxQueuedBytes: 1000,
+        maxQueueWaitMs: 5000,
+        maxPerPrincipal: 8,
+        starvationBoundMs: 5000,
+        maxCompletionTokens,
+        maxContextTokens: 128,
+      },
+    ],
+    options,
+  );
 }
 
 const request = (signal = new AbortController().signal): ColdEngineDispatch => ({
@@ -554,6 +566,86 @@ test("a peer with a cold snapshot may bind the exact ready target without activa
     expect((await dispatch(request())).status).toBe(503);
     expect(launches).toBe(0);
   } finally {
+    owner.stop();
+    warm.stop();
+  }
+});
+
+test("qualified ready counted chat is refused before counting and preserves a waiting cutoff", async () => {
+  const cutoff = new OwnerProfileCutoff({
+    classify: (): OwnerCutoffWork => ({ ordering: { kind: "independent" } }),
+    verifyExclusiveIngress: (): boolean => true,
+    maxSwitchWaitMs: 1000,
+  });
+  const warm = warmOwner(8, PORT, { profileCutoff: cutoff });
+  const pin = { ...PIN, chatInputTokens: "local" as const };
+  const owner = createColdOwnerAdmission({
+    ownerNodeId: "local",
+    warm,
+    limits: LIMITS,
+    owner: {
+      pin: () => pin,
+      activate: (): Promise<"refused"> => Promise.resolve("refused"),
+      ready: () => Promise.resolve({ ...READY, pin }),
+      stillOwns: () => true,
+    },
+  });
+  const shutdown = new AbortController();
+  const apply = cutoff.apply(
+    "local",
+    ({ from, to }) =>
+      Promise.resolve(
+        residencyApplyProfileRefusal({
+          node: "local",
+          from,
+          to,
+          reason: "OwnerNotIdle",
+          detail: "fixture",
+        }),
+      ),
+    shutdown.signal,
+  );
+  const parkedAtMs = Date.now();
+  const pending = apply({
+    requestId: "cold-switch-head",
+    independent: true,
+    from: "resident",
+    to: "cold",
+    expectedOperationId: "expected-operation",
+    parkedAtMs,
+    firstResponseDeadlineMs: parkedAtMs + 2000,
+    switchMs: 100,
+    readinessMs: 100,
+    prefillMs: 100,
+  });
+  try {
+    let sends = 0;
+    const result = await owner.forward({
+      ...request(),
+      declaration: { ...DECLARATION, state: "ready", autoLoadEligible: false },
+      path: "/v1/chat/completions",
+      body: JSON.stringify({
+        model: MODEL,
+        messages: [{ role: "user", content: "hi" }],
+        max_tokens: 3,
+      }),
+      send: (target): Promise<Response> => {
+        sends++;
+        return Promise.resolve(
+          target.endsWith("/input_tokens")
+            ? Response.json({ input_tokens: 2 })
+            : new Response(null, { status: 204 }),
+        );
+      },
+    });
+    expect(result.status).toBe(429);
+    expect(sends).toBe(0);
+    expect(
+      cutoff.checkDemand({ target: PIN.endpoint, body: null, principal: { bearer: null } }),
+    ).toMatchObject({ code: "QueueFull" });
+  } finally {
+    shutdown.abort();
+    await pending;
     owner.stop();
     warm.stop();
   }

@@ -53,6 +53,7 @@ import {
   type ColdEngineDispatch,
   type ColdEngineForwarder,
   getLocalEngineForwarder,
+  type LocalEngineForwarder,
   type LocalEngineRequest,
   selectLocalEngineReadiness,
   withLocalEngineBody,
@@ -729,6 +730,7 @@ type ProxyContext = {
   bodyText?: string;
   preferredWorkload?: string;
   trustedColdOwner?: ColdEngineForwarder;
+  acceptedLocalDemand?: LocalEngineForwarder;
   coldRoute?: Pick<ColdEngineDispatch, "declaration" | "path">;
   isAnthropic?: boolean;
   anthropicModel?: string;
@@ -3462,6 +3464,7 @@ function forwardColdOwner(
     deadlineMs: Math.min(options?.deadlineMs ?? Infinity, Date.now() + upstreamTimeoutMs()),
     ...omitUndefined({ stillOwnsTarget: options?.stillOwnsTarget }),
     principal: { bearer: context.req.headers.get("authorization") },
+    pinned: context.req.headers.has(SESSION_HEADER),
     send: (target, signal, body, transport = fetch) => {
       const upstream: RequestInit & { timeout: boolean } = {
         ...withLocalEngineBody(init, body),
@@ -3483,12 +3486,14 @@ function forwardAdmittedEngine(
   if (admit === undefined) return undefined;
   const { signal } = context.init;
   const route = context.route;
-  return admit({
+  const forward = context.acceptedLocalDemand === admit ? (admit.forwardAccepted ?? admit) : admit;
+  return forward({
     target: context.target,
     clientSignal: context.req.signal,
     deadlineMs: Date.now() + upstreamTimeoutMs(),
     body: requestBodyForAdmission(init.body),
     principal: { bearer: context.req.headers.get("authorization") },
+    pinned: context.req.headers.has(SESSION_HEADER),
     ...(route === undefined
       ? bindManagedDefaultEngine(context)
       : {
@@ -4098,7 +4103,12 @@ function attachLeaseAbortRelease(
  * maybeKvLookup because the warm-KV path rewrites init; forward() folds it
  * together with the client signal and the upstream budget unchanged.
  */
-function composeLeaseIntoInit(context: ProxyContext, lease: Lease): void {
+function composeLeaseIntoInit(
+  context: ProxyContext,
+  lease: Lease,
+  acceptedDemand?: LocalEngineForwarder,
+): void {
+  if (acceptedDemand !== undefined) context.acceptedLocalDemand = acceptedDemand;
   context.init = {
     ...context.init,
     signal: composeAbortSignals(context.init.signal, lease.signal) ?? null,
@@ -4545,6 +4555,12 @@ export async function proxyOpenAI(
     return withResponseCacheLookup.responseCacheHit;
   }
 
+  const demandCheck = checkLocalDemandBeforeLease(
+    withResponseCacheLookup,
+    trimmedSessionId !== null,
+  );
+  if (demandCheck instanceof Response) return demandCheck;
+
   const sessionResult =
     trimmedSessionId !== null && sessionRegistry !== null && leaseRegistry !== null
       ? acquireProxySession(sessionRegistry, trimmedSessionId, withResponseCacheLookup.route)
@@ -4562,12 +4578,30 @@ export async function proxyOpenAI(
   if (prepared instanceof Response) return prepared;
 
   const withKvLookup = await withKvFallback(withResponseCacheLookup);
-  if (prepared.lease !== null) composeLeaseIntoInit(withKvLookup, prepared.lease);
+  if (prepared.lease !== null) composeLeaseIntoInit(withKvLookup, prepared.lease, demandCheck);
   return await forwardAndBindResidencyLease(
     withKvLookup,
     prepared.lease,
     prepared.onClientAbort,
     prepared.onSessionRelease,
+  );
+}
+
+function checkLocalDemandBeforeLease(
+  context: ProxyContext,
+  pinned: boolean,
+): LocalEngineForwarder | Response | undefined {
+  if (context.req.method !== "POST" || context.route?.isPeer === true) return undefined;
+  const forwarder = getLocalEngineForwarder();
+  if (forwarder?.checkDemand === undefined) return undefined;
+  return (
+    forwarder.checkDemand({
+      target: context.target,
+      body: context.bodyText ?? null,
+      pinned,
+      principal: { bearer: context.req.headers.get("authorization") },
+      ...omitUndefined({ workload: context.route?.workload }),
+    }) ?? forwarder
   );
 }
 

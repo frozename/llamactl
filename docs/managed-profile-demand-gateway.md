@@ -132,6 +132,32 @@ the idle request expire. Protecting a cold deadline under continuous arrivals
 requires trusted per-turn ordering evidence and a cutoff honored by every
 ingress sharing the owner.
 
+## Shared owner cutoff qualification
+
+A trusted in-process adapter can pass `ownerProfileCutoff` when starting a
+managed agent and invoke `tryApplyCutoffProfile` on that agent. It needs TLS,
+managed cold and warm admission, owner leases, and proof that all eligible
+inference reaches the owner admission gates. The adapter must select its
+oldest compatible undispatched head, establish explicit independence and
+supply the current selected-operation ID. This interface is disabled by
+default and the private demand gateway still uses the existing V1 protocol.
+
+One reservation protects the next safe switch. Its cutoff is the earlier of
+the original parked timestamp plus the maximum switch wait and the absolute
+first-response deadline minus switch, readiness and prefill allowances. An
+exact retry shares the result through the original first-response deadline. The
+durable owner claim checks the cutoff inside its transaction. New independently verified
+warm requests receive overload at the HTTP and Worker RPC admission gates
+before they acquire residency leases. Accepted work retains its permits until
+settlement. Unknown, pinned and sequenced requests invalidate an undispatched
+reservation and continue through ordinary admission. Once the switch takes
+its pause, new arrivals wait for a retry while the durable transition settles.
+
+This increment uses a single reservation with no backfill. Approval for a
+workload class requires paired accepted-task throughput and client outcomes
+through the trusted adapter, including the measured switch and first-response
+timings. Shadow receipt verification alone provides no independence authority.
+
 ## Parked queue shadow replay
 
 `observeParking` is an optional synchronous callback on the programmatic

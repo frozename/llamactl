@@ -185,6 +185,7 @@ type OperationSpec = {
 
 type BeginOperationInput = OperationSpec & { fenceToken: number };
 type ClaimAndBeginOperationSpec = OperationSpec & {
+  claimBeforeMs?: number;
   expectedManagedProfileOperationId?: string | null | undefined;
 };
 
@@ -214,7 +215,7 @@ export type BeginOperationResult =
 
 type ClaimAndBeginOperationResult =
   | BeginOperationResult
-  | { ok: false; reason: "profile-selection-changed" }
+  | { ok: false; reason: "profile-selection-changed" | "reservation-deadline-exceeded" }
   | { ok: false; reason: "busy"; operationId: string | null };
 
 type MutationResult = { ok: true } | { ok: false; reason: ResidencyStoreFailure };
@@ -887,6 +888,9 @@ function claimAndBeginOperationTx(
 
   // Commit the new fence and its blocking reservation as one write. A
   // rejected reservation must leave the preceding writer's fence intact.
+  if (input.claimBeforeMs !== undefined && Date.now() >= input.claimBeforeMs) {
+    return { ok: false, reason: "reservation-deadline-exceeded" };
+  }
   const authority = claimOwnershipTx(db, identity);
   return createPendingOperation(db, input, authority);
 }

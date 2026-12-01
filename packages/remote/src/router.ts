@@ -852,6 +852,7 @@ export async function runIdleProfileMutation(
   const actuators = new Set<Promise<unknown>>();
   try {
     const guard: ProfileExecutionGuard = {
+      ...(window.claimBeforeMs === undefined ? {} : { claimBeforeMs: window.claimBeforeMs }),
       signal: AbortSignal.any([signal, pause.signal]),
       check: () =>
         idleWindowEnded(window) || !pause.isCurrent() ? "IdleProfileAuthorizationLost" : undefined,

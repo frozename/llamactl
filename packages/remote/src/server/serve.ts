@@ -77,6 +77,11 @@ import {
   type SelectOwnerTransport,
 } from "../residency/owner-admission.js";
 import {
+  type ApplyCutoffProfile,
+  OwnerProfileCutoff,
+  type OwnerProfileCutoffOptions,
+} from "../residency/owner-profile-cutoff.js";
+import {
   type ApplyReservedProfile,
   createReservedProfileApply,
 } from "../residency/owner-reserved-profile.js";
@@ -412,6 +417,7 @@ export interface StartAgentOptions {
     verifyExclusiveIngress: () => unknown;
     enableReservedProfileApply?: boolean;
   };
+  managedOwnerProfileCutoff?: OwnerProfileCutoffOptions;
   /**
    * Per-role runtime memory budget. Sets the identity (role + optional
    * memory budget) so the Prometheus gauges emit per-role series. When
@@ -432,6 +438,7 @@ export interface RunningAgent {
   handleRequest?: (req: Request, address?: ClientAddress | null) => Promise<Response>;
   tryQuiesceOwnerAdmissions?: () => OwnerAdmissionPause | undefined;
   tryApplyIdleProfile?: (window: IdleProfileWindow) => Promise<ResidencyApplyProfileResult>;
+  tryApplyCutoffProfile?: ApplyCutoffProfile;
   /** Present only when StartAgentOptions.tunnelCentral was set. */
   tunnelServer?: TunnelServer;
   /** Present only when StartAgentOptions.tunnelDial was set. */
@@ -1704,16 +1711,29 @@ export function maybePublishEngineScope(
   };
 }
 
-function prepareExecutionHooks(opts: StartAgentOptions): {
+function prepareOwnerActivity(opts: StartAgentOptions): {
+  activity?: OwnerActivity;
+  profileCutoff?: OwnerProfileCutoff;
+} {
+  if (opts.managedOwnerProfileCutoff !== undefined) {
+    return {
+      profileCutoff: new OwnerProfileCutoff(opts.managedOwnerProfileCutoff),
+      activity: createOwnerActivity(false),
+    };
+  }
+  return opts.managedOwnerActivity === undefined ? {} : { activity: createOwnerActivity() };
+}
+
+function prepareExecutionHooks(opts: StartAgentOptions): ReturnType<typeof prepareOwnerActivity> & {
   hooks: ReturnType<typeof maybePublishEngineScope>;
   owner?: OwnerAdmission;
-  activity?: OwnerActivity;
 } {
   const scope = maybePublishEngineScope(opts);
   if (!opts.executionAdmission?.length && opts.managedInferenceHolds === undefined) {
     return { hooks: scope };
   }
-  const activity = opts.managedOwnerActivity === undefined ? undefined : createOwnerActivity();
+  const ownerActivity = prepareOwnerActivity(opts);
+  const { activity } = ownerActivity;
   const allowsProfileServing =
     activity === undefined ? undefined : opts.managedLaunchAdmission?.allowsProfileServing;
   const allowsManagedServing = opts.managedLaunchAdmission?.allowsManagedServing;
@@ -1722,7 +1742,7 @@ function prepareExecutionHooks(opts: StartAgentOptions): {
       observeAdmissionWait("execution", group, sample);
     },
     ...(allowsManagedServing === undefined ? {} : { allowsManagedServing }),
-    ...(activity === undefined ? {} : { activity }),
+    ...ownerActivity,
     ...(allowsProfileServing === undefined ? {} : { allowsProfileServing }),
     ...(opts.selectManagedEngineTransport === undefined
       ? {}
@@ -1735,7 +1755,7 @@ function prepareExecutionHooks(opts: StartAgentOptions): {
   let uninstall: (() => void) | undefined;
   return {
     owner,
-    ...(activity === undefined ? {} : { activity }),
+    ...ownerActivity,
     hooks: {
       publish: (): void => {
         scope?.publish();
@@ -1889,6 +1909,17 @@ function verifyManagedEngineTransportAdmission(opts: StartAgentOptions): void {
   }
 }
 
+function verifyOwnerActivityIngress(opts: StartAgentOptions): void {
+  if (opts.managedOwnerActivity !== undefined && opts.workerRpc !== undefined)
+    throw new Error("ManagedOwnerActivityIngressUnsupported");
+  if (
+    opts.managedOwnerProfileCutoff !== undefined &&
+    (opts.managedOwnerActivity !== undefined || opts.tls === undefined || opts.noAuth === true)
+  ) {
+    throw new Error("ManagedOwnerCutoffIngressUnsupported");
+  }
+}
+
 /**
  * Seeds the per-token last-used gauge from the persisted store (#218) so a
  * restarted agent reports when a token was last seen rather than nothing.
@@ -1916,8 +1947,7 @@ function seedBearerLastUsedGauges(opts: StartAgentOptions): void {
 export function startAgentServer(opts: StartAgentOptions): RunningAgent {
   verifyManagedEngineTransportAdmission(opts);
   verifyDeclaredModelScope(opts);
-  if (opts.managedOwnerActivity !== undefined && opts.workerRpc !== undefined)
-    throw new Error("ManagedOwnerActivityIngressUnsupported");
+  verifyOwnerActivityIngress(opts);
   if (
     hasManagedRuntimeMarker(resolveEnv().LOCAL_AI_RUNTIME_DIR) &&
     (opts.managedLaunchAdmission?.runOwnedLifecycle === undefined ||
@@ -2060,6 +2090,17 @@ function prepareServingColdOwner(
   });
 }
 
+function tryPauseBefore(
+  cutoffMs: number,
+  tryPause: () => OwnerAdmissionPause | undefined,
+): OwnerAdmissionPause | undefined {
+  if (Date.now() >= cutoffMs) return undefined;
+  const pause = tryPause();
+  if (Date.now() < cutoffMs) return pause;
+  pause?.release();
+  return undefined;
+}
+
 function ownerAdmissionPause(
   opts: StartAgentOptions,
   nodeName: string,
@@ -2067,13 +2108,16 @@ function ownerAdmissionPause(
   cold: ReturnType<typeof prepareServingColdOwner>,
   leases: ResidencyLeases | undefined,
 ): {
-  methods: Pick<RunningAgent, "tryQuiesceOwnerAdmissions" | "tryApplyIdleProfile">;
+  methods: Pick<
+    RunningAgent,
+    "tryQuiesceOwnerAdmissions" | "tryApplyIdleProfile" | "tryApplyCutoffProfile"
+  >;
   whenIdle: (() => Promise<void>) | undefined;
   applyReservedProfile?: ApplyReservedProfile;
 } {
-  const { owner, activity } = execution;
+  const { owner, activity, profileCutoff } = execution;
   const managed = opts.managedLaunchAdmission;
-  const proof = opts.managedOwnerActivity;
+  const proof = opts.managedOwnerActivity ?? opts.managedOwnerProfileCutoff;
   const holds = opts.managedInferenceHolds;
   if (
     owner === undefined ||
@@ -2121,16 +2165,32 @@ function ownerAdmissionPause(
   };
   const apply = (window: IdleProfileWindow): Promise<ResidencyApplyProfileResult> =>
     track(runIdleProfileMutation(nodeName, window, managed, tryPause, trackSettlement));
+  const applyCutoff = profileCutoff?.apply(
+    nodeName,
+    (window, cutoffMs) =>
+      track(
+        runIdleProfileMutation(
+          nodeName,
+          window,
+          managed,
+          () => tryPauseBefore(cutoffMs, tryPause),
+          trackSettlement,
+        ),
+      ),
+    activity.shutdown,
+  );
   const enabled =
-    proof.enableReservedProfileApply === true && opts.tls !== undefined && opts.noAuth !== true;
+    opts.managedOwnerActivity?.enableReservedProfileApply === true &&
+    opts.tls !== undefined &&
+    opts.noAuth !== true;
   const reserve = enabled
     ? createReservedProfileApply(nodeName, apply, activity.shutdown)
     : undefined;
   return {
-    methods: {
-      tryQuiesceOwnerAdmissions: tryPause,
-      tryApplyIdleProfile: apply,
-    },
+    methods:
+      applyCutoff === undefined
+        ? { tryQuiesceOwnerAdmissions: tryPause, tryApplyIdleProfile: apply }
+        : { tryApplyCutoffProfile: (head, signal) => track(applyCutoff(head, signal)) },
     ...(reserve === undefined
       ? {}
       : {
