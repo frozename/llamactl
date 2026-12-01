@@ -282,16 +282,22 @@ function proxyPeerSnapshots(): ReadonlyMap<string, workloadRuntime.PeerSnapshot>
   return clusterRoutingOverrideForTests?.peerSnapshots ?? productionPeerSnapshots;
 }
 
+let knownPeerConfigPath: string | undefined;
+
 function configuredProxyPeers(): PeerNode[] {
   if (clusterRoutingOverrideForTests?.clusterPeers !== undefined) {
     return clusterRoutingOverrideForTests.clusterPeers;
   }
+  const path = defaultConfigPath();
   try {
-    return listPeers({ requireConfig: true });
+    const peers = listPeers({ requireConfig: true });
+    if (peers.length > 0) knownPeerConfigPath = path;
+    else if (knownPeerConfigPath === path) knownPeerConfigPath = undefined;
+    return peers;
   } catch (error) {
-    // Standalone agents do not require kubeconfig. Once a peer has been
-    // seen, a missing file is not evidence that its routes were removed.
-    if ((error as NodeJS.ErrnoException).code === "ENOENT" && proxyPeerSnapshots().size === 0) {
+    // A standalone agent does not require kubeconfig. Published snapshots
+    // alone do not establish that this process read from this config path.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" && knownPeerConfigPath !== path) {
       return [];
     }
     throw new RouteDiscoveryUnavailable("peer_config_unreadable");
@@ -1303,6 +1309,7 @@ export function __resetOpenAIProxyRouteMapCacheForTests(): void {
   modelsResponseCache = null;
   routeMapBuildCount = 0;
   clusterRoutingOverrideForTests = null;
+  knownPeerConfigPath = undefined;
   declaredModelSource = null;
   declaredModelSourceSignature = null;
   declaredBindingCache = null;
@@ -2985,28 +2992,55 @@ export function declaredModelBinding(
   return byId.get(model);
 }
 
+function peerDenialEntry(model: string, ownerNodeId: string, known: boolean): DeclaredModelEntryV1 {
+  return {
+    id: model,
+    workload: "peer-declaration-history",
+    kind: "ModelRun",
+    ownerNodeId,
+    state: known ? "cold" : "unavailable",
+    autoLoadEligible: false,
+    reason: known ? "peer-owner-unverified" : "peer-owner-history-overflow",
+  };
+}
+
 /** Historic peer evidence fences fallback only after selection finds no serving route. */
 export function retainedPeerDeclaration(
   model: string,
-  snapshots: ReadonlyMap<string, workloadRuntime.PeerSnapshot> = proxyPeerSnapshots(),
+  snapshots: ReadonlyMap<string, workloadRuntime.PeerSnapshot> = productionPeerSnapshots,
   nodeId: string = LOCAL_NODE_NAME,
 ): DeclaredModelEntryV1 | undefined {
-  for (const [ownerNodeId, { declaredDenials, workloads }] of snapshots) {
-    if (ownerNodeId === nodeId || ownerNodeId === LOCAL_NODE_NAME) continue;
-    const known =
-      declaredDenials?.aliases.has(model) === true ||
-      workloads.some((workload) => workload.modelId === model);
-    if (known || declaredDenials?.saturated === true) {
-      return {
-        id: model,
-        workload: "peer-declaration-history",
-        kind: "ModelRun",
-        ownerNodeId,
-        state: known ? "cold" : "unavailable",
-        autoLoadEligible: false,
-        reason: known ? "peer-owner-unverified" : "peer-owner-history-overflow",
-      };
+  for (const [ownerNodeId, { declaredDenials }] of snapshots) {
+    if (ownerNodeId === nodeId || ownerNodeId === LOCAL_NODE_NAME || declaredDenials === undefined)
+      continue;
+    const known = declaredDenials.aliases.has(model);
+    if (known || declaredDenials.saturated) return peerDenialEntry(model, ownerNodeId, known);
+  }
+  return undefined;
+}
+
+function expiredLegacyPeerAlias(
+  model: string,
+  resolved: ResolvedEnv,
+): DeclaredModelEntryV1 | undefined {
+  const now = Date.now();
+  for (const [ownerNodeId, snapshot] of proxyPeerSnapshots()) {
+    if (
+      ownerNodeId === LOCAL_NODE_NAME ||
+      now - snapshot.fetchedAt <= workloadRuntime.PEER_ROUTE_STALE_MS
+    ) {
+      continue;
     }
+    const advertised = snapshot.workloads.find((row) => row.modelId === model);
+    if (advertised === undefined) continue;
+    if (
+      defaultTargetModelIds(resolved).has(model) &&
+      (isExperimentalRoute(advertised) ||
+        workloadRuntime.catalogQualificationStages(resolved).get(model) === "experimental")
+    ) {
+      continue;
+    }
+    return peerDenialEntry(model, ownerNodeId, true);
   }
   return undefined;
 }
@@ -3251,7 +3285,8 @@ async function applyBodyModelRoute(
     clearServingWarming(model);
     return context;
   }
-  const peerDenial = retainedPeerDeclaration(model);
+  const peerDenial =
+    retainedPeerDeclaration(model) ?? expiredLegacyPeerAlias(model, context.resolved);
   if (peerDenial !== undefined) return declaredNotLoadedResponse(model, peerDenial, bodyText);
   if (outcome === null) return routeMissResponse(context, model);
   // A withdrawn default ModelRun may itself be the engine behind the fallback.

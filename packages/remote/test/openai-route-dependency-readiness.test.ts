@@ -120,6 +120,13 @@ test("distinguishes a missing peer snapshot from legitimate no routes and recove
     expect(ready.headers.get("x-llamactl-route-readiness")).toBe("ready");
     expect(await ready.json()).toMatchObject({ data: [{ id: "ready-peer" }] });
 
+    rmSync(join(root, "kubeconfig.yaml"));
+    const vanished = await catalog();
+    expect(vanished.status).toBe(503);
+    expect(await vanished.json()).toMatchObject({
+      error: { code: "route_discovery_unavailable", reason: "peer_config_unreadable" },
+    });
+
     writeFileSync(join(root, "kubeconfig.yaml"), "not valid config");
     const invalid = await catalog();
     expect(invalid.status).toBe(503);
