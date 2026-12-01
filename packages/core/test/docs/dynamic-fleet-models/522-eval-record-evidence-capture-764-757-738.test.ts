@@ -16,6 +16,7 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
   const darwinRusageSrc = readOrEmpty(join(REPO, "packages/eval/src/perf/darwin-rusage.ts"));
   const metricsSrc = readOrEmpty(join(REPO, "packages/eval/src/perf/metrics.ts"));
   const normaliseSrc = readOrEmpty(join(REPO, "packages/eval/src/perf/normalise.ts"));
+  const runnerSrc = readOrEmpty(join(REPO, "packages/eval/src/perf/runner.ts"));
   const clientSrc = readOrEmpty(join(REPO, "packages/eval/src/perf/client.ts"));
   const provenanceSrc = readOrEmpty(join(REPO, "packages/eval/src/perf/provenance.ts"));
   const typesSrc = readOrEmpty(join(REPO, "packages/eval/src/matrix/types.ts"));
@@ -443,6 +444,7 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
       ["packages/eval/src/perf/darwin-rusage.ts", darwinRusageSrc],
       ["packages/eval/src/perf/metrics.ts", metricsSrc],
       ["packages/eval/src/perf/normalise.ts", normaliseSrc],
+      ["packages/eval/src/perf/runner.ts", runnerSrc],
       ["packages/eval/src/perf/client.ts", clientSrc],
       ["packages/eval/src/perf/provenance.ts", provenanceSrc],
       ["packages/eval/src/matrix/types.ts", typesSrc],
@@ -634,6 +636,18 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
             path: "packages/eval/src/perf/normalise.ts",
             declaration: "export function normaliseAcceptance(",
             credits: ["no draft tokens proposed", "acceptance cannot exceed 1"],
+          },
+        ],
+      },
+      {
+        phrase:
+          "`decode_tps` needs at least 2 completion tokens from the decode stream (`runDecodePhase`, `packages/eval/src/perf/runner.ts`).",
+        cited: [
+          {
+            symbol: "runDecodePhase",
+            path: "packages/eval/src/perf/runner.ts",
+            declaration: "async function runDecodePhase(",
+            credits: ["decode_tps needs at least 2 completion tokens; the decode stream produced "],
           },
         ],
       },
