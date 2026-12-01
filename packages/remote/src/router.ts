@@ -1049,6 +1049,7 @@ function residencyPlanFor(
     memoryGiB: observations.memoryGiB,
     store: readResidencyStoreSnapshot(defaultResidencyStorePath()),
     residency: node?.spec.residency ?? null,
+    nodeRuns,
   });
   return {
     plan,
