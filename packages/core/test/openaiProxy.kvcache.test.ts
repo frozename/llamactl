@@ -1576,16 +1576,6 @@ test("warm-hit lease is released when response-cache buffering throws before kv 
   const slotBaseDir = join(runtime.root, "kvstore", "slots", "wl-a");
   const upstream = await startUpstream({ slotBaseDir });
   const nativeFetch = globalThis.fetch;
-  const nativeArrayBuffer = (response: Response): Promise<ArrayBuffer> =>
-    Response.prototype.arrayBuffer.call(response);
-  const arrayBufferSpy = spyOn(Response.prototype, "arrayBuffer").mockImplementation(function (
-    this: Response,
-  ): Promise<ArrayBuffer> {
-    if (this.headers.get("x-fail-buffer") === "1") {
-      return Promise.reject(new Error("simulated arrayBuffer failure"));
-    }
-    return nativeArrayBuffer(this);
-  });
   const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(((
     ...args: Parameters<typeof fetch>
   ) => {
@@ -1593,10 +1583,17 @@ test("warm-hit lease is released when response-cache buffering throws before kv 
     const target =
       typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     if (target.includes("/v1/chat/completions")) {
-      const failing = new Response('{"id":"chatcmpl-throw"}', {
-        status: 200,
-        headers: { "content-type": "application/json", "x-fail-buffer": "1" },
-      });
+      const failing = new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller): void {
+            controller.error(new Error("simulated response-cache buffering failure"));
+          },
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      );
       return Promise.resolve(failing);
     }
     return nativeFetch(input, init);
@@ -1648,14 +1645,13 @@ test("warm-hit lease is released when response-cache buffering throws before kv 
       thrown = error;
     }
     expect(thrown).toBeInstanceOf(Error);
-    expect((thrown as Error).message).toContain("simulated arrayBuffer failure");
+    expect((thrown as Error).message).toContain("simulated response-cache buffering failure");
 
     const afterStorage = openKvStorage(runtime.root);
     const afterRegistry = new KvRegistry(afterStorage);
     expect(afterRegistry.get(sha)?.state).toBe("idle");
     afterStorage.close();
   } finally {
-    arrayBufferSpy.mockRestore();
     fetchSpy.mockRestore();
     await upstream.close();
     runtime.cleanup();
