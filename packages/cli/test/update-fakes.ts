@@ -542,7 +542,14 @@ export function fakeDeps(
       w.files.set(path, (w.files.get(path) ?? "") + data);
     },
     listManagedHosts: () =>
-      w.hosts.map(({ name, kind, pid, host, port }) => ({ name, kind, pid, host, port })),
+      w.hosts.map(({ name, kind, pid, host, port, requiresOwnerTransport }) => ({
+        name,
+        kind,
+        pid,
+        host,
+        port,
+        ...(requiresOwnerTransport === true ? { requiresOwnerTransport } : {}),
+      })),
     pid: 777,
     platform: w.platform,
     uid: 501,

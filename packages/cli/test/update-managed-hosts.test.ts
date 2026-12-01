@@ -60,6 +60,23 @@ describe("managedHostsFromRoutes", () => {
     expect("readiness" in out[0]!).toBe(false);
   });
 
+  test("retains the private owner transport requirement from an oMLX route", () => {
+    expect(
+      updateDeps.managedHostsFromRoutes([
+        {
+          workload: "inkling",
+          model: "inkling",
+          host: "127.0.0.1",
+          port: 8080,
+          engine: "omlx",
+          kind: "ModelHost",
+          pid: 1234,
+          requiresOwnerTransport: true,
+        },
+      ]),
+    ).toMatchObject([{ name: "inkling", requiresOwnerTransport: true }]);
+  });
+
   test("an empty route list yields no managed hosts", () => {
     expect(typeof updateDeps.managedHostsFromRoutes).toBe("function");
     expect(updateDeps.managedHostsFromRoutes([])).toStrictEqual([]);

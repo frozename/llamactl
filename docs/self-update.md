@@ -48,6 +48,10 @@ stderr.
 
 ### Native oMLX owner restart preflight
 
+`llamactl update` reports resident native oMLX workloads that require the
+owner's private transport. It refuses to restart the owner while those
+workloads remain resident, and checks again immediately before restart.
+
 Before restarting a managed owner, use `llamactl residency status --node
 <owner> --json` and the owner's workload configuration to identify resident
 native oMLX ModelHosts. A running host can still require its private owner

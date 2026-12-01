@@ -75,6 +75,7 @@ export interface ManagedHost {
   port: number;
   /** Declared serving probe (#220) from the ModelHost/ModelRun sidecar; absent = /v1/models only. */
   readiness?: ModelHostReadiness;
+  requiresOwnerTransport?: true;
 }
 
 export interface UpdateDeps {
@@ -313,9 +314,20 @@ export function managedHostsFromRoutes(routes: readonly LocalRoute[]): ManagedHo
       host: route.host,
       port: route.port,
       ...(route.readiness !== undefined ? { readiness: route.readiness } : {}),
+      ...(route.requiresOwnerTransport === true ? { requiresOwnerTransport: true } : {}),
     });
   }
   return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export function ownerTransportRestartRefusal(hosts: readonly ManagedHost[]): string | null {
+  const affected = hosts.filter((host) => host.requiresOwnerTransport === true);
+  if (affected.length === 0) return null;
+  const names = affected
+    .map((host) => host.name)
+    .sort()
+    .join(", ");
+  return `resident native oMLX workloads require private owner transport (${names}); plan a managed relaunch in a drained window before restarting the owner`;
 }
 
 function defaultListManagedHosts(env: NodeJS.ProcessEnv): ManagedHost[] {

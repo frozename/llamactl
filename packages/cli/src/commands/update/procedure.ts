@@ -13,7 +13,12 @@
 // handed to a central one: the controller is neither stopped, started nor
 // awaited (it is null in the context and the `agentOnly` opt-in drops those
 // steps), so only the agent is driven.
-import type { LockHandle, ManagedHost, UpdateDeps } from "./deps.js";
+import {
+  type LockHandle,
+  type ManagedHost,
+  ownerTransportRestartRefusal,
+  type UpdateDeps,
+} from "./deps.js";
 import type { AgentEndpoint } from "./probes.js";
 import type { ServiceInfo, ServiceManager } from "./services.js";
 
@@ -193,13 +198,14 @@ export interface StepResult {
 export interface DeployOutcome {
   ok: boolean;
   results: StepResult[];
-  /** The procedure got as far as restarting the agent. */
+  /** The procedure invoked the service manager to restart the agent. */
   agentRestartAttempted: boolean;
   /** A signal stopped the procedure. */
   interrupted: boolean;
 }
 
 interface RunState {
+  agentRestartAttempted: boolean;
   logOffset: number;
   /** Offset into the controller's stderr file, when it is separate from stdout. */
   errLogOffset: number;
@@ -670,9 +676,13 @@ async function waitIdle(ctx: DeployContext, seconds: number): Promise<StepOutcom
 }
 
 /** Restarts the agent, re-checking first that the restart cannot kill an engine. */
-async function restartAgent(ctx: DeployContext): Promise<StepOutcome> {
+async function restartAgent(ctx: DeployContext, state: RunState): Promise<StepOutcome> {
   const problem = await killModeRecheck(ctx, ctx.agent);
   if (problem !== null) return fail(`refusing to restart ${ctx.agent.name}: ${problem}`);
+  const ownerHosts = ctx.deps.listManagedHosts({ ...ctx.hostsEnv, ...ctx.agent.env });
+  const refusal = ownerTransportRestartRefusal(ownerHosts);
+  if (refusal !== null) return fail(`refusing to restart ${ctx.agent.name}: ${refusal}`);
+  state.agentRestartAttempted = true;
   const r = await ctx.manager.restart(ctx.agent);
   if (r.code !== 0) {
     return fail(
@@ -781,7 +791,7 @@ async function runStep(
     case "wait-idle":
       return await waitIdle(ctx, step.seconds);
     case "restart-agent":
-      return await restartAgent(ctx);
+      return await restartAgent(ctx, state);
     case "verify":
       return await verify(ctx, state, step.sha);
   }
@@ -809,26 +819,42 @@ export async function runDeploy(
   ctx: DeployContext,
 ): Promise<DeployOutcome> {
   const state: RunState = {
+    agentRestartAttempted: false,
     logOffset: 0,
     errLogOffset: 0,
     startedAtMs: ctx.deps.now(),
     restartedHosts: new Set(),
   };
   const results: StepResult[] = [];
-  let agentRestartAttempted = false;
   for (const step of steps) {
-    if (ctx.signal.aborted) return { ok: false, results, agentRestartAttempted, interrupted: true };
+    if (ctx.signal.aborted) {
+      return {
+        ok: false,
+        results,
+        agentRestartAttempted: state.agentRestartAttempted,
+        interrupted: true,
+      };
+    }
     ctx.deps.log(`llamactl update: ${stepLabel(step, ctx)}`);
-    if (step.kind === "restart-agent") agentRestartAttempted = true;
     const outcome = await runStepSafely(step, ctx, state);
     results.push({ step: step.kind, ...outcome });
     for (const w of outcome.warnings) ctx.deps.log(`llamactl update: WARNING: ${w}`);
     ctx.deps.log(`llamactl update:   ${outcome.ok ? "ok" : "FAILED"}: ${outcome.detail}`);
     if (!outcome.ok) {
-      return { ok: false, results, agentRestartAttempted, interrupted: ctx.signal.aborted };
+      return {
+        ok: false,
+        results,
+        agentRestartAttempted: state.agentRestartAttempted,
+        interrupted: ctx.signal.aborted,
+      };
     }
   }
-  return { ok: true, results, agentRestartAttempted, interrupted: false };
+  return {
+    ok: true,
+    results,
+    agentRestartAttempted: state.agentRestartAttempted,
+    interrupted: false,
+  };
 }
 
 /**

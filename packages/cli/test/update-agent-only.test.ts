@@ -115,6 +115,38 @@ describe("--check on an agent-only worker", () => {
 });
 
 describe("--apply --agent-only", () => {
+  test("reports and refuses an update that would strand a resident private oMLX route", async () => {
+    const w = agentOnlyWorld();
+    w.hosts[0]!.requiresOwnerTransport = true;
+
+    const check = await run(w, ["--check", "--agent-only"]);
+    expect(check.report?.refusals).toContainEqual(
+      expect.stringContaining("private owner transport"),
+    );
+    expect(check.report?.refusals).toContainEqual(expect.stringContaining("seat"));
+
+    const apply = await run(w, ["--apply", "--agent-only"]);
+    expect(apply.code).toBe(1);
+    expect(apply.report?.refusals).toContainEqual(expect.stringContaining("managed relaunch"));
+    expect(w.events).toEqual([]);
+  });
+
+  test("rechecks private routes at restart and rolls back without restarting the agent", async () => {
+    const w = agentOnlyWorld({
+      onInstall: (world) => {
+        if (world.head === sha(4)) world.hosts[0]!.requiresOwnerTransport = true;
+      },
+    });
+
+    const { code, report } = await run(w, ["--apply", "--agent-only"]);
+    expect(code).toBe(1);
+    expect(report?.refusals).toEqual([]);
+    expect(report?.steps.at(-1)).toMatchObject({ step: "restart-agent", ok: false });
+    expect(report?.error).toContain("rolled back to feat/strata-engine@1111111");
+    expect(w.events).toContain("switch feat/strata-engine");
+    expect(w.events).not.toContain(`restart ${AGENT_UNIT}`);
+  });
+
   test("switches, installs and restarts only the agent", async () => {
     const w = agentOnlyWorld();
     const { code, report } = await run(w, ["--apply", "--agent-only"]);
