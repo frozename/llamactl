@@ -139,6 +139,84 @@ in `llamactl qualification status <rel>` (`packages/cli/src/commands/qualificati
 `catalog add` cannot change an existing row: it refuses a rel already in any
 catalog with `Catalog already contains <rel>`.
 
+### What `catalog add` derives and refuses
+
+`runAdd` (`packages/cli/src/commands/catalog.ts`) parses argv with
+`parseAddArgs`. With fewer than two positional arguments it prints the
+catalog usage on stdout, and the command exits 1. A `-h` or `--help` flag
+prints that usage on stdout, and the command exits 0. `--meta=<json>` is
+the inline form of `--meta <json>`, and an empty `--meta=` is refused with
+`catalog add: --meta requires a JSON value`. `writeCuratedEntry` parses the
+`--meta` JSON before `addCurated` runs.
+
+`addCurated` (`packages/core/src/catalogWriter.ts`) derives every field the
+caller left out.
+
+- rel: a file argument containing `/` is used verbatim, so no repo-basename
+  prefix is added. Any other file argument becomes `<repo-basename>/<file>`,
+  where the repo basename is the part of the repo id after its last `/`.
+- label: an omitted or empty label is the file basename without `.gguf`.
+- family: the given value, otherwise `deriveFamily` reads the lower-cased
+  repo id and the first match wins: `gemma-4` gives `gemma4`, `qwen3.6`
+  gives `qwen36`, `qwen3.5` gives `qwen35`, `glm-5.3` gives `glm53`,
+  `deepseek-v4.1` gives `deepseek41`, `mimo-v2.6` gives `mimo26`, and any
+  other id containing `deepseek` gives `deepseek`. Anything else is
+  `custom`.
+- class: the given value, otherwise `resolveClass` reads the HF model info
+  and calls `classifyRepo` (`packages/core/src/discovery.ts`). An explicit
+  class skips that HF lookup. Only `multimodal`, `reasoning`, `general` and
+  `custom` are accepted.
+- scope: the given value, otherwise `candidate`. Any non-empty value is
+  accepted.
+- format: `gguf` when the rel basename ends in `.gguf` in any case,
+  otherwise `mlx`.
+
+A new quant-dir rel, one whose basename has no `.gguf`, is written with
+format `mlx`. Adding `DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF/IQ2_M` writes
+`mlx`, even though the builtin quant-dir row
+`DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF/IQ1_M` carries `gguf`. Re-adding
+that builtin rel is refused with `Catalog already contains <rel>`.
+
+`deriveEntryId` builds the id as `<repo-basename>-<quant>`, lower-cased,
+with every character outside `[a-z0-9._-]` replaced by `-`. The quant comes
+from `quantFromRel` (`packages/core/src/quant.ts`), which matches only fixed
+single-file suffixes. A shard-1 rel `...-00001-of-NNNNN.gguf` therefore
+reads `custom`, and so does every `z13-large-gpu` candidate rel. The id is
+then `<repo-basename>-custom`, so two quants of one repo collide: adding the
+UD-IQ1_S and UD-IQ1_M shard-1 files of
+`unsloth/DeepSeek-V4.1-Flash-1017-GGUF` gives both rows the id
+`deepseek-v4.1-flash-1017-gguf-custom`. The duplicate guard is `findByRel`
+(`packages/core/src/catalog.ts`), which compares the rel only, so the second
+add is accepted. A catalog-id pin then resolves through the last row
+carrying that id (see [What declared availability does at the
+proxy](#what-declared-availability-does-at-the-proxy)). Pin custom candidate
+rows by rel.
+
+Refusals come in this order:
+
+1. `addCurated` returns the `Usage: llamactl catalog add ...` line for an
+   empty repo or file positional.
+2. `Catalog already contains <rel>`.
+3. With no class given, the HF lookup runs next. A duplicate rel never
+   touches the network.
+4. `invalid class '<class>'`.
+5. `catalog field '<field>' contains illegal control character (\t/\n/\r)`,
+   for a tab, newline or CR in any field.
+6. `invalid catalog meta: unrecognized key(s): <keys>` or
+   `invalid catalog meta: <path>: <message>`. Several issues are joined by
+   `; `.
+7. `invalid catalog meta: residencyGroup: group <group> is not declared (declared: z13-large-gpu)`.
+   `RESIDENCY_GROUPS` (`packages/core/src/residency/lifecycle.ts`) declares
+   only `z13-large-gpu`.
+
+Each refusal prints on stderr as-is, with no `catalog add:` prefix, exits 1,
+and writes nothing.
+
+On success `writeCuratedEntry` appends one row to
+`LOCAL_AI_CUSTOM_CATALOG_FILE`, creating its directory when needed. It
+prints `Added curated entry to <file>`, `  id=<id>` and `  model=<rel>` on
+stdout, and the command exits 0.
+
 ### Reading candidate rows with `catalog list` and `catalog status`
 
 `llamactl catalog list [all|builtin|custom] [--json|--tsv]` (the USAGE in
@@ -1295,8 +1373,9 @@ and limit to the procedure. `benchHistory` also returns the legacy rows, each
 marked `kind: "legacy"`, sorts them oldest first and returns the last
 `limit` rows, so in Ops Chat a legacy row is flagged like a current one. Ops
 Chat `llamactl.catalog.list` and `llamactl.workload.list` carry it as well, as
-the Ops Chat catalog.list and workload.list section below describes. No other
-Ops Chat tool carries the flag.
+the Ops Chat catalog.list and workload.list section below describes. Ops Chat
+`llamactl.catalog.promote` and `llamactl.catalog.promoteDelete` flag their
+result rows too; see the catalog promote results section.
 
 Covered by `packages/mcp/test/promotions-list-qualification-tool.test.ts`,
 `packages/mcp/test/bench-history-qualification-tool.test.ts` and
@@ -1813,14 +1892,20 @@ byte-identical.
 The Ops Chat `llamactl.catalog.promote` and
 `llamactl.catalog.promoteDelete`
 (`packages/remote/src/ops-chat/dispatch.ts`) call the router's `promote`
-and `promoteDelete` procedures (`packages/remote/src/router.ts`) and
-return their rows without `qualificationStage`. Their dry runs echo
-`wouldWrite` and `wouldRemove`. That is consistent with the MCP
-promotions section: there the router procedures return plain rows and
-the dispatch layer adds flags only to the two read surfaces.
+and `promoteDelete` procedures (`packages/remote/src/router.ts`). The
+procedures still return plain rows. The Ops Chat dispatch passes the wet
+`promote` and `promoteDelete` rows through `flagPromotionStages`, so every
+remaining experimental or degraded row is flagged, as in MCP. The
+`wouldWrite` dry-run preview gains `qualificationStage` for an experimental
+or degraded rel. The Ops Chat dry run does not refuse, unlike the MCP
+`refused` field. `wouldRemove` is unchanged because it carries no rel. A wet
+experimental promote still fails in the router. The flag never changes
+resolution or the TSV. See the MCP promotions section for the read-surface
+counterpart.
 
-Covered by `packages/cli/test/catalog-promote-qualification.test.ts` and
-`packages/mcp/test/catalog-promote-qualification-tool.test.ts`.
+Covered by `packages/cli/test/catalog-promote-qualification.test.ts`,
+`packages/mcp/test/catalog-promote-qualification-tool.test.ts` and
+`packages/remote/test/ops-chat-catalog-promote-qualification.test.ts`.
 
 ## GLM-5.3-Flash z13 eval record
 
@@ -2670,6 +2755,21 @@ its list even when it is empty, because eval boots the engine from that
 spec. Provenance is collected before boot, so a `managed: true` spec whose
 port is already answering still records its declared list.
 
+### Context size in matrix provenance
+
+`matrixProvenanceInput` (`packages/eval/src/matrix/runner.ts`) reads a context
+size for the `llamacpp` and `gufo` engines only, through `lastCtxSize`: the
+last `--ctx-size N`, `--ctx-size=N` or `-c N` in the spec's `start_args` then
+its `extra_args`. A missing or non-positive value, for example `-c 0`, where
+llama-server takes the context size from the model, records `ctx` null with
+`ModelSpec <name> flags declare no positive --ctx-size/-c`. The `omlx` and
+`kapitsa` flags are never parsed for a context size and record
+`engine <engine> context size is not read from ModelSpec flags; eval parses
+--ctx-size/-c only for llamacpp and gufo`, even when they list `--ctx-size`
+(`ctxUnavailableReason`, `packages/eval/src/matrix/runner.ts`).
+
+Coverage: `packages/eval/test/matrix-provenance-ctx-reasons.test.ts`.
+
 ### Declared HF revision in matrix provenance
 
 A matrix `ModelSpec` (`packages/eval/src/matrix/types.ts`) can declare the HF
@@ -2693,7 +2793,11 @@ Without the field the fallback is unchanged. The revision is derived from the
 last `snapshots/<rev>/` segment that is a 40-character commit. Otherwise it is
 null with a reason: `gguf path is not under an HF snapshots/<rev>/ directory`,
 the snapshot-directory reason, or `no GGUF path supplied; HF revision cannot be
-derived`. The `## Provenance` table of the matrix report then renders
-`unavailable (<reason>)`.
+derived`. An `omlx` spec without the field records
+`engine omlx serves an MLX model directory, not a GGUF file; declare
+hf_revision on the ModelSpec to record it` instead of the no-GGUF-path reason,
+because omlx serves an MLX model directory rather than a GGUF file. The
+`## Provenance` table of the matrix report then renders `unavailable
+(<reason>)`.
 
 Coverage: `packages/eval/test/matrix-provenance-declared-hf-revision.test.ts`.

@@ -671,6 +671,23 @@ export interface ReconcilePassDeps {
   ) => Promise<noderunReconciler.NodeRunReconcileResult>;
 }
 
+/** Part of #519: the console lines for one NodeRun report — the phase line, then one
+ *  `warning:` line per knob warning. Lines carry no trailing newline. There is no
+ *  dedupe: like the phase line, a warning repeats on every pass while the manifest
+ *  stays unchanged. */
+export function nodeRunReportLines(
+  r: noderunReconciler.NodeRunReconcileReport,
+  iso: string,
+): string[] {
+  const tail = r.error ? ` error=${r.error}` : "";
+  const actions = r.actions > 0 ? ` actions=${String(r.actions)}` : "";
+  const label = `[${iso}] noderun/${r.name} on ${r.node}`;
+  return [
+    `${label}: ${r.phase}${actions}${tail}`,
+    ...(r.warnings ?? []).map((w) => `${label}: warning: ${w}`),
+  ];
+}
+
 export async function runReconcilePass(
   workloadsDir: string,
   resolveNodeIdentity: (n: string) => string | null,
@@ -699,11 +716,10 @@ export async function runReconcilePass(
         client: client as unknown as Parameters<typeof makeSpecArtifactResolver>[0]["client"],
       }),
     onReport: (r) => {
-      const tail = r.error ? ` error=${r.error}` : "";
-      const actions = r.actions > 0 ? ` actions=${String(r.actions)}` : "";
-      process.stdout.write(
-        `[${new Date().toISOString()}] noderun/${r.name} on ${r.node}: ${r.phase}${actions}${tail}\n`,
-      );
+      const iso = new Date().toISOString();
+      for (const line of nodeRunReportLines(r, iso)) {
+        process.stdout.write(`${line}\n`);
+      }
     },
   });
   const nowMs = Date.now();

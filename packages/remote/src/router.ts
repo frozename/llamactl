@@ -126,7 +126,9 @@ import {
   type ForceUnloadStop,
   forceUnloadWorkload,
   previewForceUnload,
+  previewReleaseResidencySession,
   releaseResidencySession,
+  type ReleaseSessionPreview,
   type ReleaseSessionResult,
 } from "./residency/force-unload.js";
 import { collectOmlxNativeStatus } from "./residency/omlx-capability.js";
@@ -3949,6 +3951,27 @@ export const router = t.router({
     .mutation(
       ({ input }): ReleaseSessionResult =>
         releaseResidencySession({ sessionId: input.sessionId, force: input.force === true }),
+    ),
+
+  // #284 (DF-11): read-only twin of residencyReleaseSession. It answers what
+  // the release would answer without confirm and without dropping the binding.
+  residencyReleaseSessionPreview: t.procedure
+    .input(
+      z.object({
+        sessionId: z
+          .string()
+          .min(1)
+          .max(128)
+          .regex(/^[A-Za-z0-9._:-]+$/),
+        force: z.boolean().optional(),
+      }),
+    )
+    .query(
+      ({ input }): ReleaseSessionPreview =>
+        previewReleaseResidencySession({
+          sessionId: input.sessionId,
+          force: input.force === true,
+        }),
     ),
 
   serverStart: t.procedure.input(ServerStartInputSchema).subscription(async function* ({
