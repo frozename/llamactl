@@ -1013,6 +1013,21 @@ or any file. `get workloads --help` and `describe workload --help` describe it.
 Coverage: `packages/cli/test/workload-get-qualification.test.ts` and
 `packages/cli/test/workload-describe-qualification.test.ts`.
 
+### Reading the qualification flag in server status
+
+`llamactl server status` (Part of #518) reads the routing stage through
+`catalogQualificationStages` (`packages/core/src/workloadRuntime.ts`): the catalog stage,
+then `applied` rows, then `pin` rows.
+
+For an `experimental` or `degraded` running rel, text output prints `qualification=<stage>`
+right after `rel=`, and `--json` adds `qualificationStage`. Every other stage, and no rel,
+leave the output byte-identical.
+
+The stage comes from this node's catalog and overrides file, even with `--node` pointing
+at another node. The flag is a signal only: it never changes routing or the exit code.
+MCP and Ops Chat `llamactl.server.status` return the status unchanged and carry no flag.
+Coverage is `packages/cli/test/server-status-qualification.test.ts`.
+
 ### Demotion
 
 The optional `demotion` block on the promotion policy carries the floors
@@ -1923,6 +1938,80 @@ it reports `pruned promotion overrides for <rel>`. Without it those rows
 survive and still name the removed rel, so `catalog promotions` keeps
 listing a rel that is no longer on disk.
 
+### What `llamactl uninstall` prints and refuses
+
+Part of #522. On success `llamactl uninstall <rel> [--force]`
+(`packages/cli/src/commands/uninstall.ts`) prints one line per action on
+stdout and exits 0. On refusal it prints the report's `error` on stderr and
+returns the report's `code`, which is 1 for every refusal below, and no
+action line is printed — the two outputs never mix.
+
+The argv scan (`parseUninstallArgs`,
+`packages/cli/src/commands/uninstall.ts`) walks the arguments left to right,
+so an earlier bad argument wins: `-f`/`--force` sets force, and `-h`/`--help`
+prints the usage on stdout and exits 0. Any other argument that starts with
+`-` — a bare `--` too — prints `Unknown flag: <arg>` on stderr and exits 1.
+A second positional prints `Unexpected extra argument: <arg>` on stderr and
+exits 1. With no rel the usage is printed on stdout and the command exits 1,
+so help and a bare `llamactl uninstall` differ only in the exit code.
+
+Every refusal comes from `uninstall` (`packages/core/src/uninstall.ts`) and
+runs before any disk write, so a refusal leaves the model file, the repo
+dir, the bench files and the catalog untouched. A rel must name a directory
+and a file: when the first `/` sits at index 0, is the last character, or is
+absent, the error is
+`Expected rel of form <repo-dir>/<file.gguf>, got: <rel>`. There is no
+`.gguf` suffix check, so `Repo/prompt.bin` clears this gate and is judged by
+the two checks below.
+
+Next the rel is resolved under `LLAMA_CPP_MODELS`, and one that lands outside
+that root is refused with `Invalid rel: path traversal not allowed` —
+`sub/../../x.gguf` is refused even when the file it points at exists. Then a
+rel that is in no catalog row and has no file on disk is refused with
+`No catalog entry and no file on disk for <rel>`.
+
+The last check is the scope guard: a catalog row — builtin or custom —
+carrying any scope other than `candidate` is refused unless `--force` was
+given, with `Refusing to uninstall <rel>: scope=<scope> (use --force to
+override)`. The rule is that comparison, not a list; the non-candidate
+builtin scopes today are `balanced`, `compact`, `compact-fit-16g`, `fast`,
+`legacy-balanced` and `quality`, and a custom row is held to its own scope
+string the same way. An on-disk rel with no catalog row has no scope at all,
+so nothing refuses it.
+
+A success report starts with `Uninstalling <rel> (scope=<scope>,
+force=<0|1>)`, where force prints as `1` or `0` and an on-disk rel with no
+catalog row reports `scope=unknown`. Every line after it is indented.
+`removed <models-root>/<rel>` prints only when the file was there, and it
+carries the absolute path under `LLAMA_CPP_MODELS` rather than the bare rel.
+`removed empty dir <models-root>/<repo-dir> (including mmproj + hf cache)`
+is also an absolute path, and it prints only when the dir is really gone:
+the sweep that decides it is a case-insensitive `.gguf` suffix check that
+ignores names containing `mmproj`, a dir it cannot read is kept, and the
+line follows a re-check that the dir is gone.
+
+Then come the prune sweeps: `pruned bench profile rows for <rel>`,
+`pruned bench history rows for <rel>`, `pruned vision bench rows for <rel>`
+and `pruned custom catalog entries for <rel>`. Each one prints whenever its
+file exists — `llama-bench-profiles.tsv`, `llama-bench-history.tsv` and
+`bench-vision.tsv` under the runtime dir (`packages/core/src/bench/store.ts`)
+and `LOCAL_AI_CUSTOM_CATALOG_FILE` — even when no row matched, because the
+line reports the sweep rather than a match count; a file that is absent stays
+silent. Each sweep drops the rows naming the rel, rewrites the rest without
+blank lines, and deletes the file when nothing is left. Only under
+`--force`, and only when the overrides file exists, can the line
+`pruned promotion overrides for <rel>` follow; what survives without it is
+covered by
+[Rolling back a promotion or a pulled candidate](#rolling-back-a-promotion-or-a-pulled-candidate).
+
+With `--node <name>` the CLI calls the `uninstall` procedure
+(`packages/remote/src/router.ts`) instead. Its input requires a non-empty
+`rel` (`rel: z.string().min(1)`) and takes an optional `force`, and it
+returns the same report, so every refusal and every line above is the same
+with the paths resolved on that node. A transport failure prints
+`uninstall: remote call to '<node>' failed: <message>`
+on stderr and exits 1.
+
 ### Qualification flags in catalog promote results
 
 Part of #518. `llamactl catalog promote` prints a third line
@@ -2647,7 +2736,14 @@ With `--launch`, the suite `ctx` is the launch flags' context size instead of
 `--ctx` (see Measured load with --launch).
 With no context, each of `prefill_4k_tps`, `prefill_16k_tps`,
 `prefill_32k_tps` and `prefill_64k_tps` is recorded `unavailable` with
-`model context unknown`. Otherwise each size builds a token-exact prompt
+`model context unknown`. When the `/v1/models` request itself fails, each
+size instead records `model context unknown: /v1/models failed: <message>`
+with the request's error, for example
+`model context unknown: /v1/models failed: listModels HTTP 503: <body>`, so a
+failed request is not reported the same way as an entry with no context
+field; the prefill reason from a scheduled suite still wins over either
+(`resolveModelCtx`, `packages/eval/src/perf/runner.ts`). Otherwise each size
+builds a token-exact prompt
 through the engine's `/tokenize` endpoint (the `tokenizePath` default in
 `createHttpPerfEngineClient`, `packages/eval/src/perf/client.ts`) before the
 context guard, so a missing tokenize endpoint is reported the same way at

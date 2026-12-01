@@ -141,6 +141,21 @@ function expectScopeRefusal(result: ReturnType<typeof runKillModeGuard>, dropInP
   expect(result.stderr).toContain(dropInPath);
 }
 
+function writeEnvFile(contents: string): string {
+  return writeDropIn(makeTempDir("llamactl-killmode-env-"), "scope.env", contents);
+}
+
+function expectEnvFileRefusal(
+  result: ReturnType<typeof runKillModeGuard>,
+  envPath: string,
+  dropInPath: string,
+): void {
+  expectScopeRefusal(result, dropInPath);
+  expect(result.stderr).toContain(envPath);
+  expect(result.stderr).toContain("EnvironmentFile");
+  expect(result.stderr).not.toContain("-" + envPath);
+}
+
 function expectGuardPassed(result: ReturnType<typeof runKillModeGuard>): void {
   expect(result.exitCode).toBe(0);
   expect(result.stdout).toContain("GUARD_PASSED");
@@ -316,6 +331,130 @@ describe("renderSystemdKillModeGuard unit drop-ins (#806)", () => {
   });
 });
 
+describe("renderSystemdKillModeGuard drop-in EnvironmentFile (#806)", () => {
+  test("E1: refuses an EnvironmentFile setting scope off", () => {
+    const envPath = writeEnvFile("LLAMACTL_ENGINE_SCOPE=off\n");
+    const dropIn = writeSingleDropIn("envfile.conf", `[Service]\nEnvironmentFile=${envPath}\n`);
+
+    expectEnvFileRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), envPath, dropIn);
+  });
+
+  test("E2: refuses an optional EnvironmentFile exporting a quoted scope off", () => {
+    const envPath = writeEnvFile('# note\nexport LLAMACTL_ENGINE_SCOPE="off"\n');
+    const dropIn = writeSingleDropIn("envfile.conf", `[Service]\nEnvironmentFile=-${envPath}\n`);
+
+    expectEnvFileRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), envPath, dropIn);
+  });
+
+  test("E3: applies EnvironmentFile after Environment settings from later drop-ins", () => {
+    const envPath = writeEnvFile("LLAMACTL_ENGINE_SCOPE=off\n");
+    const dir = makeTempDir("llamactl-killmode-dropins-");
+    const first = writeDropIn(dir, "10-a.conf", `[Service]\nEnvironmentFile=${envPath}\n`);
+    const later = writeDropIn(
+      dir,
+      "20-b.conf",
+      "[Service]\nEnvironment=LLAMACTL_ENGINE_SCOPE=on\n",
+    );
+
+    expectEnvFileRefusal(runKillModeGuard({ dropInPaths: [first, later] }), envPath, first);
+  });
+
+  test("E4: refuses an EnvironmentFile with whitespace around its equals sign", () => {
+    const envPath = writeEnvFile("LLAMACTL_ENGINE_SCOPE=off\n");
+    const dropIn = writeSingleDropIn("envfile.conf", `[Service]\nEnvironmentFile = ${envPath}\n`);
+
+    expectEnvFileRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), envPath, dropIn);
+  });
+
+  test("E5: an EnvironmentFile scope on overrides a drop-in Environment off", () => {
+    const envPath = writeEnvFile("LLAMACTL_ENGINE_SCOPE=on\n");
+    const dropIn = writeSingleDropIn(
+      "envfile.conf",
+      `[Service]\nEnvironment=LLAMACTL_ENGINE_SCOPE=off\nEnvironmentFile=${envPath}\n`,
+    );
+
+    expectGuardPassed(runKillModeGuard({ dropInPaths: [dropIn] }));
+  });
+
+  test("E6: refuses an EnvironmentFile with whitespace around the scope key's equals sign", () => {
+    const envPath = writeEnvFile("LLAMACTL_ENGINE_SCOPE = off\n");
+    const dropIn = writeSingleDropIn("envfile.conf", `[Service]\nEnvironmentFile=${envPath}\n`);
+
+    expectEnvFileRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), envPath, dropIn);
+  });
+
+  test("E7: an empty EnvironmentFile drops a file scope on, so a drop-in Environment off applies again", () => {
+    const envPath = writeEnvFile("LLAMACTL_ENGINE_SCOPE=on\n");
+    const dropIn = writeSingleDropIn(
+      "envfile.conf",
+      `[Service]\nEnvironment=LLAMACTL_ENGINE_SCOPE=off\nEnvironmentFile=${envPath}\nEnvironmentFile=\n`,
+    );
+
+    const result = runKillModeGuard({ dropInPaths: [dropIn] });
+
+    expectScopeRefusal(result, dropIn);
+    expect(result.stderr).toContain(`set by drop-in ${dropIn}`);
+    expect(result.stderr).not.toContain("EnvironmentFile");
+    expect(result.stderr).not.toContain(envPath);
+  });
+
+  test("G9: a later empty EnvironmentFile resets an earlier file setting scope off", () => {
+    const envPath = writeEnvFile("LLAMACTL_ENGINE_SCOPE=off\n");
+    const dir = makeTempDir("llamactl-killmode-dropins-");
+    const first = writeDropIn(dir, "10-a.conf", `[Service]\nEnvironmentFile=${envPath}\n`);
+    const later = writeDropIn(dir, "20-b.conf", "[Service]\nEnvironmentFile=\n");
+
+    expectGuardPassed(runKillModeGuard({ dropInPaths: [first, later] }));
+  });
+
+  test("G10: skips a missing optional EnvironmentFile", () => {
+    const envPath = join(makeTempDir("llamactl-killmode-env-"), "absent.env");
+    const dropIn = writeSingleDropIn("envfile.conf", `[Service]\nEnvironmentFile=-${envPath}\n`);
+
+    const result = runKillModeGuard({ dropInPaths: [dropIn] });
+
+    expectGuardPassed(result);
+    expect(result.stderr).not.toContain("refusing");
+  });
+
+  test("G11: ignores comments and uppercase OFF in EnvironmentFile contents", () => {
+    const commentedEnvPath = writeEnvFile("# LLAMACTL_ENGINE_SCOPE=off\n");
+    const commentedDropIn = writeSingleDropIn(
+      "commented-envfile.conf",
+      `[Service]\nEnvironmentFile=${commentedEnvPath}\n`,
+    );
+    const uppercaseEnvPath = writeEnvFile("LLAMACTL_ENGINE_SCOPE=OFF\n");
+    const uppercaseDropIn = writeSingleDropIn(
+      "uppercase-envfile.conf",
+      `[Service]\nEnvironmentFile=${uppercaseEnvPath}\n`,
+    );
+
+    expectGuardPassed(runKillModeGuard({ dropInPaths: [commentedDropIn] }));
+    expectGuardPassed(runKillModeGuard({ dropInPaths: [uppercaseDropIn] }));
+  });
+
+  test("G12: ignores EnvironmentFile outside the Service section", () => {
+    const envPath = writeEnvFile("LLAMACTL_ENGINE_SCOPE=off\n");
+    const dropIn = writeSingleDropIn("envfile.conf", `[Unit]\nEnvironmentFile=${envPath}\n`);
+
+    expectGuardPassed(runKillModeGuard({ dropInPaths: [dropIn] }));
+  });
+
+  test("G13: the re-check remains cgroup-only and ignores EnvironmentFile settings", () => {
+    const envPath = writeEnvFile("LLAMACTL_ENGINE_SCOPE=off\n");
+    const dropIn = writeSingleDropIn("envfile.conf", `[Service]\nEnvironmentFile=${envPath}\n`);
+
+    expectGuardPassed(runKillModeGuard({ dropInPaths: [dropIn], recheck: true }));
+  });
+
+  test("G14: does not read EnvironmentFile settings for a unit systemd does not report as loaded", () => {
+    const envPath = writeEnvFile("LLAMACTL_ENGINE_SCOPE=off\n");
+    const dropIn = writeSingleDropIn("envfile.conf", `[Service]\nEnvironmentFile=${envPath}\n`);
+
+    expectGuardPassed(runKillModeGuard({ dropInPaths: [dropIn], loadState: "not-found" }));
+  });
+});
+
 function serviceManagersSection(): string {
   const doc = readFileSync(resolve(import.meta.dir, "../../../docs/self-update.md"), "utf8");
   const start = doc.indexOf("## Service managers");
@@ -332,7 +471,10 @@ describe("install-script drop-in documentation (#806)", () => {
     );
   });
 
-  test("D2: documents that EnvironmentFile settings are outside the install-script check", () => {
-    expect(serviceManagersSection()).toContain("it does not read `EnvironmentFile=` settings");
+  test("D2: documents that the install script reads EnvironmentFile settings", () => {
+    expect(serviceManagersSection()).toContain(
+      "It also reads the files those drop-ins name in `EnvironmentFile=` settings, after every `Environment=` setting, and refuses when one of them leaves `LLAMACTL_ENGINE_SCOPE=off`; it skips a file it cannot read, like `agent install-systemd`.",
+    );
+    expect(serviceManagersSection()).not.toContain("it does not read `EnvironmentFile=` settings");
   });
 });
