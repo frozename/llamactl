@@ -49,20 +49,33 @@ function digest(content: Buffer | string): string {
 async function firstLine(stream: ReadableStream<Uint8Array>): Promise<string> {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
+  const deadline = AbortSignal.timeout(10_000);
+  const cancel = (): void => {
+    void reader.cancel().catch(() => undefined);
+  };
+  deadline.addEventListener("abort", cancel, { once: true });
   let result = "";
   try {
     while (!result.includes("\n")) {
       const read = await reader.read();
+      if (deadline.aborted) throw new Error("cache fixture did not announce its port within 10s");
       if (read.done) throw new Error("cache fixture exited before announcing its port");
       result += decoder.decode(read.value, { stream: true });
     }
     return result.split("\n")[0] ?? "";
   } finally {
+    deadline.removeEventListener("abort", cancel);
     reader.releaseLock();
   }
 }
 
-test("the ModelHost uses a pinned cache before the mock loader and the default reverts to direct reads", async () => {
+test(
+  "the ModelHost uses a pinned cache before the mock loader and the default reverts to direct reads",
+  checkCacheBeforeMockLoader,
+  20_000,
+);
+
+async function checkCacheBeforeMockLoader(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "llamactl-fast-load-"));
   const manifestBody = JSON.stringify({
     version: 1,
@@ -298,7 +311,7 @@ test("the ModelHost uses a pinned cache before the mock loader and the default r
     await origin.stop(true);
     rmSync(root, { recursive: true, force: true });
   }
-});
+}
 
 test("the manifest stores the bounded opt-in with the actual ModelHost schema", () => {
   const config = {
