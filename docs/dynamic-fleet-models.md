@@ -704,7 +704,17 @@ reads stages through `embersynthQualificationStages`
 `catalogQualificationStages` with pin overrides applied. `llamactl
 embersynth promote-private <rel>` exits 1 for an experimental rel, with
 stderr "experimental models are served only on an exact model pin and
-never under fusion-private-first" (#725). Under #728/#729 the ranked
+never under fusion-private-first" (#725). (Part of #518): a degraded rel is
+not refused. `llamactl embersynth promote-private <rel>` still exits 0 and
+prints the routable text, then a final line `qualification=degraded: still
+served, but embersynth ranks a node whose model is a degraded rel behind
+nodes serving a healthy one`. The reason: the bench scorer gives a fusion
+node whose `modelId` fell back to a degraded rel `DEGRADED_NODE_PRIORITY`
+(`packages/remote/src/config/embersynth.ts`), which sits behind every healthy
+bench band. The stage comes from `embersynthQualificationStages`, so
+`applied` and `pin` rows count. Any other stage, or a rel with no stage,
+leaves the output unchanged. The line is a signal only and never changes
+routing, the YAML or the exit code. Under #728/#729 the ranked
 replica hint never lifts an experimental replica over a non-experimental
 one, and a session already bound to an experimental workload stays on it.
 
@@ -1913,6 +1923,80 @@ it reports `pruned promotion overrides for <rel>`. Without it those rows
 survive and still name the removed rel, so `catalog promotions` keeps
 listing a rel that is no longer on disk.
 
+### What `llamactl uninstall` prints and refuses
+
+Part of #522. On success `llamactl uninstall <rel> [--force]`
+(`packages/cli/src/commands/uninstall.ts`) prints one line per action on
+stdout and exits 0. On refusal it prints the report's `error` on stderr and
+returns the report's `code`, which is 1 for every refusal below, and no
+action line is printed — the two outputs never mix.
+
+The argv scan (`parseUninstallArgs`,
+`packages/cli/src/commands/uninstall.ts`) walks the arguments left to right,
+so an earlier bad argument wins: `-f`/`--force` sets force, and `-h`/`--help`
+prints the usage on stdout and exits 0. Any other argument that starts with
+`-` — a bare `--` too — prints `Unknown flag: <arg>` on stderr and exits 1.
+A second positional prints `Unexpected extra argument: <arg>` on stderr and
+exits 1. With no rel the usage is printed on stdout and the command exits 1,
+so help and a bare `llamactl uninstall` differ only in the exit code.
+
+Every refusal comes from `uninstall` (`packages/core/src/uninstall.ts`) and
+runs before any disk write, so a refusal leaves the model file, the repo
+dir, the bench files and the catalog untouched. A rel must name a directory
+and a file: when the first `/` sits at index 0, is the last character, or is
+absent, the error is
+`Expected rel of form <repo-dir>/<file.gguf>, got: <rel>`. There is no
+`.gguf` suffix check, so `Repo/prompt.bin` clears this gate and is judged by
+the two checks below.
+
+Next the rel is resolved under `LLAMA_CPP_MODELS`, and one that lands outside
+that root is refused with `Invalid rel: path traversal not allowed` —
+`sub/../../x.gguf` is refused even when the file it points at exists. Then a
+rel that is in no catalog row and has no file on disk is refused with
+`No catalog entry and no file on disk for <rel>`.
+
+The last check is the scope guard: a catalog row — builtin or custom —
+carrying any scope other than `candidate` is refused unless `--force` was
+given, with `Refusing to uninstall <rel>: scope=<scope> (use --force to
+override)`. The rule is that comparison, not a list; the non-candidate
+builtin scopes today are `balanced`, `compact`, `compact-fit-16g`, `fast`,
+`legacy-balanced` and `quality`, and a custom row is held to its own scope
+string the same way. An on-disk rel with no catalog row has no scope at all,
+so nothing refuses it.
+
+A success report starts with `Uninstalling <rel> (scope=<scope>,
+force=<0|1>)`, where force prints as `1` or `0` and an on-disk rel with no
+catalog row reports `scope=unknown`. Every line after it is indented.
+`removed <models-root>/<rel>` prints only when the file was there, and it
+carries the absolute path under `LLAMA_CPP_MODELS` rather than the bare rel.
+`removed empty dir <models-root>/<repo-dir> (including mmproj + hf cache)`
+is also an absolute path, and it prints only when the dir is really gone:
+the sweep that decides it is a case-insensitive `.gguf` suffix check that
+ignores names containing `mmproj`, a dir it cannot read is kept, and the
+line follows a re-check that the dir is gone.
+
+Then come the prune sweeps: `pruned bench profile rows for <rel>`,
+`pruned bench history rows for <rel>`, `pruned vision bench rows for <rel>`
+and `pruned custom catalog entries for <rel>`. Each one prints whenever its
+file exists — `llama-bench-profiles.tsv`, `llama-bench-history.tsv` and
+`bench-vision.tsv` under the runtime dir (`packages/core/src/bench/store.ts`)
+and `LOCAL_AI_CUSTOM_CATALOG_FILE` — even when no row matched, because the
+line reports the sweep rather than a match count; a file that is absent stays
+silent. Each sweep drops the rows naming the rel, rewrites the rest without
+blank lines, and deletes the file when nothing is left. Only under
+`--force`, and only when the overrides file exists, can the line
+`pruned promotion overrides for <rel>` follow; what survives without it is
+covered by
+[Rolling back a promotion or a pulled candidate](#rolling-back-a-promotion-or-a-pulled-candidate).
+
+With `--node <name>` the CLI calls the `uninstall` procedure
+(`packages/remote/src/router.ts`) instead. Its input requires a non-empty
+`rel` (`rel: z.string().min(1)`) and takes an optional `force`, and it
+returns the same report, so every refusal and every line above is the same
+with the paths resolved on that node. A transport failure prints
+`uninstall: remote call to '<node>' failed: <message>`
+on stderr and exits 1.
+
 ### Qualification flags in catalog promote results
 
 Part of #518. `llamactl catalog promote` prints a third line
@@ -2416,6 +2500,76 @@ argument '4096'`. Quote the list instead: `--flags="--ctx-size 4096 -fa"`.
 
 Coverage: `packages/cli/test/bench-schedule-add-argv.test.ts`.
 
+### Removing and pausing a suite schedule
+
+Part of #522. Two verbs manage a schedule that already exists:
+`llamactl bench schedule rm <id>` removes it, and
+`llamactl bench schedule toggle <id> on|off` pauses it or resumes it
+(`runRm`, `runToggle`, `packages/cli/src/commands/bench-schedule.ts`).
+
+`rm` prints `removed <id>` on stdout and exits 0. `toggle` prints
+`<id> enabled` or `<id> disabled` and exits 0, and toggling a schedule to
+the state it already has still succeeds. Both list the store before they
+write, so an id that is not in the store refuses with
+`bench schedule rm: no bench schedule with id '<id>'` or
+`bench schedule toggle: no bench schedule with id '<id>'`
+(`refuseUnknownId`), exits 1 and writes nothing. `rm` with no id refuses
+with `bench schedule rm: id is required`.
+
+`toggle` checks the state before the id. A missing or unknown state,
+including a bare `llamactl bench schedule toggle <id>`, refuses with
+`bench schedule toggle: state must be on|off`, and only after that does a
+missing id refuse with `bench schedule toggle: id is required`. Every
+refusal here prints on stderr and exits 1.
+
+Each verb reads only what it needs: `rm` takes the id from its first
+argument, `toggle` the id and the state from its first two. Further
+arguments are ignored. Neither verb has help of its own, so
+`llamactl bench schedule rm --help` looks up a schedule with id `--help`
+and refuses with `no bench schedule with id '--help'`. Use
+`llamactl bench schedule --help` instead, which covers every subcommand.
+
+Like every subcommand except `add`, both refuse the global `--node`, each
+with its own message, and both exit 1 (`refuseUnsupportedGlobals`):
+
+- ``bench schedule rm: --node is only accepted by `bench schedule add` ``
+- ``bench schedule toggle: --node is only accepted by `bench schedule add` ``
+
+They also refuse `--context` and `--cluster-config`, because the schedule
+store belongs to the control plane rather than to a node or a config file.
+
+Both verbs rewrite the control plane's `bench-schedules.yaml`. That file
+lives under the llamactl home, or at `LLAMACTL_BENCH_SCHEDULES` when that
+environment variable is set (`defaultScheduleFilePath`,
+`packages/remote/src/bench/schedule.ts`), and the writes go through the
+router's `benchScheduleRemove` and `benchScheduleToggle` procedures
+(`packages/remote/src/router.ts`).
+
+`toggle` patches only `enabled`, so `lastRunAt` and `lastError` survive a
+pause. A schedule toggled back on whose interval has already elapsed since
+`lastRunAt` is due at once and fires on the next tick. `rm` drops the row
+and nothing else: the perf rows it already wrote to `perf.sqlite` stay,
+under run ids of the form `<id>-<ISO timestamp>`. `addSchedule` refuses
+only an id that is still in the store, so re-adding the same id later is
+accepted, and the new runs share the old id prefix.
+
+A disabled schedule is never due (`isDue`), so neither the `bench schedule
+run` loop nor a `bench schedule kick` fires it. The tick re-reads the store
+before it fires each entry (`packages/remote/src/bench/scheduleLoop.ts`),
+so a schedule that was removed or disabled earlier in the same tick never
+benches. A bench that is already in flight is not aborted: its perf rows
+still land, but `recordRunOutcome` skips stamping `lastRunAt` and
+`lastError` for a schedule that was removed or disabled meanwhile, and it
+never re-creates a removed one.
+
+So when an exclusive-group arm has finished its window, prefer
+`bench schedule toggle <id> off` over deleting the schedule, and toggle it
+`on` again at the next window: pausing keeps one row with the whole run
+history, and removing and re-adding starts that history over.
+
+Coverage: `packages/cli/test/bench-schedule.test.ts` and
+`packages/remote/test/bench/schedule-loop.test.ts`.
+
 ### Comparing perf runs for an arm
 
 `perf.sqlite` rows from `llamactl eval perf` and from scheduled suites can
@@ -2718,12 +2872,17 @@ sample from any phase still wins over a failed one (`peakGttMetric`,
 `packages/eval/src/perf/runner.ts`). Absent readers keep their
 caller-named reasons, as described in Capturing evidence for an arm.
 
-The shipped `createPerfHostReaders` (packages/eval/src/perf/readers.ts)
-turns a failed /proc read into null. On macOS it turns a non-zero
-`proc_pid_rusage` return, or a counter above `Number.MAX_SAFE_INTEGER`, into
-null the same way. So `eval perf` records `I/O reader returned no sample` and
-`peak-RSS reader returned no sample`, and the `... reader failed:
-<message>` reasons apply only to an injected reader that throws. The GTT probe `probeGpuGtt`
+On Linux the shipped `createPerfHostReaders`
+(packages/eval/src/perf/readers.ts) lets a failed /proc read reject with the
+read error, so `eval perf` records `I/O reader failed: <message>` or
+`peak-RSS reader failed: <message>` naming the errno and the path; for an
+engine running as another user that reads
+`I/O reader failed: EACCES: permission denied, open '/proc/<pid>/io'`. /proc
+text it cannot parse still resolves null and records
+`I/O reader returned no sample` or `peak-RSS reader returned no sample`. On
+macOS it turns a non-zero `proc_pid_rusage` return, or a counter above
+`Number.MAX_SAFE_INTEGER`, into null the same way, so `eval perf` records the
+`... returned no sample` reasons there. The GTT probe `probeGpuGtt`
 (packages/fleet-supervisor/src/node-probe.ts) reports `denied` when the
 counters are not readable, `unavailable` when no card exposes them, and
 `unsupported` off Linux, and reports an empty source for each of them. On

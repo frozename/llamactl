@@ -124,7 +124,7 @@ function registerResidencyPlan(server: McpServer): void {
     {
       title: "Node residency plan (dry run)",
       description:
-        "Read-only. Mirrors the remote residencyPlan query: a dry-run profile switch that returns the budget source, victims, replacements and protected workloads, or a refusal reason. It never starts, stops or loads a workload and never writes the residency store.",
+        "Read-only. Mirrors the remote residencyPlan query: a dry-run profile switch that returns the budget source, victims, replacements and protected workloads, or a refusal reason. It never starts, stops or loads a workload and never writes the residency store. The optional `knobScopeWarnings` field lists, sorted by NodeRun metadata.name, the nodeRunKnobScopeMismatch text for each mis-scoped NodeRun named `node` or with spec.node `node`; the optional `inertKnobWarnings` field lists the nodeRunInertKnobWarnings text for the NodeRun selected by `node`. Both fields travel only with `budget`, so a refusal that stops before sizing carries neither, and each is omitted when there is nothing to warn about; nothing is refused.",
       inputSchema: {
         node: z.string().min(1).describe("Name of the NodeRun to plan against."),
         to: z.string().min(1).describe("Target residency profile to switch to."),
@@ -244,7 +244,7 @@ function registerResidencyApplyProfile(server: McpServer): void {
     {
       title: "Apply a residency profile switch (dry-run by default)",
       description:
-        "Preview a profile switch without mutating state. Use managed: true for the named authenticated owner. Execution stops victims, starts replacements and records an operation. Set dryRun: false and confirm: true to execute.",
+        "Preview a profile switch without mutating state. Use managed: true for the named authenticated owner. Execution stops victims, starts replacements and records an operation. Set dryRun: false and confirm: true to execute. When the planned NodeRun sets an explicit spec.budget.memoryGiB next to spec.residency.safetyMarginRatio, the result carries inertKnobWarnings (the residency plan's advisory text); refusals made before planning never carry it, and nothing is refused.",
       inputSchema: residencyApplyProfileToolInput,
       annotations: { destructiveHint: true, readOnlyHint: false },
     },

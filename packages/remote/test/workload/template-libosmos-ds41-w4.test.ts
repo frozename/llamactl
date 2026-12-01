@@ -213,6 +213,9 @@ describe(FILE, () => {
     const rt = mkTmpDir("llamactl-libosmos-w4-rt-");
     const stub = join(mkTmpDir("llamactl-libosmos-w4-bin-"), "osmos-api");
     writeFileSync(stub, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    writeFileSync(join(dirname(stub), "osmos-serve"), "#!/bin/sh\nexit 0\n", {
+      mode: 0o755,
+    });
     mkdirSync(dirname(join(models, REL)), { recursive: true });
     writeFileSync(join(models, REL), "");
     mkdirSync(dirname(join(models, PICKS)), { recursive: true });
