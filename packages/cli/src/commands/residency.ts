@@ -704,6 +704,10 @@ export function renderResidencyPlan(
         `${plan.budget.memoryGiB.toFixed(1)} GiB (source: ${plan.budget.source})`,
       ),
     );
+    // Part of #519: render inert-knob warnings alongside the budget line
+    for (const w of plan.inertKnobWarnings ?? []) {
+      lines.push(renderResidencyPlanLabel("Warning:", w));
+    }
   }
   lines.push(...renderPlanInFlightLines(plan));
   lines.push(...renderPlanReservationLines(plan));
