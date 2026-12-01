@@ -158,11 +158,73 @@ ${pad}exit 1
 `;
 }
 
-/** First-check drop-in Environment= scan. The shell is deliberately the
- *  fail-closed subset of install-systemd's parser: quotes are stripped only
- *  when they surround a whole whitespace-separated token, a scope token that
- *  still carries a quote (part of a quoted multi-assignment) counts as off, and
- *  EnvironmentFile= is not read. */
+/** One EnvironmentFile= setting inside the drop-in scan. The list-order
+ *  semantics are streaming: a file that sets the scope replaces the previous
+ *  file result, an empty assignment resets that result, and unreadable files
+ *  are skipped. */
+function envFileScopeLines(): string[] {
+  return [
+    '          if [ "$KM_KEY" = "EnvironmentFile" ]; then',
+    '            if [ -z "$KM_VAL" ]; then',
+    '              KM_FSCOPE=""',
+    "              KM_FSCOPE_SET=0",
+    '              KM_FSCOPE_FILE=""',
+    '              KM_FSCOPE_FROM=""',
+    "              continue",
+    "            fi",
+    "            KM_FPATH=${KM_VAL#-}",
+    '            if [ -r "$KM_FPATH" ] && cat "$KM_FPATH" >/dev/null 2>&1; then',
+    '              while IFS= read -r KM_FLINE || [ -n "$KM_FLINE" ]; do',
+    "                KM_FLINE=$(printf '%s\\n' \"$KM_FLINE\" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')",
+    "                KM_FLINE=$(printf '%s\\n' \"$KM_FLINE\" | sed 's/^export[[:space:]][[:space:]]*//')",
+    '                case "$KM_FLINE" in',
+    '                  ""|\\#*|\\;*) continue ;;',
+    "                esac",
+    '                case "$KM_FLINE" in',
+    "                  ?*=*) ;;",
+    "                  *) continue ;;",
+    "                esac",
+    "                KM_FKEY=${KM_FLINE%%=*}",
+    "                KM_FKEY=$(printf '%s\\n' \"$KM_FKEY\" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')",
+    '                if [ "$KM_FKEY" != "LLAMACTL_ENGINE_SCOPE" ]; then',
+    "                  continue",
+    "                fi",
+    "                KM_FVAL=${KM_FLINE#*=}",
+    "                KM_FVAL=$(printf '%s\\n' \"$KM_FVAL\" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')",
+    '                case "$KM_FVAL" in',
+    '                  \\"\\") KM_FVAL="" ;;',
+    '                  \\"?*\\") KM_FVAL=${KM_FVAL#\\"}; KM_FVAL=${KM_FVAL%\\"} ;;',
+    "                  \\'\\') KM_FVAL=\"\" ;;",
+    "                  \\'?*\\') KM_FVAL=${KM_FVAL#\\'}; KM_FVAL=${KM_FVAL%\\'} ;;",
+    "                esac",
+    "                KM_FSCOPE=$KM_FVAL",
+    "                KM_FSCOPE_SET=1",
+    "                KM_FSCOPE_FILE=$KM_FPATH",
+    "                KM_FSCOPE_FROM=$KM_DROPIN",
+    '              done < "$KM_FPATH"',
+    "            fi",
+    "            continue",
+    "          fi",
+  ];
+}
+
+/** EnvironmentFile= applies after Environment=, so its refusal wins over the
+ *  drop-in Environment= result whenever a file assigned the scope key. */
+function envFileScopeRefusalLines(): string[] {
+  return [
+    '    if [ "$KM_FSCOPE_SET" = 1 ] && [ "$KM_FSCOPE" = "off" ]; then',
+    '      echo "llamactl install-agent: refusing KillMode=mixed: LLAMACTL_ENGINE_SCOPE=off (set by EnvironmentFile $KM_FSCOPE_FILE from drop-in $KM_FSCOPE_FROM) makes engines fall back to a direct spawn inside the agent cgroup, and the unit\'s stop would kill them; reinstall with killMode=process" >&2',
+    "      exit 1",
+    "    fi",
+  ];
+}
+
+/** First-check drop-in Environment= and EnvironmentFile= scan. The shell is
+ *  deliberately the fail-closed subset of install-systemd's parser: quotes are
+ *  stripped only when they surround a whole whitespace-separated token, a scope
+ *  token that still carries a quote (part of a quoted multi-assignment) counts
+ *  as off, and EnvironmentFile= entries apply in list order after every
+ *  Environment= setting. */
 function dropInScopeBlock(): string {
   return [
     '  KM_DROPINS=""',
@@ -174,6 +236,14 @@ function dropInScopeBlock(): string {
     '  KM_KEY=""',
     '  KM_VAL=""',
     '  KM_TOK=""',
+    '  KM_FSCOPE=""',
+    "  KM_FSCOPE_SET=0",
+    '  KM_FSCOPE_FILE=""',
+    '  KM_FSCOPE_FROM=""',
+    '  KM_FPATH=""',
+    '  KM_FLINE=""',
+    '  KM_FKEY=""',
+    '  KM_FVAL=""',
     '  if [ "$LLAMACTL_KM_LOAD" = "loaded" ]; then',
     "    KM_DROPINS=$(printf '%s\\n' \"$LLAMACTL_KM_SHOW\" | sed -n 's/^DropInPaths=//p')",
     '    if [ -n "$KM_DROPINS" ]; then',
@@ -210,6 +280,7 @@ function dropInScopeBlock(): string {
     "          KM_VAL=${KM_LINE#*=}",
     "          KM_KEY=$(printf '%s\\n' \"$KM_KEY\" | sed 's/[[:space:]]*$//')",
     "          KM_VAL=$(printf '%s\\n' \"$KM_VAL\" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')",
+    ...envFileScopeLines(),
     '          if [ "$KM_KEY" != "Environment" ]; then',
     "            continue",
     "          fi",
@@ -248,10 +319,11 @@ function dropInScopeBlock(): string {
     "      done",
     "      set +f",
     "    fi",
-    '    if [ "$KM_SCOPE" = "off" ]; then',
+    '    if [ "$KM_FSCOPE_SET" != 1 ] && [ "$KM_SCOPE" = "off" ]; then',
     '      echo "llamactl install-agent: refusing KillMode=mixed: LLAMACTL_ENGINE_SCOPE=off (set by drop-in $KM_SCOPE_FROM) makes engines fall back to a direct spawn inside the agent cgroup, and the unit\'s stop would kill them; reinstall with killMode=process" >&2',
     "      exit 1",
     "    fi",
+    ...envFileScopeRefusalLines(),
     "  fi",
     "",
   ].join("\n");
@@ -264,8 +336,8 @@ function dropInScopeBlock(): string {
  * the install while anything other than the agent (typically an engine spawned
  * before engines moved into their own scopes) still sits in it. The first
  * check reads systemd's drop-in list first and refuses when one is unreadable
- * or their ordered Environment= settings leave LLAMACTL_ENGINE_SCOPE=off; the
- * re-check stays cgroup-only.
+ * or their ordered Environment= and EnvironmentFile= settings leave
+ * LLAMACTL_ENGINE_SCOPE=off; the re-check stays cgroup-only.
  *
  * Both modes record in KM_SEEN whether the unit was loaded with a non-empty
  * ControlGroup. `recheck: true` mirrors checkKillModeCgroupRecheck in

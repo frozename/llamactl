@@ -248,7 +248,10 @@ and checks it again on Linux right before it writes the unit file. Like
 `agent install-systemd`, the script also reads the drop-ins systemd lists for
 a loaded unit before the download, and refuses when their `Environment=`
 settings, applied in drop-in order, leave `LLAMACTL_ENGINE_SCOPE=off`, or when
-a listed drop-in cannot be read; it does not read `EnvironmentFile=` settings.
+a listed drop-in cannot be read. It also reads the files those drop-ins name in
+`EnvironmentFile=` settings, after every `Environment=` setting, and refuses
+when one of them leaves `LLAMACTL_ENGINE_SCOPE=off`; it skips a file it cannot
+read, like `agent install-systemd`.
 A refusal at that second check leaves the node registered and the existing
 unit with its current KillMode. The second check fails closed: when a unit
 that was loaded at the first check can no longer be read from systemd, or
