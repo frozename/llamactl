@@ -1,4 +1,4 @@
-import { routingCapabilities } from "@llamactl/core";
+import { routingCapabilities, routingCatalog } from "@llamactl/core";
 import { resolveEnv } from "@llamactl/core/env";
 import { readWorkloadEpoch } from "@llamactl/core/kvstore";
 import { listLocalRoutes, type LocalRoute } from "@llamactl/core/workloadRuntime";
@@ -17,6 +17,9 @@ export interface FleetSnapshotRouteOptions {
   revisionOf?: (name: string) => string | null;
   /** #306: clock for the fallback's `ts`. Defaults to new Date(). */
   now?: () => Date;
+  /** The owner can explicitly publish a v2 empty inventory after verifying complete absence. */
+  declaredProvenance?: { ownerNodeId: string; read: () => unknown };
+  unmanagedPeerInventory?: () => routingCatalog.UnmanagedPeerInventory | undefined;
 }
 
 /** #306: one workload of the minimal snapshot served when the journal has no entry. */
@@ -46,7 +49,14 @@ export function readFleetSnapshot(
   opts: FleetSnapshotRouteOptions = {},
 ): ReturnType<typeof readLatestFleetSnapshotFromJournal> {
   const journalPath = opts.journalPath ?? defaultFleetJournalPath();
-  return readLatestFleetSnapshotFromJournal(journalPath);
+  const snapshot = readLatestFleetSnapshotFromJournal(journalPath);
+  // A journal is not an authoritative declaration publisher.
+  if (snapshot !== null) {
+    Reflect.deleteProperty(snapshot, "declaredProvenance");
+    Reflect.deleteProperty(snapshot, "declaredInventory");
+    Reflect.deleteProperty(snapshot, "unmanagedPeerInventory");
+  }
+  return snapshot;
 }
 
 function urlHost(host: string): string {
@@ -111,7 +121,10 @@ function wantsLocalRoutes(req: Request): boolean {
   }
 }
 
-function localRoutesFallback(opts: FleetSnapshotRouteOptions): LocalRoutesSnapshot | null {
+function localRoutesFallback(
+  opts: FleetSnapshotRouteOptions,
+  acceptRoute?: (route: LocalRoute) => boolean,
+): LocalRoutesSnapshot | null {
   try {
     const resolved = resolveEnv();
     const routes = opts.localRoutes ? opts.localRoutes() : listLocalRoutes(resolved);
@@ -124,7 +137,11 @@ function localRoutesFallback(opts: FleetSnapshotRouteOptions): LocalRoutesSnapsh
           return null;
         }
       });
-    return buildLocalRoutesSnapshot(routes, revisionOf, opts.now ? opts.now() : new Date());
+    return buildLocalRoutesSnapshot(
+      acceptRoute === undefined ? routes : routes.filter(acceptRoute),
+      revisionOf,
+      opts.now ? opts.now() : new Date(),
+    );
   } catch {
     return null;
   }
@@ -206,11 +223,92 @@ export function readFleetSnapshotOrLocalRoutes(
   return localRoutesFallback(opts);
 }
 
+type PublishedDeclaration =
+  | { declaredProvenance: routingCatalog.PeerDeclarationProvenanceV1 }
+  | { declaredInventory: routingCatalog.PeerEmptyDeclarationInventory };
+
+function readPublishedDeclaration(
+  req: Request,
+  source: FleetSnapshotRouteOptions["declaredProvenance"],
+): PublishedDeclaration | undefined {
+  const wantsProvenance =
+    req.headers.get(routingCatalog.PEER_DECLARATION_PROVENANCE_HEADER) === "1";
+  const wantsInventory = req.headers.get(routingCatalog.PEER_DECLARATION_INVENTORY_HEADER) === "2";
+  if (source === undefined || (!wantsProvenance && !wantsInventory)) return undefined;
+  try {
+    const value = source.read();
+    if (wantsProvenance) {
+      const proof = routingCatalog.readPeerDeclarationProvenance(value, source.ownerNodeId);
+      if (proof !== undefined) return { declaredProvenance: proof };
+    }
+    if (wantsInventory) {
+      const inventory = routingCatalog.readEmptyPeerDeclarationInventory(value, source.ownerNodeId);
+      if (inventory !== undefined) return { declaredInventory: inventory };
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function readyDeclarationWorkloads(
+  snapshot: FleetSnapshotEntry | LabeledFleetSnapshotEntry,
+  proof: routingCatalog.PeerDeclarationProvenanceV1,
+  opts: FleetSnapshotRouteOptions,
+): (LabeledFleetSnapshotEntry["workloads"][number] | LocalRoutesSnapshotWorkload)[] {
+  const ready = new Map(
+    proof.entries.filter((entry) => entry.state === "ready").map((entry) => [entry.id, entry]),
+  );
+  if (ready.size === 0) return snapshot.workloads;
+  const witnessed = localRoutesFallback(opts, ({ kind, model, workload }) => {
+    const entry = ready.get(model);
+    return entry?.workload === workload && entry.kind === kind;
+  })?.workloads;
+  if (witnessed === undefined) return snapshot.workloads;
+  const byName = new Map(witnessed.map((workload) => [workload.name, new Set(workload.models)]));
+  // Preserve journal aliases on other workloads so the poller can still reject collisions.
+  const retained = snapshot.workloads.flatMap((workload) => {
+    const aliases = byName.get(workload.name);
+    if (aliases === undefined || workload.kind === "ModelHost") return [workload];
+    const models = workload.models.filter((model) => !aliases.has(model));
+    return models.length === 0 ? [] : [{ ...workload, models }];
+  });
+  return [...retained, ...witnessed];
+}
+
 export function handleFleetSnapshotRoute(
   req: Request,
   opts: FleetSnapshotRouteOptions = {},
 ): Response {
-  const snapshot = readFleetSnapshotOrLocalRoutes(opts, wantsLocalRoutes(req));
-  if (snapshot === null) return new Response(null, { status: 204 });
-  return Response.json(snapshot, { status: 200 });
+  const includeLocal = wantsLocalRoutes(req);
+  const snapshot = readFleetSnapshotOrLocalRoutes(opts, includeLocal);
+  const declaration = includeLocal
+    ? readPublishedDeclaration(req, opts.declaredProvenance)
+    : undefined;
+  const unmanagedPeerInventory =
+    includeLocal &&
+    declaration === undefined &&
+    req.headers.get(routingCatalog.UNMANAGED_PEER_INVENTORY_HEADER) === "1"
+      ? opts.unmanagedPeerInventory?.()
+      : undefined;
+  const evidence = declaration ?? (unmanagedPeerInventory && { unmanagedPeerInventory });
+  if (snapshot === null && evidence === undefined) {
+    return new Response(null, { status: 204 });
+  }
+  const body = snapshot ?? {
+    kind: "local-routes",
+    ts: (opts.now?.() ?? new Date()).toISOString(),
+    workloads: [],
+  };
+  if (evidence === undefined) return Response.json(body);
+  const workloads =
+    snapshot?.kind === "fleet-snapshot" &&
+    declaration !== undefined &&
+    "declaredProvenance" in declaration
+      ? readyDeclarationWorkloads(snapshot, declaration.declaredProvenance, opts)
+      : body.workloads;
+  return Response.json(
+    { ...body, workloads, ...evidence },
+    { headers: { "cache-control": "no-store" } },
+  );
 }

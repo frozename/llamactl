@@ -4,6 +4,22 @@ import { env as envMod, presets, workloadRuntime } from "@llamactl/core";
 
 import type { router as AppRouterType } from "../router.js";
 
+import {
+  residencyApplyProfileRefusal,
+  type ResidencyApplyProfileResult,
+} from "../residency/apply-profile.js";
+import {
+  RESIDENCY_CALIBRATION_KEY_TOOL,
+  RESIDENCY_CONTROL_TOOL,
+  residencyCalibrationKeyInput,
+  residencyControlInput,
+  type ResidencyControlResult,
+} from "../residency/managed-operator-control.js";
+import {
+  MANAGED_PROFILE_PROTOCOL_VERSION,
+  RESIDENCY_APPLY_PROFILE_TOOL,
+  residencyApplyProfileToolInput,
+} from "../residency/profile-protocol.js";
 import { appendOpsChatAudit, hashArguments } from "./audit.js";
 
 type PresetName = presets.PresetName;
@@ -154,12 +170,18 @@ export const OPS_CHAT_TOOLS = [
     surfaces: OPS_CHAT_AND_MCP_SURFACES,
   },
   {
-    name: "llamactl.residency.applyProfile",
+    name: RESIDENCY_APPLY_PROFILE_TOOL,
+    tier: "mutation-destructive",
+    surfaces: OPS_CHAT_AND_MCP_SURFACES,
+  },
+  { name: RESIDENCY_CALIBRATION_KEY_TOOL, tier: "read", surfaces: OPS_CHAT_AND_MCP_SURFACES },
+  {
+    name: "llamactl.residency.cancelOperation",
     tier: "mutation-destructive",
     surfaces: OPS_CHAT_AND_MCP_SURFACES,
   },
   {
-    name: "llamactl.residency.cancelOperation",
+    name: RESIDENCY_CONTROL_TOOL,
     tier: "mutation-destructive",
     surfaces: OPS_CHAT_AND_MCP_SURFACES,
   },
@@ -285,8 +307,8 @@ function requireString(obj: Record<string, unknown>, key: string): string {
  * how a consumer must read a row, so every other stage and an unmapped rel
  * yield `{}` and leave the row byte-identical. The key is a consumer signal
  * only; it never changes resolution. Parity targets: MCP `promotions.list`
- * (#1057), `bench.history` (#1064), `workload.list` (#1081) and
- * `catalog.list` (#1133).
+ * (#1057), `bench.history` (#1064), `catalog.promote`/`catalog.promoteDelete`
+ * (#1107), `workload.list` (#1081) and `catalog.list` (#1133).
  */
 function stageFlag(
   stages: ReadonlyMap<string, string>,
@@ -353,8 +375,13 @@ async function executeReadTool(
       return await caller.nodeFacts();
     case "llamactl.node.budget":
       return await caller.nodeBudget({ node: requireString(args, "node") });
+    case RESIDENCY_CALIBRATION_KEY_TOOL:
+      return await caller.residencyCalibrationKey(residencyCalibrationKeyInput.parse(args));
     case "llamactl.residency.status":
       return await caller.residencyStatus({ node: requireString(args, "node") });
+    case "llamactl.residency.evictIdle":
+      // Supplying targets would turn the preview into an eviction.
+      return await caller.residencyEvictIdle({ node: requireString(args, "node") });
     case "llamactl.residency.plan":
       return await caller.residencyPlan({
         node: requireString(args, "node"),
@@ -364,11 +391,6 @@ async function executeReadTool(
     // #284 (DF-11): read-only projection of residencyProfiles; forwards only node.
     case "llamactl.residency.profiles":
       return await caller.residencyProfiles({ node: requireString(args, "node") });
-    // #519: read-only projection of the residencyEvictIdle dry run. Only `node`
-    // is forwarded, so it never stamps the idle hold or stops a workload; the
-    // wet run stays `llamactl residency evict-idle --node <name> --yes`.
-    case "llamactl.residency.evictIdle":
-      return await caller.residencyEvictIdle({ node: requireString(args, "node") });
     case "llamactl.promotions.list":
       // #518: reuse core's row transform so the flags match MCP's tool and the
       // CLI's text output; unflagged rows stay plain copies.
@@ -502,13 +524,14 @@ async function executeMutationDryRunTool(
         preset: requireString(args, "preset") as PresetName,
         rel: requireString(args, "rel"),
       };
-      // The underlying procedure doesn't accept a dryRun flag — it
-      // just writes the TSV. We surface the intended payload when
-      // dryRun is requested instead of mutating disk.
+      const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+      // #518: the procedure still owns writes and experimental refusals; this
+      // layer only annotates the preview and returned rows.
       return await dryRunOr(
         dryRun,
-        { dryRun: true, wouldWrite: payload },
-        async (): Promise<unknown> => await caller.promote(payload),
+        { dryRun: true, wouldWrite: { ...payload, ...stageFlag(stages, payload.rel) } },
+        async (): Promise<unknown> =>
+          presets.flagPromotionStages(await caller.promote(payload), stages),
       );
     }
     case "llamactl.node.add":
@@ -623,6 +646,47 @@ async function executeMutationDryRunTool(
   }
 }
 
+async function runResidencyControl(
+  caller: Caller,
+  args: Record<string, unknown>,
+  dryRun: boolean,
+): Promise<ResidencyControlResult> {
+  const input = residencyControlInput.parse({ ...args, dryRun });
+  if (!dryRun && !input.confirm) {
+    return {
+      ok: false,
+      action: input.action,
+      node: input.node,
+      workload: input.workload,
+      reason: "ConfirmationRequired",
+    };
+  }
+  return await caller.residencyControl(input);
+}
+
+async function runResidencyApplyProfile(
+  caller: Caller,
+  args: Record<string, unknown>,
+  dryRun: boolean,
+): Promise<ResidencyApplyProfileResult> {
+  const { managed, ...input } = residencyApplyProfileToolInput.parse({ ...args, dryRun });
+  if (!dryRun && !input.confirm) {
+    return residencyApplyProfileRefusal({
+      node: input.node,
+      to: input.to,
+      from: input.from ?? null,
+      reason: "ConfirmationRequired",
+      detail: "a wet profile switch requires confirm: true",
+    });
+  }
+  return managed
+    ? await caller.residencyApplyManagedProfile({
+        ...input,
+        version: MANAGED_PROFILE_PROTOCOL_VERSION,
+      })
+    : await caller.residencyApplyProfile(input);
+}
+
 async function executeMutationDestructiveTool(
   caller: Caller,
   name: DestructiveToolName,
@@ -630,15 +694,36 @@ async function executeMutationDestructiveTool(
   dryRun: boolean,
 ): Promise<unknown> {
   switch (name) {
+    case RESIDENCY_APPLY_PROFILE_TOOL:
+      return await runResidencyApplyProfile(caller, args, dryRun);
+    case "llamactl.residency.cancelOperation": {
+      // #284 (DF-11): the cancel is process-local — it reaches only profile
+      // switches running in the process that hosts this router caller. The dry
+      // run previews the intent and never reaches the procedure, so no abort
+      // is delivered and no operation store is opened.
+      const operationId = requireString(args, "operationId");
+      return await dryRunOr(
+        dryRun,
+        { dryRun: true, wouldCancel: { operationId } },
+        async (): Promise<unknown> =>
+          await caller.residencyCancelOperation({ operationId, confirm: true }),
+      );
+    }
+    case RESIDENCY_CONTROL_TOOL:
+      return await runResidencyControl(caller, args, dryRun);
     case "llamactl.catalog.promoteDelete": {
       const payload = {
         profile: requireString(args, "profile") as MachineProfile,
         preset: requireString(args, "preset") as PresetName,
       };
+      const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+      // #518: the removal preview has no rel to annotate; only the wet rows
+      // can carry the stage flag.
       return await dryRunOr(
         dryRun,
         { dryRun: true, wouldRemove: payload },
-        async (): Promise<unknown> => await caller.promoteDelete(payload),
+        async (): Promise<unknown> =>
+          presets.flagPromotionStages(await caller.promoteDelete(payload), stages),
       );
     }
     case "llamactl.workload.delete": {
@@ -702,39 +787,6 @@ async function executeMutationDestructiveTool(
         dryRun,
         { dryRun: true, wouldRemove: payload },
         async (): Promise<unknown> => await caller.projectRemove(payload),
-      );
-    }
-    case "llamactl.residency.applyProfile": {
-      // The procedure supports dry run natively: it plans only, runs no step
-      // and opens no store. So unlike cancelOperation, no synthesized preview
-      // is built.
-      // The Ops Chat destructive approval stands in for `confirm: true` on
-      // the wet run, as cancelOperation does.
-      // The wet run keeps the procedure's NotServingNode and ControllerActive
-      // guards.
-      const node = requireString(args, "node");
-      const to = requireString(args, "to");
-      const fromPart =
-        typeof args["from"] === "string" && args["from"] !== "" ? { from: args["from"] } : {};
-      return await caller.residencyApplyProfile({
-        node,
-        to,
-        ...fromPart,
-        dryRun,
-        confirm: !dryRun,
-      });
-    }
-    case "llamactl.residency.cancelOperation": {
-      // #284 (DF-11): the cancel is process-local — it reaches only profile
-      // switches running in the process that hosts this router caller. The dry
-      // run previews the intent and never reaches the procedure, so no abort
-      // is delivered and no operation store is opened.
-      const operationId = requireString(args, "operationId");
-      return await dryRunOr(
-        dryRun,
-        { dryRun: true, wouldCancel: { operationId } },
-        async (): Promise<unknown> =>
-          await caller.residencyCancelOperation({ operationId, confirm: true }),
       );
     }
   }
@@ -858,27 +910,35 @@ export function opsChatStopRefusal(
   return null;
 }
 
-/**
- * #284 (DF-11): refusal detector for the residency operator cancel. The
- * procedure answers not-found, already-terminal and not-owned-by-this-process
- * as an `ok: false` payload rather than throwing, so dispatch turns that into a
- * failed run carrying `cancel_refused` while keeping the payload in `result`.
- * A dry-run preview has no `ok: false`, so it never matches.
- */
-function residencyCancelRefusal(
+function residencyToolRefusal(
   name: OpsChatToolName,
+  args: Record<string, unknown>,
   result: unknown,
 ): { code: string; message: string } | null {
-  if (name !== "llamactl.residency.cancelOperation") return null;
   const record = asRecord(result);
   if (record?.["ok"] !== false) return null;
-  const outcome = record["outcome"];
-  const detail = record["detail"];
-  if (typeof outcome !== "string" || typeof detail !== "string") return null;
-  return {
-    code: "cancel_refused",
-    message: `residencyCancelOperation ${outcome}: ${detail}`,
-  };
+  if (name === "llamactl.residency.cancelOperation") {
+    const outcome = record["outcome"];
+    const detail = record["detail"];
+    if (typeof outcome !== "string" || typeof detail !== "string") return null;
+    return {
+      code: "cancel_refused",
+      message: `residencyCancelOperation ${outcome}: ${detail}`,
+    };
+  }
+  if (name === RESIDENCY_APPLY_PROFILE_TOOL) {
+    const reason = asRecord(record["refusal"])?.["reason"] ?? asRecord(record["busy"])?.["reason"];
+    if (args["managed"] !== true && reason !== "ConfirmationRequired") {
+      return residencyApplyProfileDispatchFailure(record);
+    }
+    const code = typeof reason === "string" ? reason : "ProfileSwitchFailed";
+    return { code, message: `Residency profile switch returned ${code}` };
+  }
+  if (name !== RESIDENCY_CONTROL_TOOL) return null;
+  const reason = record["reason"];
+  return typeof reason === "string"
+    ? { code: reason, message: `Managed residency control refused (${reason})` }
+    : null;
 }
 
 /**
@@ -889,13 +949,10 @@ function residencyCancelRefusal(
  * `refusal`). Dispatch turns both into failed dispatches while keeping the
  * payload in `result`.
  */
-function residencyApplyProfileDispatchFailure(
-  name: OpsChatToolName,
-  result: unknown,
-): { code: string; message: string } | null {
-  if (name !== "llamactl.residency.applyProfile") return null;
-  const record = asRecord(result);
-  if (record?.["ok"] !== false) return null;
+function residencyApplyProfileDispatchFailure(record: Record<string, unknown>): {
+  code: string;
+  message: string;
+} {
   const outcome = typeof record["outcome"] === "string" ? record["outcome"] : "unknown";
   const refusal = asRecord(record["refusal"]);
   if (
@@ -971,9 +1028,8 @@ export async function dispatchOpsChatTool(
     const result = await executeToolCall(caller, input.name, input.arguments, input.dryRun);
 
     const refusal =
-      opsChatStopRefusal(input.name, input.arguments, result) ??
-      residencyCancelRefusal(input.name, result) ??
-      residencyApplyProfileDispatchFailure(input.name, result);
+      residencyToolRefusal(input.name, input.arguments, result) ??
+      opsChatStopRefusal(input.name, input.arguments, result);
     if (refusal !== null) {
       return {
         ok: false,
