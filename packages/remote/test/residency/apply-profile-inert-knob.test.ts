@@ -5,8 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { ResidencyPlan } from "../../src/residency/procedures.js";
+import type {
+  ProfileSwitchExecutorDeps,
+  ProfileSwitchStepOutcome,
+} from "../../src/residency/profile-transition.js";
 
 import {
+  __setResidencyApplyProfileStepsForTests,
   applyResidencyProfile,
   type ResidencyApplyProfileResult,
 } from "../../src/residency/apply-profile.js";
@@ -38,6 +43,20 @@ let tmp = "";
 let workloadsDir = "";
 let storePath = "";
 let savedEnv: Record<string, string | undefined> = {};
+let stepCalls: [string, string][] = [];
+
+function recordingSteps(): ProfileSwitchExecutorDeps {
+  return {
+    stop: (workload): Promise<ProfileSwitchStepOutcome> => {
+      stepCalls.push(["stop", workload]);
+      return Promise.resolve({ ok: true });
+    },
+    start: (workload): Promise<ProfileSwitchStepOutcome> => {
+      stepCalls.push(["start", workload]);
+      return Promise.resolve({ ok: true });
+    },
+  };
+}
 
 function inertKnobWarningsOf(result: ResidencyApplyProfileResult): string[] | undefined {
   return (result as { inertKnobWarnings?: string[] }).inertKnobWarnings;
@@ -86,6 +105,7 @@ async function applyPlan(
   return await applyResidencyProfile({
     plan,
     dryRun,
+    fenceIdentity: { ownerId: "inert-knob-test", incarnation: "i1" },
     storePath,
     workloadsDir,
     registry: null,
@@ -171,9 +191,12 @@ beforeEach(() => {
     LLAMACTL_RESIDENCY_STORE: storePath,
   });
   Reflect.deleteProperty(process.env, "LLAMACTL_NODE_NAME");
+  stepCalls = [];
+  __setResidencyApplyProfileStepsForTests(recordingSteps());
 });
 
 afterEach(() => {
+  __setResidencyApplyProfileStepsForTests(null);
   setResidencyLeaseRegistry(null);
   rmSync(tmp, { recursive: true, force: true });
   for (const key of ROUTER_ENV_KEYS) {
@@ -215,6 +238,16 @@ describe("applyResidencyProfile inertKnobWarnings (#519)", () => {
     expect(inertKnobWarningsOf(result)).toEqual(W);
   });
 
+  test("A4: a wet ok plan keeps the warning", async () => {
+    // kills: the wet branch returning runWet's result without the warnings.
+    const result = await applyPlan(okPlan(W), false);
+
+    expect(result.ok).toBe(true);
+    expect(result.dryRun).toBe(false);
+    expect(stepCalls).toEqual([]);
+    expect(inertKnobWarningsOf(result)).toEqual(W);
+  });
+
   test("A3: the router reports a persisted NodeRun's warning", async () => {
     const manifest = localNodeRunManifest();
     seedRouterFixtureResidency(manifest);
@@ -234,6 +267,20 @@ describe("applyResidencyProfile inertKnobWarnings (#519)", () => {
     const ok = await applyPlan(okPlan(), true);
 
     for (const result of [refused, ok]) {
+      expect("inertKnobWarnings" in result).toBe(false);
+    }
+  });
+
+  test("G3: plans with an empty warnings list produce no warnings key", async () => {
+    // kills: dropping the warnings.length === 0 guard (an empty array would leak).
+    const refused = await applyPlan(refusedPlan([]), true);
+    const okDry = await applyPlan(okPlan([]), true);
+    const okWet = await applyPlan(okPlan([]), false);
+
+    expect(refused.outcome).toBe("refused");
+    expect(okDry.ok).toBe(true);
+    expect(okWet.ok).toBe(true);
+    for (const result of [refused, okDry, okWet]) {
       expect("inertKnobWarnings" in result).toBe(false);
     }
   });
