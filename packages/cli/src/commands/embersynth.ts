@@ -48,6 +48,9 @@ promote-private — confirm that a model rel is routable under the
   current cluster carries the \`private\` tag. Prints the resolved
   routing — read-only, does not mutate. Refuses an experimental rel:
   experimental models are served only on an exact model pin.
+  A degraded rel is not refused: the output ends with a
+  qualification=degraded line, because embersynth ranks a node whose
+  model is a degraded rel behind nodes serving a healthy one.
 
 OPTIONS:
   --path <file>   Override the default path
@@ -220,7 +223,8 @@ async function runPromotePrivate(argv: string[]): Promise<number> {
 
   // #518: experimental models are served only on an exact model pin, so they
   // are never routable under fusion-private-first.
-  if (embersynthMod.embersynthQualificationStages(process.env).get(rel) === "experimental") {
+  const stage = embersynthMod.embersynthQualificationStages(process.env).get(rel);
+  if (stage === "experimental") {
     process.stderr.write(
       `embersynth promote-private: model '${rel}' is experimental (#518): experimental models are served only on an exact model pin and never under fusion-private-first\n`,
     );
@@ -270,13 +274,20 @@ async function runPromotePrivate(argv: string[]): Promise<number> {
     return 1;
   }
 
+  // Part of #518: the line is a consumer signal only; it mirrors
+  // DEGRADED_NODE_PRIORITY in packages/remote/src/config/embersynth.ts.
+  const degradedNotice =
+    stage === "degraded"
+      ? `  qualification=degraded: still served, but embersynth ranks a node whose model is a degraded rel behind nodes serving a healthy one\n`
+      : "";
   process.stdout.write(
     `model '${rel}' is routable under fusion-private-first.\n` +
       `  private-first profile: ${profile.label} (${preferred.join(",")})\n` +
       `  eligible private-tagged nodes (${String(privateAgents.length)}):\n` +
       privateAgents.map((n) => `    - ${n.id} → ${n.endpoint}`).join("\n") +
       `\n  request the model via: POST /v1/chat/completions { "model": "fusion-private-first", ... }\n` +
-      `  embersynth routes to a private-tagged node first; falls back to others only when no private node is healthy.\n`,
+      `  embersynth routes to a private-tagged node first; falls back to others only when no private node is healthy.\n` +
+      degradedNotice,
   );
   return 0;
 }
