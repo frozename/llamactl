@@ -1428,6 +1428,8 @@ export type ResidencyPlan = ProfileSwitchPlan & {
   storeAppliesToNode?: boolean;
   servingNode?: string | null;
   budget?: ResidencyStatus["budget"];
+  // Part of #519: advisory warnings for NodeRuns whose knobs are mis-scoped
+  knobScopeWarnings?: string[];
   // Part of #519: advisory warnings when a noderun budget makes the ratio inert
   inertKnobWarnings?: string[];
   store?: ResidencyStatus["store"];
@@ -1608,6 +1610,7 @@ export function buildResidencyPlan(input: {
   store: ResidencyStoreSnapshot;
   residency?: ResidencyPolicy | null | undefined;
   lastSwitchAtMs?: number | null | undefined;
+  nodeRuns?: readonly NodeRun[] | undefined;
 }): ResidencyPlan {
   const store = storeWithScope(input.store);
   const applies = input.servingNode !== null && input.servingNode === input.node;
@@ -1686,6 +1689,7 @@ export function buildResidencyPlan(input: {
     input.budgetGiB,
     input.residency,
   );
+  const scopeWarnings = nodeRunKnobScopeWarnings(input.node, input.nodeRuns ?? []);
   return {
     ...plan,
     dryRun: true,
@@ -1693,6 +1697,7 @@ export function buildResidencyPlan(input: {
     storeAppliesToNode: applies,
     servingNode: input.servingNode,
     budget: { memoryGiB: input.budgetGiB, source: input.budgetSource },
+    ...(scopeWarnings.length > 0 ? { knobScopeWarnings: scopeWarnings } : {}),
     ...(inertWarnings.length > 0 ? { inertKnobWarnings: inertWarnings } : {}),
     store,
   };
