@@ -169,7 +169,10 @@ Subcommands:
   status <rel> [--json]
       Inspect a rel: catalog membership, layered class resolution
       (catalog -> HF pipeline -> path pattern), quant, scope, family,
-      and whether the file is installed on disk.
+      and whether the file is installed on disk. When the rel's routing
+      stage (catalog stage with qualification pin/applied overrides,
+      #518) is experimental or degraded, the text ends with
+      'qualification=<stage>' and --json carries qualificationStage.
 
   add <hf-repo> <gguf-file-or-relpath> [label] [family] [class] [scope] [--meta <json>]
       Append an entry to the custom catalog. Missing fields are
@@ -220,6 +223,7 @@ interface StatusReport {
     repo: string | null;
     pipeline_tag: string | null;
   };
+  qualificationStage?: "experimental" | "degraded";
 }
 
 function classifyFromPattern(rel: string): ModelClass {
@@ -296,6 +300,7 @@ async function runStatus(args: string[]): Promise<number> {
   }
 
   const resolved = envMod.resolveEnv();
+  const stage = workloadRuntime.catalogQualificationStages(resolved).get(rel);
   const installed = await Bun.file(`${resolved.LLAMA_CPP_MODELS}/${rel}`).exists();
   const entry = catalog.findByRel(rel);
   const klass = await resolveLayeredClass(rel);
@@ -315,6 +320,10 @@ async function runStatus(args: string[]): Promise<number> {
       : { hit: "none", label: null, family: null, scope: null, repo: null },
     class: { value: klass.value, source: klass.source },
     hf: { enabled: klass.hfEnabled, repo: klass.repo, pipeline_tag: klass.pipeline },
+    // Part of #518: consumer signal only; mirrors withListQualificationStage;
+    // never changes routing or exit code. Any other stage adds no key, so the
+    // report serialises byte-identically.
+    ...(stage === "experimental" || stage === "degraded" ? { qualificationStage: stage } : {}),
   };
 
   if (flags.has("--json")) {
@@ -347,6 +356,7 @@ function printStatusReport(report: StatusReport): void {
       `hf_enabled=${String(report.hf.enabled)}`,
       ...(report.hf.repo ? [`hf_repo=${report.hf.repo}`] : []),
       ...(report.hf.pipeline_tag ? [`hf_pipeline=${report.hf.pipeline_tag}`] : []),
+      ...(report.qualificationStage ? [`qualification=${report.qualificationStage}`] : []),
       "",
     ].join("\n"),
   );
