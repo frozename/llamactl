@@ -204,6 +204,26 @@ describe("llamactl.embersynth.sync degradedNodes", () => {
     expect(parsed["degradedNodes"]).toEqual([{ id: "agent-gpu1", modelId: DEGRADED_REL }]);
   });
 
+  test("R4: a degraded pin in the runtime-dir default overrides file flags the fallback node", async () => {
+    // LOCAL_AI_QUALIFICATION_OVERRIDES_FILE is read from process.env no
+    // matter which env reaches the stage reader, so only the runtime-dir
+    // default file proves sync resolves stages from the live environment.
+    Reflect.deleteProperty(process.env, "LOCAL_AI_QUALIFICATION_OVERRIDES_FILE");
+    qualificationOverrides.writeQualificationOverride(
+      join(runtimeDir(), "qualification-overrides.tsv"),
+      { rel: DEGRADED_REL, action: "pin", stage: "degraded", author: "ops", reason: "#518 R4" },
+      UPDATED_AT,
+    );
+
+    const parsed = await callSync(false);
+
+    expect(parsed["degradedNodes"]).toEqual([{ id: "agent-gpu1", modelId: DEGRADED_REL }]);
+    const written = loadEmbersynthConfig(configPath());
+    const gpu1 = written?.nodes.find((node) => node.id === "agent-gpu1");
+    expect(gpu1?.modelId).toBe(DEGRADED_REL);
+    expect(gpu1?.priority).toBe(9);
+  });
+
   test("G1: no staged rels keeps degradedNodes omitted and preserves the sync key contract", async () => {
     const dry = await callSync(true);
 
