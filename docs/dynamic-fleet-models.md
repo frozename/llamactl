@@ -139,6 +139,84 @@ in `llamactl qualification status <rel>` (`packages/cli/src/commands/qualificati
 `catalog add` cannot change an existing row: it refuses a rel already in any
 catalog with `Catalog already contains <rel>`.
 
+### What `catalog add` derives and refuses
+
+`runAdd` (`packages/cli/src/commands/catalog.ts`) parses argv with
+`parseAddArgs`. With fewer than two positional arguments it prints the
+catalog usage on stdout, and the command exits 1. A `-h` or `--help` flag
+prints that usage on stdout, and the command exits 0. `--meta=<json>` is
+the inline form of `--meta <json>`, and an empty `--meta=` is refused with
+`catalog add: --meta requires a JSON value`. `writeCuratedEntry` parses the
+`--meta` JSON before `addCurated` runs.
+
+`addCurated` (`packages/core/src/catalogWriter.ts`) derives every field the
+caller left out.
+
+- rel: a file argument containing `/` is used verbatim, so no repo-basename
+  prefix is added. Any other file argument becomes `<repo-basename>/<file>`,
+  where the repo basename is the part of the repo id after its last `/`.
+- label: an omitted or empty label is the file basename without `.gguf`.
+- family: the given value, otherwise `deriveFamily` reads the lower-cased
+  repo id and the first match wins: `gemma-4` gives `gemma4`, `qwen3.6`
+  gives `qwen36`, `qwen3.5` gives `qwen35`, `glm-5.3` gives `glm53`,
+  `deepseek-v4.1` gives `deepseek41`, `mimo-v2.6` gives `mimo26`, and any
+  other id containing `deepseek` gives `deepseek`. Anything else is
+  `custom`.
+- class: the given value, otherwise `resolveClass` reads the HF model info
+  and calls `classifyRepo` (`packages/core/src/discovery.ts`). An explicit
+  class skips that HF lookup. Only `multimodal`, `reasoning`, `general` and
+  `custom` are accepted.
+- scope: the given value, otherwise `candidate`. Any non-empty value is
+  accepted.
+- format: `gguf` when the rel basename ends in `.gguf` in any case,
+  otherwise `mlx`.
+
+A new quant-dir rel, one whose basename has no `.gguf`, is written with
+format `mlx`. Adding `DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF/IQ2_M` writes
+`mlx`, even though the builtin quant-dir row
+`DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF/IQ1_M` carries `gguf`. Re-adding
+that builtin rel is refused with `Catalog already contains <rel>`.
+
+`deriveEntryId` builds the id as `<repo-basename>-<quant>`, lower-cased,
+with every character outside `[a-z0-9._-]` replaced by `-`. The quant comes
+from `quantFromRel` (`packages/core/src/quant.ts`), which matches only fixed
+single-file suffixes. A shard-1 rel `...-00001-of-NNNNN.gguf` therefore
+reads `custom`, and so does every `z13-large-gpu` candidate rel. The id is
+then `<repo-basename>-custom`, so two quants of one repo collide: adding the
+UD-IQ1_S and UD-IQ1_M shard-1 files of
+`unsloth/DeepSeek-V4.1-Flash-1017-GGUF` gives both rows the id
+`deepseek-v4.1-flash-1017-gguf-custom`. The duplicate guard is `findByRel`
+(`packages/core/src/catalog.ts`), which compares the rel only, so the second
+add is accepted. A catalog-id pin then resolves through the last row
+carrying that id (see [What declared availability does at the
+proxy](#what-declared-availability-does-at-the-proxy)). Pin custom candidate
+rows by rel.
+
+Refusals come in this order:
+
+1. `addCurated` returns the `Usage: llamactl catalog add ...` line for an
+   empty repo or file positional.
+2. `Catalog already contains <rel>`.
+3. With no class given, the HF lookup runs next. A duplicate rel never
+   touches the network.
+4. `invalid class '<class>'`.
+5. `catalog field '<field>' contains illegal control character (\t/\n/\r)`,
+   for a tab, newline or CR in any field.
+6. `invalid catalog meta: unrecognized key(s): <keys>` or
+   `invalid catalog meta: <path>: <message>`. Several issues are joined by
+   `; `.
+7. `invalid catalog meta: residencyGroup: group <group> is not declared (declared: z13-large-gpu)`.
+   `RESIDENCY_GROUPS` (`packages/core/src/residency/lifecycle.ts`) declares
+   only `z13-large-gpu`.
+
+Each refusal prints on stderr as-is, with no `catalog add:` prefix, exits 1,
+and writes nothing.
+
+On success `writeCuratedEntry` appends one row to
+`LOCAL_AI_CUSTOM_CATALOG_FILE`, creating its directory when needed. It
+prints `Added curated entry to <file>`, `  id=<id>` and `  model=<rel>` on
+stdout, and the command exits 0.
+
 ### Reading candidate rows with `catalog list` and `catalog status`
 
 `llamactl catalog list [all|builtin|custom] [--json|--tsv]` (the USAGE in
