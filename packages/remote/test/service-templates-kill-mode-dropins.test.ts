@@ -376,6 +376,28 @@ describe("renderSystemdKillModeGuard drop-in EnvironmentFile (#806)", () => {
     expectGuardPassed(runKillModeGuard({ dropInPaths: [dropIn] }));
   });
 
+  test("E6: refuses an EnvironmentFile with whitespace around the scope key's equals sign", () => {
+    const envPath = writeEnvFile("LLAMACTL_ENGINE_SCOPE = off\n");
+    const dropIn = writeSingleDropIn("envfile.conf", `[Service]\nEnvironmentFile=${envPath}\n`);
+
+    expectEnvFileRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), envPath, dropIn);
+  });
+
+  test("E7: an empty EnvironmentFile drops a file scope on, so a drop-in Environment off applies again", () => {
+    const envPath = writeEnvFile("LLAMACTL_ENGINE_SCOPE=on\n");
+    const dropIn = writeSingleDropIn(
+      "envfile.conf",
+      `[Service]\nEnvironment=LLAMACTL_ENGINE_SCOPE=off\nEnvironmentFile=${envPath}\nEnvironmentFile=\n`,
+    );
+
+    const result = runKillModeGuard({ dropInPaths: [dropIn] });
+
+    expectScopeRefusal(result, dropIn);
+    expect(result.stderr).toContain(`set by drop-in ${dropIn}`);
+    expect(result.stderr).not.toContain("EnvironmentFile");
+    expect(result.stderr).not.toContain(envPath);
+  });
+
   test("G9: a later empty EnvironmentFile resets an earlier file setting scope off", () => {
     const envPath = writeEnvFile("LLAMACTL_ENGINE_SCOPE=off\n");
     const dir = makeTempDir("llamactl-killmode-dropins-");

@@ -337,7 +337,10 @@ function dropInScopeBlock(): string {
  * before engines moved into their own scopes) still sits in it. The first
  * check reads systemd's drop-in list first and refuses when one is unreadable
  * or their ordered Environment= and EnvironmentFile= settings leave
- * LLAMACTL_ENGINE_SCOPE=off; the re-check stays cgroup-only.
+ * LLAMACTL_ENGINE_SCOPE=off; the re-check stays cgroup-only. EnvironmentFile=
+ * paths are read literally: systemd specifiers (%h, %E, ...) and wildcards are
+ * not expanded, so such a path is skipped as unreadable and the guard fails
+ * open on it, the same as resolveEnvironmentFiles in `agent install-systemd`.
  *
  * Both modes record in KM_SEEN whether the unit was loaded with a non-empty
  * ControlGroup. `recheck: true` mirrors checkKillModeCgroupRecheck in
