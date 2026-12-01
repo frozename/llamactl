@@ -54,7 +54,7 @@ Subcommands:
   force-unload <workload> --reason <text> --yes [--node <name>] [--json] [--dry-run]   Operator override of the stop fence: revoke active leases (audited as an operator override), then stop the workload. Destructive; requires --yes. Reports the released session ids when a session registry is installed. Add --dry-run (in place of --yes) for a read-only preview via one residencyForceUnloadPreview query: the lease ids it would revoke and the session ids it would release; it never revokes, releases or stops.
   evict-idle --node <name> [--yes] [--json]   Operator-initiated idle eviction: dry by default (one residencyEvictIdle query reports the window and which residents would be evicted). Add --yes to stamp the durable idle hold on each targeted local manifest and run the fenced stop, keeping the hold only on workloads that come back evicted. Workloads with no local manifest are reported skipped (NotHeld) and never targeted. Destructive with --yes.
   release-idle <workload> [--json]   Clear the durable idle hold from a local ModelRun or ModelHost manifest so the reconciler may start it again. Reports whether the hold was released, absent, or the manifest does not exist.
-  release-session <sessionId> --yes [--force] [--node <name>] [--json]   Operator release of one session binding by id: drops only the binding; the DF-05 leases of in-flight requests stay held, so LeasesActive still fences their stop. An idle binding drops; an in-flight binding refuses unless --force is given. Requires --yes.
+  release-session <sessionId> --yes [--force] [--node <name>] [--json] [--dry-run]   Operator release of one session binding by id: drops only the binding; the DF-05 leases of in-flight requests stay held, so LeasesActive still fences their stop. An idle binding drops; an in-flight binding refuses unless --force is given. Requires --yes. Add --dry-run (in place of --yes) for a read-only preview via one residencyReleaseSessionPreview query: what the release would answer (released / SessionInFlight / SessionNotFound / Unavailable / SessionsUnknown); it never drops the binding.
 
 Example:
   llamactl residency status --node <name> [--json]
@@ -155,6 +155,10 @@ type RankingSectionRender =
 
 export type ResidencyReleaseSessionView = Awaited<
   ReturnType<NodeClient["residencyReleaseSession"]["mutate"]>
+>;
+
+export type ResidencyReleaseSessionPreviewView = Awaited<
+  ReturnType<NodeClient["residencyReleaseSessionPreview"]["query"]>
 >;
 
 export interface ResidencyDeps {
@@ -1825,6 +1829,7 @@ interface ReleaseSessionFlags {
   sessionId: string | undefined;
   force: boolean;
   yes: boolean;
+  dryRun: boolean;
   json: boolean;
   node: string | undefined;
 }
@@ -1838,6 +1843,10 @@ function applyReleaseSessionArg(args: string[], i: number, flags: ReleaseSession
   }
   if (arg === "--yes") {
     flags.yes = true;
+    return { consumed: 1 };
+  }
+  if (arg === "--dry-run") {
+    flags.dryRun = true;
     return { consumed: 1 };
   }
   if (arg === "--force") {
@@ -1873,6 +1882,7 @@ function parseReleaseSessionArgs(args: string[]): ReleaseSessionFlags | { exit: 
     sessionId: undefined,
     force: false,
     yes: false,
+    dryRun: false,
     json: false,
     node: undefined,
   };
@@ -1890,6 +1900,7 @@ function releaseSessionUsageError(flags: ReleaseSessionFlags): string | null {
   if (sessionId === "") {
     return `a session id is required: llamactl residency release-session <sessionId> --yes\n${USAGE}`;
   }
+  if (flags.dryRun) return null;
   if (!flags.yes) {
     return `refusing without --yes (releasing session ${sessionId} lets its workload be unloaded)`;
   }
@@ -1900,6 +1911,33 @@ function renderReleaseSession(r: Extract<ResidencyReleaseSessionView, { ok: true
   const inFlight = `${String(r.refs)} in-flight request(s)`;
   const forced = r.forced ? ", forced; their leases stay held" : "";
   return `Released session ${r.sessionId} (workload ${r.workload}, ${inFlight}${forced})\n`;
+}
+
+async function runReleaseSessionDryRun(
+  client: NodeClient,
+  node: string,
+  sessionId: string,
+  force: boolean,
+  json: boolean,
+): Promise<number> {
+  const preview = await withNodeQueryDeadline(node, () =>
+    client.residencyReleaseSessionPreview.query({ sessionId, force }),
+  );
+  if (json) {
+    process.stdout.write(`${JSON.stringify(preview, null, 2)}\n`);
+    return preview.ok ? 0 : 1;
+  }
+  if (!preview.ok) {
+    process.stderr.write(`residency release-session: ${preview.reason}: ${preview.detail}\n`);
+    return 1;
+  }
+  const inFlight = `${String(preview.refs)} in-flight request(s)`;
+  const forced = preview.forced ? ", forced; their leases stay held" : "";
+  process.stdout.write(
+    `Release preview: ${preview.sessionId} (workload ${preview.workload}, ${inFlight}${forced})\n` +
+      "Mode: dry-run (no session released, nothing stopped)\n",
+  );
+  return 0;
 }
 
 async function runResidencyReleaseSession(args: string[], deps: ResidencyDeps): Promise<number> {
@@ -1925,6 +1963,9 @@ async function runResidencyReleaseSession(args: string[], deps: ResidencyDeps): 
 
   try {
     const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
+    if (parsed.dryRun) {
+      return await runReleaseSessionDryRun(client, node, sessionId, parsed.force, parsed.json);
+    }
     const result = await client.residencyReleaseSession.mutate({
       sessionId,
       force: parsed.force,
