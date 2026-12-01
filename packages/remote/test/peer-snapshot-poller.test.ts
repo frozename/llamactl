@@ -149,6 +149,41 @@ describe("startPeerSnapshotPoller", () => {
     expect([...cap.published!.keys()]).toEqual(["up"]);
   });
 
+  test("a stalled owner cannot prevent healthy snapshots from publishing", async () => {
+    const cap = capture();
+    const stop = startPeerSnapshotPoller({
+      intervalMs: 1_000_000,
+      peerSnapshotFetchTimeoutMs: 25,
+      listPeersFn: () => [peer("up"), peer("stalled")],
+      fetchFn: (p, now) =>
+        p.id === "up"
+          ? Promise.resolve({
+              workloads: [{ modelId: "healthy", port: 1 }],
+              pressure: "NORMAL",
+              fetchedAt: now,
+            })
+          : new Promise<PeerSnapshot>(() => {
+              /* transport never settles */
+            }),
+      publish: cap.publish,
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        cap.done.then(() => [...cap.published!.keys()]),
+        new Promise<string[]>((resolve) => {
+          timer = setTimeout(() => {
+            resolve(["not-published"]);
+          }, 250);
+        }),
+      ]);
+      expect(result).toEqual(["up"]);
+    } finally {
+      clearTimeout(timer);
+      stop();
+    }
+  });
+
   test("retains a peer snapshot across a transient fetch failure (no route flap)", async () => {
     const publishes: Map<string, PeerSnapshot>[] = [];
     let calls = 0;

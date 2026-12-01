@@ -1,3 +1,5 @@
+import type { Dirent } from "node:fs";
+
 import { basename, join } from "node:path";
 
 import type { EngineName } from "./engines/index.js";
@@ -362,7 +364,7 @@ function appendPeerRoutes(
  */
 export function listClusterRoutes(
   localRoutes: LocalRoute[],
-  peerSnapshots: Map<string, PeerSnapshot>,
+  peerSnapshots: ReadonlyMap<string, PeerSnapshot>,
   config: ClusterConfigLike,
   now: number = Date.now(),
   opts: { stageByModel?: ReadonlyMap<string, string> } = {},
@@ -567,8 +569,14 @@ export function listLocalRoutes(
   deps?: PidIdentityDeps,
 ): LocalRoute[] {
   const root = workloadRuntimeRoot(resolved);
-  if (!existsSync(root)) return [];
-  const dirs = readdirSync(root, { withFileTypes: true })
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(root, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  const dirs = entries
     .filter((dirent) => dirent.isDirectory())
     .map((dirent) => dirPidRecords(root, dirent.name, resolved));
   // One batched identity pass: a single ps call covers every pid file under

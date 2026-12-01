@@ -14,13 +14,21 @@ cp scripts/launchd/com.llamactl.internal-proxy.plist ~/Library/LaunchAgents/ && 
 launchctl bootout gui/$(id -u)/com.llamactl.internal-proxy || true && rm ~/Library/LaunchAgents/com.llamactl.internal-proxy.plist
 ```
 
-## Smoke check
+## Verify route readiness
+
+`GET /health` checks that the proxy process is alive. It does not check local route files, peer snapshots, or model inference.
+
+On a loopback-only no-auth proxy, inspect the serving catalog with:
 
 ```sh
-curl http://127.0.0.1:7944/v1/models | head
+curl -sS -i http://127.0.0.1:7944/v1/models
 ```
 
-Expected: JSON response over plain HTTP without auth headers.
+An authenticated proxy requires its existing bearer for the same request. The catalog keeps the standard OpenAI model-list shape on success. The `X-Llamactl-Route-Readiness` header distinguishes `ready` (at least one listed route) from `no_routes` (the route sources were readable, but nothing eligible was listed).
+
+If an inventory cannot be read, or if the catalog is empty and no configured peer has a usable snapshot, the route returns HTTP 503 and a JSON error with code `route_discovery_unavailable`. Its reason is `local_runtime_unreadable`, `peer_config_unreadable`, or `peer_snapshots_unavailable`. Paths and credentials are not included. A catalog request can trigger one shared, rate-limited peer refresh and wait up to one second for it. Expired routes are not advertised, and a previously observed exact peer alias cannot fall through to an unrelated default backend.
+
+After confirming the exact model IDs, send one small `POST /v1/chat/completions` request to a listed chat alias and one `POST /v1/embeddings` request to a listed embedding alias when the node provides both. Check the resulting model identity and an expected response or embedding dimension. A catalog entry alone does not verify inference.
 
 ## Per-workload opt-in
 
