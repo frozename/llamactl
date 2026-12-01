@@ -143,6 +143,15 @@ otherwise the checkout is left detached at it. A rollback refuses only on
 tracked local changes, an unmatched service setup, or running inside a unit
 it restarts; it does not check CI or health.
 
+A binary rollback cannot resolve an unknown residency operation. For a
+dynamic residency canary, fence new traffic and reconcile durable operations
+and engine generations before switching to the previous build. Keep the
+current store and unresolved reservations intact. Pause automated updates
+while an operation remains unresolved. Approve the downgrade only after
+verifying that the target build honors the current ledger. Follow the
+[staged residency rollback](dynamic-residency.md#staged-enable-order-and-rollback)
+before returning the node to service.
+
 ## Worker nodes: `--agent-only`
 
 A worker node whose local controller was retired and handed to a central
@@ -247,6 +256,27 @@ that was loaded at the first check can no longer be read from systemd, or
 `KillMode=mixed` unit.
 `llamactl deploy-node <name> --kill-mode=mixed` mints the bootstrap token and
 prints that install one-liner with `&killMode=mixed` added.
+
+`--check` and `--apply` warn, without refusing, when the agent unit has
+`KillMode=mixed` or `KillMode=control-group` and its environment
+(`Environment=` and `EnvironmentFile=` settings, drop-ins included) sets
+`LLAMACTL_ENGINE_SCOPE=off`: engines the agent launches after the restart are
+direct spawns inside its cgroup, so its next stop or restart would kill them,
+and `llamactl update` refuses at that point. The warning covers every run that
+reads the agent unit, including `--agent-only`. It matches only exactly `off`
+(no trimming or case folding, like the agent itself), and the controller unit's
+`LLAMACTL_ENGINE_SCOPE` is ignored. To clear it, drop
+`LLAMACTL_ENGINE_SCOPE=off` from the unit, drop-in or environment file, or set
+`KillMode=process` on the agent unit.
+
+`--check` and `--apply` also warn, without refusing, when the controller unit
+has `KillMode=mixed` or `KillMode=control-group`, even when its cgroup holds
+only its main process and the update goes ahead: the controller never launches
+model hosts in their own systemd scopes, so every host it starts after the
+restart lives in its cgroup, its next stop or restart would kill them, and
+`llamactl update` refuses at that point. This warning does not depend on the
+controller's environment. `--agent-only` drops the controller unit, so it never
+gives this warning. To clear it, set `KillMode=process` on the controller unit.
 
 **launchd (macOS)**: default labels `com.llamactl.controller` and
 `com.llamactl.agent` in `gui/<uid>`. The controller is stopped with
