@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { loadConfig, mutateConfig, saveConfig, upsertNode } from "../../src/config/kubeconfig.js";
 import { type Config, freshConfig } from "../../src/config/schema.js";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "../../src/safe-fs.js";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "../../src/safe-fs.js";
 
 /**
  * Concurrency + atomicity pins for the kubeconfig read-modify-write
@@ -184,14 +184,16 @@ describe("mutateConfig — cross-process concurrency", () => {
       stdout: "ignore",
       stderr: "ignore",
     });
-    // Wait until the child has actually written the lockfile.
-    const deadline = Date.now() + 3_000;
-    while (Date.now() < deadline && !existsSync(lockPath)) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
-    expect(existsSync(lockPath)).toBe(true);
-
     try {
+      // A just-created lock may still be empty while the holder is scheduled out.
+      const holderPid = String(holder.pid);
+      const lockOwner = (): string => (existsSync(lockPath) ? readFileSync(lockPath, "utf8") : "");
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline && lockOwner() !== holderPid) {
+        await Bun.sleep(20);
+      }
+      expect(lockOwner()).toBe(holderPid);
+
       const start = Date.now();
       expect(() =>
         mutateConfig(cfgPath, (cfg) =>

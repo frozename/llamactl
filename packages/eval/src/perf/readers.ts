@@ -141,24 +141,17 @@ export function createPerfHostReaders(opts: PerfHostReaderOptions): {
     return { readers: {}, reasons };
   }
 
-  // Linux: wire up readers that delegate to parseProcIo / parseVmHwm,
-  // wrapping each in try/catch so a rejection returns null.
+  // Linux: wire up readers that delegate to parseProcIo / parseVmHwm. A
+  // rejected /proc read propagates with its original error, so the suite
+  // records the read error; unparseable text returns null.
   readers.io = async (): Promise<IoByteCounts | null> => {
     const pid = livePid();
-    try {
-      return parseProcIo(await readFile(`/proc/${String(pid)}/io`));
-    } catch {
-      return null;
-    }
+    return parseProcIo(await readFile(`/proc/${String(pid)}/io`));
   };
 
   readers.peakRss = async (): Promise<number | null> => {
     const pid = livePid();
-    try {
-      return parseVmHwm(await readFile(`/proc/${String(pid)}/status`));
-    } catch {
-      return null;
-    }
+    return parseVmHwm(await readFile(`/proc/${String(pid)}/status`));
   };
 
   return { readers, reasons };

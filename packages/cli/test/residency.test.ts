@@ -400,6 +400,30 @@ describe("llamactl residency status", () => {
     expect(rec.inputs).toEqual([{ node: "gpu1" }]);
   });
 
+  test("status includes native generation capture only when requested as JSON", async () => {
+    const residency = await loadResidency();
+    const payload = { ...OK_STATUS, nativeGenerationsObservedAtMs: 100, nativeGenerations: [] };
+    const rec = setupResidency({
+      "residencyStatus.query": (): Promise<unknown> => Promise.resolve(payload),
+    });
+
+    const { result, stdout } = await withCapturedIo(() =>
+      residency.runResidency(
+        ["status", "--node", "gpu1", "--json", "--include-generations"],
+        rec.deps,
+      ),
+    );
+
+    expect(result).toBe(0);
+    expect(rec.inputs).toEqual([{ node: "gpu1", includeGenerations: true }]);
+    expect(JSON.parse(stdout)).toEqual(payload);
+    await expectRefusal(
+      residency,
+      ["status", "--node", "gpu1", "--include-generations"],
+      "--include-generations requires --json",
+    );
+  });
+
   test("status takes --node from globals and prefers an explicit local --node", async () => {
     const residency = await loadResidency();
     const rec = setupResidency({
@@ -448,6 +472,31 @@ describe("llamactl residency status", () => {
     expect(stdout).toContain("not gpu1's coordinator state");
     expect(stdout).toContain("Nonterminal: 1");
     expect(stdout).toMatch(/op-1\s+qwen3-8b\s+loading -> resident\s+6\.5 GiB/);
+  });
+
+  test("status renders the selected managed profile, charge and owner queue", async () => {
+    const residency = await loadResidency();
+    const rec = setupResidency({
+      "residencyStatus.query": () =>
+        Promise.resolve({
+          ...OK_STATUS,
+          managed: {
+            ownerNodeId: "gpu1",
+            ledger: "available",
+            profile: { kind: "selected", profile: "interactive" },
+            budgetGiB: 24,
+            claims: [{ workload: "qwen", kind: "ModelRun", state: "uncertain", allocationGiB: 8 }],
+            execution: [{ group: "metal", executing: 1, queued: 2, fenced: true }],
+          },
+        }),
+    });
+    const { result, stdout } = await withCapturedIo(() =>
+      residency.runResidency(["status", "--node", "gpu1"], rec.deps),
+    );
+    expect(result).toBe(0);
+    expect(stdout).toContain("gpu1 · interactive · ledger available · 24.0 GiB");
+    expect(stdout).toContain("qwen  uncertain  8.0 GiB");
+    expect(stdout).toContain("metal  1 active  2 queued  fenced");
   });
 
   test("status renders the lease/drain section after the store", async () => {
