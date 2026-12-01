@@ -191,11 +191,16 @@ silently. Meta keys that are not in `curatedMetaFields` are dropped on load
 and `hf_enabled=`, plus `hf_repo=` and `hf_pipeline=` when known
 (`printStatusReport`). `catalog=builtin` is reported whenever a builtin row has
 the rel. It reports no candidate metadata: neither the text nor `--json`
-(`StatusReport`) carries availability, qualification or residency group. Read
-those with `llamactl catalog list --json`, and the effective stage with
-`llamactl qualification status <rel>`. A missing rel prints
-`Usage: llamactl catalog status <rel> [--json]` and exits 1. `catalog status`
-has no node dispatch: it always reads the local catalog and the local
+(`StatusReport`) carries availability, the catalog `qualification` meta or
+residency group. When the rel's routing stage (the catalog stage with
+qualification `applied` and `pin` overrides, from
+`catalogQualificationStages`) is `experimental` or `degraded`, the text ends
+with a `qualification=<stage>` line and `--json` adds `qualificationStage`.
+Any other stage leaves both outputs unchanged, and the flag never changes
+routing or the exit code. Read those with `llamactl catalog list --json`, and
+the effective stage with `llamactl qualification status <rel>`. A missing rel
+prints `Usage: llamactl catalog status <rel> [--json]` and exits 1. `catalog
+status` has no node dispatch: it always reads the local catalog and the local
 `$LLAMA_CPP_MODELS`.
 
 ### What declared availability does at the proxy
