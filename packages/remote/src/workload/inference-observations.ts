@@ -195,6 +195,9 @@ const OsmosConfig = z.object({
 // osmos-api booted from. Each --parallel lane is bounded by the full
 // max_context (osmos tools/serve/multi.c) and parallel defaults to 1
 // (tools/api/config.c).
+// The .osmos home must be a real directory inside the workload dir: a symlinked
+// .osmos yields no observation, so the HTTP slots fallback applies instead of a
+// foreign config. Part of #557.
 async function readLibosmosCapacity(
   runtimeRoot: string,
   directory: string,
@@ -203,8 +206,12 @@ async function readLibosmosCapacity(
     const [root, dir] = await Promise.all([realpath(runtimeRoot), realpath(directory)]);
     const relativeDir = relative(root, dir);
     if (relativeDir.startsWith("..") || isAbsolute(relativeDir)) return null;
+    // `dir` is already realpath'ed, so this holds exactly when .osmos is not a
+    // symlink; a dangling link makes realpath throw into the null catch below.
+    const home = join(dir, ".osmos");
+    if ((await realpath(home)) !== home) return null;
     const file = await open(
-      join(dir, ".osmos", "osmos.json"),
+      join(home, "osmos.json"),
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
     );
     try {
