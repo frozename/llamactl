@@ -248,6 +248,53 @@ describe("applyResidencyProfile inertKnobWarnings (#519)", () => {
     expect(inertKnobWarningsOf(result)).toEqual(W);
   });
 
+  test("A5: a post-plan DesiredStateChanged refusal keeps the warning", async () => {
+    const result = await applyResidencyProfile({
+      plan: okPlan(W),
+      dryRun: false,
+      fenceIdentity: { ownerId: "inert-knob-test", incarnation: "i1" },
+      storePath,
+      workloadsDir,
+      registry: null,
+      desired: {
+        node: "other-node",
+        budget: undefined,
+        residency: undefined,
+        modelRuns: [],
+        modelHosts: [],
+      },
+    });
+
+    expect(result.outcome).toBe("refused");
+    expect(result.refusal?.reason).toBe("DesiredStateChanged");
+    expect(inertKnobWarningsOf(result)).toEqual(W);
+    expect(existsSync(storePath)).toBe(false);
+    expect(stepCalls).toEqual([]);
+  });
+
+  test("A6: a post-plan ManagedProfilePreflight refusal keeps the warning", async () => {
+    const result = await applyResidencyProfile({
+      plan: okPlan(W),
+      dryRun: false,
+      fenceIdentity: { ownerId: "inert-knob-test", incarnation: "i1" },
+      storePath,
+      workloadsDir,
+      registry: null,
+      managedLaunchAdmission: {
+        run: () => Promise.resolve({ ran: false, detail: "unused" }),
+      },
+    });
+
+    expect(result.outcome).toBe("refused");
+    expect(result.refusal).toEqual({
+      reason: "ManagedProfilePreflight",
+      detail: "managed profiles require a target lease registry",
+    });
+    expect(inertKnobWarningsOf(result)).toEqual(W);
+    expect(existsSync(storePath)).toBe(false);
+    expect(stepCalls).toEqual([]);
+  });
+
   test("A3: the router reports a persisted NodeRun's warning", async () => {
     const manifest = localNodeRunManifest();
     seedRouterFixtureResidency(manifest);
