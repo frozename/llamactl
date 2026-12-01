@@ -7,7 +7,10 @@ import type { ModelHostReadiness } from "@llamactl/core/engines/types";
 import type { LocalRoute } from "@llamactl/core/workloadRuntime";
 
 import { resolveEnv } from "@llamactl/core/env";
-import { listLocalRoutes } from "@llamactl/core/workloadRuntime";
+import {
+  listLocalRoutes,
+  listPrivateOwnerTransportWorkloads,
+} from "@llamactl/core/workloadRuntime";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -75,7 +78,6 @@ export interface ManagedHost {
   port: number;
   /** Declared serving probe (#220) from the ModelHost/ModelRun sidecar; absent = /v1/models only. */
   readiness?: ModelHostReadiness;
-  requiresOwnerTransport?: true;
 }
 
 export interface UpdateDeps {
@@ -88,6 +90,7 @@ export interface UpdateDeps {
   fileSize: (path: string) => number | null;
   appendFile: (path: string, data: string) => void;
   listManagedHosts: (env: NodeJS.ProcessEnv) => ManagedHost[];
+  listPrivateOwnerHosts: (env: NodeJS.ProcessEnv) => string[];
   pid: number;
   platform: NodeJS.Platform;
   uid: number;
@@ -314,20 +317,14 @@ export function managedHostsFromRoutes(routes: readonly LocalRoute[]): ManagedHo
       host: route.host,
       port: route.port,
       ...(route.readiness !== undefined ? { readiness: route.readiness } : {}),
-      ...(route.requiresOwnerTransport === true ? { requiresOwnerTransport: true } : {}),
     });
   }
   return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-export function ownerTransportRestartRefusal(hosts: readonly ManagedHost[]): string | null {
-  const affected = hosts.filter((host) => host.requiresOwnerTransport === true);
-  if (affected.length === 0) return null;
-  const names = affected
-    .map((host) => host.name)
-    .sort()
-    .join(", ");
-  return `resident native oMLX workloads require private owner transport (${names}); plan a managed relaunch in a drained window before restarting the owner`;
+export function ownerTransportRestartRefusal(hosts: readonly string[]): string | null {
+  if (hosts.length === 0) return null;
+  return `resident native oMLX workloads require private owner transport (${hosts.join(", ")}); plan a managed relaunch in a drained window before restarting the owner`;
 }
 
 function defaultListManagedHosts(env: NodeJS.ProcessEnv): ManagedHost[] {
@@ -344,6 +341,7 @@ export function defaultUpdateDeps(): UpdateDeps {
     fileSize: defaultFileSize,
     appendFile: defaultAppendFile,
     listManagedHosts: defaultListManagedHosts,
+    listPrivateOwnerHosts: (env) => listPrivateOwnerTransportWorkloads(resolveEnv(env)),
     pid: process.pid,
     platform: process.platform,
     uid: process.getuid?.() ?? 0,

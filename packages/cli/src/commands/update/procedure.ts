@@ -193,6 +193,7 @@ export interface StepResult {
   ok: boolean;
   detail: string;
   warnings: string[];
+  refusal?: "private-owner-transport";
 }
 
 export interface DeployOutcome {
@@ -679,9 +680,14 @@ async function waitIdle(ctx: DeployContext, seconds: number): Promise<StepOutcom
 async function restartAgent(ctx: DeployContext, state: RunState): Promise<StepOutcome> {
   const problem = await killModeRecheck(ctx, ctx.agent);
   if (problem !== null) return fail(`refusing to restart ${ctx.agent.name}: ${problem}`);
-  const ownerHosts = ctx.deps.listManagedHosts({ ...ctx.hostsEnv, ...ctx.agent.env });
+  const ownerHosts = ctx.deps.listPrivateOwnerHosts(ctx.agent.env);
   const refusal = ownerTransportRestartRefusal(ownerHosts);
-  if (refusal !== null) return fail(`refusing to restart ${ctx.agent.name}: ${refusal}`);
+  if (refusal !== null) {
+    return {
+      ...fail(`refusing to restart ${ctx.agent.name}: ${refusal}`),
+      refusal: "private-owner-transport",
+    };
+  }
   state.agentRestartAttempted = true;
   const r = await ctx.manager.restart(ctx.agent);
   if (r.code !== 0) {

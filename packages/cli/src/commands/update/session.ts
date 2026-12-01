@@ -380,9 +380,7 @@ export async function openSession(flags: UpdateFlags, deps: UpdateDeps): Promise
   const stateEnv = { ...deps.env, ...managerEnv };
   const hosts = await snapshotHosts(deps, stateEnv);
   if (services.agent?.loaded === true) {
-    const ownerHosts = flags.agentOnly
-      ? hosts
-      : deps.listManagedHosts({ ...stateEnv, ...services.agent.env });
+    const ownerHosts = deps.listPrivateOwnerHosts(services.agent.env);
     const refusal = ownerTransportRestartRefusal(ownerHosts);
     if (refusal !== null) services.problems.push(refusal);
   }
