@@ -159,8 +159,9 @@ export const LEGACY_PROXY_CAPABILITIES: RouteCapabilities = freezeCapabilities({
  * tools/api/main.c serves only GET /health, GET /v1/models and POST
  * /v1/chat/completions — no /v1/embeddings and no /tokenize.  The
  * llamactl proxy translates Messages and Responses to chat, so all
- * three protocols stay.  request.c never reads response_format.  The
- * deepseek41 and qwen4exp dialects are text-only.  tools stays true
+ * three protocols stay.  request.c never reads response_format or the
+ * llama-server top-level grammar/json_schema.  The deepseek41 and
+ * qwen4exp dialects are text-only.  tools stays true
  * because tool_choice auto is accepted (request.c refuses any other
  * tool_choice — 'tool_choice: auto only'), and RouteCapabilities does
  * not model forced or required tool_choice, so those stay an upstream
@@ -272,7 +273,19 @@ function bodyRequestsTools(body: Record<string, unknown>): boolean {
   return scanForToolParts(body["messages"]) || scanForToolParts(body["input"]);
 }
 
+function bodyRequestsLlamaServerStructuredOutput(body: Record<string, unknown>): boolean {
+  const grammar = body["grammar"];
+  if (typeof grammar === "string" && grammar.trim() !== "") return true;
+  const jsonSchema = body["json_schema"];
+  return jsonSchema !== undefined && jsonSchema !== null;
+}
+
 function bodyRequestsStructuredOutput(body: Record<string, unknown>): boolean {
+  // llama-server accepts top-level `grammar` (GBNF) and `json_schema` on
+  // /v1/chat/completions as constrained decoding. A route without
+  // structuredOutput (libosmos: osmos-api never reads them) must be rejected
+  // so unified routing falls through to a llamacpp arm. Part of #557.
+  if (bodyRequestsLlamaServerStructuredOutput(body)) return true;
   const format = body["response_format"];
   if (isRecord(format)) {
     const type = format["type"];
