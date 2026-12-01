@@ -183,6 +183,7 @@ import {
   specForEngine,
 } from "./workload/modelhost-schema.js";
 import * as modelHostStoreMod from "./workload/modelhost-store.js";
+import { nodeRunInertKnobWarnings } from "./workload/noderun-schema.js";
 import * as nodeRunStoreMod from "./workload/noderun-store.js";
 import * as reconcileLoopMod from "./workload/reconcileLoop.js";
 import { type ModelRun, ModelRunSchema, ModelRunSpecSchema } from "./workload/schema.js";
@@ -818,6 +819,8 @@ function agentBenchGateRel(rel: string): string {
  * mirroring the gates above (#1151): the canonical spelling under
  * `LLAMA_CPP_MODELS` first, so the builtin row a raw spelling hides wins, then
  * the raw spelling, so a custom row keyed on that form still matches.
+ * residency/coordinator.ts profileGroupRels is a module-private copy of this
+ * pair for the profile-switch planner; keep the two in sync.
  */
 function directStartGroupRels(rel: string): string[] {
   const gateRel = agentBenchGateRel(rel);
@@ -2848,6 +2851,9 @@ export const router = t.router({
     const ratioKnob = effectiveResidencyPolicy(node?.spec.residency).knobs.find(
       (k) => k.name === "safetyMarginRatio",
     );
+    // Part of #519: advisory only — an explicit spec.budget.memoryGiB makes
+    // safetyMarginRatio inert; nothing is refused and the budget is unchanged.
+    const inertKnobWarnings = node !== undefined ? nodeRunInertKnobWarnings(node) : [];
     return {
       budget,
       budgetSource:
@@ -2858,6 +2864,7 @@ export const router = t.router({
         value: ratioKnob?.value ?? DEFAULT_RESIDENCY_POLICY.safetyMarginRatio,
         defaulted: ratioKnob?.defaulted ?? true,
       },
+      ...(inertKnobWarnings.length > 0 ? { inertKnobWarnings } : {}),
       reserved,
       workloads,
     };

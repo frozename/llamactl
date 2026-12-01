@@ -305,6 +305,20 @@ function engineScopeKillModeWarnings(services: ServicesState): string[] {
   ];
 }
 
+/**
+ * #806 phase 4: the controller runs local applies in-process and never uses
+ * engine scopes, so KillMode=process is the only setting keeping its model
+ * hosts alive across a stop; advisory, never a refusal.
+ */
+function controllerKillModeWarnings(services: ServicesState): string[] {
+  if (services.kind !== "systemd") return [];
+  const controller = services.controller;
+  if (controller?.loaded !== true || !killsChildren(controller)) return [];
+  return [
+    `${controller.name} has KillMode=${String(controller.killMode)}, but the controller never launches model hosts in their own systemd scopes: every host it starts after this restart lives in its cgroup, so its next stop or restart would kill them (and 'llamactl update' refuses then); set KillMode=process on the unit`,
+  ];
+}
+
 /** A unit whose main process is a model host is the wrong unit (e.g. a misnamed one). */
 function hostUnitProblems(services: ServicesState, hosts: readonly HostStatus[]): string[] {
   return loadedUnits(services).flatMap((unit) => {
@@ -414,6 +428,7 @@ export async function openSession(flags: UpdateFlags, deps: UpdateDeps): Promise
       ...services.warnings,
       ...missingHostsWarning(deps, stateEnv, hosts),
       ...engineScopeKillModeWarnings(services),
+      ...controllerKillModeWarnings(services),
     ],
   };
 }
