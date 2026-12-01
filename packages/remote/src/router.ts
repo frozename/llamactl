@@ -3886,7 +3886,8 @@ export const router = t.router({
       }
       const rawNodeName = process.env["LLAMACTL_NODE_NAME"]?.trim() ?? "";
       const servingNode = rawNodeName === "" ? null : rawNodeName;
-      const nodeRun = nodeRunStoreMod.listNodeRuns().find((n) => n.metadata.name === input.node);
+      const nodeRuns = nodeRunStoreMod.listNodeRuns();
+      const nodeRun = nodeRuns.find((n) => n.metadata.name === input.node);
       const leaseProbe = idleEvictLeaseProbe();
       const nowMs = Date.now();
       const idleEviction = buildIdleEvictionSnapshot({
@@ -3903,6 +3904,7 @@ export const router = t.router({
         sessions: currentSessionRefcounts(),
         nowMs,
         targets: input.targets ?? null,
+        knobScope: { node: input.node, nodeRuns },
         stop: (workload, kind) => evictIdleStop(workload, kind),
       });
       if (!result.ok || !result.dryRun) {
