@@ -120,14 +120,11 @@ describe("--apply --agent-only", () => {
     w.hosts[0]!.requiresOwnerTransport = true;
 
     const check = await run(w, ["--check", "--agent-only"]);
-    expect(check.report?.refusals).toContainEqual(
-      expect.stringContaining("private owner transport"),
-    );
-    expect(check.report?.refusals).toContainEqual(expect.stringContaining("seat"));
+    expect(check.report?.refusals.join("\n")).toContain("private owner transport (seat)");
 
     const apply = await run(w, ["--apply", "--agent-only"]);
     expect(apply.code).toBe(1);
-    expect(apply.report?.refusals).toContainEqual(expect.stringContaining("managed relaunch"));
+    expect(apply.report?.refusals.join("\n")).toContain("managed relaunch");
     expect(w.events).toEqual([]);
   });
 

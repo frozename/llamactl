@@ -6,9 +6,9 @@ import { sourceRevision } from "@llamactl/core";
 import { infraServices, workloadStore } from "@llamactl/remote";
 import { join } from "node:path";
 
-import { ownerTransportRestartRefusal, type UpdateDeps } from "./deps.js";
 import type { UpdateFlags } from "./flags.js";
 
+import { ownerTransportRestartRefusal, type UpdateDeps } from "./deps.js";
 import {
   type CheckoutState,
   fetchArgs,

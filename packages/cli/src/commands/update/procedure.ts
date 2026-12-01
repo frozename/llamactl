@@ -1,3 +1,6 @@
+import type { AgentEndpoint } from "./probes.js";
+import type { ServiceInfo, ServiceManager } from "./services.js";
+
 // The ordered update procedure. `controller serve` exits by itself ~20 s after
 // the checkout's HEAD moves (source-staleness reload), and new code may need
 // new dependencies before it can start, so the controller is stopped before the
@@ -19,9 +22,6 @@ import {
   ownerTransportRestartRefusal,
   type UpdateDeps,
 } from "./deps.js";
-import type { AgentEndpoint } from "./probes.js";
-import type { ServiceInfo, ServiceManager } from "./services.js";
-
 import { type BranchMode, describeMode, type GitFn, resolveCommit, switchTo } from "./git.js";
 import { agentHealthy, hostBaseUrl, hostIdle, hostReady, negotiateOutcome } from "./probes.js";
 import { unitKillModeProblems } from "./services.js";
