@@ -2748,10 +2748,18 @@ through the engine's `/tokenize` endpoint (the `tokenizePath` default in
 `createHttpPerfEngineClient`, `packages/eval/src/perf/client.ts`) before the
 context guard, so a missing tokenize endpoint is reported the same way at
 every size. An HTTP error records
-`<metric> failed: tokenize HTTP <status> at /tokenize`, and a prompt that
-cannot be matched to the target count records
-`could not build a token-exact prompt`. A size whose tokens plus the suite's
-decode tokens (16 for `perf-quick`, 64 for `perf-full`; `PERF_SUITES`,
+`<metric> failed: tokenize HTTP <status> at /tokenize`. A prompt that cannot be
+matched to the target count records
+`could not build a token-exact prompt` with the mismatch named. The filler is
+the target plus 16 words, so a tokenizer that yields fewer tokens than the
+target records
+`could not build a token-exact prompt: the tokenizer split a <words>-word filler into <n> tokens, fewer than the <target>-token target`,
+and a prompt whose first `<target>` pieces do not re-tokenize to exactly
+`<target>` tokens records
+`could not build a token-exact prompt: the first <target> token pieces re-tokenize to <n> tokens`
+(`buildTokenExactPrompt`, `packages/eval/src/perf/runner.ts`). A size whose
+tokens plus the suite's decode tokens (16 for `perf-quick`, 64 for
+`perf-full`; `PERF_SUITES`,
 `packages/eval/src/perf/suites.ts`) exceed the context records
 `prefill <n> tokens exceeds model context <ctx>`. An engine whose own
 prompt-token count is more than 8 off the target records
