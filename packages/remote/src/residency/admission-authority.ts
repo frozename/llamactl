@@ -22,6 +22,7 @@ import {
   judgeGeneration,
   type ProcessObservation,
 } from "@llamactl/core/residency/generation-evidence";
+import { createHash } from "node:crypto";
 
 import {
   type AdmissionStore,
@@ -88,6 +89,14 @@ export interface AuthorityClaimRow extends ClaimRow {
   readonly generations: readonly GenerationRecord[];
 }
 
+export interface CurrentManagedGeneration {
+  workload: string;
+  kind: ManagedWorkloadKind;
+  specDigest: string;
+  pid: number;
+  generationId: string;
+}
+
 export type NativeRuntimeGeneration = Readonly<{
   workload: string;
   specDigest: string;
@@ -150,6 +159,11 @@ export interface AdmissionAuthority {
    * snapshot; the authority stays degraded, never legacy.
    */
   snapshot(): readonly AuthorityClaimRow[];
+  readCurrentGenerations(filters?: {
+    workload?: string;
+    birthId?: string;
+    includeNativeTransitions?: boolean;
+  }): readonly CurrentManagedGeneration[];
   isOperational(): boolean;
   transitionNative(
     runtime: NativeRuntimeGeneration,
@@ -389,6 +403,87 @@ function matchesRecordedGroup(
   );
 }
 
+function currentManagedGeneration(
+  store: AdmissionStore,
+  row: ClaimRow,
+  readPidFile: AdmissionAuthorityOptions["readPidFile"],
+  observe: ObserveGeneration,
+  includeNativeTransitions: boolean,
+  birthId: string | undefined,
+): CurrentManagedGeneration | undefined {
+  if (
+    (row.native === undefined ? row.state !== "resident" : !includeNativeTransitions) ||
+    row.kind === undefined ||
+    !/^[a-f0-9]{64}$/.test(row.specDigest)
+  ) {
+    return undefined;
+  }
+  const captured = store.generationsOf(row.claimId);
+  const generation = captured.at(-1);
+  if (
+    birthId !== undefined &&
+    (captured.length !== 1 ||
+      birthId !== generation?.birthId ||
+      generation.processGroupId !== generation.pid ||
+      generation.processGroupScope === undefined)
+  )
+    return undefined;
+  if (!generation?.birthId || readPidFile(row.runtimeKey) !== generation.pid) return undefined;
+  const observation = observe(generation.pid, generation);
+  if (
+    judgeGeneration({ recorded: generation, observation }).kind !== "same-generation" ||
+    !matchesRecordedGroup(generation, observation) ||
+    readPidFile(row.runtimeKey) !== generation.pid
+  ) {
+    return undefined;
+  }
+  const generationId = createHash("sha256")
+    .update(JSON.stringify([row.claimId, row.generationVersion, generation.birthId]))
+    .digest("hex");
+  return {
+    workload: row.runtimeKey,
+    kind: row.kind,
+    specDigest: row.specDigest,
+    pid: generation.pid,
+    generationId,
+  };
+}
+
+function currentOwnerGenerations(
+  ledger: () => AdmissionStore | null,
+  opts: AdmissionAuthorityOptions,
+  {
+    workload,
+    birthId,
+    includeNativeTransitions = false,
+  }: NonNullable<Parameters<AdmissionAuthority["readCurrentGenerations"]>[0]> = {},
+): readonly CurrentManagedGeneration[] {
+  const active = ledger();
+  if (active === null) return [];
+  const before = active.inspectOwnership();
+  if (before?.owner === undefined || !ownerIdentityMatches(before.owner, opts.owner)) {
+    return [];
+  }
+  const generations = ledgerRows(active).flatMap((row) => {
+    if (workload !== undefined && row.runtimeKey !== workload) return [];
+    const current = currentManagedGeneration(
+      active,
+      row,
+      opts.readPidFile,
+      opts.observe,
+      includeNativeTransitions,
+      birthId,
+    );
+    return current === undefined ? [] : [current];
+  });
+  const after = active.inspectOwnership();
+  return after?.epoch === before.epoch &&
+    after.owner !== undefined &&
+    ownerIdentityMatches(after.owner, opts.owner)
+    ? generations
+    : [];
+}
+
 function isReadableStore(store: AdmissionStore | null): boolean {
   if (store === null) return false;
   try {
@@ -606,6 +701,8 @@ export function openAdmissionAuthority(opts: AdmissionAuthorityOptions): Admissi
         }),
       );
     },
+
+    readCurrentGenerations: currentOwnerGenerations.bind(undefined, ledger, opts),
 
     allowsServing: (runtimeKey) => servingClaimAllows(ledger(), runtimeKey),
     nativeAllocationRefusal: () => checkAuthorityAllocation(ledger(), opts.nativeAllocationFence),

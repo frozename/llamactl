@@ -104,7 +104,10 @@ import type {
 
 import { type ProfileSwitchLifecycleOpts, withResidencyLifecycle } from "./lifecycle-steps.js";
 
-export type ProfileSwitchStepOutcome = { ok: true } | { ok: false; detail: string };
+// Only an explicit proof can remove an attempted actuator from recovery accounting.
+export type ProfileSwitchStepOutcome =
+  | { ok: true }
+  | { ok: false; detail: string; unstarted?: true };
 // Per-action budgets for the stop/start steps. `unloadMs` bounds each `stop`
 // dep call and `loadMs` each `start` dep call. `readyMs` is not here: it belongs
 // to the still-deferred verify-ready step, and `drainMs` stays the drain-phase
@@ -1285,18 +1288,34 @@ function checkBeforeProfileStep(
   return run();
 }
 
+function provenUnstarted(outcome: unknown): boolean {
+  return (
+    typeof outcome === "object" &&
+    outcome !== null &&
+    "ok" in outcome &&
+    outcome.ok === false &&
+    "detail" in outcome &&
+    typeof outcome.detail === "string" &&
+    "unstarted" in outcome &&
+    outcome.unstarted === true
+  );
+}
+
 function trackProfileActuators(
   deps: ProfileSwitchExecutorDeps,
   track: (actuator: Promise<ProfileSwitchStepOutcome>) => void,
-  started: () => void,
+  started: () => () => void,
 ): ProfileSwitchExecutorDeps {
   function dispatch(
     run: () => Promise<ProfileSwitchStepOutcome>,
   ): Promise<ProfileSwitchStepOutcome> {
-    started();
+    const proveUnstarted = started();
     const actuator = run();
     track(actuator);
-    return actuator;
+    return Promise.resolve(actuator).then((outcome) => {
+      if (provenUnstarted(outcome)) proveUnstarted();
+      return outcome;
+    });
   }
   return {
     ...deps,
@@ -1331,19 +1350,22 @@ function observeProfileExecution(
   operation: ProfileSwitchOperationOpts | undefined;
 } {
   if (operation === undefined) return { executorDeps: deps, operation };
-  let actuatorStarted = false;
+  let possibleActuations = 0;
   const tracked = trackProfileActuators(
     deps,
     (actuator) => operation.trackActuator?.(actuator),
-    (): void => {
-      actuatorStarted = true;
+    () => {
+      possibleActuations++;
+      return (): void => {
+        possibleActuations--;
+      };
     },
   );
   return {
     executorDeps: executorDepsFor(plan, tracked, operation),
     operation: {
       ...operation,
-      didActuate: () => actuatorStarted || operation.didActuate?.() === true,
+      didActuate: () => possibleActuations > 0 || operation.didActuate?.() === true,
     },
   };
 }
