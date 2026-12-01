@@ -168,7 +168,8 @@ async function readPeerSnapshotDirectWithTimeout(
   peer: PeerNode,
   timeoutMs: number,
 ): Promise<RawFleetSnapshot | null> {
-  const headers: Record<string, string> = {};
+  // These small periodic reads must not depend on a connection surviving an idle interval.
+  const headers: Record<string, string> = { connection: "close" };
   if (peer.token) headers["authorization"] = `Bearer ${peer.token}`;
   const negotiatedProof = admitsPeerDeclarationEvidence(peer);
   if (negotiatedProof) {
