@@ -286,6 +286,22 @@ function evalSandboxLaunchRel(model: string): string {
     : model;
 }
 
+// #517: the gate candidates, in the same order as router.ts
+// directStartGroupRels/benchLaunchRefusal (#1151, #1164), the CLI keepAliveGateRel
+// (#1125), benchLaunchGateRel (#1116) and admit measure (#1142): the canonical rel
+// first so the builtin row wins, the raw spelling second so a custom row keyed on it
+// still matches, and the first candidate that has a row decides even when its
+// residencyGroup is undefined. Lexical only, no realpath — a spelling that escapes
+// the root stays raw, which evalSandboxLaunchRel already guarantees.
+function evalSandboxLaunchCatalogRel(model: string): string {
+  const canon = evalSandboxLaunchRel(model);
+  const candidates = canon === model ? [model] : [canon, model];
+  for (const candidate of candidates) {
+    if (catalog.findByRel(candidate) !== null) return candidate;
+  }
+  return canon;
+}
+
 async function runEvalRun(args: string[]): Promise<number> {
   const model = args[0];
   if (!model) {
@@ -305,7 +321,7 @@ async function runEvalRun(args: string[]): Promise<number> {
     return 0;
   }
 
-  const gateRel = evalSandboxLaunchRel(model);
+  const gateRel = evalSandboxLaunchCatalogRel(model);
   const refusal = exclusiveGroupLaunchRefusal({
     id: gateRel,
     group: evalSandboxLaunchGroup(gateRel, parsed.remoteUrl),

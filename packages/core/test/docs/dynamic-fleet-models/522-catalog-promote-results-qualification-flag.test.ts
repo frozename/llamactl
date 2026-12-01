@@ -148,31 +148,28 @@ describe("#522 qualification flags in catalog promote results", () => {
     expect(third).not.toBe(inputThird);
   });
 
-  test("T5: Ops Chat promote payloads carry no qualification flag", () => {
+  test("T5: Ops Chat promote payloads carry the qualification flag", () => {
     const text = section();
     for (const needle of [
       "(`packages/remote/src/ops-chat/dispatch.ts`)",
       "`promote` and `promoteDelete` procedures (`packages/remote/src/router.ts`)",
       "`wouldWrite`",
       "`wouldRemove`",
-      "without `qualificationStage`",
+      "`flagPromotionStages`",
+      "`packages/remote/test/ops-chat-catalog-promote-qualification.test.ts`",
       "MCP promotions section",
     ]) {
       expect(text, needle).toContain(needle);
     }
+    expect(text).not.toContain("without `qualificationStage`");
     expect(text).not.toContain("No other Ops Chat tool carries the flag");
 
-    const promotionsSection = flat(
-      sectionBody(/^### Qualification flags in the MCP promotions and bench history tools$/) ?? "",
-    );
-    expect(promotionsSection).toContain("No other Ops Chat tool carries the flag.");
-
-    expect(dispatchSrc).toContain("{ dryRun: true, wouldWrite: payload }");
-    expect(dispatchSrc).toContain("async (): Promise<unknown> => await caller.promote(payload)");
-    expect(dispatchSrc).toContain("{ dryRun: true, wouldRemove: payload }");
+    expect(dispatchSrc).toContain("presets.flagPromotionStages(await caller.promote(payload)");
     expect(dispatchSrc).toContain(
-      "async (): Promise<unknown> => await caller.promoteDelete(payload)",
+      "presets.flagPromotionStages(await caller.promoteDelete(payload)",
     );
+    expect(dispatchSrc).toContain("wouldWrite: { ...payload, ...stageFlag(");
+    expect(dispatchSrc).toContain("{ dryRun: true, wouldRemove: payload }");
   });
 
   test("T6: cited paths are backticked, pinned and present", () => {
@@ -200,6 +197,7 @@ describe("#522 qualification flags in catalog promote results", () => {
       "packages/mcp/test/catalog-promote-qualification-tool.test.ts",
       "packages/remote/src/ops-chat/dispatch.ts",
       "packages/remote/src/router.ts",
+      "packages/remote/test/ops-chat-catalog-promote-qualification.test.ts",
     ];
     expect([...new Set(cited)].sort()).toEqual(pinned);
     for (const path of pinned) {
