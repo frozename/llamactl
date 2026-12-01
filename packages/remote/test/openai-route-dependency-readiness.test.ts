@@ -10,7 +10,7 @@ import { startAgentServer } from "../src/server/serve.js";
 import { generateSelfSignedCert } from "../src/server/tls.js";
 
 async function withAgent(
-  run: (root: string, catalog: () => Promise<Response>) => Promise<void>,
+  run: (root: string, catalog: (include?: "declared") => Promise<Response>) => Promise<void>,
   poll = false,
 ): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "llamactl-route-dependencies-"));
@@ -32,8 +32,11 @@ async function withAgent(
     peerSnapshotPollIntervalMs: 1_000_000,
   });
   try {
-    const catalog = (): Promise<Response> =>
-      fetch(`${agent.url}/v1/models`, { headers: { authorization: `Bearer ${token}` } });
+    const catalog = (include?: "declared"): Promise<Response> => {
+      const url = new URL("/v1/models", agent.url);
+      if (include) url.searchParams.set("include", include);
+      return fetch(url, { headers: { authorization: `Bearer ${token}` } });
+    };
     expect((await fetch(`${agent.url}/health`)).status).toBe(200);
     expect((await fetch(`${agent.url}/v1/models`)).status).toBe(401);
     await run(root, catalog);
@@ -103,6 +106,10 @@ test("distinguishes a missing peer snapshot from legitimate no routes and recove
       error: { code: "route_discovery_unavailable", reason: "peer_snapshots_unavailable" },
     });
 
+    const declared = await catalog("declared");
+    expect(declared.status).toBe(200);
+    expect(await declared.json()).toMatchObject({ object: "list", data: [] });
+
     openaiProxy.setPeerSnapshots(
       new Map([
         [
@@ -133,7 +140,7 @@ test("distinguishes a missing peer snapshot from legitimate no routes and recove
     expect(await invalid.json()).toMatchObject({
       error: { code: "route_discovery_unavailable", reason: "peer_config_unreadable" },
     });
-  });
+  }, true);
 });
 
 test("a catalog request rejoins discovery when a pinned peer returns between scheduled polls", async () => {

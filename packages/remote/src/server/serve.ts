@@ -644,18 +644,19 @@ type ServingAgentOptions = StartAgentOptions & {
 };
 
 async function readServingCatalog(
+  includeDeclared: boolean,
   recover?: PeerSnapshotPoller["recover"],
 ): Promise<openaiProxy.OpenAIModelListResponse> {
   const original = await openaiProxy.listServingOpenAIModels();
-  if (original.data.length > 0) return original;
+  // The opt-in inventory must remain available even with no serving peers.
+  if (includeDeclared || original.data.length > 0 || recover === undefined) return original;
   try {
     openaiProxy.checkEmptyServingCatalog();
     return original;
   } catch (error) {
     if (
       !(error instanceof openaiProxy.RouteDiscoveryUnavailable) ||
-      error.reason !== "peer_snapshots_unavailable" ||
-      recover === undefined
+      error.reason !== "peer_snapshots_unavailable"
     )
       throw error;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -698,7 +699,7 @@ async function handleOpenAIRoute(
         .getAll("include")
         .flatMap((v) => v.split(","))
         .some((v) => v.trim() === "declared");
-      const full = await readServingCatalog(opts.recoverPeerCatalog);
+      const full = await readServingCatalog(includeDeclared, opts.recoverPeerCatalog);
       const hasRoutes = full.data.length > 0;
       llamaServerUp.set(hasRoutes ? 1 : 0);
       status = 200;
