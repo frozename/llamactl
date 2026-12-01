@@ -73,9 +73,11 @@ import {
   createManagedLaunchAdmission,
   type ManagedAdmissionReadout,
   type ManagedApplyBudget,
+  ManagedApplyBudgetUnavailableError,
   type ManagedCalibrationReadout,
   type ManagedLaunchAdmission,
   type ManagedLaunchRequest,
+  type ManagedNativeGenerationStatus,
   type ManagedProfileWorkloadObservation,
 } from "./managed-launch-admission.js";
 import {
@@ -692,7 +694,7 @@ function checkManagedApply(
 ): ManagedApplyBudget | undefined {
   if (!manifest.spec.enabled) return undefined;
   if (budgetGiB === undefined || !Number.isFinite(budgetGiB) || budgetGiB <= 0) {
-    throw new Error("BudgetUnknown: managed apply requires a finite target budget");
+    throw new ManagedApplyBudgetUnavailableError();
   }
   const approved = compile(manifest);
   if (approved === undefined)
@@ -906,6 +908,21 @@ function managedReadout(
         }))
       : [],
   };
+}
+
+function nativeGenerationStatus(
+  opts: NodeManagedAdmissionOptions,
+  resolved: ReturnType<typeof resolveEnv>,
+  authority: AdmissionAuthority,
+): ManagedNativeGenerationStatus | undefined {
+  if (opts.verifyJournalPair?.() !== undefined || !authority.isOperational()) return undefined;
+  const nativeGenerationsObservedAtMs = (opts.nowMs ?? Date.now)();
+  const nativeGenerations = authority.readCurrentGenerations().flatMap(({ pid, ...row }) => {
+    if (unresolvedInference(opts.inferenceHolds?.state(row.workload))) return [];
+    const routes = readDesired(() => listWorkloadRoutes(resolved, row.workload));
+    return routes?.some((route) => route.kind === row.kind && route.pid === pid) ? [row] : [];
+  });
+  return { nativeGenerationsObservedAtMs, nativeGenerations };
 }
 
 function verifyManagedDesiredOwner(
@@ -1229,8 +1246,7 @@ export async function openNodeManagedAdmission(
     },
   });
   const { authority } = runtime;
-  const physical =
-    measure === undefined ? undefined : ownerPhysicalPolicy(opts, measure, runtime.authority);
+  const physical = measure && ownerPhysicalPolicy(opts, measure, authority);
   const runOwnedLifecycle = <T>(run: () => T): T =>
     withManagedRuntimeMutation(
       runtimeDir,
@@ -1270,6 +1286,7 @@ export async function openNodeManagedAdmission(
       ownsNode: (name) => aliases.has(name),
       ownerNodeId: opts.nodeName,
       readStatus: () => managedReadout(opts, runtime.authority, budgetGiB),
+      readNativeGenerationStatus: () => nativeGenerationStatus(opts, resolved, authority),
       readCalibration: readOwnedCalibration.bind(null, compile, workloadsDir, aliases),
       allowsManagedServing: (workload) =>
         opts.verifyJournalPair?.() === undefined && authority.allowsServing(workload),
