@@ -286,18 +286,36 @@ function validateModelHostState(parsed: Partial<ModelHostState>): ModelHostState
   };
 }
 
+function readModelHostStateRecord(path: string): Partial<ModelHostState> | null {
+  if (!existsSync(path)) return null;
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as Partial<ModelHostState> | null;
+  } catch {
+    return null;
+  }
+}
+
 export function readModelHostState(
   key: WorkloadKey,
   resolved: ResolvedEnv = resolveEnv(),
 ): ModelHostState | null {
-  const path = modelhostStateFile(resolved, key);
-  if (!existsSync(path)) return null;
-  try {
-    const raw = readFileSync(path, "utf8");
-    return validateModelHostState(JSON.parse(raw) as Partial<ModelHostState>);
-  } catch {
+  const record = readModelHostStateRecord(modelhostStateFile(resolved, key));
+  return record === null ? null : validateModelHostState(record);
+}
+
+export function readPrivateOwnerTransportPid(recordPath: string): number | null {
+  const record = readModelHostStateRecord(recordPath);
+  if (
+    record?.kind !== "ModelHost" ||
+    record.engine !== "omlx" ||
+    record.requiresOwnerTransport !== true ||
+    typeof record.pid !== "number" ||
+    !Number.isSafeInteger(record.pid) ||
+    record.pid <= 0
+  ) {
     return null;
   }
+  return record.pid;
 }
 
 export function removeModelHostState(key: WorkloadKey, resolved: ResolvedEnv = resolveEnv()): void {

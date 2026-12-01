@@ -562,7 +562,7 @@ async function autoRollback(
   report: Report,
   ctx: DeployContext,
   from: HistoryRef,
-  plan: TargetPlan,
+  plan: Pick<TargetPlan, "sha" | "depsChanged">,
   forward: DeployOutcome,
 ): Promise<number> {
   s.deps.log(
@@ -659,7 +659,8 @@ async function runRollback(s: Session, report: Report): Promise<number> {
     return await guarded(
       ctx,
       report,
-      async () => await rollbackDeploy(s, report, ctx, steps, target),
+      async () =>
+        await rollbackDeploy(s, report, ctx, steps, { from, target, depsChanged: changed }),
     );
   });
 }
@@ -669,11 +670,15 @@ async function rollbackDeploy(
   report: Report,
   ctx: DeployContext,
   steps: ReturnType<typeof buildDeploySteps>,
-  target: HistoryRef,
+  attempt: { from: HistoryRef; target: HistoryRef; depsChanged: boolean },
 ): Promise<number> {
+  const { from, target, depsChanged } = attempt;
   const outcome = await runDeploy(steps, ctx);
   report.steps = outcome.results;
   if (outcome.interrupted) return interrupted(s, report, target.sha);
+  if (outcome.results.at(-1)?.refusal === "private-owner-transport") {
+    return await autoRollback(s, report, ctx, from, { sha: target.sha, depsChanged }, outcome);
+  }
   const now = new Date(s.deps.now()).toISOString();
   if (!outcome.ok) {
     history(s, failedLine(now, target.sha, `rollback failed (${failedStep(outcome)})`));

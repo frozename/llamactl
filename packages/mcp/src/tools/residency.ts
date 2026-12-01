@@ -244,7 +244,7 @@ function registerResidencyApplyProfile(server: McpServer): void {
     {
       title: "Apply a residency profile switch (dry-run by default)",
       description:
-        "Preview a profile switch without mutating state. Use managed: true for the named authenticated owner. Execution stops victims, starts replacements and records an operation. Set dryRun: false and confirm: true to execute.",
+        "Preview a profile switch without mutating state. Use managed: true for the named authenticated owner. Execution stops victims, starts replacements and records an operation. Set dryRun: false and confirm: true to execute. When the planned NodeRun sets an explicit spec.budget.memoryGiB next to spec.residency.safetyMarginRatio, the result carries inertKnobWarnings (the residency plan's advisory text); refusals made before planning never carry it, and nothing is refused.",
       inputSchema: residencyApplyProfileToolInput,
       annotations: { destructiveHint: true, readOnlyHint: false },
     },
