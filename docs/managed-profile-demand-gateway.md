@@ -104,3 +104,47 @@ Configure the outer gateway and client request timeout with that distinction
 in mind. The single-flight and uncertain-response state is process-local,
 so another gateway instance does not share its queue. The owner V1 protocol
 remains the authority across gateway processes and operator calls.
+
+## Parked queue shadow replay
+
+`observeParking` is an optional synchronous callback on the programmatic
+gateway. It reports an opaque per-gateway request ID, monotonic arrival and
+parking timestamps, the original parking deadline, retry attempts and how
+the request left parking. Keep the callback non-blocking and retain only a
+bounded number of events. Attach a local gateway ID when comparing processes. The callback has no access to
+chat content, request headers, credentials, or native session information.
+The trace reflects calls that reached parking, so it cannot measure the
+request mix, time to first token, terminal error or completion by itself.
+An activation observation means the request left parking for readiness
+verification.
+
+The offline `compareParkedQueueReplay` function from
+`@llamactl/core/residency/parked-queue-shadow` accepts frozen requests,
+initial owner occupancy and residency evidence, and explicit replay limits.
+Use one time origin across owner and gateway inputs. Each replay request
+has an absolute first-response deadline and can carry the original parking
+deadline. A non-streaming request can also carry an absolute completion deadline. Supply representative switch
+durations including readiness, prefill estimates, execution estimates,
+and independently measured durations for outcome calculations. Missing
+estimates or expired residency evidence prevent the proposed overtakes.
+The synthetic baseline uses priority and the earliest ready parked head.
+Both passes model one occupied slot per physical owner, and compare the
+same arrivals. Neither pass reproduces the exact timing of independent
+gateway timers or claims the owner's deployed capacity.
+
+Only the replay fixture may declare requests independent or attach an opaque
+principal-scoped sequence key. Unknown requests and explicit pins bound the
+window the proposed policy can reorder. Sequence successors wait for their
+predecessor's cancellation or settlement. Sequences spanning physical owners
+require authority outside this model. A cold head's cutoff is the earlier of
+its parked-at time plus the maximum switch wait and its first-response deadline
+minus the switch, readiness and prefill allowance. Compatible incumbent work
+is bounded by projected drain time and at most two overtakes.
+Separate reports cover switches, switch delay and cutoff misses, queue wait,
+first token, non-streaming completion, terminal error, refusals, and evidence
+gaps. The replay retains already accepted work through its recorded settlement.
+
+Activation requires a trusted adapter to provide principal-scoped sequencing,
+workload timing estimates, and a shared owner-side reservation that all ingress
+paths honor. The gateway's trace and the replay grant no routing or admission
+authority.

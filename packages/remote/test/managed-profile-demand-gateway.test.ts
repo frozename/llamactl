@@ -7,6 +7,7 @@ import {
   type ManagedProfileDemandGatewayOptions,
   type ManagedProfileDemandOwner,
   type ManagedProfileDemandState,
+  type ManagedProfileParkingEvent,
 } from "../src/proxy/managed-profile-demand-gateway.js";
 
 const alpha = { alias: "alpha-id", ownerNodeId: "mac", profile: "alpha", workload: "alpha-run" };
@@ -677,6 +678,78 @@ test("the opt-in park cap is per owner and client cancellation releases its slot
   expect(alphaAttempts).toBe(3);
   expect(f.calls.filter((call) => call === "chat")).toHaveLength(1);
 });
+
+test("records parked cancellation without changing owner calls or the client result", async () => {
+  const attempted = Promise.withResolvers<boolean>();
+  const observed: ManagedProfileParkingEvent[] = [];
+  const f = fixture({
+    apply: () => {
+      f.calls.push("apply");
+      attempted.resolve(true);
+      return Promise.resolve(handoffBusy());
+    },
+  });
+  const gateway = createManagedProfileDemandGateway({
+    bindings: [alpha, beta],
+    ownerFor: () => f.owner,
+    fallback: () => new Response(null, { status: 418 }),
+    limits: { busyRetryWaitMs: 4_000 },
+    observeParking: (event) => {
+      observed.push(event);
+    },
+  });
+  const aborter = new AbortController();
+  const pending = gateway(request(alpha.alias, aborter.signal));
+  await attempted.promise;
+  await Bun.sleep(0);
+  aborter.abort();
+  expect((await pending).status).toBe(499);
+  expect(f.calls).toEqual(["apply"]);
+  expect(observed.map(({ kind }) => kind)).toEqual(["park", "leave"]);
+  const [park, leave] = observed;
+  expect(park).toMatchObject({
+    requestId: 1,
+    ownerNodeId: alpha.ownerNodeId,
+    profile: alpha.profile,
+  });
+  expect(leave).toMatchObject({ requestId: 1, outcome: "cancelled" });
+  if (park?.kind !== "park") throw new Error("missing park observation");
+  expect(park.arrivedAtMs).toBeLessThanOrEqual(park.atMs);
+  expect(park.parkDeadlineMs).toBe(park.atMs + 4_000);
+});
+
+test("records repeated busy retries under the original deadline with an isolated observer", async () => {
+  const trace: ManagedProfileParkingEvent[] = [];
+  const f = fixture({
+    apply: () => {
+      f.calls.push("apply");
+      return Promise.resolve(handoffBusy());
+    },
+  });
+  const gateway = createManagedProfileDemandGateway({
+    bindings: [alpha, beta],
+    ownerFor: () => f.owner,
+    fallback: () => new Response(null, { status: 418 }),
+    limits: { busyRetryWaitMs: 2_700 },
+    observeParking: (event) => {
+      trace.push(event);
+      throw new Error("observer unavailable");
+    },
+  });
+  const response = await gateway(request());
+  expect(response.status).toBe(429);
+  expect(await code(response)).toBe("managed_profile_busy");
+  expect(f.calls).toEqual(["apply", "apply", "apply"]);
+  expect(trace.map(({ kind }) => kind)).toEqual(["park", "retry", "retry", "leave"]);
+  const [park, first, second, leave] = trace;
+  if (park?.kind !== "park" || first?.kind !== "retry" || second?.kind !== "retry") {
+    throw new Error("missing retry observations");
+  }
+  expect(trace.every(({ requestId }) => requestId === park.requestId)).toBe(true);
+  expect(first.atMs).toBeLessThan(second.atMs);
+  expect(second.atMs).toBeLessThan(park.parkDeadlineMs);
+  expect(leave).toMatchObject({ outcome: "expired" });
+}, 6_000);
 
 test("expiration while parked returns the last busy response and starts no new activation", async () => {
   const f = fixture({
