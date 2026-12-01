@@ -110,7 +110,8 @@ import {
   prepareOmlxOwnerLaunch,
 } from "./omlx-cache-launch.js";
 import { prepareOmlxCheckpointReclaim, prepareOmlxPrefixReclaim } from "./omlx-checkpoint-cache.js";
-import { currentNativeOmlxOwner } from "./omlx-native-owner.js";
+import { currentNativeOmlxOwner, type OmlxOwnerRegistration } from "./omlx-native-owner.js";
+import { ownerModelHostStateDigest, verifyOmlxOwnerReattachment } from "./omlx-owner-reattach.js";
 
 /**
  * Label marking ModelHosts that share exclusive memory on a node (#557 S5):
@@ -1908,6 +1909,7 @@ type OwnedOmlxBoot = {
   bind: NonNullable<ReturnType<typeof managedNativeLaunch>>;
   ticket?: NonNullable<ReturnType<OwnedOmlxBoot["bind"]>>;
   owner: NonNullable<ReturnType<typeof currentNativeOmlxOwner>>;
+  build: OmlxCacheLaunch["build"];
   reclaimPrefixCacheOnStop?: () => void;
 };
 
@@ -1931,7 +1933,7 @@ function prepareOwnedOmlxBoot(
     manifest.spec.omlxReclaimCheckpointCache,
   );
   owner.protect(workload);
-  return { auth, bind, owner };
+  return { auth, bind, owner, build: launch.build };
 }
 
 function ownedOmlxReadiness(manifest: ModelHostManifest): ModelHostReadiness {
@@ -2020,8 +2022,76 @@ async function awaitOwnedOmlxReadiness(
             },
           }),
     });
+    const state = readModelHostState(opts.key, resolved);
+    if (
+      state !== null &&
+      boot.build !== undefined &&
+      auth.launchDigest !== undefined &&
+      current() &&
+      auth.verifyLaunchDigest()
+    ) {
+      owner.recordLaunch(
+        auth.base,
+        {
+          runtime: ticket.runtime,
+          launch: auth.launchDigest,
+          build: boot.build,
+          state: ownerModelHostStateDigest(state),
+          signing: auth.signing,
+        },
+        auth.apiKey,
+      );
+    }
     reclaim?.("boot", reclaimCurrent);
   };
+}
+
+export function prepareOmlxOwnerReattachment(
+  manifest: ModelHostManifest,
+  resolved: ReturnType<typeof resolveEnv>,
+  owner: NonNullable<ReturnType<typeof currentNativeOmlxOwner>>,
+): Promise<OmlxOwnerRegistration | undefined> | undefined {
+  if (
+    manifest.spec.omlxNativeResidency === undefined ||
+    manifest.spec.omlxCacheEpoch === undefined ||
+    !owner.canServe(manifest.spec.endpoint.port)
+  )
+    return undefined;
+  const workload = manifest.metadata.name;
+  const key = { name: workload };
+  const state = readModelHostState(key, resolved);
+  if (state?.requiresOwnerTransport !== true) return undefined;
+  const pinned = pinModelHostStartup(manifest);
+  const spec = buildModelHostSpec(manifest);
+  spec.extraArgs = resolveSlotSavePathArgs(
+    spec.extraArgs,
+    resolved.LOCAL_AI_RUNTIME_DIR,
+    workload,
+  ).args;
+  const command = ENGINES.omlx.buildBootCommand(
+    spec,
+    modelHostBootEnv(pinned.env, resolved, spec, workload),
+  );
+  return verifyOmlxOwnerReattachment({
+    manifest,
+    owner,
+    state,
+    command,
+    env: sanitizeChildEnv(pinned.env, command.envOverrides, manifest.spec.env),
+    specHash: computeModelHostSpecHash(specForHash(manifest.spec)),
+    readiness: ownedOmlxReadiness(manifest),
+    modelAliases: resolveModelAliases(manifest),
+    effectiveSpecDigest: pinned.effectiveSpecDigest,
+    readState: () => readModelHostState(key, resolved),
+    readPid: () => {
+      const recorded = readRecordedPidEvidence(modelhostPidFile(resolved, key));
+      return recorded.kind === "present" ? recorded.pid : undefined;
+    },
+    readDesiredSpecDigest: () =>
+      pinModelHostStartup(loadModelHostByName(workload)).effectiveSpecDigest,
+    verifyListener: async (signal) =>
+      (await defaultFindListenerPid(manifest.spec.endpoint, signal, true)) === state.pid,
+  });
 }
 
 async function prepareModelHostCommand(
