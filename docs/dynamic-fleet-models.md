@@ -1179,6 +1179,77 @@ gate's re-parse of the policy refuses it; and, for `apply` only,
 row or the write fails. Only the Zod refusal guarantees that nothing was
 written; an IO failure says nothing about the file.
 
+### Argument refusals for qualification evidence
+
+Before `evidenceCommand` runs, the node-local refusal applies, as described
+above. Every refusal below goes to stderr and exits 1
+(`packages/cli/src/commands/qualification.ts`), and `parseArgs` reads the
+whole argv before any file or database is opened.
+
+The argument checks run in a fixed order. Any positional argument refuses
+with `qualification evidence: unexpected positional argument '<arg>'`,
+followed by the usage; `<arg>` is the first one, and a later one is never
+named. Then `--db`, `--model` and `--map` are checked in that order by
+`requiredFlag`, and each missing flag refuses with
+`qualification evidence: --db is required` (likewise `--model`, `--map`),
+without the usage. That helper is where an empty value counts as missing:
+`--db=` refuses, and so does `--db` as the last token.
+
+Then a non-empty `--baseline-model` without a non-empty `--baseline-run-id`
+refuses with
+`qualification evidence: --baseline-model needs --baseline-run-id`.
+
+Then the map file is read (`readJsonFile`): an unreadable file refuses with
+`qualification evidence: cannot read map file '<path>'`, and a file that is
+not JSON refuses with
+`qualification evidence: invalid JSON in map file '<path>'`. A map that
+parses but fails the mapping schema keeps the existing
+`invalid map file '<path>': <issues>`, under the same prefix, where the
+issues are key-path-prefixed and joined by `; `. All of these happen before
+the matrix db is opened, so a bad map is reported even when the db path is
+wrong.
+
+Then the db is opened read-only and `readMatrixCellRows`
+(`packages/eval/src/qualification/evidence.ts`) queries `matrix_runs`. A
+failed open and a failed query share one refusal, where `<message>` is the
+SQLite error:
+`qualification evidence: cannot read matrix db '<path>': <message>`
+So a db without a `matrix_runs` table reads exactly like a db file that
+cannot be opened. The cell refusals come next, and every line is printed,
+one per entry, before the single exit 1:
+
+- `qualification evidence: no matrix cell for model <model> workload <workload> (metric <metric>)`
+  for a candidate cell the map asks for that the matrix does not have, or
+  has with `n_rows` of 0 or less;
+- `qualification evidence: no baseline matrix cell for model <model> run <run-id> workload <workload>`
+  for a baseline cell that is missing or has no rows, reported only for a
+  workload that has a candidate cell;
+- `qualification evidence: baseline run <run-id> is the candidate cell for model <model> workload <workload>`
+  for each workload whose baseline run is the candidate run.
+
+Missing cells and a baseline that is the candidate never print together:
+missing cells are checked first, and any refuse before the baseline-is-candidate
+check. Last, when every cell is present, the computed evidence goes through
+`parsePromotionEvidence`, and a value it refuses gives
+`qualification evidence: invalid evidence from matrix cells: <issues>`.
+
+`parseArgs` is shared by every `qualification` subcommand, and its
+`VALUE_FLAGS` set has ten entries: `--reason`, `--author`, `--evidence`,
+`--policy`, `--db`, `--model`, `--map`, `--run-id`, `--baseline-run-id` and
+`--baseline-model`. `evidence` reads only the last six. Each valued flag takes
+`--<flag> <value>` or `--<flag>=<value>` (`consumeFlagToken`), and consumes
+the next token even when it starts with `--`: `--db --model m-a` sets `--db`
+to `--model` and refuses with `unexpected positional argument 'm-a'`. The
+other four, `--reason`, `--author`, `--evidence` and `--policy`, also consume
+the next token as their value, and `evidence` then silently ignores them:
+`--policy p.json` is accepted, and `p.json` is not a positional argument. A
+flag outside `VALUE_FLAGS` is also silently ignored, not refused, but it
+does not consume the next token, so a value after it becomes a positional
+argument and is refused; `--<flag>=<value>` of such a flag is ignored whole.
+`--json` is accepted and ignored, because `evidence` always prints JSON. An
+empty value reads as absent everywhere, so an empty `--run-id` or
+`--baseline-run-id` gives no run restriction and no baseline.
+
 ### Qualification flags in the MCP promotions and bench history tools
 
 Both tools read this machine's files and take no node argument (Part of
