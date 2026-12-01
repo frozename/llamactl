@@ -125,7 +125,7 @@ function registerResidencyApplyProfile(server: McpServer): void {
     {
       title: "Apply a residency profile switch (dry-run by default)",
       description:
-        "Mirrors the remote residencyApplyProfile mutation. Dry-run by default: plans and reports the profile switch without touching the store. Set `dryRun: false` to run it for real, which stops the victim workloads and starts the replacements and records a terminal operation under `profile-switch:<node>`; `confirm: true` is then required. Refuses NotServingNode off the serving process, ControllerActive while a live controller lock exists and NodeBusy while a profile switch is already in flight.",
+        "Mirrors the remote residencyApplyProfile mutation. Dry-run by default: plans and reports the profile switch without touching the store. Set `dryRun: false` to run it for real, which stops the victim workloads and starts the replacements and records a terminal operation under `profile-switch:<node>`; `confirm: true` is then required. Refuses NotServingNode off the serving process, ControllerActive while a live controller lock exists and NodeBusy while a profile switch is already in flight. When the planned NodeRun sets an explicit spec.budget.memoryGiB next to spec.residency.safetyMarginRatio, the result carries inertKnobWarnings (the residency plan's advisory text); the NotServingNode and ControllerActive refusals never carry it, and nothing is refused.",
       inputSchema: {
         node: z.string().min(1).describe("Name of the NodeRun to switch."),
         to: z.string().min(1).describe("Target residency profile to switch to."),
