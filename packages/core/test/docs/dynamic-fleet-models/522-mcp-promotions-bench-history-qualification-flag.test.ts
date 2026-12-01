@@ -117,11 +117,12 @@ describe("#522 MCP promotions.list and bench.history qualification flag", () => 
       '`kind: "legacy"`',
       "oldest first",
       "a legacy row is flagged",
-      "No other Ops Chat tool carries the flag",
+      "Ops Chat `llamactl.catalog.promote` and `llamactl.catalog.promoteDelete` flag their result rows too",
       "`packages/remote/test/ops-chat-qualification-stage.test.ts`",
     ])
       expect(S, n).toContain(flat(n));
     expect(S).not.toContain("do not carry the flag");
+    expect(S).not.toContain("No other Ops Chat tool carries the flag");
 
     const dispatch = flat(dispatchSrc);
     const promotionsCase = sliceBetween(

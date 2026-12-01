@@ -17,6 +17,7 @@ import {
 import * as chatAdmission from "../../src/server/chat-admission.js";
 import { registry } from "../../src/server/metrics.js";
 import { PEER_SNAPSHOT_MAX_BODY_BYTES } from "../../src/server/peer-snapshot-poller.js";
+import * as ragChatEndpoint from "../../src/server/rag-chat-endpoint.js";
 import { REGISTER_MAX_BODY_BYTES } from "../../src/server/register.js";
 import { TUNNEL_RELAY_MAX_BODY_BYTES } from "../../src/server/tunnel-relay.js";
 
@@ -260,6 +261,16 @@ describe("docs/agent-runtime-memory.md (#367)", () => {
         imported:
           "CHAT_MAX_QUEUED_BYTES" in chatAdmission
             ? chatAdmission.CHAT_MAX_QUEUED_BYTES
+            : undefined,
+      },
+      {
+        name: "RAG_CHAT_MAX_BODY_BYTES",
+        expected: 32 * 1024 * 1024,
+        label: "32 MiB",
+        file: "packages/remote/src/server/rag-chat-endpoint.ts",
+        imported:
+          "RAG_CHAT_MAX_BODY_BYTES" in ragChatEndpoint
+            ? ragChatEndpoint.RAG_CHAT_MAX_BODY_BYTES
             : undefined,
       },
     ];
