@@ -2269,6 +2269,76 @@ argument '4096'`. Quote the list instead: `--flags="--ctx-size 4096 -fa"`.
 
 Coverage: `packages/cli/test/bench-schedule-add-argv.test.ts`.
 
+### Removing and pausing a suite schedule
+
+Part of #522. Two verbs manage a schedule that already exists:
+`llamactl bench schedule rm <id>` removes it, and
+`llamactl bench schedule toggle <id> on|off` pauses it or resumes it
+(`runRm`, `runToggle`, `packages/cli/src/commands/bench-schedule.ts`).
+
+`rm` prints `removed <id>` on stdout and exits 0. `toggle` prints
+`<id> enabled` or `<id> disabled` and exits 0, and toggling a schedule to
+the state it already has still succeeds. Both list the store before they
+write, so an id that is not in the store refuses with
+`bench schedule rm: no bench schedule with id '<id>'` or
+`bench schedule toggle: no bench schedule with id '<id>'`
+(`refuseUnknownId`), exits 1 and writes nothing. `rm` with no id refuses
+with `bench schedule rm: id is required`.
+
+`toggle` checks the state before the id. A missing or unknown state,
+including a bare `llamactl bench schedule toggle <id>`, refuses with
+`bench schedule toggle: state must be on|off`, and only after that does a
+missing id refuse with `bench schedule toggle: id is required`. Every
+refusal here prints on stderr and exits 1.
+
+Each verb reads only what it needs: `rm` takes the id from its first
+argument, `toggle` the id and the state from its first two. Further
+arguments are ignored. Neither verb has help of its own, so
+`llamactl bench schedule rm --help` looks up a schedule with id `--help`
+and refuses with `no bench schedule with id '--help'`. Use
+`llamactl bench schedule --help` instead, which covers every subcommand.
+
+Like every subcommand except `add`, both refuse the global `--node`, each
+with its own message, and both exit 1 (`refuseUnsupportedGlobals`):
+
+- ``bench schedule rm: --node is only accepted by `bench schedule add` ``
+- ``bench schedule toggle: --node is only accepted by `bench schedule add` ``
+
+They also refuse `--context` and `--cluster-config`, because the schedule
+store belongs to the control plane rather than to a node or a config file.
+
+Both verbs rewrite the control plane's `bench-schedules.yaml`. That file
+lives under the llamactl home, or at `LLAMACTL_BENCH_SCHEDULES` when that
+environment variable is set (`defaultScheduleFilePath`,
+`packages/remote/src/bench/schedule.ts`), and the writes go through the
+router's `benchScheduleRemove` and `benchScheduleToggle` procedures
+(`packages/remote/src/router.ts`).
+
+`toggle` patches only `enabled`, so `lastRunAt` and `lastError` survive a
+pause. A schedule toggled back on whose interval has already elapsed since
+`lastRunAt` is due at once and fires on the next tick. `rm` drops the row
+and nothing else: the perf rows it already wrote to `perf.sqlite` stay,
+under run ids of the form `<id>-<ISO timestamp>`. `addSchedule` refuses
+only an id that is still in the store, so re-adding the same id later is
+accepted, and the new runs share the old id prefix.
+
+A disabled schedule is never due (`isDue`), so neither the `bench schedule
+run` loop nor a `bench schedule kick` fires it. The tick re-reads the store
+before it fires each entry (`packages/remote/src/bench/scheduleLoop.ts`),
+so a schedule that was removed or disabled earlier in the same tick never
+benches. A bench that is already in flight is not aborted: its perf rows
+still land, but `recordRunOutcome` skips stamping `lastRunAt` and
+`lastError` for a schedule that was removed or disabled meanwhile, and it
+never re-creates a removed one.
+
+So when an exclusive-group arm has finished its window, prefer
+`bench schedule toggle <id> off` over deleting the schedule, and toggle it
+`on` again at the next window: pausing keeps one row with the whole run
+history, and removing and re-adding starts that history over.
+
+Coverage: `packages/cli/test/bench-schedule.test.ts` and
+`packages/remote/test/bench/schedule-loop.test.ts`.
+
 ### Comparing perf runs for an arm
 
 `perf.sqlite` rows from `llamactl eval perf` and from scheduled suites can
