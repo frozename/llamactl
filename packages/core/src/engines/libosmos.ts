@@ -20,10 +20,13 @@
 // manifest is saved or a prior host is reaped; existence is still checked
 // at launch. osmos.json is replaced atomically through a same-dir 0600 temp
 // file and a rename, so it is never written through a symlink or hard link
-// and a concurrent capacity reader never sees a torn config.
+// and a concurrent capacity reader never sees a torn config. osmos-api serves
+// the model through an `osmos-serve` it execs from the directory of its own
+// resolved binary, so that sibling must be an executable regular file beside
+// the real `osmos-api` before a host is accepted.
 
 import { randomBytes } from "node:crypto";
-import { basename, isAbsolute, join, normalize, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 
 import type {
   EngineAdapter,
@@ -34,9 +37,12 @@ import type {
 
 import { resolveEnv } from "../env.js";
 import {
+  accessSync,
   chmodSync,
+  constants,
   existsSync,
   mkdirSync,
+  realpathSync,
   renameSync,
   statSync,
   unlinkSync,
@@ -300,6 +306,35 @@ function readinessError(readiness: ModelHostReadiness | undefined): string | nul
     : 'libosmos readiness may only add to the built-in GET /health 200 {"status":"ok"} gate, not replace it';
 }
 
+// #557: osmos-api 934b51b9 tools/api/main.c builds the serve path as
+// <dirname(readlink /proc/self/exe)>/osmos-serve and engine.c engine_start
+// execv's it, so a missing sibling is an _exit(127) that lands only after the
+// prior host was already reaped. --engine is adapter-owned, so the adapter has
+// to check the sibling itself, on the resolved (symlink-followed) binary path.
+function osmosServeRefusal(serve: string): string {
+  return `libosmos requires an executable osmos-serve beside the resolved osmos-api binary (osmos-api execs it; --engine is adapter-owned): ${serve}`;
+}
+
+function osmosServeError(binary: string): string | null {
+  let real: string;
+  try {
+    real = realpathSync(binary);
+  } catch {
+    // validateSpec already refused a binary that is not there at all.
+    return null;
+  }
+  const serve = join(dirname(real), "osmos-serve");
+  try {
+    // statSync follows a symlinked osmos-serve, so a regular file behind a link
+    // passes; a directory, a dangling link or an absent file is refused.
+    if (!statSync(serve).isFile()) return osmosServeRefusal(serve);
+    accessSync(serve, constants.X_OK);
+  } catch {
+    return osmosServeRefusal(serve);
+  }
+  return null;
+}
+
 function validateArgsAndReadiness(
   spec: ModelHostSpecForEngine,
 ): { ok: true } | { ok: false; error: string } {
@@ -519,7 +554,11 @@ export const libosmosEngine: EngineAdapter = {
     if (relError !== null) return { ok: false, error: relError };
     const shardError = splitShardError(model.rel);
     if (shardError !== null) return { ok: false, error: shardError };
-    return validateArgsAndReadiness(spec);
+    const args = validateArgsAndReadiness(spec);
+    if (!args.ok) return args;
+    const serveErr = osmosServeError(spec.binary);
+    if (serveErr !== null) return { ok: false, error: serveErr };
+    return { ok: true };
   },
 
   prepareLaunch(spec, env) {
