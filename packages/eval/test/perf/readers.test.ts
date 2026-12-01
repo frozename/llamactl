@@ -157,8 +157,8 @@ describe("createPerfHostReaders", () => {
     }
   });
 
-  test("a failed read yields null, not a throw and not 0", async () => {
-    // Kills: a mutant that lets the readFile rejection propagate or
+  test("a failed read rejects with the read error, never 0", async () => {
+    // Kills: a mutant that swallows the readFile rejection into null or
     //        coerces the failure to 0.
     const enoent = new Error("ENOENT: no such file or directory, open '/proc/4242/io'");
     const { readers } = hostReaders()({
@@ -168,8 +168,14 @@ describe("createPerfHostReaders", () => {
     });
     expect(typeof readers.io).toBe("function");
     expect(typeof readers.peakRss).toBe("function");
-    expect(await readers.io!()).toBeNull();
-    expect(await readers.peakRss!()).toBeNull();
+
+    const ioErr = await rejectionOf(Promise.resolve().then(() => readers.io!()));
+    expect(ioErr).toBeInstanceOf(Error);
+    expect((ioErr as Error).message).toBe(enoent.message);
+
+    const peakErr = await rejectionOf(Promise.resolve().then(() => readers.peakRss!()));
+    expect(peakErr).toBeInstanceOf(Error);
+    expect((peakErr as Error).message).toBe(enoent.message);
   });
 
   test("end-to-end with runPerfSuite records real linux and darwin SSD deltas", async () => {
