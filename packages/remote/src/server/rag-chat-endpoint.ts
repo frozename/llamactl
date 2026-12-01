@@ -513,6 +513,12 @@ export async function handleRagChatCompletions(
  * running byte count passes the cap. The chunks are concatenated and decoded once
  * so a multibyte character split across chunks survives. A reader error
  * propagates so the caller keeps its own error mapping.
+ *
+ * Mirrors `readBoundedChatBody` in `./chat-admission.ts` (same cap, same
+ * one-chunk-past-the-cap cancel), but is kept separate on purpose: that reader
+ * swallows a stream error into `{ kind: "failed" }` and parses content-length
+ * with `Number`, while this endpoint keeps the error detail in its 400 and its
+ * `parseInt` header parse. Keep the two bounds in step when changing either.
  */
 async function readBoundedRagChatBodyText(
   req: Request,

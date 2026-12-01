@@ -154,6 +154,14 @@ async function errorBody(res: Response): Promise<{ type?: unknown; message?: unk
   return parsed.error ?? {};
 }
 
+/** A valid plain chat JSON body padded with trailing whitespace to exactly `totalBytes`. */
+function paddedChatBody(totalBytes: number): { bytes: Uint8Array; json: string } {
+  const json = JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] });
+  const bytes = new Uint8Array(totalBytes).fill(0x20);
+  bytes.set(new TextEncoder().encode(json), 0);
+  return { bytes, json };
+}
+
 function overCapWhitespaceSource(): BodySource {
   const bytes = new Uint8Array(CAP + 2 * CHUNK).fill(0x20);
   return makeBodySource(bytes);
@@ -215,8 +223,60 @@ describe("#367 rag chat endpoint body cap", () => {
     );
 
     expect(res.status).toBe(413);
+    expect(source.pulledBytes).toBeLessThanOrEqual(CAP + CHUNK);
     expect(recorder.called()).toBe(false);
   }, 10_000);
+
+  test("(r5) an undeclared body exactly at the cap is forwarded whole", async () => {
+    const { bytes, json } = paddedChatBody(CAP);
+    const source = makeBodySource(bytes);
+    const caller = makeStubCaller();
+    const recorder = makeRecordingFallback();
+
+    const res = await invokeHandler(streamedChatRequest(source), caller, recorder);
+
+    expect(res.status).toBe(200);
+    expect(source.pulledBytes).toBe(CAP);
+    expect(recorder.called()).toBe(true);
+    const forwarded = recorder.bodyText() ?? "";
+    expect(forwarded.length).toBe(CAP);
+    expect(forwarded.startsWith(json)).toBe(true);
+  }, 20_000);
+
+  test("(r6) cap plus one byte is refused with 413 and never forwarded", async () => {
+    const { bytes } = paddedChatBody(CAP + 1);
+    const source = makeBodySource(bytes);
+    const caller = makeStubCaller();
+    const recorder = makeRecordingFallback();
+
+    const res = await invokeHandler(streamedChatRequest(source), caller, recorder);
+
+    expect(res.status).toBe(413);
+    const error = await errorBody(res);
+    expect(error.type).toBe("invalid_request_error");
+    expect(recorder.called()).toBe(false);
+    expect(caller.ragCalls).toHaveLength(0);
+    expect(caller.chatCalls).toHaveLength(0);
+  }, 10_000);
+
+  test("(r7) a declared content-length equal to the cap is accepted", async () => {
+    const { bytes, json } = paddedChatBody(CAP);
+    const source = makeBodySource(bytes);
+    const caller = makeStubCaller();
+    const recorder = makeRecordingFallback();
+
+    const res = await invokeHandler(
+      streamedChatRequest(source, { contentLength: CAP }),
+      caller,
+      recorder,
+    );
+
+    expect(res.status).toBe(200);
+    expect(recorder.called()).toBe(true);
+    const forwarded = recorder.bodyText() ?? "";
+    expect(forwarded.length).toBe(CAP);
+    expect(forwarded.startsWith(json)).toBe(true);
+  }, 20_000);
 
   test("(g1) a multibyte plain body split across chunks reaches the fallback byte-identical", async () => {
     const json = JSON.stringify({
