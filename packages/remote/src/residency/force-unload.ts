@@ -170,6 +170,87 @@ export function releaseResidencySession(opts: {
   }
 }
 
+export type ReleaseSessionPreview = ReleaseSessionResult & { dryRun: true };
+
+/** Reports what releasing one session binding would answer, without dropping
+ * the binding. The registry is read through snapshot only. */
+export function previewReleaseResidencySession(opts: {
+  sessionId: string;
+  force?: boolean;
+  sessions?: SessionRefcounts | null;
+}): ReleaseSessionPreview {
+  const { sessionId, sessions, force } = opts;
+  const registry = sessions === undefined ? currentSessionRefcounts() : sessions;
+  if (registry === null) {
+    return {
+      ok: false,
+      dryRun: true,
+      reason: "Unavailable",
+      sessionId,
+      detail: "no session registry installed; nothing to release",
+    };
+  }
+  try {
+    if (registry.releaseSession === undefined) {
+      return {
+        ok: false,
+        dryRun: true,
+        reason: "Unavailable",
+        sessionId,
+        detail: "the installed session registry does not support per-session release",
+      };
+    }
+    if (registry.snapshot === undefined) {
+      return {
+        ok: false,
+        dryRun: true,
+        reason: "SessionsUnknown",
+        sessionId,
+        detail: `session registry could not preview ${sessionId} (no snapshot)`,
+      };
+    }
+    const row = registry.snapshot().sessions.find((s) => s.sessionId === sessionId);
+    if (row === undefined) {
+      return {
+        ok: false,
+        dryRun: true,
+        reason: "SessionNotFound",
+        sessionId,
+        detail: `no live session ${sessionId} (unknown or idled out)`,
+      };
+    }
+    if (row.refs > 0 && !force) {
+      return {
+        ok: false,
+        dryRun: true,
+        reason: "SessionInFlight",
+        sessionId,
+        workload: row.workload,
+        refs: row.refs,
+        detail: `session ${sessionId} has ${String(row.refs)} in-flight request(s) on ${row.workload}; retry once they settle or pass force`,
+      };
+    }
+    return {
+      ok: true,
+      dryRun: true,
+      sessionId,
+      workload: row.workload,
+      refs: row.refs,
+      forced: row.refs > 0,
+      source: OPERATOR_FORCE_UNLOAD_SOURCE,
+    };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return {
+      ok: false,
+      dryRun: true,
+      reason: "SessionsUnknown",
+      sessionId,
+      detail: `session registry could not release ${sessionId} (${msg})`,
+    };
+  }
+}
+
 export async function forceUnloadWorkload(
   opts: ForceUnloadWorkloadOptions,
 ): Promise<ForceUnloadResult> {

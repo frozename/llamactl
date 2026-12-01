@@ -345,9 +345,9 @@ function binaryPathReason(model: ModelSpec, engine: EvalEngine): string | null {
 
 function ctxUnavailableReason(model: ModelSpec, engine: EvalEngine): string {
   if (engine === "llamacpp" || engine === "gufo") {
-    return `ModelSpec ${model.name} flags declare no --ctx-size/-c`;
+    return `ModelSpec ${model.name} flags declare no positive --ctx-size/-c`;
   }
-  return `engine ${engine} context size is not declared in ModelSpec flags; no --ctx-size`;
+  return `engine ${engine} context size is not read from ModelSpec flags; eval parses --ctx-size/-c only for llamacpp and gufo`;
 }
 
 /** #521: eval never launches a gufo/kapitsa engine or a spec without
@@ -376,6 +376,7 @@ function matrixProvenanceInput(model: ModelSpec): ProvenanceInput {
   if (binaryReason !== null) reasons.binary_path = binaryReason;
   if (engine === "omlx") {
     reasons.gguf_path = `engine omlx serves an MLX model directory, not a GGUF file`;
+    reasons.hf_revision = `engine omlx serves an MLX model directory, not a GGUF file; declare hf_revision on the ModelSpec to record it`;
   }
   const ctx = engine === "llamacpp" || engine === "gufo" ? lastCtxSize(flags) : null;
   if (ctx === null) reasons.ctx = ctxUnavailableReason(model, engine);

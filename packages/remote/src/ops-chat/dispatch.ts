@@ -307,8 +307,8 @@ function requireString(obj: Record<string, unknown>, key: string): string {
  * how a consumer must read a row, so every other stage and an unmapped rel
  * yield `{}` and leave the row byte-identical. The key is a consumer signal
  * only; it never changes resolution. Parity targets: MCP `promotions.list`
- * (#1057), `bench.history` (#1064), `workload.list` (#1081) and
- * `catalog.list` (#1133).
+ * (#1057), `bench.history` (#1064), `catalog.promote`/`catalog.promoteDelete`
+ * (#1107), `workload.list` (#1081) and `catalog.list` (#1133).
  */
 function stageFlag(
   stages: ReadonlyMap<string, string>,
@@ -524,13 +524,14 @@ async function executeMutationDryRunTool(
         preset: requireString(args, "preset") as PresetName,
         rel: requireString(args, "rel"),
       };
-      // The underlying procedure doesn't accept a dryRun flag — it
-      // just writes the TSV. We surface the intended payload when
-      // dryRun is requested instead of mutating disk.
+      const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+      // #518: the procedure still owns writes and experimental refusals; this
+      // layer only annotates the preview and returned rows.
       return await dryRunOr(
         dryRun,
-        { dryRun: true, wouldWrite: payload },
-        async (): Promise<unknown> => await caller.promote(payload),
+        { dryRun: true, wouldWrite: { ...payload, ...stageFlag(stages, payload.rel) } },
+        async (): Promise<unknown> =>
+          presets.flagPromotionStages(await caller.promote(payload), stages),
       );
     }
     case "llamactl.node.add":
@@ -715,10 +716,14 @@ async function executeMutationDestructiveTool(
         profile: requireString(args, "profile") as MachineProfile,
         preset: requireString(args, "preset") as PresetName,
       };
+      const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+      // #518: the removal preview has no rel to annotate; only the wet rows
+      // can carry the stage flag.
       return await dryRunOr(
         dryRun,
         { dryRun: true, wouldRemove: payload },
-        async (): Promise<unknown> => await caller.promoteDelete(payload),
+        async (): Promise<unknown> =>
+          presets.flagPromotionStages(await caller.promoteDelete(payload), stages),
       );
     }
     case "llamactl.workload.delete": {

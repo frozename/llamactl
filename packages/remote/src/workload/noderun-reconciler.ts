@@ -15,6 +15,7 @@ import {
   type NodeRunApplyResult,
   type NodeRunInfraClient,
 } from "./noderun-apply.js";
+import { nodeRunInertKnobWarnings, nodeRunKnobScopeMismatch } from "./noderun-schema.js";
 import { defaultNodeRunsDir, listNodeRuns, saveNodeRun } from "./noderun-store.js";
 
 /**
@@ -32,6 +33,7 @@ import { defaultNodeRunsDir, listNodeRuns, saveNodeRun } from "./noderun-store.j
  * #221: with a resolveNodeIdentity, manifests sharing a physical node stay
  * serial while distinct nodes reconcile concurrently through a bounded pool;
  * without one the pass stays serial.
+ * #519: each report carries the manifest's advisory knob warnings, never a refusal.
  */
 
 export interface NodeRunReconcileReport {
@@ -45,6 +47,10 @@ export interface NodeRunReconcileReport {
    *  per-pass skip after one (NodeRpcTimeoutError / NodeRpcSkippedError).
    *  The error message itself is unchanged. */
   reason?: "NodeUnreachable";
+  /** Part of #519: advisory knob warnings for this manifest: the nodeRunKnobScopeMismatch
+   *  text (when not null) followed by the nodeRunInertKnobWarnings texts. Omitted when
+   *  empty. Never changes phase, actions or errors. */
+  warnings?: string[];
 }
 
 export interface NodeRunReconcileResult {
@@ -135,6 +141,10 @@ export async function reconcileNodeRunsOnce(
     const name = manifest.metadata.name;
     const node = manifest.spec.node;
     const timeouts = nodeRunRpcTimeouts(opts, node);
+    // #519: computed before the RPC so a failed node query still reports them.
+    const scope = nodeRunKnobScopeMismatch(manifest);
+    const warnings = [...(scope !== null ? [scope] : []), ...nodeRunInertKnobWarnings(manifest)];
+    const warningsField = warnings.length > 0 ? { warnings } : {};
     try {
       const client = withNodeRpcDeadline(opts.getClient(node), node, timeouts, pass);
       const resolveArtifact = opts.getArtifactResolver(node, client);
@@ -149,6 +159,7 @@ export async function reconcileNodeRunsOnce(
         actions: actionCount,
         errors: errorCount,
         ...(result.error ? { error: result.error } : {}),
+        ...warningsField,
       };
       slot.push(report);
       opts.onReport?.({ ...report, manifestName: name });
@@ -166,6 +177,7 @@ export async function reconcileNodeRunsOnce(
         errors: 1,
         error: message,
         ...nodeUnreachableField(err),
+        ...warningsField,
       };
       slot.push(report);
       opts.onReport?.({ ...report, manifestName: name });
