@@ -1176,6 +1176,62 @@ function applyProfileFailureLine(result: ResidencyApplyProfileView): string {
   );
 }
 
+// #284 (DF-11): the managed apply-profile transport refusal payload, shaped key-for-key
+// like the MCP tool's so `--json` consumers see one contract on both surfaces.
+type ManagedProfileTransportRefusal = Omit<ResidencyApplyProfileView, "outcome" | "refusal"> & {
+  outcome: ResidencyApplyProfileView["outcome"] | "unknown";
+  refusal: NonNullable<ResidencyApplyProfileView["refusal"]>;
+};
+
+function managedProfileTransportRefusal(
+  input: ResidencyApplyProfileInput,
+  node: string,
+  err: unknown,
+): ManagedProfileTransportRefusal {
+  const unsupported = isMissingProcedure(err);
+  const unknown = !unsupported && input.dryRun === false;
+  return {
+    ok: false,
+    outcome: unknown ? "unknown" : "refused",
+    dryRun: input.dryRun !== false,
+    node,
+    to: input.to,
+    from: input.from ?? null,
+    steps: [],
+    deferred: [],
+    refusal: unsupported
+      ? {
+          reason: "ManagedProfileUnavailable",
+          detail: "the agent does not support managed profile version 1",
+        }
+      : {
+          reason: unknown ? "ProfileOutcomeUnknown" : "ProfileTransportError",
+          detail: "the managed profile result could not be retrieved",
+        },
+  };
+}
+
+// #284 (DF-11): mirror MCP llamactl.residency.applyProfile managed transport refusals (Part of #284).
+// JSON consumers get the refusal payload on stdout; text consumers get the same reason and detail
+// on stderr, plus the transport cause for anything that is not an old agent's missing procedure.
+function reportManagedApplyProfileRefusal(
+  input: ResidencyApplyProfileInput,
+  node: string,
+  err: unknown,
+  json: boolean,
+): number {
+  const refusal = managedProfileTransportRefusal(input, node, err);
+  if (json) {
+    process.stdout.write(`${JSON.stringify(refusal, null, 2)}\n`);
+    return 1;
+  }
+  const cause = isMissingProcedure(err) ? "" : `: ${(err as Error).message}`;
+  process.stderr.write(
+    `residency apply-profile: ${refusal.refusal.reason}: ${refusal.refusal.detail}${cause}\n`,
+  );
+  return 1;
+}
+
 async function runResidencyApplyProfile(args: string[], deps: ResidencyDeps): Promise<number> {
   const parsed = parseApplyProfileArgs(args);
   if ("exit" in parsed) return parsed.exit;
@@ -1207,11 +1263,8 @@ async function runResidencyApplyProfile(args: string[], deps: ResidencyDeps): Pr
     );
     return 0;
   } catch (err) {
-    const reason =
-      parsed.managed && isMissingProcedure(err)
-        ? "ManagedProfileUnavailable: the agent does not support managed profile version 1"
-        : (err as Error).message;
-    process.stderr.write(`residency apply-profile: ${reason}\n`);
+    if (parsed.managed) return reportManagedApplyProfileRefusal(input, node, err, parsed.json);
+    process.stderr.write(`residency apply-profile: ${(err as Error).message}\n`);
     return 1;
   }
 }
