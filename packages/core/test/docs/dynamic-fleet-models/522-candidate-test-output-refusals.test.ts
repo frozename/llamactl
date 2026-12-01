@@ -18,6 +18,7 @@ function section(): string {
 const cliSrc = readOrEmpty(join(REPO, "packages/cli/src/commands/candidate.ts"));
 const coreSrc = readOrEmpty(join(REPO, "packages/core/src/candidateTest.ts"));
 const routerSrc = readOrEmpty(join(REPO, "packages/remote/src/router.ts"));
+const uninstallSrc = readOrEmpty(join(REPO, "packages/core/src/uninstall.ts"));
 
 const CANDIDATE_REPO = "acme/Demo-GGUF";
 const CANDIDATE_FILE = "Demo-Q4_K_M.gguf";
@@ -221,6 +222,9 @@ describe("#522 what llamactl candidate test prints and refuses", () => {
       "Reusing vision bench record for",
       "launchRefusal",
     ]);
+    expect(visionBody, "local mmproj counts as multimodal").toContain(
+      'const isMultimodal = ctx.entryClass === "multimodal" || ctx.localMmproj !== null;',
+    );
   });
 
   test("T6: failed pulls keep the candidate row and re-runs skip the curated add", async () => {
@@ -228,7 +232,16 @@ describe("#522 what llamactl candidate test prints and refuses", () => {
     expectNeedles(s, [
       "the candidate row stays after a failed pull",
       "a re-run reports `curated_added=no`",
+      "the rel shows in `catalog list`",
+      "`llamactl uninstall <rel>` removes it without `--force`",
+      "`packages/core/src/uninstall.ts` refuses only a non-candidate scope",
     ]);
+    expect(s).not.toContain("needs `--force` to uninstall");
+    const uninstallBody = enclosingBody(uninstallSrc, "export function uninstall(");
+    expect(uninstallBody, "uninstall body").not.toBe("");
+    expect(uninstallBody).toContain(
+      'if (report.scope && report.scope !== "candidate" && !force) {',
+    );
 
     const resolved = resolveEnv(process.env);
     const failed = await candidateTest({

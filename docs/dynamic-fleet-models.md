@@ -994,8 +994,9 @@ is gone, whose tuned rows carry the flag described in
 
 The order is what keeps the row: the candidate row stays after a failed pull, because the add
 happens before the pull and nothing takes it back afterwards, so the rel shows in
-`catalog list` and needs `--force` to uninstall. The add is skipped whenever a row already
-exists, so a re-run reports `curated_added=no`.
+`catalog list`. Because the row has scope `candidate`, `llamactl uninstall <rel>` removes it
+without `--force`: `packages/core/src/uninstall.ts` refuses only a non-candidate scope. The
+add is skipped whenever a row already exists, so a re-run reports `curated_added=no`.
 
 A summary prints only for a success result (`formatCandidateSummary`): `rel=<rel>`, then
 `machine=<machine> mode=<mode> ctx=<ctx> build=<build>` — the tuned-profile key, from
