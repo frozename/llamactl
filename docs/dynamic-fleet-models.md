@@ -2781,12 +2781,17 @@ sample from any phase still wins over a failed one (`peakGttMetric`,
 `packages/eval/src/perf/runner.ts`). Absent readers keep their
 caller-named reasons, as described in Capturing evidence for an arm.
 
-The shipped `createPerfHostReaders` (packages/eval/src/perf/readers.ts)
-turns a failed /proc read into null. On macOS it turns a non-zero
-`proc_pid_rusage` return, or a counter above `Number.MAX_SAFE_INTEGER`, into
-null the same way. So `eval perf` records `I/O reader returned no sample` and
-`peak-RSS reader returned no sample`, and the `... reader failed:
-<message>` reasons apply only to an injected reader that throws. The GTT probe `probeGpuGtt`
+On Linux the shipped `createPerfHostReaders`
+(packages/eval/src/perf/readers.ts) lets a failed /proc read reject with the
+read error, so `eval perf` records `I/O reader failed: <message>` or
+`peak-RSS reader failed: <message>` naming the errno and the path; for an
+engine running as another user that reads
+`I/O reader failed: EACCES: permission denied, open '/proc/<pid>/io'`. /proc
+text it cannot parse still resolves null and records
+`I/O reader returned no sample` or `peak-RSS reader returned no sample`. On
+macOS it turns a non-zero `proc_pid_rusage` return, or a counter above
+`Number.MAX_SAFE_INTEGER`, into null the same way, so `eval perf` records the
+`... returned no sample` reasons there. The GTT probe `probeGpuGtt`
 (packages/fleet-supervisor/src/node-probe.ts) reports `denied` when the
 counters are not readable, `unavailable` when no card exposes them, and
 `unsupported` off Linux, and reports an empty source for each of them. On
