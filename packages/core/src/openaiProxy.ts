@@ -1,4 +1,5 @@
 import type { ModelInfo, ModelListResponse } from "@novaproto/contracts";
+import type { ReadableStreamDefaultReader } from "node:stream/web";
 
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -2636,6 +2637,123 @@ async function shouldCacheSseResponse(
   return isCompleteSseBody(bodyBytes, responseCache);
 }
 
+/** A body read under the entry cap, or the chunks so far plus the live reader. */
+type BoundedBodyRead =
+  | { kind: "complete"; bytes: Uint8Array<ArrayBuffer> }
+  | { kind: "over"; reader: ReadableStreamDefaultReader<Uint8Array>; prefix: Uint8Array[] };
+
+// The backing buffer is narrowed to ArrayBuffer so the bytes stay a valid BodyInit.
+function concatChunks(chunks: readonly Uint8Array[], total: number): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+/**
+ * #367: read a body up to `maxBytes` without buffering past the cap. Over the
+ * cap the caller gets the chunks read so far plus the still-locked reader, so
+ * the rest can keep flowing to the client. A reader error propagates unchanged,
+ * the way an `arrayBuffer()` rejection did, so caller-side lease cleanup runs.
+ */
+async function readResponseBodyWithin(
+  body: ReadableStream<Uint8Array>,
+  maxBytes: number,
+): Promise<BoundedBodyRead> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) return { kind: "complete", bytes: concatChunks(chunks, total) };
+    chunks.push(next.value);
+    total += next.value.byteLength;
+    if (total > maxBytes) return { kind: "over", reader, prefix: chunks };
+  }
+}
+
+/**
+ * #367: hand the client the prefix that was already read, then the rest of the
+ * upstream. `cancel` reaches abortUpstreamOnBodyCancel's cancel, which aborts
+ * the fetch, so a client cancel still tears down the upstream.
+ */
+function streamBodyRemainder(
+  prefix: readonly Uint8Array[],
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller): void {
+      for (const chunk of prefix) controller.enqueue(chunk);
+    },
+    async pull(controller): Promise<void> {
+      try {
+        const next = await reader.read();
+        if (next.done) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(next.value);
+      } catch (error) {
+        controller.error(error);
+      }
+    },
+    cancel(reason: unknown): void {
+      void reader.cancel(reason).catch(() => undefined);
+    },
+  });
+}
+
+/**
+ * #367: the replay body of a cache miss, or a passthrough Response when the
+ * body must not be buffered at all. A miss whose decision depends only on the
+ * upstream status and headers (non-200, non-deterministic, non-cacheable type,
+ * or an entry cap already smaller than the request) is returned unread, and a
+ * body that grows past the cap stops being read at the cap: neither is buffered
+ * to EOF any more, and neither is cached. The oMLX synthesized-SSE path already
+ * holds the canonical body in memory, so it keeps the full read.
+ */
+async function readResponseCacheMissBody(
+  upstream: Response,
+  responseCache: ResponseCacheRequestState,
+  canonicalBody: Uint8Array | undefined,
+): Promise<Uint8Array<ArrayBuffer> | Response> {
+  if (canonicalBody !== undefined) return new Uint8Array(await upstream.arrayBuffer());
+
+  const contentType = upstream.headers.get("content-type") ?? "";
+  const cacheableType =
+    isJsonContentType(contentType) || contentType.toLowerCase().startsWith("text/event-stream");
+  if (
+    upstream.status !== 200 ||
+    !responseCache.deterministic ||
+    !cacheableType ||
+    upstream.body === null
+  ) {
+    return upstream;
+  }
+
+  const maxBody = responseCacheMaxEntryBytes() - responseCache.requestBodyBytes;
+  if (maxBody < 0) return upstream;
+
+  const read = await readResponseBodyWithin(upstream.body, maxBody);
+  if (read.kind === "complete") return read.bytes;
+
+  console.warn(
+    JSON.stringify({
+      event: "response_cache_skip_oversized",
+      sha: responseCache.sha,
+      model: responseCache.model,
+    }),
+  );
+  return new Response(streamBodyRemainder(read.prefix, read.reader), {
+    status: upstream.status,
+    statusText: upstream.statusText,
+    headers: upstream.headers,
+  });
+}
+
 async function maybePersistResponseCache(
   context: ProxyContext,
   upstream: Response,
@@ -2645,7 +2763,13 @@ async function maybePersistResponseCache(
   if (context.responseCacheHit) return upstream;
 
   const contentType = upstream.headers.get("content-type") ?? "";
-  const replayBody = new Uint8Array(await upstream.arrayBuffer());
+  const replayBodyOrPassthrough = await readResponseCacheMissBody(
+    upstream,
+    responseCache,
+    context.responseCacheCanonicalBody,
+  );
+  if (replayBodyOrPassthrough instanceof Response) return replayBodyOrPassthrough;
+  const replayBody = replayBodyOrPassthrough;
   const persistedBody = context.responseCacheCanonicalBody ?? replayBody;
   const persistedContentType = context.responseCacheCanonicalBody
     ? "application/json"
