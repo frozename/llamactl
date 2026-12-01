@@ -252,7 +252,10 @@ test("MR1: ModelRun apply warns about a mis-scoped budget NodeRun before refusin
     (line) => line.startsWith("apply: ") && !line.startsWith("apply: warning:"),
   );
   expect(lines[firstRefusalLine]).toContain("Budget is 0.5 GiB");
-  expect(lines.indexOf(GPU1_BUDGET_SCOPE_WARNING)).toBeLessThan(firstRefusalLine);
+  // The warning line continues past the constant, so match it by prefix.
+  const warningLine = lines.findIndex((line) => line.startsWith(GPU1_BUDGET_SCOPE_WARNING));
+  expect(warningLine).toBeGreaterThanOrEqual(0);
+  expect(warningLine).toBeLessThan(firstRefusalLine);
   // ...and admission itself: it is written before apply touches the node client.
   const clientCallIndex = stderr.indexOf(CLIENT_CALL_MARKER);
   expect(clientCallIndex).toBeGreaterThanOrEqual(0);
@@ -445,4 +448,74 @@ test("G6: a disabled ModelHost stops without a knob-scope warning", async () => 
   expect(stopCalls).toBe(1);
   expect(startCalls).toBe(0);
   expect(stderr).not.toContain("apply: warning:");
+});
+
+test("MH2: ModelHost apply warns about a mis-scoped budget NodeRun before refusing admission", async () => {
+  // Kills: moving the ModelHost warning after workloadApply.applyManifest.
+  writeNodeRunFile("gpu1.yaml", "gpu1", "gpu1", { memoryGiB: 0.5 });
+  writeNodeRunFile("gpu1-tuning.yaml", "gpu1-tuning", "gpu1", { memoryGiB: 48 });
+  const manifestPath = writeManifest();
+  // Marks the first node-client call on the captured stderr so the warning
+  // can be ordered against it. A ModelHost budget refusal never queries the
+  // node, so the marker also fires when admission obtains the client.
+  const CLIENT_CALL_MARKER = "<first node-client call>\n";
+  let markerWritten = false;
+  const markClientCall = (): void => {
+    if (markerWritten) return;
+    markerWritten = true;
+    process.stderr.write(CLIENT_CALL_MARKER);
+  };
+  let startCalls = 0;
+  __setWorkloadTestSeams({
+    getNodeClientByName: () => {
+      markClientCall();
+      return {
+        modelHostStart: {
+          subscribe: () => {
+            markClientCall();
+            startCalls++;
+            throw new Error("modelHostStart must not be called");
+          },
+        },
+        modelHostStatus: {
+          query: () => {
+            markClientCall();
+            return Promise.resolve({ state: "Stopped", pid: null });
+          },
+        },
+        nodeFacts: {
+          query: () => {
+            markClientCall();
+            return Promise.resolve({ memBytes: 64 * 1024 ** 3 });
+          },
+        },
+      } as unknown as NodeClient;
+    },
+  });
+
+  const { result: code, stderr } = await withCapturedIo(() => runApply(["-f", manifestPath]));
+
+  expect(code).toBe(1);
+  expect(startCalls).toBe(0);
+  expect(stderr).toContain("Budget is 0.5 GiB");
+  expect(stderr).toContain(GPU1_BUDGET_SCOPE_WARNING);
+  const warningIndex = stderr.indexOf(GPU1_BUDGET_SCOPE_WARNING);
+  const refusalIndex = stderr.indexOf("apply: admission refused");
+  expect(refusalIndex).toBeGreaterThanOrEqual(0);
+  expect(warningIndex).toBeLessThan(refusalIndex);
+  // The warning precedes the first non-warning `apply: ` line (the budget
+  // error), not only the trailing `apply: admission refused` line.
+  const lines = stderr.split("\n");
+  const firstRefusalLine = lines.findIndex(
+    (line) => line.startsWith("apply: ") && !line.startsWith("apply: warning:"),
+  );
+  expect(lines[firstRefusalLine]).toContain("Budget is 0.5 GiB");
+  // The warning line continues past the constant, so match it by prefix.
+  const warningLine = lines.findIndex((line) => line.startsWith(GPU1_BUDGET_SCOPE_WARNING));
+  expect(warningLine).toBeGreaterThanOrEqual(0);
+  expect(warningLine).toBeLessThan(firstRefusalLine);
+  // ...and admission itself: it is written before apply touches the node client.
+  const clientCallIndex = stderr.indexOf(CLIENT_CALL_MARKER);
+  expect(clientCallIndex).toBeGreaterThanOrEqual(0);
+  expect(warningIndex).toBeLessThan(clientCallIndex);
 });
