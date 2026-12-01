@@ -1,3 +1,4 @@
+import { qualificationOverrides } from "@llamactl/core";
 import { loadConfig, saveConfig } from "@llamactl/core/config/kubeconfig";
 import { type ClusterNode, freshConfig } from "@llamactl/core/config/schema";
 import { embersynth } from "@llamactl/remote";
@@ -248,6 +249,169 @@ describe("embersynth promote-private", () => {
     expect(stdout).toContain("eligible private-tagged nodes (1):");
     expect(stdout).toContain("    - mac-a → https://mac-a:7843/v1");
     expect(stdout.includes("cloud-b")).toBe(false);
+  });
+
+  const rel = "org/model.gguf";
+  const degradedLine =
+    "  qualification=degraded: still served, but embersynth ranks a node whose model is a degraded rel behind nodes serving a healthy one\n";
+
+  function writePrivateFirstNodesFixture(file: string): void {
+    writeEmbersynthFixture(file, {
+      profiles: [PRIVATE_FIRST_PROFILE],
+      nodes: [
+        { id: "mac-a", label: "mac-a", endpoint: "https://mac-a:7843/v1", tags: ["private"] },
+        { id: "cloud-b", label: "cloud-b", endpoint: "https://cloud-b/v1", tags: ["cloud"] },
+      ],
+    });
+  }
+
+  function useOverridesFile(): string {
+    const file = join(tmp, "overrides.tsv");
+    process.env["LOCAL_AI_QUALIFICATION_OVERRIDES_FILE"] = file;
+    return file;
+  }
+
+  test("R1: a degraded pin prints the degraded qualification notice", async () => {
+    const file = join(tmp, "embersynth.yaml");
+    writePrivateFirstNodesFixture(file);
+    qualificationOverrides.writeQualificationOverride(useOverridesFile(), {
+      rel,
+      action: "pin",
+      stage: "degraded",
+      author: "t",
+      reason: "r",
+    });
+
+    const { result, stdout, stderr } = await captureProcessStreams(() =>
+      runEmbersynth(["promote-private", rel, "--path", file]),
+    );
+
+    expect(result).toBe(0);
+    expect(stdout).toContain(`model '${rel}' is routable under fusion-private-first.`);
+    expect(stdout).toContain("    - mac-a → https://mac-a:7843/v1");
+    expect(stdout.endsWith(degradedLine)).toBe(true);
+    expect(stderr).toBe("");
+  });
+
+  test("R2: an applied degraded row prints the degraded qualification notice", async () => {
+    const file = join(tmp, "embersynth.yaml");
+    writePrivateFirstNodesFixture(file);
+    qualificationOverrides.writeQualificationOverride(useOverridesFile(), {
+      rel,
+      action: "applied",
+      stage: "degraded",
+      author: "t",
+      reason: "r",
+    });
+
+    const { result, stdout, stderr } = await captureProcessStreams(() =>
+      runEmbersynth(["promote-private", rel, "--path", file]),
+    );
+
+    expect(result).toBe(0);
+    expect(stdout.endsWith(degradedLine)).toBe(true);
+    expect(stderr).toBe("");
+  });
+
+  test("G1: a validated pin leaves promote-private output byte-identical", async () => {
+    const file = join(tmp, "embersynth.yaml");
+    writePrivateFirstNodesFixture(file);
+    qualificationOverrides.writeQualificationOverride(useOverridesFile(), {
+      rel,
+      action: "pin",
+      stage: "validated",
+      author: "t",
+      reason: "r",
+    });
+
+    const pinned = await captureProcessStreams(() =>
+      runEmbersynth(["promote-private", rel, "--path", file]),
+    );
+    process.env["LOCAL_AI_QUALIFICATION_OVERRIDES_FILE"] = join(tmp, "absent-overrides.tsv");
+    const clean = await captureProcessStreams(() =>
+      runEmbersynth(["promote-private", rel, "--path", file]),
+    );
+
+    expect(pinned.result).toBe(0);
+    expect(clean.result).toBe(0);
+    expect(pinned.stdout).toBe(clean.stdout);
+    expect(pinned.stdout).not.toContain("qualification=");
+    expect(clean.stdout).not.toContain("qualification=");
+  });
+
+  // G1 widened: docs/dynamic-fleet-models.md says any stage other than
+  // degraded, or a rel with no stage, leaves the output unchanged. Kills
+  // loosening the guard to `stage !== undefined && stage !== "validated"`.
+  const catalogStagedRow = (stage: string): string =>
+    `es-model\tES test\tes\tcustom\tcustom\t${rel}\torg/model\tgguf\t{"qualification":{"stage":"${stage}"}}\n`;
+
+  const unchangedCases: readonly {
+    name: string;
+    stage: "candidate" | "validated" | "production";
+    source: "pin" | "applied" | "catalog";
+  }[] = [
+    { name: "a candidate pin", stage: "candidate", source: "pin" },
+    { name: "a production pin", stage: "production", source: "pin" },
+    { name: "an applied candidate row", stage: "candidate", source: "applied" },
+    { name: "a catalog-staged validated rel", stage: "validated", source: "catalog" },
+    { name: "a catalog-staged production rel", stage: "production", source: "catalog" },
+  ];
+
+  for (const c of unchangedCases) {
+    test(`G1: ${c.name} leaves promote-private output byte-identical`, async () => {
+      const file = join(tmp, "embersynth.yaml");
+      writePrivateFirstNodesFixture(file);
+      if (c.source === "catalog") {
+        const catalog = join(tmp, "custom-catalog.tsv");
+        writeFileSync(catalog, catalogStagedRow(c.stage));
+        process.env["LOCAL_AI_CUSTOM_CATALOG_FILE"] = catalog;
+      } else {
+        qualificationOverrides.writeQualificationOverride(useOverridesFile(), {
+          rel,
+          action: c.source,
+          stage: c.stage,
+          author: "t",
+          reason: "r",
+        });
+      }
+      expect(embersynth.embersynthQualificationStages(process.env).get(rel)).toBe(c.stage);
+
+      const staged = await captureProcessStreams(() =>
+        runEmbersynth(["promote-private", rel, "--path", file]),
+      );
+      process.env["LOCAL_AI_CUSTOM_CATALOG_FILE"] = join(tmp, "absent-catalog.tsv");
+      process.env["LOCAL_AI_QUALIFICATION_OVERRIDES_FILE"] = join(tmp, "absent-overrides.tsv");
+      expect(embersynth.embersynthQualificationStages(process.env).get(rel)).toBeUndefined();
+      const clean = await captureProcessStreams(() =>
+        runEmbersynth(["promote-private", rel, "--path", file]),
+      );
+
+      expect(staged.result).toBe(0);
+      expect(clean.result).toBe(0);
+      expect(staged.stderr).toBe("");
+      expect(staged.stdout).toBe(clean.stdout);
+      expect(staged.stdout).not.toContain("qualification=");
+    });
+  }
+
+  test("G2: an experimental pin is refused before any qualification notice", async () => {
+    const file = join(tmp, "embersynth.yaml");
+    writePrivateFirstNodesFixture(file);
+    qualificationOverrides.writeQualificationOverride(useOverridesFile(), {
+      rel,
+      action: "pin",
+      stage: "experimental",
+      author: "t",
+      reason: "r",
+    });
+
+    const { result, stdout, stderr } = await captureProcessStreams(() =>
+      runEmbersynth(["promote-private", rel, "--path", file]),
+    );
+
+    expect(result).toBe(1);
+    expect(stderr).toContain("is experimental");
+    expect(stdout).not.toContain("qualification=");
   });
 
   test("exits 1 for a builtin experimental rel", async () => {
