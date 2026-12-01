@@ -1,10 +1,10 @@
-import { agentConfig, type StartAgentOptions } from "@llamactl/remote";
+import { agentConfig, type StartAgentOptions, startAgentServer } from "@llamactl/remote";
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { buildServeOptions, parseServeFlags, type ServeFlags } from "../src/commands/agent.js";
-import { mkdtempSync, readFileSync, rmSync } from "../src/safe-fs.js";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "../src/safe-fs.js";
 
 const dirs: string[] = [];
 
@@ -120,6 +120,63 @@ describe("agent serve bind/port overrides (#209)", () => {
   });
 });
 
+test("agent serve uses the configured identity for the literal unmanaged inventory opt-in", () => {
+  const dir = freshDir("serve-unmanaged-inventory-");
+  const cfg = seedConfig(dir, "127.0.0.1", 0);
+  const path = join(dir, "agent.yaml");
+  const options = (unmanagedPeerInventory: unknown): StartAgentOptions => {
+    writeFileSync(
+      path,
+      JSON.stringify({ ...cfg, nodeName: "unmanaged-node", unmanagedPeerInventory }),
+    );
+    return buildServeOptions(
+      serveFlags([`--dir=${dir}`]),
+      agentConfig.loadAgentConfig(path),
+      idleWiring,
+      "tunnel-name",
+    );
+  };
+  expect(options(true)).toMatchObject({ nodeName: "unmanaged-node", unmanagedPeerInventory: true });
+  for (const value of [false, "true", undefined]) {
+    expect(options(value)).not.toHaveProperty("unmanagedPeerInventory");
+  }
+});
+
+describe("agent serve peer cold owner credentials", () => {
+  test("the V1 bindings load from agent.yaml and reach the owner-only mount", () => {
+    const dir = freshDir("serve-peer-cold-owner-");
+    const cfg = seedConfig(dir, "127.0.0.1", 0);
+    const path = join(dir, "agent.yaml");
+    const operator = {
+      name: "operator",
+      tokenHash: "c".repeat(64),
+      createdAt: "2026-11-29T00:00:00Z",
+    };
+    const binding = {
+      name: "gateway-1",
+      tokenHash: "d".repeat(64),
+      models: ["qualified/model.gguf"],
+    };
+    writeFileSync(
+      path,
+      JSON.stringify({ ...cfg, bearerTokens: [operator], managedPeerColdCredentials: [binding] }),
+    );
+    const parsed = serveFlags([`--dir=${dir}`]);
+    const options = buildServeOptions(parsed, agentConfig.loadAgentConfig(path), idleWiring, "n");
+    expect(options.managedPeerColdCredentials).toEqual([binding]);
+    expect(options.tokenHash).toBe(cfg.tokenHash);
+    expect(options.bearerTokens?.()).toEqual([operator]);
+    expect(() => startAgentServer(options)).toThrow("ManagedPeerColdOwnerRequired");
+  });
+
+  test("omitting peer bindings leaves them off", () => {
+    const dir = freshDir("serve-peer-cold-off-");
+    const cfg = seedConfig(dir, "127.0.0.1", 0);
+    const options = buildServeOptions(serveFlags([`--dir=${dir}`]), cfg, idleWiring, "n");
+    expect(options.managedPeerColdCredentials).toBeUndefined();
+  });
+});
+
 describe("parseServeFlags for bind/port overrides", () => {
   test("parses --bind, --host and --port", () => {
     const parsed = serveFlags(["--bind=0.0.0.0", "--port=9443"]);
@@ -189,5 +246,23 @@ describe("agent serve declared-models opt-in (#280)", () => {
   test("'1' opts the agent into the declared-model source", () => {
     process.env[DECLARED_MODELS_ENV] = "1";
     expect(declaredModelsOption()).toBe(true);
+  });
+
+  test("loads the explicit managed cold declaration scope only with declarations enabled", () => {
+    const dir = freshDir("serve-declared-scope-");
+    const path = join(dir, "agent.yaml");
+    const cfg = seedConfig(dir, "127.0.0.1", 7843);
+    writeFileSync(path, JSON.stringify({ ...cfg, declaredModelScope: "managed-cold-workloads" }));
+    const loaded = agentConfig.loadAgentConfig(path);
+    const parsed = serveFlags([`--dir=${dir}`]);
+    process.env[DECLARED_MODELS_ENV] = "0";
+    expect(buildServeOptions(parsed, loaded, idleWiring, "test-node")).not.toHaveProperty(
+      "declaredModelScope",
+    );
+    process.env[DECLARED_MODELS_ENV] = "1";
+    expect(buildServeOptions(parsed, loaded, idleWiring, "test-node")).toMatchObject({
+      declaredModels: true,
+      declaredModelScope: "managed-cold-workloads",
+    });
   });
 });

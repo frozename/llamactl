@@ -210,6 +210,32 @@ describe("agent init SAN selection (#217, #976)", () => {
 });
 
 describe("agent init real cert generator", () => {
+  test.skipIf(process.platform !== "darwin")(
+    "system LibreSSL generates a certificate with loopback SANs",
+    () => {
+      const result = Bun.spawnSync({
+        cmd: [
+          process.execPath,
+          join(import.meta.dir, "../src/bin.ts"),
+          "agent",
+          "init",
+          `--dir=${tmp}`,
+          "--json",
+        ],
+        env: { PATH: "/usr/bin:/bin", DEV_STORAGE: tmp, LLAMACTL_TEST_PROFILE: tmp },
+        stdout: "ignore",
+        stderr: "pipe",
+        timeout: 25_000,
+      });
+      expect(result.exitCode).toBe(0);
+      const cert = certFromTmp();
+      expect(cert.checkIP("127.0.0.1")).toBeDefined();
+      expect(cert.checkIP("::1")).toBeDefined();
+      expect(cert.checkHost("localhost", { subject: "never" })).toBeDefined();
+    },
+    30_000,
+  );
+
   // This starts openssl twice and pays first-import warm-up; on a busy hosted
   // macos-latest runner that ran past bun's 5s default (#976, run 46109186307).
   test("explicit --san with wildcard bind writes the expected SANs", async () => {

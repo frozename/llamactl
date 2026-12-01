@@ -96,6 +96,10 @@ export const ResidencyPolicySchema = z
     /** defaults to 0.75; sizes the computed admission budget when
      *  spec.budget is unset */
     safetyMarginRatio: z.number().gt(0).lte(1).optional(),
+    /** Managed Linux admission requires a fresh quiet I/O window for this allowance. */
+    maxQuietSwapMiB: z.number().int().min(0).max(192).optional(),
+    /** Managed Darwin admission requires a fresh quiet I/O window on one boot. */
+    maxQuietDarwinSwapMiB: z.number().int().min(0).max(3_072).optional(),
     /** #519: wired by createSharedUnifiedProxy into
      *  rankRouteCandidates via the unified proxy's residencyPolicy option;
      *  ready residency-store rows feed the resident deploymentIds */

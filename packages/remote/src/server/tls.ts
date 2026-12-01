@@ -35,6 +35,7 @@ export async function generateSelfSignedCert(opts: {
     .join(",");
   await runOpenssl([
     "req",
+    "-new", // LibreSSL expects an existing request unless explicitly told to create one.
     "-x509",
     "-key",
     keyPath,
