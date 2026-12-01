@@ -1,4 +1,9 @@
-import { env as envMod, server, serverLogs as serverLogsMod } from "@llamactl/core";
+import {
+  env as envMod,
+  server,
+  serverLogs as serverLogsMod,
+  workloadRuntime,
+} from "@llamactl/core";
 import { type workloadSchema, workloadStore } from "@llamactl/remote";
 
 import {
@@ -38,7 +43,11 @@ Subcommands:
 
   status [--name <workload>] [--json]
       Report whether llama-server is reachable at the configured
-      endpoint and what PID (if any) is tracked.
+      endpoint and what PID (if any) is tracked. When the running rel's
+      routing stage (catalog stage with qualification pin/applied overrides,
+      #518) is experimental or degraded, a \`qualification=<stage>\` line
+      follows \`rel=\` and --json carries \`qualificationStage\`. This is a
+      signal only.
 
   logs [--name <workload>] [--follow|-f] [--lines=<N>]
       Print the last N lines (default 50) of the server.log file. With
@@ -498,14 +507,32 @@ async function fetchServerStatus(
   }
 }
 
-function renderStatusText(status: Awaited<ReturnType<typeof server.serverStatus>>): void {
+/** Part of #518, consumer signal only. */
+function stageFlag(
+  stages: ReadonlyMap<string, string>,
+  rel: string | null,
+): { qualificationStage?: "experimental" | "degraded" } {
+  if (rel === null) return {};
+  const stage = stages.get(rel);
+  return stage === "experimental" || stage === "degraded" ? { qualificationStage: stage } : {};
+}
+
+function renderStatusText(
+  status: Awaited<ReturnType<typeof server.serverStatus>>,
+  flag: { qualificationStage?: "experimental" | "degraded" },
+): void {
   const lines: string[] = [`state=${status.state}`, `endpoint=${status.endpoint}`];
   if (status.advertisedEndpoint && status.advertisedEndpoint !== status.endpoint) {
     lines.push(`advertised=${status.advertisedEndpoint}`);
   }
   lines.push(`pid=${String(status.pid ?? "none")}`);
   lines.push(`http=${String(status.health.httpCode ?? "unreachable")}`);
-  if (status.rel) lines.push(`rel=${status.rel}`);
+  if (status.rel) {
+    lines.push(`rel=${status.rel}`);
+    if (flag.qualificationStage !== undefined) {
+      lines.push(`qualification=${flag.qualificationStage}`);
+    }
+  }
   if (status.foreign) {
     lines.push(
       `foreign=port held by pid ${String(status.listenerPid ?? "unknown")} — not the recorded server (llamactl owns no route)`,
@@ -532,11 +559,15 @@ async function runStatus(args: string[]): Promise<number> {
   }
   const status = await fetchServerStatus(workload);
   if (!status) return 1;
+  const flag = stageFlag(
+    workloadRuntime.catalogQualificationStages(envMod.resolveEnv()),
+    status.rel,
+  );
   if (draft.json) {
-    process.stdout.write(`${JSON.stringify(status, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ ...status, ...flag }, null, 2)}\n`);
     return status.state === "up" ? 0 : 1;
   }
-  renderStatusText(status);
+  renderStatusText(status, flag);
   return status.state === "up" ? 0 : 1;
 }
 

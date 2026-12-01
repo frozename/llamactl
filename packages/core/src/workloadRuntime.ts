@@ -12,7 +12,12 @@ import type { ResolvedEnv } from "./types.js";
 
 import { listCatalog } from "./catalog.js";
 import { checkServingReadiness, formatHostForUrl } from "./engines/lifecycle.js";
-import { modelhostPidFile, readModelHostState } from "./engines/state.js";
+import {
+  modelhostPidFile,
+  modelhostStateFile,
+  readModelHostState,
+  readPrivateOwnerTransportPid,
+} from "./engines/state.js";
 import { resolveEnv } from "./env.js";
 import {
   isRecordedPidAlive,
@@ -708,6 +713,23 @@ export function listWorkloadDirs(resolved: ResolvedEnv = resolveEnv()): string[]
   // readdir order is filesystem-defined (hash order on ext4, creation order
   // on tmpfs); sort so callers' messages and picks are deterministic.
   return out.sort();
+}
+
+/** Check the launch record even if serving-route metadata is unavailable. */
+export function listPrivateOwnerTransportWorkloads(
+  resolved: ResolvedEnv = resolveEnv(),
+  deps?: PidIdentityDeps,
+): string[] {
+  const candidates = listWorkloadDirs(resolved).flatMap((name) => {
+    const recordPath = modelhostStateFile(resolved, { name });
+    const pid = readPrivateOwnerTransportPid(recordPath);
+    return pid === null ? [] : [{ name, recordPath, pid }];
+  });
+  const verdicts = verifyPidFiles(candidates, deps);
+  return candidates.flatMap(({ name, recordPath }) => {
+    const verdict = verdicts.get(recordPath);
+    return verdict === "dead" || verdict === "reused" ? [] : [name];
+  });
 }
 
 export type MigrationResult =
