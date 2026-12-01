@@ -184,12 +184,17 @@ export function effectiveResidencyPolicy(
   };
 }
 
+// Optional so older payloads and fixtures still type; storeWithScope always
+// sets them (Part of #284). updatedAtMs is the step-progress heartbeat boot
+// recovery measures; fence identity stays excluded.
 export type ResidencyStatusNonterminalOperation = {
   operationId: string;
   model: string;
   phase: string;
   targetState: string;
   reservationGiB: number;
+  createdAtMs?: number;
+  updatedAtMs?: number;
 };
 
 export const RESIDENCY_STATUS_AUDIT_LIMIT = 20;
@@ -1301,6 +1306,8 @@ function storeWithScope(store: ResidencyStoreSnapshot): ResidencyStatus["store"]
       phase: record.phase,
       targetState: record.targetState,
       reservationGiB: record.reservationGiB,
+      createdAtMs: record.createdAtMs,
+      updatedAtMs: record.updatedAtMs,
     })),
     scope,
   };
@@ -1392,6 +1399,8 @@ export type ResidencyPlan = ProfileSwitchPlan & {
   storeAppliesToNode?: boolean;
   servingNode?: string | null;
   budget?: ResidencyStatus["budget"];
+  // Part of #519: advisory warnings when a noderun budget makes the ratio inert
+  inertKnobWarnings?: string[];
   store?: ResidencyStatus["store"];
 };
 
@@ -1463,6 +1472,70 @@ function recordedReadySinceMs(
   return readySince;
 }
 
+// Part of #519: build resolved policy from optional residency.
+function buildResidencyPolicy(residency: ResidencyPolicy | null | undefined): {
+  minResidencySeconds?: number;
+  switchCooldownSeconds?: number;
+} {
+  return residency !== null && residency !== undefined
+    ? {
+        ...(residency.minResidencySeconds !== undefined
+          ? { minResidencySeconds: residency.minResidencySeconds }
+          : {}),
+        ...(residency.switchCooldownSeconds !== undefined
+          ? { switchCooldownSeconds: residency.switchCooldownSeconds }
+          : {}),
+      }
+    : {};
+}
+
+// Part of #519: patch a workload through the ready-since logic.
+function patchedWorkload(
+  w: PlannerWorkload,
+  counted: (w: PlannerWorkload) => boolean,
+  readySince: ReadonlyMap<string, number> | undefined,
+  nowMs: number,
+): PlannerWorkload {
+  const memoryPatched =
+    counted(w) || Number.isFinite(w.expectedMemoryGiB) ? w : { ...w, expectedMemoryGiB: 0 };
+  if (
+    readySince === undefined ||
+    memoryPatched.loadedAtMs !== undefined ||
+    !isOccupyingResidencyState(memoryPatched.state)
+  )
+    return memoryPatched;
+  const since = readySince.get(memoryPatched.id);
+  return since === undefined
+    ? memoryPatched
+    : { ...memoryPatched, loadedAtMs: Math.min(since, nowMs) };
+}
+
+// Part of #519: return inert-knob warnings when a noderun budget makes
+// the ratio inert. Returns [] when the budget source is not "noderun".
+function inertKnobWarningsForPlan(
+  node: string,
+  budgetSource: "noderun" | "computed",
+  budgetGiB: number,
+  residency: ResidencyPolicy | null | undefined,
+): string[] {
+  return budgetSource === "noderun"
+    ? nodeRunInertKnobWarnings({
+        metadata: { name: node },
+        spec: { budget: { memoryGiB: budgetGiB }, residency: residency ?? undefined },
+      })
+    : [];
+}
+
+// Part of #519: return counted workloads with unknown (non-finite) memory.
+function unknownMemoryWorkloadsOf(
+  workloads: readonly PlannerWorkload[],
+  counted: (w: PlannerWorkload) => boolean,
+): string[] {
+  return workloads
+    .filter((w) => counted(w) && !Number.isFinite(w.expectedMemoryGiB))
+    .map((w) => w.id);
+}
+
 // When the serving node's lifecycle rows are unreadable and `minResidencySeconds`
 // is above 0, refuse a switch that has victims: the victims' ready-since times
 // cannot be verified (Part of #519). Returns null when the knob is disabled,
@@ -1518,26 +1591,12 @@ export function buildResidencyPlan(input: {
     return withStore;
   }
 
-  const inFlightOperationId =
-    applies && store.present && !("error" in store)
-      ? (store.nonterminal[0]?.operationId ?? null)
-      : null;
-
   const recorded = recordedSwitchAtMs(input.store, applies, profileSwitchOperationKey(input.node));
   const lastSwitchAtMs = clampSwitchAtMs(
     input.lastSwitchAtMs !== undefined ? input.lastSwitchAtMs : recorded,
     input.nowMs,
   );
-
-  const resolvedPolicy = resolveResidencyPolicy({
-    ...(input.residency?.minResidencySeconds !== undefined
-      ? { minResidencySeconds: input.residency.minResidencySeconds }
-      : {}),
-    ...(input.residency?.switchCooldownSeconds !== undefined
-      ? { switchCooldownSeconds: input.residency.switchCooldownSeconds }
-      : {}),
-  });
-
+  const resolvedPolicy = resolveResidencyPolicy(buildResidencyPolicy(input.residency));
   const built = buildProfileSwitchRequest({
     node: input.node,
     to: input.to,
@@ -1554,53 +1613,32 @@ export function buildResidencyPlan(input: {
     },
     ...(lastSwitchAtMs !== undefined ? { lastSwitchAtMs } : {}),
   });
-  if (!built.ok) {
+  if (!built.ok)
     return refusal(built.reason, `residency plan refused: ${built.reason}`, built.workloads);
-  }
-
   const counted = (w: PlannerWorkload): boolean =>
     isOccupyingResidencyState(w.state) ||
     (w.state === "downloaded" && w.disabled !== true && w.profiles.includes(input.to));
-
-  const unknownMemory = built.request.workloads
-    .filter((w) => counted(w) && !Number.isFinite(w.expectedMemoryGiB))
-    .map((w) => w.id);
-  if (unknownMemory.length > 0) {
+  const unknownMemoryWorkloads = unknownMemoryWorkloadsOf(built.request.workloads, counted);
+  if (unknownMemoryWorkloads.length > 0)
     return refusal(
       "UnknownMemory",
-      `${String(unknownMemory.length)} counted workload(s) have unknown memory`,
-      unknownMemory,
+      `${String(unknownMemoryWorkloads.length)} counted workload(s) have unknown memory`,
+      unknownMemoryWorkloads,
     );
-  }
-
   // The planner's checkInvalidMemory validates all workloads, so an uncounted
   // workload with unknown memory is charged 0 rather than refused: it is
   // neither retained nor loaded by this switch. An occupying workload with no
   // loadedAtMs is stamped with the ready-since of its lifecycle row, clamped to
   // nowMs so a future-dated row never yields retryAfterMs above the minimum.
   const readySince = recordedReadySinceMs(input.store, applies);
-  const patched = built.request.workloads.map((w) => {
-    const memoryPatched =
-      counted(w) || Number.isFinite(w.expectedMemoryGiB) ? w : { ...w, expectedMemoryGiB: 0 };
-    if (
-      readySince === undefined ||
-      memoryPatched.loadedAtMs !== undefined ||
-      !isOccupyingResidencyState(memoryPatched.state)
-    ) {
-      return memoryPatched;
-    }
-    const since = readySince.get(memoryPatched.id);
-    return since === undefined
-      ? memoryPatched
-      : { ...memoryPatched, loadedAtMs: Math.min(since, input.nowMs) };
-  });
-
-  const plan = planProfileSwitch({
-    ...built.request,
-    workloads: patched,
-    inFlightOperationId,
-  });
-
+  const patched = built.request.workloads.map((w) =>
+    patchedWorkload(w, counted, readySince, input.nowMs),
+  );
+  const inFlightOperationId =
+    applies && store.present && !("error" in store)
+      ? (store.nonterminal[0]?.operationId ?? null)
+      : null;
+  const plan = planProfileSwitch({ ...built.request, workloads: patched, inFlightOperationId });
   const lifecycleRefusal = minResidencyLifecycleRefusal(
     input.store,
     applies,
@@ -1609,6 +1647,16 @@ export function buildResidencyPlan(input: {
   );
   if (lifecycleRefusal !== null) return { ...lifecycleRefusal, store };
 
+  // Part of #519: router.ts residencyPlanFor selects the NodeRun by
+  // metadata.name === node and passes its declared memoryGiB as budgetGiB
+  // with source "noderun", so the text equals nodeRunInertKnobWarnings(nodeRun).
+  // The warning travels with `budget`, so refusal() paths carry neither.
+  const inertWarnings = inertKnobWarningsForPlan(
+    input.node,
+    input.budgetSource,
+    input.budgetGiB,
+    input.residency,
+  );
   return {
     ...plan,
     dryRun: true,
@@ -1616,6 +1664,7 @@ export function buildResidencyPlan(input: {
     storeAppliesToNode: applies,
     servingNode: input.servingNode,
     budget: { memoryGiB: input.budgetGiB, source: input.budgetSource },
+    ...(inertWarnings.length > 0 ? { inertKnobWarnings: inertWarnings } : {}),
     store,
   };
 }
