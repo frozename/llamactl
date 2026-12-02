@@ -5,6 +5,8 @@ import { z } from "zod";
 
 import type { InferenceRun, ModelCapacity } from "./inference-observations.js";
 
+import { readBoundedJson } from "./bounded-json.js";
+
 const count = z.number().int().nonnegative();
 const elapsed = z.number().nonnegative();
 const requestId = z.string().regex(/^req-\d{1,15}$/);
@@ -138,6 +140,9 @@ export function parseKapitsaCompletion(json: string): InferenceRun | null {
   }
 }
 
+// The Status schema caps requests at 1024 and slots at 128, so a valid status fits well under it.
+export const KAPITSA_STATUS_MAX_BODY_BYTES = 256 * 1024;
+
 const MAX_EVENT_BYTES = 512 * 1024;
 const REPLAY_EVENTS = 128;
 
@@ -223,11 +228,9 @@ export async function readKapitsaObservation(
   const socket = join(directory, ".kapitsa", "run", "default.sock");
   try {
     const response = await unixGet(socket, "/status");
-    if (!response.ok) {
-      await response.body?.cancel();
-      return null;
-    }
-    const status = parseKapitsaStatus(await response.json(), port, model);
+    const body = await readBoundedJson(response, KAPITSA_STATUS_MAX_BODY_BYTES);
+    if (!body.ok) return null;
+    const status = parseKapitsaStatus(body.value, port, model);
     return status === null ? null : { ...status, runs: await replayCompletions(socket, status) };
   } catch {
     return null;
