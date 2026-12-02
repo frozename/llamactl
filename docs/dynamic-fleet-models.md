@@ -281,6 +281,50 @@ prints `Usage: llamactl catalog status <rel> [--json]` and exits 1. `catalog
 status` has no node dispatch: it always reads the local catalog and the local
 `$LLAMA_CPP_MODELS`.
 
+### Catalog subcommand help and argument handling
+
+Part of #522. `runCatalog` in `packages/cli/src/commands/catalog.ts` dispatches
+the five catalog subcommands — `list`, `status`, `add`, `promote` and
+`promotions` — after `extractGlobalFlags` in `packages/cli/src/dispatcher.ts`
+has taken `--node` and `--context` out of argv. The global flags are removed
+wherever they sit before any `--`, so a subcommand never sees one placed
+there; the scan stops at `--`, which passes through with everything after it.
+That means only `catalog list` fans out for `--node all`; `status`, `add`,
+`promote` and `promotions` do not treat `--node all` as a fan-out.
+
+`llamactl catalog` with no subcommand, or with `help`, `-h` or `--help`,
+prints the catalog usage on stdout and exits 0. Any other subcommand prints
+`Unknown catalog subcommand: <subcommand>`, a blank line, then the usage, all
+on stderr, and exits 1. There is no `unpromote` or `remove` subcommand, so
+`catalog unpromote` and `catalog remove` are refused this way; see the rollback
+section for removal and unpromotion operations.
+
+`catalog list` has no help flag. `--help` is refused as
+`Unknown flag for catalog list: --help`, while `-h` is read as a scope and
+refused as `Unknown scope: -h (expected all | builtin | custom)`. Both errors
+print on stderr and exit 1. The argv scan goes left to right and the first
+error wins. When both `--json` and `--tsv` are given, the last one wins.
+
+`catalog status` treats every argument starting with `--` as a flag, but reads
+only `--json`. `--help`, `--tsv` and any other `--` flag are therefore silently
+ignored. A single-dash argument is positional, so `catalog status -h` reads
+`-h` as the rel and prints its report: `catalog=none`, the class from the path
+pattern, and no HF lookup because the rel has no `/`. It then exits 0. A second
+positional prints `Unexpected extra argument: <arg>` on stderr with no
+`catalog status:` prefix and exits 1. With no rel — `catalog status --help`
+included, since `--help` is only an ignored flag — it prints
+`Usage: llamactl catalog status <rel> [--json]` on stderr and exits 1.
+
+`catalog promotions` does have help: `-h` or `--help` anywhere in its arguments
+prints the full catalog usage on stdout and exits 0. Every other argument is
+ignored, `--json` included, so there is no JSON form; use the MCP
+`llamactl.promotions.list` tool for JSON. A failed remote call prints
+`promotions: remote call to '<node>' failed: <message>` on stderr and exits 1.
+`<node>` is the `--node` value and reads empty (`''`) when the node comes from
+the context's default node; the same holds for `catalog list:` and `promote:`
+remote failures. Contrast this with `catalog promote`, whose usage goes to
+stderr, as the rollback section says.
+
 ### What declared availability does at the proxy
 
 Catalog metadata. The legacy proxy reads catalog `availability` in
@@ -743,6 +787,15 @@ back to a degraded rel is advertised at priority 9
 unbenched default 5 and ahead of the cloud provider default 10, so the
 `preferLowerPriority` profiles prefer any node serving a healthy model; every
 degraded node shares that priority.
+
+The MCP `llamactl.embersynth.sync` result reports that fallback (#518): dry-run
+and wet alike it carries `degradedNodes`, listing `{ id, modelId }` for each
+generated node whose `modelId`'s routing stage (read through
+`embersynthQualificationStages`) is degraded, and the key is omitted when no
+node fell back to a degraded rel. The audit record and the YAML are unchanged,
+and the flag is a signal only: it reports which generated nodes the demotion
+above applies to, without changing which nodes exist. Coverage is
+`packages/mcp/test/embersynth-sync-degraded-nodes.test.ts`.
 
 `/v1/models?include=declared` reads the same stages: each `unavailable`
 entry's `qualification.stage` is the routing stage from
@@ -1920,6 +1973,95 @@ The bulk form `llamactl pull <hf-repo> [target-dir]` runs `hf download <repo> --
 
 The `hf` binary resolves through `resolveHfBin` (`packages/core/src/pull.ts`): `LOCAL_AI_HF_BIN` wins when set, then `hf` or `huggingface-cli` on `PATH`, then the literal `hf`; the token resolves from `HF_TOKEN`, then `HUGGING_FACE_HUB_TOKEN`, then `$HF_HOME/token` (default `~/.cache/huggingface/token`).
 
+### Reading `llamactl pull` output and refusals
+
+Every success line goes to stdout (`packages/cli/src/commands/pull.ts`).
+`llamactl pull file` prints `Pulled <rel> (wasMissing=<true|false>)`, with
+`, mmproj=<mmproj>` added inside the parentheses when the repo's mmproj
+sidecar was fetched along with the requested file. `llamactl pull candidate`
+prints
+`Pulled <rel> (source=<requested|picked>, profile=<profile>, wasMissing=<true|false>)`,
+with the same optional `, mmproj=<mmproj>` part. The bulk form prints
+`Pulled <repo> into <target>`, and only when `hf download` exited 0.
+
+Unless `--no-tune` is given, a tune summary follows the `pull file` or
+`pull candidate` line on the human-readable path (`printTuneSummary`,
+`packages/cli/src/commands/pull.ts`). Its first line is either
+`Auto-tuned <rel>: profile=<profile> gen_tps=<gen_ts> prompt_tps=<prompt_ts>`
+for a preset bench that ran, or `Auto-tune skipped: <message>` for one that
+did not. Its second line is either
+`Auto vision bench: prompt_tps=<prompt_tps> gen_tps=<gen_tps> load_ms=<load_ms>`
+or `Auto vision bench skipped: <message>`, and that second line is printed
+only when the preset bench ran: a skipped preset prints its skip line alone
+and never a vision line.
+
+`<message>` is the reason `maybeTuneAfterPull` (`packages/core/src/autotune.ts`)
+returns, and it checks the skip conditions in a fixed order:
+
+- `Model was already on disk`, when the file existed before the pull;
+- `LLAMA_CPP_AUTO_TUNE_ON_PULL=off`, when auto-tune is disabled in the environment;
+- `llama-bench binary not found: <path>`, where `<path>` is `$LLAMA_CPP_BIN/llama-bench`;
+- `Tuned launch profile already exists for <rel> (mode=<mode> ctx=<ctx> build=<build>)`, when this machine already has a tuned record for that rel, mode, ctx and build;
+- the read-only residency gate's refusal, wired in as `launchRefusal: benchLaunchRefusal` (`packages/cli/src/commands/pull.ts`, `packages/cli/src/commands/bench.ts`);
+- otherwise the bench error text, when the preset bench itself failed.
+
+The binary check runs before the gate, so a missing `llama-bench` is reported
+as `llama-bench binary not found: <path>` even while the exclusive group is
+busy. The gate is consulted before the bench spawns, and the skip message is
+the gate's refusal text verbatim, whichever refusal it is:
+
+- `residency lifecycle refused <rel> downloaded -> loading: ExclusiveGroupOccupied: exclusive group <group> is held by <member> in state <state>`
+- `residency lifecycle refused <rel>: profile switch in flight on this node; retry after it settles`
+- `residency lifecycle refused <rel>: store unavailable (<error>)`
+
+The gate canonicalizes the rel under `LLAMA_CPP_MODELS` before the catalog
+lookup (`benchLaunchGateRel`, `packages/cli/src/commands/bench.ts`), so `<rel>`
+can be spelled differently from the argument that was typed. This is the
+read-only pre-launch gate described in
+[Residency states and exclusion](#residency-states-and-exclusion), and the
+vision step consults that same gate after its own checks, so after a
+successful preset `Auto vision bench skipped:` can carry the same refusal.
+
+Argument refusals are usage messages, never partial work: an unknown argument
+that starts with `--` prints the full usage on stderr and exits 1, and it does
+not name the flag — the parser builds `Unknown flag: <arg>` and no path prints
+it. A lone `--` is refused the same way, and any other argument that starts
+with a single dash (except `-h`) is taken as a positional,
+so `llamactl pull candidate <repo> -j` uses `-j` as the gguf-file, and a
+trailing `-x` after both `pull file` positionals is ignored. `-h` or `--help`
+prints the same usage on stdout and exits 0. A bare `llamactl pull` prints the
+usage on stdout but exits 1, while `llamactl pull help` exits 0.
+
+A missing positional exits 1 with its own one-line usage on stderr:
+`Usage: llamactl pull file <hf-repo> <gguf-file> [--json] [--no-tune]`,
+`Usage: llamactl pull candidate <hf-repo> [gguf-file] [profile] [--json] [--no-tune]`
+and `Usage: llamactl pull <hf-repo> [target-dir] [--json]`. When no candidate
+file resolves, `pull candidate` exits 1 with
+`Unable to resolve a candidate file for <repo>` (`pullCandidate`,
+`packages/core/src/pull.ts`) on stderr, or as `{"error": ...}` on stdout under
+`--json`.
+
+With a non-local `--node`, `pull file` and `pull candidate` are agent calls,
+and a failed one prints `pull file: remote call to '<node>' failed: <message>`
+or `pull candidate: remote call to '<node>' failed: <message>` and exits 1. A
+failed remote auto-tune prints `autotune: remote call to '<node>' failed: <message>`,
+but the pull still exits 0 with no tune lines, and `--json` reports
+`"tune": null`. The bulk form never dispatches remotely.
+
+When `hf download` exits non-zero, no auto-tune runs: `llamactl pull file`
+exits 1 and prints nothing on stdout, and so does `pull candidate`; under
+`--json` each prints the pull result with no `tune` key, and `hf`'s own stderr
+has already streamed by then. The bulk form prints nothing on stdout without
+`--json`, and with `--json` it always prints `{repo, target, code}`. With
+`--json`, a successful `pull file` or `pull candidate` prints the pull result
+plus a `tune` key — `{ ...result, tune }` — and `tune` is `null` under
+`--no-tune`.
+
+Child output never lands on stdout: `forwardStream`
+(`packages/cli/src/commands/pull.ts`) writes the `$ hf download ...` start
+line, `hf`'s own lines, and the `-- profile=<profile> --` bench progress lines
+to stderr, so `--json` leaves stdout with a single JSON summary.
+
 ### Rolling back a promotion or a pulled candidate
 
 A promotion is one row in one file, and a rollback is one more write to
@@ -2993,9 +3135,13 @@ engine running as another user that reads
 `I/O reader failed: EACCES: permission denied, open '/proc/<pid>/io'`. /proc
 text it cannot parse still resolves null and records
 `I/O reader returned no sample` or `peak-RSS reader returned no sample`. On
-macOS it turns a non-zero `proc_pid_rusage` return, or a counter above
-`Number.MAX_SAFE_INTEGER`, into null the same way, so `eval perf` records the
-`... returned no sample` reasons there. The GTT probe `probeGpuGtt`
+macOS, `createPerfHostReaders` rejects on a non-zero `proc_pid_rusage` return,
+so `eval perf` records
+`I/O reader failed: proc_pid_rusage(<pid>, RUSAGE_INFO_V2) returned <rc>` or
+`peak-RSS reader failed: proc_pid_rusage(<pid>, RUSAGE_INFO_V4) returned <rc>`;
+a throwing `proc_pid_rusage` call rejects with its own error. A counter above
+`Number.MAX_SAFE_INTEGER`, or a zero lifetime footprint, still resolves null
+and records the `... returned no sample` reasons there. The GTT probe `probeGpuGtt`
 (packages/fleet-supervisor/src/node-probe.ts) reports `denied` when the
 counters are not readable, `unavailable` when no card exposes them, and
 `unsupported` off Linux, and reports an empty source for each of them. On
