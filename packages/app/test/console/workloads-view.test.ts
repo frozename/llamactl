@@ -557,6 +557,37 @@ describe("workloads view (#410 P5a-3b)", () => {
     expect(cardKeyIn(bigTree, "omlx")).toBe(workloadCardKey("omlx", null));
   });
 
+  test("V1: active operations render independent started and last-progress ages", () => {
+    const nowMs = Date.now();
+    queryResults["residencyStatus"] = {
+      node: "local",
+      store: {
+        present: true,
+        scope: "serving-process",
+        nonterminal: [
+          {
+            operationId: "op-switch",
+            phase: "committed",
+            createdAtMs: nowMs - 5 * 3_600_000,
+            updatedAtMs: nowMs - 2 * 3_600_000,
+          },
+          { operationId: "op-old", phase: "pending" },
+        ],
+      },
+    };
+
+    const markup = renderView({ view: "workloads" });
+    const items = [...markup.matchAll(/<li>([^<]*)<\/li>/g)].map((match) => match[1] ?? "");
+    const oldItem = items.find((text) => text.includes("op-old"));
+
+    expect(items).toContain(
+      "In progress · op-switch · started 5h 0m ago · last progress 2h 0m ago",
+    );
+    expect(oldItem).toBe("Pending · op-old");
+    expect(oldItem ?? "").not.toContain("started");
+    expect(oldItem ?? "").not.toContain("last progress");
+  });
+
   test("the view touches only the allowed procedures and renders no Delete or Apply actions", () => {
     const WorkloadsView = mod.WorkloadsView;
     expect(typeof WorkloadsView).toBe("function");

@@ -676,3 +676,259 @@ describe("install-systemd KillMode drop-in environment", () => {
     );
   });
 });
+
+describe("install-systemd KillMode drop-in line continuations", () => {
+  test("C1 refuses a Service Environment continuation that disables engine scopes", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content: "[Service]\nEnvironment=HF_HOME=/x \\\n  LLAMACTL_ENGINE_SCOPE=off\n",
+          },
+        ],
+      },
+      async (fixture) => {
+        const path = dropInPath(fixture.tmp, "10-scope.conf");
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(1);
+        const stderr = fixture.stderrChunks.join("");
+        expect(stderr).toContain("LLAMACTL_ENGINE_SCOPE=off");
+        expect(stderr).toContain(path);
+        expectNoInstallMutation(fixture);
+      },
+    );
+  });
+
+  test("C2 refuses when the continued Environment value starts on the next line", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content: "[Service]\nEnvironment=\\\nLLAMACTL_ENGINE_SCOPE=off\n",
+          },
+        ],
+      },
+      async (fixture) => {
+        const path = dropInPath(fixture.tmp, "10-scope.conf");
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(1);
+        const stderr = fixture.stderrChunks.join("");
+        expect(stderr).toContain("LLAMACTL_ENGINE_SCOPE=off");
+        expect(stderr).toContain(path);
+        expectNoInstallMutation(fixture);
+      },
+    );
+  });
+
+  test("C3 skips a comment line inside a continued Environment value", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content: "[Service]\nEnvironment=HF_HOME=/x \\\n# note\nLLAMACTL_ENGINE_SCOPE=off\n",
+          },
+        ],
+      },
+      async (fixture) => {
+        const path = dropInPath(fixture.tmp, "10-scope.conf");
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(1);
+        const stderr = fixture.stderrChunks.join("");
+        expect(stderr).toContain("LLAMACTL_ENGINE_SCOPE=off");
+        expect(stderr).toContain(path);
+        expectNoInstallMutation(fixture);
+      },
+    );
+  });
+
+  test("C4 refuses an EnvironmentFile path on a continuation line", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content: (tmp): string => {
+              const envPath = join(tmp, "scope.env");
+              writeFileSync(envPath, "LLAMACTL_ENGINE_SCOPE=off\n");
+              return `[Service]\nEnvironmentFile=\\\n${envPath}\n`;
+            },
+          },
+        ],
+      },
+      async (fixture) => {
+        const envPath = join(fixture.tmp, "scope.env");
+        const path = dropInPath(fixture.tmp, "10-scope.conf");
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(1);
+        const stderr = fixture.stderrChunks.join("");
+        expect(stderr).toContain(`(set by EnvironmentFile ${envPath} from drop-in ${path})`);
+        expectNoInstallMutation(fixture);
+      },
+    );
+  });
+
+  test("C5 lets a continued later Environment value re-enable engine scopes", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content:
+              "[Service]\nEnvironment=LLAMACTL_ENGINE_SCOPE=off\nEnvironment=HF_HOME=/x \\\n LLAMACTL_ENGINE_SCOPE=on\n",
+          },
+        ],
+      },
+      async (fixture) => {
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(0);
+        expect(readFileSync(fixture.unitPath, "utf8")).toContain("KillMode=mixed");
+      },
+    );
+  });
+
+  test("K1 does not treat an escaped trailing backslash as a continuation", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content: "[Service]\nEnvironment=HF_HOME=/x\\\\\nLLAMACTL_ENGINE_SCOPE=off\n",
+          },
+        ],
+      },
+      async (fixture) => {
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(0);
+        expect(readFileSync(fixture.unitPath, "utf8")).toContain("KillMode=mixed");
+      },
+    );
+  });
+
+  test("K2 ends a continuation at an empty line, so the next Environment line stands alone", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content:
+              "[Service]\nEnvironment=HF_HOME=/x \\\n\nEnvironment=LLAMACTL_ENGINE_SCOPE=off\n",
+          },
+        ],
+      },
+      async (fixture) => {
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(1);
+      },
+    );
+  });
+
+  test("K3 ignores a continuation absorbed outside the Service section", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content:
+              "[Unit]\nDescription=x \\\nEnvironment=LLAMACTL_ENGINE_SCOPE=off\n[Service]\nEnvironment=HF_HOME=/x\n",
+          },
+        ],
+      },
+      async (fixture) => {
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(0);
+        expect(readFileSync(fixture.unitPath, "utf8")).toContain("KillMode=mixed");
+      },
+    );
+  });
+
+  test("K4 refuses a continuation that ends the drop-in without a trailing newline", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content: "[Service]\nEnvironment=HF_HOME=/x \\\nLLAMACTL_ENGINE_SCOPE=off \\",
+          },
+        ],
+      },
+      async (fixture) => {
+        const path = dropInPath(fixture.tmp, "10-scope.conf");
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(1);
+        const stderr = fixture.stderrChunks.join("");
+        expect(stderr).toContain("LLAMACTL_ENGINE_SCOPE=off");
+        expect(stderr).toContain(path);
+        expectNoInstallMutation(fixture);
+      },
+    );
+  });
+
+  test("K5 joins a continuation with no whitespace around the backslash using a space", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content: "[Service]\nEnvironment=HF_HOME=/x\\\nLLAMACTL_ENGINE_SCOPE=off\n",
+          },
+        ],
+      },
+      async (fixture) => {
+        const path = dropInPath(fixture.tmp, "10-scope.conf");
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(1);
+        const stderr = fixture.stderrChunks.join("");
+        expect(stderr).toContain("LLAMACTL_ENGINE_SCOPE=off");
+        expect(stderr).toContain(path);
+        expectNoInstallMutation(fixture);
+      },
+    );
+  });
+
+  test("K6 refuses a CRLF drop-in whose Environment value continues on the next line", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content: "[Service]\r\nEnvironment=HF_HOME=/x \\\r\nLLAMACTL_ENGINE_SCOPE=off\r\n",
+          },
+        ],
+      },
+      async (fixture) => {
+        const path = dropInPath(fixture.tmp, "10-scope.conf");
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(1);
+        const stderr = fixture.stderrChunks.join("");
+        expect(stderr).toContain("LLAMACTL_ENGINE_SCOPE=off");
+        expect(stderr).toContain(path);
+        expectNoInstallMutation(fixture);
+      },
+    );
+  });
+});
