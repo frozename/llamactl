@@ -38,6 +38,7 @@ import type {
   TargetAdmissionClaimHandle,
 } from "../workload/admission.js";
 
+import { readBoundedJson } from "../workload/bounded-json.js";
 import {
   applyAuth,
   buildBaseUrl,
@@ -46,6 +47,14 @@ import {
 } from "./engine-client.js";
 
 // ── Public types ──────────────────────────────────────────────────────────
+
+/**
+ * Part of #367: control-plane llama-server replies (the `/props` sleep observation and
+ * the wake slot restore body) are small JSON, so a larger body is broken or
+ * hostile and is released unread. Mirrors ENGINE_PROBE_MAX_BODY_BYTES and
+ * SLOT_RESPONSE_MAX_BODY_BYTES.
+ */
+export const LLAMACPP_CONTROL_MAX_BODY_BYTES = 1024 * 1024;
 
 export type LlamacppVerifiedStopResult =
   | { ok: true }
@@ -122,7 +131,9 @@ async function confirmsSleep(
       response.body?.cancel().catch(() => undefined);
       return false;
     }
-    const body: unknown = await response.json();
+    const read = await readBoundedJson(response, LLAMACPP_CONTROL_MAX_BODY_BYTES);
+    if (!read.ok) return false;
+    const body: unknown = read.value;
     return (
       !signal.aborted &&
       typeof body === "object" &&
