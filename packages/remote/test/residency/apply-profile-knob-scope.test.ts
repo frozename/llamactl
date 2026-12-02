@@ -1,5 +1,5 @@
 // Part of #519
-import { setResidencyLeaseRegistry } from "@llamactl/core/residency/leases";
+import { createResidencyLeases, setResidencyLeaseRegistry } from "@llamactl/core/residency/leases";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +15,7 @@ import {
   applyResidencyProfile,
   type ResidencyApplyProfileResult,
 } from "../../src/residency/apply-profile.js";
+import { openResidencyOperationStore } from "../../src/residency/store.js";
 import { router } from "../../src/router.js";
 import { existsSync, mkdtempSync, rmSync } from "../../src/safe-fs.js";
 import { type NodeRun, nodeRunKnobScopeMismatch } from "../../src/workload/noderun-schema.js";
@@ -318,6 +319,43 @@ describe("applyResidencyProfile knobScopeWarnings (#519)", () => {
     expect(knobScopeWarningsOf(result)).toEqual([S]);
     expect(existsSync(storePath)).toBe(false);
     expect(stepCalls).toEqual([]);
+  });
+
+  test("S5b: a managed wet ok noop plan keeps both warnings on success", async () => {
+    const managedStorePath = join(tmp, "managed-operations.sqlite");
+    openResidencyOperationStore({ path: managedStorePath }).close();
+    const plan = okPlan({ knobScopeWarnings: [S], inertKnobWarnings: [I] });
+    let launched = false;
+
+    const result = await applyResidencyProfile({
+      plan,
+      dryRun: false,
+      fenceIdentity: { ownerId: "knob-scope-test", incarnation: "i1" },
+      storePath: managedStorePath,
+      workloadsDir,
+      registry: createResidencyLeases(),
+      expectedManagedProfileOperationId: null,
+      managedLaunchAdmission: {
+        preflightProfile: () => undefined,
+        run: () => {
+          launched = true;
+          return Promise.resolve({ ran: false, detail: "fixture launch must not run" });
+        },
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.dryRun).toBe(false);
+    expect(result.outcome).toBe("noop");
+    expect(launched).toBe(false);
+    expect(stepCalls).toEqual([]);
+    expect(knobScopeWarningsOf(result)).toEqual([S]);
+    expect(result.inertKnobWarnings).toEqual([I]);
+
+    knobScopeWarningsOf(result)?.push("mutated");
+    result.inertKnobWarnings?.push("mutated");
+    expect(plan.knobScopeWarnings).toEqual([S]);
+    expect(plan.inertKnobWarnings).toEqual([I]);
   });
 
   test("S6: the router reports a persisted mis-scoped NodeRun", async () => {
