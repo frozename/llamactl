@@ -281,6 +281,50 @@ prints `Usage: llamactl catalog status <rel> [--json]` and exits 1. `catalog
 status` has no node dispatch: it always reads the local catalog and the local
 `$LLAMA_CPP_MODELS`.
 
+### Catalog subcommand help and argument handling
+
+Part of #522. `runCatalog` in `packages/cli/src/commands/catalog.ts` dispatches
+the five catalog subcommands — `list`, `status`, `add`, `promote` and
+`promotions` — after `extractGlobalFlags` in `packages/cli/src/dispatcher.ts`
+has taken `--node` and `--context` out of argv. The global flags are removed
+wherever they sit before any `--`, so a subcommand never sees one placed
+there; the scan stops at `--`, which passes through with everything after it.
+That means only `catalog list` fans out for `--node all`; `status`, `add`,
+`promote` and `promotions` do not treat `--node all` as a fan-out.
+
+`llamactl catalog` with no subcommand, or with `help`, `-h` or `--help`,
+prints the catalog usage on stdout and exits 0. Any other subcommand prints
+`Unknown catalog subcommand: <subcommand>`, a blank line, then the usage, all
+on stderr, and exits 1. There is no `unpromote` or `remove` subcommand, so
+`catalog unpromote` and `catalog remove` are refused this way; see the rollback
+section for removal and unpromotion operations.
+
+`catalog list` has no help flag. `--help` is refused as
+`Unknown flag for catalog list: --help`, while `-h` is read as a scope and
+refused as `Unknown scope: -h (expected all | builtin | custom)`. Both errors
+print on stderr and exit 1. The argv scan goes left to right and the first
+error wins. When both `--json` and `--tsv` are given, the last one wins.
+
+`catalog status` treats every argument starting with `--` as a flag, but reads
+only `--json`. `--help`, `--tsv` and any other `--` flag are therefore silently
+ignored. A single-dash argument is positional, so `catalog status -h` reads
+`-h` as the rel and prints its report: `catalog=none`, the class from the path
+pattern, and no HF lookup because the rel has no `/`. It then exits 0. A second
+positional prints `Unexpected extra argument: <arg>` on stderr with no
+`catalog status:` prefix and exits 1. With no rel — `catalog status --help`
+included, since `--help` is only an ignored flag — it prints
+`Usage: llamactl catalog status <rel> [--json]` on stderr and exits 1.
+
+`catalog promotions` does have help: `-h` or `--help` anywhere in its arguments
+prints the full catalog usage on stdout and exits 0. Every other argument is
+ignored, `--json` included, so there is no JSON form; use the MCP
+`llamactl.promotions.list` tool for JSON. A failed remote call prints
+`promotions: remote call to '<node>' failed: <message>` on stderr and exits 1.
+`<node>` is the `--node` value and reads empty (`''`) when the node comes from
+the context's default node; the same holds for `catalog list:` and `promote:`
+remote failures. Contrast this with `catalog promote`, whose usage goes to
+stderr, as the rollback section says.
+
 ### What declared availability does at the proxy
 
 Catalog metadata. The legacy proxy reads catalog `availability` in
