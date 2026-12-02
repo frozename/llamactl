@@ -25,6 +25,7 @@ import {
   openWorkloadName,
   phaseTone,
   residencyForNode,
+  residencyOperationProgress,
   workloadCardKey,
   workloadLocation,
   workloadResidencyOf,
@@ -255,7 +256,8 @@ export function WorkloadsView({
           <ul className="console-caption" aria-label="Active residency operations">
             {operations.map((operation) => (
               <li key={operation.operationId}>
-                {`${operation.phase === "committed" ? "In progress" : "Pending"} · ${operation.operationId}`}
+                {/* eslint-disable-next-line react-hooks/purity -- operation ages are wall-clock relative; the residency poll drives the refresh. */}
+                {`${operation.phase === "committed" ? "In progress" : "Pending"} · ${operation.operationId}${residencyOperationProgress(operation, Date.now())}`}
               </li>
             ))}
           </ul>

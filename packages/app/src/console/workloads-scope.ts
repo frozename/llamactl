@@ -122,6 +122,30 @@ const residencyLabel = {
   failed: "Failed",
 };
 
+function formatAgeMs(ms: number): string {
+  if (ms < 1000) return `${String(ms)}ms`;
+  const seconds = Math.floor(ms / 1000);
+  if (seconds < 60) return `${String(seconds)}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${String(minutes)}m ${String(seconds % 60)}s`;
+  const hours = Math.floor(minutes / 60);
+  return `${String(hours)}h ${String(minutes % 60)}m`;
+}
+
+export function residencyOperationProgress(
+  operation: { createdAtMs?: number | undefined; updatedAtMs?: number | undefined },
+  nowMs: number,
+): string {
+  const parts: string[] = [];
+  if (typeof operation.createdAtMs === "number" && Number.isFinite(operation.createdAtMs)) {
+    parts.push(`started ${formatAgeMs(Math.max(0, nowMs - operation.createdAtMs))} ago`);
+  }
+  if (typeof operation.updatedAtMs === "number" && Number.isFinite(operation.updatedAtMs)) {
+    parts.push(`last progress ${formatAgeMs(Math.max(0, nowMs - operation.updatedAtMs))} ago`);
+  }
+  return parts.length > 0 ? ` · ${parts.join(" · ")}` : "";
+}
+
 export function workloadResidencyOf(
   status: WorkloadResidencyStatus | undefined,
   workload: string,
