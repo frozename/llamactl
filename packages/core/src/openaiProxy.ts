@@ -4201,13 +4201,21 @@ function nativeRequestBody(context: ProxyContext): Record<string, unknown> {
   return isRecord(native) ? native : {};
 }
 
+const LIBOSMOS_CHAT_PATH = "/v1/chat/completions";
+
 /**
  * #557: the legacy (non-unified) path enforces the same
  * LIBOSMOS_PROXY_CAPABILITIES surface the unified gate filters on, because a
  * residency-exclusive libosmos arm has no other arm to fall through to: an
  * unsupported request would reach osmos-api, which would silently ignore
  * structured-output constraints (osmos-api never reads response_format, grammar
- * or json_schema) instead of reporting what the route cannot do.
+ * or json_schema) instead of reporting what the route cannot do. The refusal
+ * also rejects any forwarded endpoint other than /v1/chat/completions, the only
+ * POST endpoint osmos-api serves. Because the unified executor
+ * (legacy-local-executor) delegates local arms to proxyOpenAI, the endpoint
+ * refusal also applies to an admitted libosmos arm on the unified path; route
+ * capabilities do not model endpoints, so it is a refusal rather than a
+ * fall-through.
  */
 function libosmosCapabilityRefusal(context: ProxyContext): Response | undefined {
   const { route } = context;
@@ -4223,7 +4231,16 @@ function libosmosCapabilityRefusal(context: ProxyContext): Response | undefined 
     }),
     proxyCapabilitiesForEngine("libosmos"),
   );
-  if (rejection === null) return undefined;
+  if (rejection === null) {
+    if (context.pathname === LIBOSMOS_CHAT_PATH) return undefined;
+    const message = `libosmos route ${route.workload} does not serve ${context.pathname}: osmos-api serves only POST /v1/chat/completions`;
+    return Response.json(
+      context.isAnthropic === true
+        ? { type: "error", error: { type: "invalid_request_error", message } }
+        : { error: { type: "invalid_request_error", code: "unsupported-endpoint", message } },
+      { status: 400 },
+    );
+  }
   const message = `libosmos route ${route.workload} does not support the request: ${rejection.reason}`;
   return Response.json(
     context.isAnthropic === true
