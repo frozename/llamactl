@@ -2861,6 +2861,125 @@ history, and removing and re-adding starts that history over.
 Coverage: `packages/cli/test/bench-schedule.test.ts` and
 `packages/remote/test/bench/schedule-loop.test.ts`.
 
+### Running the schedule loop and kicking a tick
+
+Part of #522. Schedules only fire while a process is running the tick
+loop, and there is exactly one loop host:
+`llamactl bench schedule run [--interval=<seconds>]` (`runLoop`,
+`parseRunArgs`, `packages/cli/src/commands/bench-schedule.ts`). It runs in
+the foreground and stays up until it is signalled, so the usual setup
+puts it under launchd or systemd. `llamactl bench schedule kick` runs one
+tick in the caller instead.
+
+`--interval` is the tick interval in seconds, and both `--interval 120`
+and `--interval=120` are accepted. The value must be all digits and lie
+between 30 and 3600; the default is 60. Any other value prints
+`--interval must be an integer between 30 and 3600` on stderr and exits 1
+(`parseIntervalSeconds`, `intervalError`). Any other argument prints
+`Unknown flag: <arg>` on stderr, with no `bench schedule run:` prefix,
+and exits 1. `-h` and `--help` print the schedule usage and exit 0.
+
+On start the loop host takes the run lock, and the first tick fires at
+once: a schedule that is already due benches immediately instead of one
+interval later (`startBenchScheduler`, `acquireRunLock`,
+`packages/remote/src/bench/scheduleLoop.ts`). It then prints
+`bench-scheduler: running (tick every <n>s); Ctrl-C to stop` on stderr,
+where `<n>` is the interval in seconds.
+
+SIGINT and SIGTERM stop it. A stop request schedules no further ticks and
+starts no further due schedules in the tick already under way, because
+that tick stops at its schedule list before the next entry
+(`packages/remote/src/bench/scheduleLoop.ts`). A bench already in flight
+is not aborted: the host prints
+`bench-scheduler: stop requested, waiting for in-flight bench to finish`
+once and waits for it (`drainInflight`). It then prints
+`bench-scheduler: stopped` and exits 0. The worst-case stop time is one
+bench timeout, 15 minutes, so set the launchd or systemd stop timeout to
+at least that, or the supervisor kills a bench in mid-run.
+
+A refused start prints `bench schedule run: <message>` on stderr and
+exits 1, and in practice the only refusal is the run lock described
+below.
+
+`llamactl bench schedule start` and `llamactl bench schedule stop` are
+not daemon controls: both print the refusal and exit 1. The refusal
+points at `bench schedule run` as the command that hosts the loop, and at
+Ctrl-C or SIGTERM as the way to stop it.
+
+The lock is one file, `bench-schedule-run.lock`, kept beside
+`bench-schedules.yaml` (`benchRunLockPath`,
+`packages/remote/src/bench/schedule.ts`). It records the holder's pid and
+start time. A `run` holds it for its whole lifetime; a `kick` holds it for
+one tick. While a live pid holds it, both refuse with
+`a bench scheduler run already holds the run lock (pid <pid>, started
+<startedAt>); stop it before kicking or starting another run`, and
+`<startedAt>` reads `unknown` when the file carries no start time.
+
+The lock is never waited for: it is taken or refused. It is reclaimed
+when the pid inside it is dead or is the caller's own pid, and an empty
+lockfile, or one that is not valid JSON, reads as no holder at all and is
+reclaimed too. A `run` that was killed outright therefore leaves a lock
+the next `run` or `kick` clears. Contention that survives four reclaim
+attempts gives up with `bench scheduler run lock at <path> stayed
+contended; try again`.
+
+`llamactl bench schedule kick` (`runKick`) takes no arguments and ignores
+any it is given. It has no help of its own, so
+`bench schedule kick --help` runs a real tick instead of printing help;
+use `llamactl bench schedule --help`, which covers every subcommand.
+
+That tick runs in the kicking process and fires every due, enabled
+schedule in turn. For each bench that ran it prints `<ts> <id> <node> ok`
+or `<ts> <id> <node> FAIL <message>`, one line per bench, and the rel is
+not printed (`formatRecentEntry`). It exits 1 when any of those lines is
+a FAIL and 0 when every bench succeeded. When nothing is due it prints
+`no schedules due` and exits 0. While a `run` holds the run lock it prints
+`bench schedule kick: <message>` on stderr and exits 1.
+
+A FAIL message is the bench's own error. The two that matter in a window
+are the run cap, `bench run timed out after 15m`, and a runner rejection
+such as `unknown engine '<engine>' for schedule '<id>'`, which the perf
+suite runner raises before it resolves any endpoint
+(`createPerfBenchSuiteRunner`,
+`packages/cli/src/commands/bench-schedule.ts`). The CLI always configures
+that runner, so a suite schedule with a bad engine is refused by the
+runner and lands in the schedule's `lastError` rather than being skipped.
+
+A failed bench still stamps `lastRunAt` together with `lastError`
+(`recordRunOutcome`). A schedule that just failed is not due again until
+its `EVERY` interval has elapsed, so a `kick` straight after a failure
+prints `no schedules due`.
+
+`llamactl bench schedule status [--json]` (`runStatus`) prints the
+schedule table first. It has the same columns as `list`, and no
+`No bench schedules` line when the store is empty: an empty store prints
+no rows. Then it prints one loop line, and after it that process's recent
+entries.
+
+Because the CLI calls the scheduler in-process, the loop line describes
+the printing process, never another one. A separate `status` therefore
+prints
+``loop: not running in this process (start it with `llamactl bench schedule run`)``
+and no recent lines, even while a `run` is alive in another process
+(`formatLoopLine`). The running form `loop: running (tick every <n>s, last
+tick <time|->, next tick <time|->, inflight: yes|no)` appears only from
+the process hosting the loop.
+
+So checking for a live `run` means reading the lock, not the loop line:
+the pid in `bench-schedule-run.lock` is that of whichever `run` or `kick`
+last took it, and a `run` that crashed leaves its own dead pid there until
+the next `run` or `kick` reclaims it. Confirm the pid is alive and that it
+is a `bench schedule run` (for example with `ps -p <pid>`) before
+trusting it, or read the `LAST_RUN` and `LAST_ERROR` columns: a schedule
+whose `LAST_RUN` keeps advancing on its own interval has a live loop
+behind it.
+
+`--json` prints one `{ loop, schedules }` object, whose `loop` is that
+same process-local state.
+
+Coverage: `packages/cli/test/bench-schedule.test.ts` and
+`packages/remote/test/bench/schedule-loop.test.ts`.
+
 ### Comparing perf runs for an arm
 
 `perf.sqlite` rows from `llamactl eval perf` and from scheduled suites can
