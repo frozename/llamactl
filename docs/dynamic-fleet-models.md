@@ -2205,7 +2205,11 @@ the exclusive window after step 7 of the runbook. `--engine` defaults to
 `llamacpp`. `--suite` defaults to `perf-quick`; the other choice is
 `perf-full`. It reads `/v1/models` first, and when `--model` is not listed it
 exits 1 with `engine at <url> is not serving '<model>' (serving: ...)`
-(`runEvalPerf`, `packages/cli/src/commands/eval-perf.ts`).
+(`runEvalPerf`, `packages/cli/src/commands/eval-perf.ts`). When that
+`/v1/models` read fails, because the engine is unreachable, answers with an HTTP
+error or returns a body that is not JSON, it exits 1 with `eval perf: could not
+list the models served at <url>: <error>` before any suite step runs and without
+opening the perf store (`runEvalPerf`, `packages/cli/src/commands/eval-perf.ts`).
 
 Rows go to `perf.sqlite` under `eval/` in the llamactl home, which is
 `$DEV_STORAGE` or `~/.llamactl` (`defaultPerfDbPath`,
