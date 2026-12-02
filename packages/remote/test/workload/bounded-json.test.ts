@@ -94,8 +94,17 @@ describe("readBoundedJson byte cap", () => {
   test("cancels the reader instead of draining an over-cap body", async () => {
     const body = streamedBody(chunksOf(paddedPayload(cap * 4), 8));
     expect(await readBoundedJson(body.response, cap)).toEqual({ ok: false });
-    await Bun.sleep(0);
     expect(body.cancelled()).toBe(true);
+    expect(body.drained()).toBe(false);
+  });
+
+  test("refuses a complete JSON value followed by over-cap trailing bytes", async () => {
+    // The under-cap prefix parses on its own, so stopping the read at the cap and
+    // parsing what was buffered would wrongly accept it.
+    const encoder = new TextEncoder();
+    const chunks: Uint8Array[] = [encoder.encode('{"slots":4}'), encoder.encode(" ".repeat(100))];
+    const body = streamedBody(chunks);
+    expect(await readBoundedJson(body.response, cap)).toEqual({ ok: false });
     expect(body.drained()).toBe(false);
   });
 
@@ -137,6 +146,20 @@ describe("readBoundedJson chunked UTF-8 decode", () => {
     });
   });
 
+  test("replaces an invalid byte in a non-final chunk instead of throwing", async () => {
+    const encoder = new TextEncoder();
+    const chunks: Uint8Array[] = [
+      encoder.encode('{"note":"a'),
+      new Uint8Array([0xff]),
+      encoder.encode('b"}'),
+    ];
+    const body = streamedBody(chunks);
+    expect(await readBoundedJson(body.response, 4096)).toEqual({
+      ok: true,
+      value: { note: "a\uFFFDb" },
+    });
+  });
+
   test("accepts trailing whitespace after the JSON value", async () => {
     expect(await readSingleChunk('{"slots":4}\n\n', 64)).toEqual({ ok: true, value: { slots: 4 } });
   });
@@ -151,7 +174,6 @@ describe("readBoundedJson refusals", () => {
   test("releases a non-ok body without draining it", async () => {
     const body = streamedBody(chunksOf(paddedPayload(4096), 16), 500);
     expect(await readBoundedJson(body.response, 64)).toEqual({ ok: false });
-    await Bun.sleep(0);
     expect(body.drained()).toBe(false);
     expect(body.cancelled()).toBe(true);
   });
