@@ -963,6 +963,71 @@ model <m> workload <w>` when a baseline cell's run_id and model match
 The command opens the matrix db read-only and never writes the overrides
 file, the db, or any state — it is strictly read-only.
 
+### Reading `llamactl recommendations` output
+
+Part of #522. `llamactl recommendations` (`packages/cli/src/commands/recommendations.ts`) prints
+the preset ladder a machine profile would serve: one block per profile, one row per target slot,
+with the class, scope, quant, ctx and rel that resolution picked. It only resolves and reports —
+nothing is pulled, promoted or started.
+
+Usage is `llamactl recommendations [current|all|<profile>]`. `-h` or `--help` anywhere in the
+arguments prints the usage on stdout and exits 0. The first argument is the requested profile and
+defaults to `current` (`args[0] ?? "current"`); later arguments are ignored.
+`expandRequestedProfile` (`packages/core/src/recommendations.ts`) maps that argument: `all` prints
+one block per profile, in the order `mac-mini-16g`, `balanced`, `macbook-pro-48g`, `large-128g`;
+`current` or an empty string uses the active profile. The active profile comes from
+`resolveProfile` (`packages/core/src/profile.ts`): `LLAMA_CPP_MACHINE_PROFILE` when it normalizes,
+and when `LLAMA_CPP_MACHINE_PROFILE` is unset or does not normalize, the active profile is
+detected from installed memory (`profileFromMemory`). Any other name goes through
+`normalizeProfile`, which accepts aliases such as `mini` and `16g`, `mid` and `32g`, `mbp`, `48g`
+and `64g`, and `large`, `128g` and `96g`, so an unrecognized profile name is not refused and falls
+back to the active profile. Every local path exits 0.
+
+Each block is a `profile=<profile>` line, then one row per slot in the order `best`, `vision`,
+`balanced`, `fast`, `qwen`, `qwen27`, then a blank line after each profile block. A row is two
+spaces, then `<target> <label> class=<class> scope=<scope> quant=<quant> ctx=<ctx> model=<rel>`,
+with the leading fields right-padded so the columns line up: target width 9, label width 24,
+class width 11, scope width 16, quant width 6, ctx width 6; padding never truncates, so a long
+label simply pushes the tail of that row to the right. The `promoted=`, `skipped-experimental=`
+and `qualification=` notes follow the model rel in that order and mean what they mean in the
+paragraphs above. The `best`, `vision`, `balanced` and `fast` rels come from `resolvePreset`
+(`packages/core/src/presets.ts`) — env, then file, then builtin — while the `qwen` and `qwen27`
+rels are fixed per profile.
+
+A rel that no catalog row covers still prints a row: the label is the file basename, the row shows
+`class=custom`, the scope is the slot name, and `quant=` is the short label `quantFromRel`
+(`packages/core/src/quant.ts`) reads off the rel name. A slot pointed at such a rel by a preset
+override file carries the `promoted=file` note like any other override.
+
+`ctx` comes from a fixed per-profile table: ctx is the per-profile table value and is not read from
+the environment, so `LLAMA_CPP_*_CTX_SIZE` never changes this output — the `all` view has to report
+the ctx of the profile it is showing, not of the machine running the command. A rel starting with
+`Qwen3.6-35B-A3B-GGUF/` or `Qwen3.5-27B-GGUF/` uses the qwen table: 16384 for `mac-mini-16g`,
+32768 for `balanced`, 65536 for `macbook-pro-48g`, 131072 for `large-128g`. Every other rel uses
+the gemma table: 16384, 24576, 32768 and 65536 for the same four profiles, which is why a promoted
+custom rel shows a gemma-sized ctx.
+
+Under each row, an `hf=` line is indented 13 spaces and reads
+`hf=repo=<repo> downloads=<downloads> likes=<likes> updated=<updated> task=<task> file=<file>`,
+with `n/a` standing in for any field the payload lacks (`summaryForRel`,
+`packages/core/src/hf.ts`). It prints only when the rel has a catalog repo and model info was
+fetched or read from the cache, so no `hf=` line prints when the rel has no catalog repo (an
+off-catalog rel), or when the lookup is disabled or nothing was fetched or cached.
+`LOCAL_AI_RECOMMENDATIONS_SOURCE` set to `off`, `none`, `local`, `false`, `FALSE` or `0` disables
+the lookup, cached entries included, and the cache TTL is `LOCAL_AI_HF_CACHE_TTL_SECONDS`.
+
+With `--node` (or `-n`) the same blocks come from the target agent. The CLI checks `isLocalDispatch`
+(`packages/cli/src/dispatcher.ts`) and, when the effective node is not a local node, queries the
+`recommendations` procedure (`packages/remote/src/router.ts`), whose input defaults to `current`,
+then prints the returned rows in the format above. The effective node is either the explicit
+`--node` or the current context's `defaultNode`, so the agent path runs whenever the effective node
+is not a local node, whether from an explicit `--node` or from the current context's `defaultNode`.
+A node counts as local when the current context's cluster lists it with an endpoint equal to
+`LOCAL_NODE_ENDPOINT`, or, when the context or cluster does not list it, when it is named `local`;
+a node named anything else whose endpoint is `LOCAL_NODE_ENDPOINT` stays on the local path.
+`current`, the fallback, the presets and the HF lookup then resolve on that node, so the rows
+describe that machine rather than the one the command was typed on.
+
 ### Reading the qualification flag in bench show, history and compare
 
 `llamactl bench show <target>` reads the target rel's effective stage through
