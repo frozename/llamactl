@@ -163,6 +163,7 @@ describe("callViaTunnelRelay response body caps", () => {
     const prefix = "tunnel-relay 500: ";
     expect(message.startsWith(prefix)).toBe(true);
     expect(message.length).toBeLessThanOrEqual(prefix.length + ERR_CAP);
+    expect(message).toBe(prefix + "x".repeat(ERR_CAP));
     expect(pulled.pulls()).toBeLessThanOrEqual(1 + Math.ceil(ERR_CAP / 65536));
     expect(pulled.cancelled()).toBe(true);
   });
