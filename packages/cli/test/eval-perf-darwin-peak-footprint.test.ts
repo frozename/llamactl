@@ -230,16 +230,17 @@ describe("#521 eval perf darwin peak RSS", () => {
     expect(fake.calls).toContainEqual({ pid: 4242, flavor: 4, byteLength: 296 });
   });
 
-  test("C2 a failed V4 rusage call records the no-sample reason", async () => {
-    // Kills: coercing a failed rusage call to 0.
+  test("C2 a failed V4 rusage call records the rusage failure reason", async () => {
+    // Kills: coercing a failed rusage call to 0 or flattening it to no sample.
     const fake = createRusageFake(-1);
     installPerfSeams(fake.procPidRusage);
     const dbPath = join(tmp, "perf.sqlite");
+    const reason = "peak-RSS reader failed: proc_pid_rusage(4242, RUSAGE_INFO_V4) returned -1";
 
     const { result, stdout } = await runPerf(dbPath);
 
     expect(result).toBe(0);
-    expect(stdout).toContain("peak-RSS reader returned no sample");
+    expect(stdout).toContain(reason);
     const db = new Database(dbPath, { readonly: true });
     try {
       const rows = listPerfRuns(db, { run_id: "r1" });
@@ -247,7 +248,7 @@ describe("#521 eval perf darwin peak RSS", () => {
       expect(byName.get("peak_rss_bytes")).toEqual({
         status: "unavailable",
         value: null,
-        reason: "peak-RSS reader returned no sample",
+        reason,
       });
     } finally {
       db.close();

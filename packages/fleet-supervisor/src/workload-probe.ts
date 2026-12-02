@@ -2,6 +2,8 @@ import { omitUndefined } from "@llamactl/core/object";
 
 import type { CompletionProbeConfig } from "./completion-probe.js";
 
+import { readBoundedText } from "./peer-fetch.js";
+
 export interface WorkloadTarget {
   name: string;
   endpoint: string;
@@ -60,6 +62,10 @@ export interface WorkloadProbeResult {
   created: number | null;
   consecutiveErrors: number;
 }
+
+// #367: a probe must never buffer an unbounded /v1/models body; the read is
+// capped like the peer snapshot read in peer-fetch.ts.
+export const WORKLOAD_PROBE_MODELS_MAX_BYTES = 2 * 1024 * 1024;
 
 export class InvalidEndpointError extends Error {
   constructor(message: string) {
@@ -179,6 +185,29 @@ export function redactEndpoint(endpoint: string): string {
   }
 }
 
+interface WorkloadModelsBody {
+  data: { id: string; created?: number }[];
+}
+
+/**
+ * #367: read /v1/models under a hard byte cap. A non-OK response releases its
+ * body instead of leaving the transfer running and reads as null; an over-cap or
+ * unreadable body throws, which the probe reports as a models fetch failure.
+ */
+async function readModelsBody(
+  endpoint: string,
+  fetchFn: typeof globalThis.fetch,
+  request: RequestInit,
+): Promise<WorkloadModelsBody | null> {
+  const modelsRes = await fetchFn(`${endpoint}/v1/models`, request);
+  if (!modelsRes.ok) {
+    await modelsRes.body?.cancel().catch(() => undefined);
+    return null;
+  }
+  const text = await readBoundedText(modelsRes, WORKLOAD_PROBE_MODELS_MAX_BYTES, "/v1/models body");
+  return JSON.parse(text) as WorkloadModelsBody;
+}
+
 export async function probeWorkload(
   target: WorkloadTarget,
   opts: WorkloadProbeOptions = {},
@@ -220,6 +249,9 @@ export async function probeWorkload(
     // llama-server expose /health, so a single probe covers both.
     const healthRes = await fetchFn(`${target.endpoint}/health`, request);
     const latency = Date.now() - start;
+    // The status is all /health contributes; reading the body would buffer it and
+    // discarding without cancelling leaves the transfer running (#367).
+    await healthRes.body?.cancel().catch(() => undefined);
 
     if (!healthRes.ok) {
       clearTimeout(timer);
@@ -241,9 +273,8 @@ export async function probeWorkload(
       // endpoint that returns /health fast then stalls /v1/models would
       // otherwise hang the tick. The controller.signal is the same so the
       // outer timeout aborts both.
-      const modelsRes = await fetchFn(`${target.endpoint}/v1/models`, request);
-      if (modelsRes.ok) {
-        const body = (await modelsRes.json()) as { data: { id: string; created?: number }[] };
+      const body = await readModelsBody(target.endpoint, fetchFn, request);
+      if (body) {
         models = body.data.map((m) => m.id);
         // A workload serves one server; its model objects share the server's
         // `created`. Take the max, but only trust it as a boot token once two
