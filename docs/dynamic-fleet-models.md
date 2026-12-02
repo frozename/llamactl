@@ -1032,6 +1032,104 @@ after its workload was created is flagged on the next call, and lifting the pin 
 Coverage: `packages/cli/test/candidate-compare-qualification.test.ts` and
 `packages/mcp/test/workload-list-qualification-tool.test.ts`.
 
+### Reading `llamactl candidate test` output and refusals
+
+Part of #522. `llamactl candidate test <hf-repo> [gguf-file] [profile] [--json]`
+(`packages/cli/src/commands/candidate.ts`) is one pipeline, `candidateTest`
+(`packages/core/src/candidateTest.ts`), in a fixed order: `pickCandidateFile` resolves the
+file — a supplied `gguf-file` is used verbatim, otherwise the HF file list is filtered to
+usable GGUF siblings and ranked by the machine profile `[profile]` overrides; then, when the
+rel is in no catalog row, `addCurated` appends a custom row with scope `candidate`; then
+`pullRepoFile` pulls the file plus its mmproj sibling; then the preset step; then the vision
+step; then a `benchCompare` filtered to the class of the candidate row, or `all` when that row
+is gone, whose tuned rows carry the flag described in
+[Reading the qualification flag in candidate test and workload.list](#reading-the-qualification-flag-in-candidate-test-and-workloadlist).
+
+The order is what keeps the row: the candidate row stays after a failed pull, because the add
+happens before the pull and nothing takes it back afterwards, so the rel shows in
+`catalog list`. Because the row has scope `candidate`, `llamactl uninstall <rel>` removes it
+without `--force`: `packages/core/src/uninstall.ts` refuses only a non-candidate scope. The
+add is skipped whenever a row already exists, so a re-run reports `curated_added=no`.
+
+A summary prints only for a success result (`formatCandidateSummary`): `rel=<rel>`, then
+`machine=<machine> mode=<mode> ctx=<ctx> build=<build>` — the tuned-profile key, from
+`machineLabel`, `defaultModeForRel`, `ctxForModel` and `resolveBuildId` — then
+`curated_added=yes|no`, then `pull_code=<code> wasMissing=<bool>`, where `mmproj=<file>` is
+optional and shares that line only when the repo has a projector sibling. `pull_code` is
+always 0 in a printed summary: a non-zero pull returns the error first, so the pull line never
+carries a failing code. Then one of `preset: profile=<p> gen_tps=<g> prompt_tps=<p>` or
+`preset skipped: <reason>`, then one of `vision: load_ms=` — followed by `encode_ms=`,
+`prompt_tps=` and `gen_tps=` — or `vision skipped: <reason>`, then a blank line, `compare:`
+and the compare table. Only the summary is written to stdout: the `hf download` and bench
+subprocess output, including the `$ hf download ...` command line, is forwarded to stderr by
+`forwardStream`, so `--json` output stays pipeable while that log scrolls past.
+
+The preset step (`runPresetStep`) answers in this order: `llama-bench binary not found: <path>`
+when `llama-bench` is not under `LLAMA_CPP_BIN`; then `Reusing tuned profile for <rel>
+(mode=<mode> ctx=<ctx> build=<build>)` when a tuned record already covers
+(machine, rel, mode, ctx, build); then the exclusive-group launch refusal text, when the
+injected `launchRefusal` gate (#517) reports the rel's residency group occupied. The CLI
+passes `benchLaunchRefusal` and the agent passes its own copy
+(`packages/remote/src/router.ts`), both reading that node's residency store, so a refusal
+never starts `llama-bench`. `LLAMA_CPP_AUTO_TUNE_ON_PULL` is not consulted: that knob gates
+the auto-tune after a plain `llamactl pull`, and here the bench was asked for by name. A bench
+that launches and fails is not a skip — a failed `benchPreset` ends the whole run with an
+error, and no vision step, compare table or summary follows.
+
+The vision step (`runVisionStep`) answers in this order:
+`Not multimodal (class=<class|unknown>)`, where `<class>` is the candidate row's class and
+`unknown` when it has none; then `llama-mtmd-cli binary not found: <path>`; then
+`LLAMA_CPP_AUTO_BENCH_VISION=off`; then `No local mmproj sibling for <rel>`; then
+`Reusing vision bench record for <rel>` when (machine, rel, build) is already benched; then
+the same exclusive-group launch refusal. A freshly pulled rel often lands its projector before
+the classifier knows it is multimodal, so a local mmproj counts as multimodal and wins even
+when the catalog class is not multimodal. Unlike the preset step, a failed bench here never
+ends the run: a vision failure becomes a `vision skipped:` reason and the run continues to the
+compare table.
+
+Three results end the run before any bench: `Unable to resolve a candidate file for <repo>`,
+when no file was given and HF model-info is unreachable or leaves nothing eligible; an
+`addCurated` refusal passed through verbatim, which is how the `llamactl catalog add` errors
+reach the operator; and `Pull failed (code=<n>) for <rel>`, where `<n>` is the
+`hf download` exit code. `runTest` prints each one as the bare message on stderr, or as
+`{"error": ...}` on stdout when `--json` was given, and exits 1.
+
+`parseCandidateTestArgs` scans left to right, so `--json` may sit anywhere and `-h`/`--help`
+anywhere in the args prints the full `llamactl candidate` usage on stdout and exits 0 — unless
+an unknown `--` flag seen earlier wins, because the first other argument starting with `--`
+prints `Unknown flag: <arg>` on stderr and exits 1. Only a double dash opens a flag, so
+single-dash arguments other than `-h` are positionals and `-x` is taken as the repo.
+`candidate test` with no repo prints
+`Usage: llamactl candidate test <hf-repo> [gguf-file] [profile] [--json]`
+on stderr and exits 1 — that one line, not the parent usage block. Only the first three
+positionals are read, as repo, file and profile, and positionals after the third are ignored.
+The parent (`runCandidate`) sends `test` here; `llamactl candidate` with no subcommand prints
+that same usage on stdout but exits 1, `help`/`-h`/`--help` exit 0, and any other word prints
+`Unknown candidate subcommand: <sub>` on stderr, then a blank line and the usage, and exits 1.
+
+On success `--json` prints the result unchanged on stdout with exit 0: the same fields the
+summary shows, plus the two step objects with their `ran`, `reason` and `result` and the raw
+compare rows; without it the summary prints, also with exit 0. An error keeps the stream
+contract: `{"error": ...}` on stdout with exit 1 under `--json`, and without `--json` the
+error goes to stderr.
+
+The same pipeline runs on another node with `--node` through the `candidateTestRun`
+subscription (`packages/remote/src/router.ts`), whose input is a non-empty `repo` plus an
+optional `file` and `profile`, and which forwards the same pull and bench events for the CLI
+to print on stderr. No error result ever comes back on that path: `candidateTestRun` throws on
+an error result, so the subscription rejects and the CLI prints
+`candidate test: remote call to '<node>' failed: <message>` on stderr and exits 1, even with
+`--json`. There is no JSON error and no summary from a remote failure, and `<message>` is the
+pipeline message named above. Nothing on the machine that ran the command changes: the row,
+the pull and the bench records all land on the target node.
+
+Coverage:
+`packages/core/test/docs/dynamic-fleet-models/522-candidate-test-output-refusals.test.ts`
+pins every literal above to `parseCandidateTestArgs`, `runTest`, `runCandidate`,
+`formatCandidateSummary`, `candidateTest`, `runPresetStep`, `runVisionStep` and
+`candidateTestRun`, and runs `candidateTest` hermetically with a stubbed `hf` runner and an
+empty `LLAMA_CPP_BIN`.
+
 ### Reading the qualification flag in get workloads
 
 Since #1126 (Part of #518), `llamactl get workloads` reads this node's routing stages
