@@ -255,3 +255,28 @@ describe("#522 load and prefill metrics (#781)", () => {
     expect(/\.ts:\d/.test(sec)).toBe(false);
   });
 });
+
+describe("#522 token-exact prompt construction failure reasons", () => {
+  const runnerSrc = readOrEmpty(join(REPO, "packages/eval/src/perf/runner.ts"));
+  const buildBody = enclosingBody(runnerSrc, "async function buildTokenExactPrompt(");
+  const sec = flat(sectionBody(/^### Load and prefill metrics for an arm/) ?? "");
+
+  // Kills: collapsing either token-exact construction failure into the
+  // bare reason, or omitting the function citation from the doc.
+  test("token-exact failures name the tokenizer mismatch", () => {
+    for (const needle of [
+      "the tokenizer split a ${String(fillerWords)}-word filler into ${String(first.length)} tokens, fewer than the ${String(tokens)}-token target",
+      "the first ${String(tokens)} token pieces re-tokenize to ${String(second.length)} tokens",
+    ]) {
+      expect(buildBody, needle).toContain(needle);
+    }
+    for (const needle of [
+      "`could not build a token-exact prompt: the tokenizer split a <words>-word filler into <n> tokens, fewer than the <target>-token target`",
+      "`could not build a token-exact prompt: the first <target> token pieces re-tokenize to <n> tokens`",
+      "(`buildTokenExactPrompt`, `packages/eval/src/perf/runner.ts`)",
+    ]) {
+      expect(sec, needle).toContain(needle);
+    }
+    expect(sec).not.toMatch(/\.ts:\d/);
+  });
+});
