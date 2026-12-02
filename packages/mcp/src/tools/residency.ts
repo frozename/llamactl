@@ -472,35 +472,13 @@ function registerResidencyReleaseSession(server: McpServer): void {
   );
 }
 
-/**
- * Reads the installed session registry for the dry-run preview only: it never
- * releases, drains or unloads, and a registry that throws is reported in the
- * preview rather than failing it (#520).
- */
-function previewForceUnloadSessions(workload: string): {
-  wouldReleaseSessions: string[] | null;
-  sessionsDetail?: string;
-} {
-  const registry = currentSessionRefcounts();
-  if (!registry) return { wouldReleaseSessions: [] };
-  try {
-    return { wouldReleaseSessions: registry.activeSessions(workload) };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return {
-      wouldReleaseSessions: null,
-      sessionsDetail: `session registry could not list sessions for ${workload} (${msg})`,
-    };
-  }
-}
-
 function registerResidencyForceUnload(server: McpServer): void {
   server.registerTool(
     "llamactl.residency.forceUnload",
     {
       title: "Force-unload a workload through the lease fence",
       description:
-        "Operator override of the stop fence: revokes any active leases on the workload, unloads it and audits the action as an operator override ('operator: <reason>'). Destructive — in-flight requests are aborted. `confirm: true` is required. `dryRun: true` previews the target without revoking anything. An idle unload (no leases held) writes no lease audit row. It also drops every session bound to the workload (the override for the stop fence's SessionsActive refusal) and lists their ids in `releasedSessions`. `dryRun: true` lists the session registry's current bindings for the workload in `wouldReleaseSessions` without releasing anything ([] when no session registry is installed; null with `sessionsDetail` when the registry cannot be read); the real call still refuses and releases nothing on Unavailable, UnknownWorkload, DrainInProgress or AlreadyUnloaded. To drop one binding without unloading, use llamactl.residency.releaseSession.",
+        "Operator override of the stop fence: revokes any active leases on the workload, unloads it and audits the action as an operator override ('operator: <reason>'). Destructive — in-flight requests are aborted. `confirm: true` is required. `dryRun: true` sends the read-only residencyForceUnloadPreview query instead (confirm is not required): it returns kind, currentEpoch, wouldRevoke (the lease ids the real call would revoke) and wouldReleaseSessions ([] when no session registry is installed) with dryRun: true, or the same Unavailable, UnknownWorkload, DrainInProgress and AlreadyUnloaded refusals the real call returns, as isError; a session registry that cannot list sessions refuses the preview as Unavailable. It never drains, revokes leases, releases sessions or stops anything, and the real call refuses and releases nothing on those refusals. An idle unload (no leases held) writes no lease audit row. It also drops every session bound to the workload (the override for the stop fence's SessionsActive refusal) and lists their ids in `releasedSessions`. To drop one binding without unloading, use llamactl.residency.releaseSession.",
       inputSchema: {
         workload: z.string().min(1).describe("metadata.name of the ModelRun or ModelHost."),
         reason: z
@@ -517,17 +495,17 @@ function registerResidencyForceUnload(server: McpServer): void {
     async (input) => {
       const { workload, reason, confirm, dryRun } = input;
       if (dryRun) {
+        const result = await router
+          .createCaller({})
+          .residencyForceUnloadPreview({ workload, reason });
         appendAudit({
           server: SERVER_SLUG,
           tool: "llamactl.residency.forceUnload",
-          input: { dryRun, workload, reason },
+          input: { dryRun: true, workload, reason },
           dryRun: true,
+          result,
         });
-        return toTextContent({
-          dryRun: true,
-          wouldForceUnload: { workload, reason },
-          ...previewForceUnloadSessions(workload),
-        });
+        return { ...toTextContent(result), ...(result.ok ? {} : { isError: true }) };
       }
       if (!confirm) {
         return {
