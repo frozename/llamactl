@@ -104,12 +104,23 @@ export function registerReadTools(server: McpServer): void {
     {
       title: "Local llama-server status",
       description:
-        'Return the control plane\'s local llama-server state: up/down, running rel, PID, endpoint, and extraArgs. Operators use this alongside workload.list to reconcile "what the manifest wants" against "what is actually serving".',
+        'Return the control plane\'s local llama-server state: up/down, running rel, PID, endpoint, and extraArgs. Operators use this alongside workload.list to reconcile "what the manifest wants" against "what is actually serving". When the running rel\'s routing stage (catalog stage with qualification pin/applied overrides, #518) is experimental or degraded, the result also carries `qualificationStage`: an experimental rel is served only on an exact model pin, and a degraded one is served but ranked behind healthy routes. Other results are unchanged.',
       inputSchema: {
         workload: z.string().min(1).describe("Name of the ModelRun workload to inspect."),
       },
     },
-    async ({ workload }) => toTextContent(await serverMod.serverStatus({ name: workload })),
+    async ({ workload }) => {
+      const status = await serverMod.serverStatus({ name: workload });
+      const stage =
+        status.rel === null
+          ? undefined
+          : workloadRuntime.catalogQualificationStages(envMod.resolveEnv()).get(status.rel);
+      return toTextContent(
+        stage === "experimental" || stage === "degraded"
+          ? { ...status, qualificationStage: stage }
+          : status,
+      );
+    },
   );
 
   server.registerTool(
