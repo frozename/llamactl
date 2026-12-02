@@ -44,21 +44,26 @@ function benchedRow(rel: string, qualificationStage?: unknown): BenchInputRow {
   };
 }
 
-function responses(
-  overrides: { promotions?: unknown; bench?: BenchInputRow[] } = {},
-): Record<string, unknown> {
+type AuditOverrides = {
+  promotions?: unknown;
+  bench?: BenchInputRow[];
+  workloads?: unknown[];
+};
+
+function responses(overrides: AuditOverrides = {}): Record<string, unknown> {
   return {
     "llamactl.node.ls": { context: null, cluster: null, nodes: [] },
     "llamactl.promotions.list": overrides.promotions ?? [],
-    "llamactl.workload.list": { count: 0, workloads: [] },
+    "llamactl.workload.list":
+      overrides.workloads === undefined
+        ? { count: 0, workloads: [] }
+        : { count: overrides.workloads.length, workloads: overrides.workloads },
     "llamactl.server.status": { state: "down" },
     "llamactl.bench.compare": overrides.bench ?? [],
   };
 }
 
-async function runAudit(
-  overrides: { promotions?: unknown; bench?: BenchInputRow[] } = {},
-): Promise<RunbookResult> {
+async function runAudit(overrides: AuditOverrides = {}): Promise<RunbookResult> {
   const { client } = makeClient(responses(overrides));
   return await runRunbook(
     "audit-fleet",
@@ -211,6 +216,11 @@ describe("audit-fleet qualificationStage reporting", () => {
       experimental: 0,
       degraded: 0,
     });
+    expect(stepResult(result, "llamactl.workload.list")).toEqual({
+      count: 0,
+      experimental: 0,
+      degraded: 0,
+    });
     expect(stepResult(result, "llamactl.bench.compare")).toEqual({
       inspected: rows.length,
       installedAndBenched: rows.length,
@@ -223,5 +233,68 @@ describe("audit-fleet qualificationStage reporting", () => {
     expect(auditFleet.description).toContain("qualificationStage");
     expect(auditFleet.description).toContain("experimental");
     expect(auditFleet.description).toContain("degraded");
+    expect(auditFleet.description).toContain(
+      "promotions, workload.list and bench.compare steps count experimental and degraded rows",
+    );
+  });
+
+  test("Q8: workload.list counts experimental and degraded rows while summary.workloads passes through unchanged", async () => {
+    const workloads = [
+      {
+        name: "experimental",
+        node: "gpu1",
+        rel: "experimental/model.gguf",
+        gateway: false,
+        status: null,
+        qualificationStage: "experimental",
+      },
+      {
+        name: "degraded-a",
+        node: "gpu1",
+        rel: "degraded/model-a.gguf",
+        gateway: false,
+        status: null,
+        qualificationStage: "degraded",
+      },
+      {
+        name: "degraded-b",
+        node: "gpu1",
+        rel: "degraded/model-b.gguf",
+        gateway: false,
+        status: null,
+        qualificationStage: "degraded",
+      },
+      {
+        name: "validated",
+        node: "gpu1",
+        rel: "validated/model.gguf",
+        gateway: false,
+        status: null,
+        qualificationStage: "validated",
+      },
+      {
+        name: "numeric",
+        node: "gpu1",
+        rel: "numeric/model.gguf",
+        gateway: false,
+        status: null,
+        qualificationStage: 7,
+      },
+      {
+        name: "unstaged",
+        node: "gpu1",
+        rel: "unstaged/model.gguf",
+        gateway: false,
+        status: null,
+      },
+    ];
+    const result = await runAudit({ workloads });
+
+    expect(stepResult(result, "llamactl.workload.list")).toEqual({
+      count: 6,
+      experimental: 1,
+      degraded: 2,
+    });
+    expect((result.summary as { workloads: unknown[] }).workloads).toEqual(workloads);
   });
 });

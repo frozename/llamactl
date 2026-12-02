@@ -1683,8 +1683,10 @@ cover installed+benched rows only. The `llamactl.promotions.list` step
 result is `count`, `experimental` and `degraded`. `summary.promotions`
 passes the tool rows through unchanged, with the `qualificationStage` that
 `flagPromotionStages` (`packages/core/src/presets.ts`) set. The
-`llamactl.workload.list` step result is `{ count }` only, with no stage
-counts. `summary.workloads` passes the rows through with the key that
+`llamactl.workload.list` step result is `count`, `experimental` and
+`degraded`; the two counts are taken over the tool rows' `qualificationStage`,
+narrowed by `routingFlag`, so a ModelRun that targets an alias (not flagged by
+the tool) is not counted. `summary.workloads` passes the rows through with the key that
 `withQualificationStage` (`packages/mcp/src/tools/shared.ts`, applied in
 `packages/mcp/src/tools/reads.ts`) added.
 
