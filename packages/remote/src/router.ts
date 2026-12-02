@@ -169,6 +169,7 @@ import {
   type IdleEvictRow,
   type IdleEvictStopResult,
   mergeResidencyLeaseAudit,
+  nodeRunKnobScopeWarnings,
   type ResidencyPlan,
   runIdleEviction,
 } from "./residency/procedures.js";
@@ -3604,6 +3605,8 @@ export const router = t.router({
     const ratioKnob = effectiveResidencyPolicy(node?.spec.residency).knobs.find(
       (k) => k.name === "safetyMarginRatio",
     );
+    // Part of #519: advisory only.
+    const knobScopeWarnings = nodeRunKnobScopeWarnings(input.node, nodeRuns);
     // Part of #519: advisory only — an explicit spec.budget.memoryGiB makes
     // safetyMarginRatio inert; nothing is refused and the budget is unchanged.
     const inertKnobWarnings = node !== undefined ? nodeRunInertKnobWarnings(node) : [];
@@ -3617,6 +3620,7 @@ export const router = t.router({
         value: ratioKnob?.value ?? DEFAULT_RESIDENCY_POLICY.safetyMarginRatio,
         defaulted: ratioKnob?.defaulted ?? true,
       },
+      ...(knobScopeWarnings.length > 0 ? { knobScopeWarnings } : {}),
       ...(inertKnobWarnings.length > 0 ? { inertKnobWarnings } : {}),
       reserved,
       workloads,
@@ -3886,7 +3890,8 @@ export const router = t.router({
       }
       const rawNodeName = process.env["LLAMACTL_NODE_NAME"]?.trim() ?? "";
       const servingNode = rawNodeName === "" ? null : rawNodeName;
-      const nodeRun = nodeRunStoreMod.listNodeRuns().find((n) => n.metadata.name === input.node);
+      const nodeRuns = nodeRunStoreMod.listNodeRuns();
+      const nodeRun = nodeRuns.find((n) => n.metadata.name === input.node);
       const leaseProbe = idleEvictLeaseProbe();
       const nowMs = Date.now();
       const idleEviction = buildIdleEvictionSnapshot({
@@ -3903,6 +3908,7 @@ export const router = t.router({
         sessions: currentSessionRefcounts(),
         nowMs,
         targets: input.targets ?? null,
+        knobScope: { node: input.node, nodeRuns },
         stop: (workload, kind) => evictIdleStop(workload, kind),
       });
       if (!result.ok || !result.dryRun) {

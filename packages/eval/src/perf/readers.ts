@@ -58,8 +58,10 @@ export interface PerfHostReaderOptions {
  *
  * Linux reads `/proc/<pid>/io` and `VmHWM`. macOS reads both through
  * `proc_pid_rusage`: I/O with `RUSAGE_INFO_V2`, peak RSS with
- * `RUSAGE_INFO_V4`'s `ri_lifetime_max_phys_footprint`. Any other platform gets
- * no reader and names the platform in its reason.
+ * `RUSAGE_INFO_V4`'s `ri_lifetime_max_phys_footprint`. A failed /proc read
+ * or `proc_pid_rusage` call propagates its error; unparseable /proc text or
+ * undecodable rusage data resolves null. Any other platform gets no reader
+ * and names the platform in its reason.
  *
  * This function never sets `gtt` — GTT stays caller-injected
  * (probeGpuGtt lives in fleet-supervisor, which eval does not
@@ -104,31 +106,29 @@ export function createPerfHostReaders(opts: PerfHostReaderOptions): {
 
   // macOS: /proc is absent, so proc_pid_rusage supplies both counters: the
   // disk I/O bytes through RUSAGE_INFO_V2 and the lifetime peak physical
-  // footprint (macOS's own peak-memory accounting) through RUSAGE_INFO_V4.
+  // footprint (macOS's own peak-memory accounting) through RUSAGE_INFO_V4. A
+  // throwing call or non-zero return propagates; undecodable counter data
+  // resolves null.
   if (platform === "darwin") {
     const call = opts.procPidRusage ?? defaultProcPidRusage();
     readers.io = async (): Promise<IoByteCounts | null> => {
       const pid = livePid();
-      try {
-        const buffer = new Uint8Array(RUSAGE_INFO_V2_SIZE);
-        const rc = await call(pid, RUSAGE_INFO_V2, buffer);
-        if (rc !== 0) return null;
-        const counts = decodeRusageInfoV2Io(buffer);
-        return counts === null ? null : rusageIo(counts);
-      } catch {
-        return null;
+      const buffer = new Uint8Array(RUSAGE_INFO_V2_SIZE);
+      const rc = await call(pid, RUSAGE_INFO_V2, buffer);
+      if (rc !== 0) {
+        throw new Error(`proc_pid_rusage(${String(pid)}, RUSAGE_INFO_V2) returned ${String(rc)}`);
       }
+      const counts = decodeRusageInfoV2Io(buffer);
+      return counts === null ? null : rusageIo(counts);
     };
     readers.peakRss = async (): Promise<number | null> => {
       const pid = livePid();
-      try {
-        const buffer = new Uint8Array(RUSAGE_INFO_V4_SIZE);
-        const rc = await call(pid, RUSAGE_INFO_V4, buffer);
-        if (rc !== 0) return null;
-        return decodeRusageInfoV4LifetimeMaxFootprint(buffer);
-      } catch {
-        return null;
+      const buffer = new Uint8Array(RUSAGE_INFO_V4_SIZE);
+      const rc = await call(pid, RUSAGE_INFO_V4, buffer);
+      if (rc !== 0) {
+        throw new Error(`proc_pid_rusage(${String(pid)}, RUSAGE_INFO_V4) returned ${String(rc)}`);
       }
+      return decodeRusageInfoV4LifetimeMaxFootprint(buffer);
     };
     return { readers, reasons };
   }
@@ -142,8 +142,8 @@ export function createPerfHostReaders(opts: PerfHostReaderOptions): {
   }
 
   // Linux: wire up readers that delegate to parseProcIo / parseVmHwm. A
-  // rejected /proc read propagates with its original error, so the suite
-  // records the read error; unparseable text returns null.
+  // rejected /proc read propagates with its original error, as a failed
+  // proc_pid_rusage call does on macOS; unparseable text returns null.
   readers.io = async (): Promise<IoByteCounts | null> => {
     const pid = livePid();
     return parseProcIo(await readFile(`/proc/${String(pid)}/io`));
