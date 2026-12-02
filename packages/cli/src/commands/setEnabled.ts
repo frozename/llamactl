@@ -32,9 +32,10 @@ export interface SetEnabledResult {
   /**
    * Part of #519: the advisory `nodeRunKnobScopeMismatch` texts for the
    * manifest's `spec.node`. Advisory only — admission, the exit code and the
-   * message are untouched. Computed on first read, so a caller that never reads
-   * it (the supervisor executor) costs no NodeRun listing, and absent as a key
-   * entirely when there are none.
+   * message are untouched. Computed on first read of the key (or an `in` check
+   * or key enumeration), so a caller that never reads it (the supervisor
+   * executor) costs no NodeRun listing, and absent as a key entirely when
+   * there are none.
    */
   warnings?: string[];
 }
@@ -147,24 +148,42 @@ async function applyModelHostManifest(
   };
 }
 
-// Part of #519: the accessor runs the thunk at most once and reads as no key at
-// all when there is nothing to warn about, so a clean enable result stays
-// byte-exact and any JSON body keeps its shape.
+// Part of #519: the thunk runs at most once, on the first read of `warnings`,
+// an `in` check for it, or a key enumeration (Object.keys, a spread, JSON).
+// A non-empty list then becomes a plain own data property; an empty one leaves
+// no key at all, so a clean enable result stays byte-exact and any JSON body
+// keeps its shape. Until then nothing is listed.
 function withWarnings(
   result: SetEnabledResult,
   compute: (() => string[]) | undefined,
 ): SetEnabledResult {
   if (compute === undefined) return result;
-  let computed: string[] | undefined;
-  Object.defineProperty(result, "warnings", {
-    configurable: true,
-    enumerable: true,
-    get: (): string[] | undefined => {
-      computed ??= compute();
-      return computed.length > 0 ? computed : undefined;
+  let pending: (() => string[]) | undefined = compute;
+  const materialize = (): void => {
+    if (pending === undefined) return;
+    const run = pending;
+    pending = undefined;
+    const warnings = run();
+    if (warnings.length > 0) result.warnings = warnings;
+  };
+  return new Proxy(result, {
+    get: (target, key, receiver): unknown => {
+      if (key === "warnings") materialize();
+      return Reflect.get(target, key, receiver);
+    },
+    has: (target, key): boolean => {
+      if (key === "warnings") materialize();
+      return Reflect.has(target, key);
+    },
+    ownKeys: (target): (string | symbol)[] => {
+      materialize();
+      return Reflect.ownKeys(target);
+    },
+    getOwnPropertyDescriptor: (target, key): PropertyDescriptor | undefined => {
+      if (key === "warnings") materialize();
+      return Reflect.getOwnPropertyDescriptor(target, key);
     },
   });
-  return result;
 }
 
 function failureResult(verb: string, failure: ApplyFailure): SetEnabledResult {

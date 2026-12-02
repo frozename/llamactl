@@ -345,6 +345,51 @@ describe("llamactl enable NodeRun knob-scope warnings (#519)", () => {
     expect(result).toEqual({ code: 0, message: "enabled modelrun/gemma-qa\n" });
   });
 
+  test("G4: an enabled ModelRun with no warnings carries no warnings key", async () => {
+    saveWorkload(makeManifest(false), workloadsDir);
+
+    const result = await setWorkloadEnabledWithDeps(
+      "gemma-qa",
+      true,
+      enableDeps(inertNodeRunFixtures()),
+    );
+
+    expect(result.code).toBe(0);
+    expect("warnings" in result).toBe(false);
+    expect(Object.keys(result)).not.toContain("warnings");
+    expect(Object.keys(result).sort()).toEqual(["code", "message"]);
+  });
+
+  test("EF: a throwing NodeRun listing leaves enable output exact with no warning", async () => {
+    const throwingDeps = {
+      ...deps(),
+      listNodeRuns: (): never => {
+        throw new Error("noderun listing failed");
+      },
+    } as unknown as SetEnabledDeps;
+    const runWith = async (
+      setDeps: SetEnabledDeps,
+    ): Promise<{ code: number; stdout: string; stderr: string }> => {
+      saveWorkload(makeManifest(false), workloadsDir);
+      stdoutText = "";
+      stderrText = "";
+      const code = await runEnableWithDeps(["gemma-qa"], {
+        setWorkloadEnabled: (name: string, enabled: boolean) =>
+          setWorkloadEnabledWithDeps(name, enabled, setDeps),
+      });
+      return { code, stdout: stdoutText, stderr: stderrText };
+    };
+
+    const failed = await runWith(throwingDeps);
+    const clean = await runWith(enableDeps([]));
+
+    expect(failed.code).toBe(clean.code);
+    expect(failed.code).toBe(0);
+    expect(failed.stdout).toBe(clean.stdout);
+    expect(failed.stdout).toBe("enabled modelrun/gemma-qa\n");
+    expect(failed.stderr).not.toContain("warning:");
+  });
+
   test("R1: enable prints injected warnings to stderr after a successful enable", async () => {
     const code = await runEnableWithDeps(["gemma-qa"], {
       setWorkloadEnabled: (() =>
@@ -441,6 +486,23 @@ describe("llamactl expose NodeRun knob-scope warnings (#519)", () => {
     expect(refusal).toBeGreaterThanOrEqual(0);
     expect(firstWarning).toBeLessThan(refusal);
     expect(secondWarning).toBeLessThan(refusal);
+  });
+
+  test("XF: a throwing NodeRun listing leaves expose output exact with no warning", async () => {
+    const clean = await runExposeCapture(EXPOSE_ARGS, []);
+    stdoutText = "";
+    stderrText = "";
+    const code = await runExposeWithDeps(EXPOSE_ARGS, {
+      ...exposeDeps([]),
+      listNodeRuns: (): never => {
+        throw new Error("noderun listing failed");
+      },
+    });
+
+    expect(code).toBe(clean.code);
+    expect(code).toBe(0);
+    expect(stdoutText).toBe(clean.stdout);
+    expect(stderrText).not.toContain("warning:");
   });
 
   test("XG: correctly scoped and infra-only NodeRuns print no expose warning", async () => {
