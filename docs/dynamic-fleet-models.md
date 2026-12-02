@@ -2548,6 +2548,118 @@ Coverage: `packages/cli/test/eval-perf-strict-flags.test.ts`. `perf-diff`
 applies the same contract with its own `perf-diff:` prefix, see
 [Comparing perf runs for an arm](#comparing-perf-runs-for-an-arm).
 
+### Eval run, report and leaderboard arguments and output
+
+`runEval` (`packages/cli/src/commands/eval.ts`) dispatches on the first
+argument: `run`, `report`, `leaderboard`, `perf` and `perf-diff`. Typed
+with no subcommand it prints the eval usage on stdout and exits 1.
+`help`, `-h` or `--help` prints the same usage on stdout and exits 0.
+Any other subcommand prints `Unknown eval subcommand: <subcommand>`, a
+blank line, then the usage, all on stderr, and exits 1. None of these
+carries a prefix, unlike the strict parser described in
+[Flag refusals for eval perf](#flag-refusals-for-eval-perf).
+
+`eval run <model>` takes the model as its first argument, and nothing
+else is positional (`runEvalRun`). With no model it writes the full eval
+usage to stderr and exits 1. Flags are read only after the model, so a
+second positional is neither a model nor a flag. `--url` and `--ub` take
+their value in the `--flag value` or `--flag=value` form
+(`parseEvalRunFlags`); every other token prints `Unknown flag: <arg>` on
+stderr with no prefix and exits 1. The first bad token wins, so
+`eval run <model> --typo --help` refuses instead of printing help.
+
+Neither valued flag validates what it was given. `--url` takes the next
+token verbatim, even one that starts with `--`, and never checks that it
+is a URL. A `--url` with no value, or `--url=` with an empty value, reads
+as no remote and falls back to a local spawn. Any `--ub` value other
+than `256` runs at 512, including a missing value: `--ub=25`, `--ub 256k`
+and a bare `--ub` all run the 512 unit budget. `--all` runs 256 and then
+512, in that order, in one run directory. `-h` and `--help` after the
+model print the usage on stdout and exit 0, while `eval run --help` reads
+`--help` as the model and never reaches that branch.
+
+`--node` is not an eval flag. `extractGlobalFlags`
+(`packages/cli/src/dispatcher.ts`) plucks `--node` out of argv in both
+the spaced and the `=` form before eval sees anything, but `-n` only in
+the spaced form: `splitEqFlag` splits on `=` only for arguments that
+start with `--`. `-n=<name>` therefore reaches `eval run`, which refuses
+it after the model with `Unknown flag: -n=<name>` and exits 1. When a
+global flag does name a node, `eval run` never dispatches to it: the run happens in the local
+CLI process and the node name is only a label stamped on the leaderboard
+row, `local` when unset. `eval leaderboard --node <name>` is not a filter
+either, for the same reason: it lists every node. Only
+`llamactl eval leaderboard -- --node <name>` filters, because the global
+scan stops at `--` and passes the rest through untouched.
+
+A local run launches inside the exclusive window, so the refusals in
+`runEvalRun` happen in a fixed order:
+
+1. The residency pre-launch gate, the `eval run: <refusal>` line of
+   step 8 of the runbook. It only reads the residency store, so it runs
+   before any filesystem write.
+2. `$DEV_STORAGE` must be set. Unset, it throws the verbatim message
+   `DEV_STORAGE is not set; run eval "$(bun packages/cli/src/bin.ts env --eval)" first`.
+   Neither `runEval` nor `main` in `packages/cli/src/bin.ts` catches it,
+   so the CLI exits non-zero with the unhandled error.
+3. `$DEV_STORAGE/eval/<run-ts>/` is created and `leaderboard.sqlite` is
+   opened read-write, which creates the file when none existed.
+4. For a local run only, in this order: `LLAMA_CPP_MODELS is not set`
+   (thrown), then `missing model: <path>` when the resolved file does not
+   exist (exit 1), then `LLAMA_CPP_BIN is not set` (exit 1). A `--url`
+   run skips all three because it spawns nothing.
+
+A run refused at step 4 leaves an empty run directory behind, plus a new
+empty `leaderboard.sqlite` when none existed. While that file holds no
+table, `eval leaderboard` and `eval report` fail with
+`attempt to write a readonly database`: both open it read-only and
+`queryRows` (`packages/eval/src/store/sqlite.ts`) begins with
+`CREATE TABLE IF NOT EXISTS`, which a read-only connection cannot run.
+It clears once any run reaches its first row write. With no file at all
+they fail with `unable to open database file`.
+
+Per unit budget, a local run spawns `$LLAMA_CPP_BIN/llama-server` on port
+18181 with a 20480 context, logging to `server-ub<ub>.log` in the run
+directory, and stops the server afterwards even when a sub-bench throws.
+The four sub-benches then run in order: throughput, tool calling, context
+retrieval, JSON output. Their result is one row upserted keyed on
+`(model, node, ub)`, so re-running the same model, node and unit budget
+replaces the row instead of adding another.
+
+Three things are written. `<model basename>-ub<ub>.json` in the run
+directory holds the raw sub-bench output and the row. The card goes to
+`docs/superpowers/specs/<YYYY-MM-DD>-model-eval-<model>.md`, a path
+relative to the current directory, not to the repository, and that path
+is what prints on stdout. `<YYYY-MM-DD>` is the UTC date of the run and
+`<model>` is the model basename without `.gguf`. With `--all` the same
+path prints twice and the 512 card replaces the 256 card, because both
+unit budgets compute the same name from the same run timestamp. With
+`--url` the card's source line reads `(remote: <url>)` where a GGUF path
+would be.
+
+`eval report <model>` (`runEvalReport`) rebuilds the card from the
+leaderboard and never touches a server. With no model it exits 1 and
+prints nothing. It opens `leaderboard.sqlite` read-only and takes the
+highest-composite row for that model across every node and both unit
+budgets. It still needs `LLAMA_CPP_MODELS` set, because the card's source
+line is rebuilt from the model rel, and it does not check that the file
+exists: a missing GGUF is reported as zero bytes. With no rows for the
+model it still writes a card, with no sub-bench sections, and exits 0.
+The card is dated today, not the date of the run it reports, so
+regenerating it later writes a different file. Its context-retrieval
+section is coarser than the run's: the 4096 depth repeats the 8k score,
+and 16k falls back to the 8k score when the row's 16k score is null.
+
+`eval leaderboard` (`runEvalLeaderboard`) prints a Markdown table with
+the columns model, node, ub, throughput_tps, tool_call_score,
+context_8k_score, context_16k_score, json_score, composite and asof, and
+a null 16k score reads `n/a`. There is no `--json` output, and unknown
+arguments are ignored rather than refused. The only other flag is
+`--sort-by`: given `--sort-by <field>`, it accepts any of the eleven row
+fields, including `ttft_ms`, which is stored but is not one of the
+columns. Any other value, or a missing one, falls back to
+composite. The order is always descending, then model, node and ub
+ascending, so `--sort-by ttft_ms` lists the slowest rows first.
+
 ### Scheduled perf suites for an arm
 
 A schedule is the recurring alternative to `eval perf` for an arm that is
