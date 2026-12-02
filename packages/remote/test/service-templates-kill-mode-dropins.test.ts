@@ -455,6 +455,126 @@ describe("renderSystemdKillModeGuard drop-in EnvironmentFile (#806)", () => {
   });
 });
 
+describe("renderSystemdKillModeGuard drop-in line continuations (#806)", () => {
+  test("C1: refuses scope off on a continuation of an Environment line", () => {
+    const dropIn = writeSingleDropIn(
+      "continuation.conf",
+      "[Service]\nEnvironment=FOO=1 \\\n  LLAMACTL_ENGINE_SCOPE=off\n",
+    );
+
+    expectScopeRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), dropIn);
+  });
+
+  test("C2: refuses scope off when the value starts on the continuation line", () => {
+    const dropIn = writeSingleDropIn(
+      "continuation.conf",
+      "[Service]\nEnvironment=\\\n  LLAMACTL_ENGINE_SCOPE=off\n",
+    );
+
+    expectScopeRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), dropIn);
+  });
+
+  test("C3: drops a comment line inside a continuation", () => {
+    const dropIn = writeSingleDropIn(
+      "continuation.conf",
+      "[Service]\nEnvironment=FOO=1 \\\n# note\n  LLAMACTL_ENGINE_SCOPE=off\n",
+    );
+
+    expectScopeRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), dropIn);
+  });
+
+  test("C4: refuses an EnvironmentFile path on a continuation line", () => {
+    const envPath = writeEnvFile("LLAMACTL_ENGINE_SCOPE=off\n");
+    const dropIn = writeSingleDropIn(
+      "continuation.conf",
+      `[Service]\nEnvironmentFile=\\\n  ${envPath}\n`,
+    );
+
+    expectEnvFileRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), envPath, dropIn);
+  });
+
+  test("C5: a later continued value re-enables scopes", () => {
+    const dropIn = writeSingleDropIn(
+      "continuation.conf",
+      "[Service]\nEnvironment=LLAMACTL_ENGINE_SCOPE=off\nEnvironment=FOO=1 \\\n  LLAMACTL_ENGINE_SCOPE=on\n",
+    );
+
+    expectGuardPassed(runKillModeGuard({ dropInPaths: [dropIn] }));
+  });
+
+  test("C6: refuses scope off across a CRLF continuation", () => {
+    const dropIn = writeSingleDropIn(
+      "continuation.conf",
+      "[Service]\r\nEnvironment=FOO=1 \\\r\n  LLAMACTL_ENGINE_SCOPE=off\r\n",
+    );
+
+    expectScopeRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), dropIn);
+  });
+
+  test("C7: an odd run of three backslashes is a continuation", () => {
+    const dropIn = writeSingleDropIn(
+      "continuation.conf",
+      "[Service]\nEnvironment=FOO=a\\\\\\\n  LLAMACTL_ENGINE_SCOPE=off\n",
+    );
+
+    expectScopeRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), dropIn);
+  });
+
+  test("K1: an even run of two backslashes is not a continuation", () => {
+    const dropIn = writeSingleDropIn(
+      "continuation.conf",
+      "[Service]\nEnvironment=FOO=a\\\\\nLLAMACTL_ENGINE_SCOPE=off\n",
+    );
+
+    expectGuardPassed(runKillModeGuard({ dropInPaths: [dropIn] }));
+  });
+
+  test("K2: an empty line ends a continuation", () => {
+    const dropIn = writeSingleDropIn(
+      "continuation.conf",
+      "[Service]\nEnvironment=FOO=1 \\\n\nLLAMACTL_ENGINE_SCOPE=off\n",
+    );
+
+    expectGuardPassed(runKillModeGuard({ dropInPaths: [dropIn] }));
+  });
+
+  test("K3: a Unit continuation does not pull Environment into the Service section", () => {
+    const dropIn = writeSingleDropIn(
+      "continuation.conf",
+      "[Unit]\nDescription=x \\\nEnvironment=LLAMACTL_ENGINE_SCOPE=off\n[Service]\n",
+    );
+
+    expectGuardPassed(runKillModeGuard({ dropInPaths: [dropIn] }));
+  });
+
+  test("K4: the re-check stays cgroup-only and ignores the C1 drop-in", () => {
+    const dropIn = writeSingleDropIn(
+      "continuation.conf",
+      "[Service]\nEnvironment=FOO=1 \\\n  LLAMACTL_ENGINE_SCOPE=off\n",
+    );
+
+    expectGuardPassed(runKillModeGuard({ dropInPaths: [dropIn], recheck: true }));
+  });
+
+  test("K5: a backslash followed by trailing whitespace is not a continuation", () => {
+    const dropIn = writeSingleDropIn(
+      "continuation.conf",
+      "[Service]\nEnvironment=FOO=1 \\ \nEnvironment=LLAMACTL_ENGINE_SCOPE=off\n",
+    );
+
+    expectScopeRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), dropIn);
+  });
+
+  test("K6: a comment line ending in a backslash never opens a continuation", () => {
+    const dropIn = writeSingleDropIn(
+      "continuation.conf",
+      "[Service]\n# note \\\nEnvironment=LLAMACTL_ENGINE_SCOPE=off\n",
+    );
+
+    expectScopeRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), dropIn);
+  });
+});
+
 function serviceManagersSection(): string {
   const doc = readFileSync(resolve(import.meta.dir, "../../../docs/self-update.md"), "utf8");
   const start = doc.indexOf("## Service managers");
