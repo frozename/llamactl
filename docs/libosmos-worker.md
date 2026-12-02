@@ -46,7 +46,9 @@ runtime directory (`<runtime>/workloads/<name>/.osmos`), which it creates and
 holds at mode 0700. The file is replaced atomically: a same-directory temp file
 written with mode 0600, then renamed over the target. It is never written
 through a symlink or a hard link, and a concurrent capacity reader never sees a
-torn config.
+torn config. A `.osmos` that is already a symlink, live or dangling, or anything
+other than a directory when launch starts is refused before anything is chmodded
+or written.
 
 `osmos.json` always carries `pack` (the `rel` basename without `.gguf`) and
 `model` (the resolved absolute model path), plus the keys in the table below.
