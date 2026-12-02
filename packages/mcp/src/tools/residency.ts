@@ -48,13 +48,20 @@ function registerResidencyControl(server: McpServer): void {
     {
       title: "Manage workload residency on one node",
       description:
-        "Preview a load or unload on the named authenticated managed agent. Dry-run is the default. Set dryRun to false and confirm to true to execute under the owner's capacity, policy and lease checks.",
+        "Preview a load or unload on the named authenticated managed agent. Dry-run is the default. Set dryRun to false and confirm to true to execute under the owner's capacity, policy and lease checks. For unload, drainTimeoutMs (1-60000 ms) waits for active requests to drain before the stop.",
       inputSchema: residencyControlInput,
       annotations: { destructiveHint: true, readOnlyHint: false },
     },
-    async ({ action, node, workload, dryRun, confirm }, { signal }) => {
+    async ({ action, node, workload, dryRun, confirm, drainTimeoutMs }, { signal }) => {
       const target = { action, node, workload };
-      const input = { ...target, dryRun, confirm };
+      // #284 (DF-11): the wait must travel to the owner and into the audit row,
+      // otherwise an MCP drained unload stops immediately like the old handler.
+      const input = {
+        ...target,
+        dryRun,
+        confirm,
+        ...(drainTimeoutMs === undefined ? {} : { drainTimeoutMs }),
+      };
       let result: ResidencyControlResult;
       if (!dryRun && !confirm) {
         result = { ...target, ok: false, reason: "ConfirmationRequired" };
