@@ -179,4 +179,36 @@ describe("llamactl.composite.apply dry-run knob-scope warnings", () => {
     expect(Object.hasOwn(parsed, "knobScopeWarnings")).toBe(false);
     expect(Object.keys(parsed).sort()).toEqual(["dryRun", "impliedEdges", "manifest", "order"]);
   });
+
+  test("C6: matches a NodeRun by metadata.name alone", async () => {
+    writeNodeRun("gpu2", "gpu2", "other", { memoryGiB: 8 });
+    const parsed = await applyCompositeDryRun(compositeYaml([{ node: "gpu2" }]));
+
+    expect(parsed["knobScopeWarnings"]).toEqual([
+      expect.stringContaining(
+        "NodeRun 'gpu2' sets spec.budget but metadata.name 'gpu2' differs from spec.node 'other'",
+      ),
+    ]);
+  });
+
+  test("C7: an unreadable NodeRun store degrades to no warnings", async () => {
+    writeNodeRun("gpu1-tuning", "gpu1-tuning", "gpu1", { ratio: 0.6 });
+    const notADir = join(runtimeDir, "workloads-file");
+    writeFileSync(notADir, "not a directory\n", "utf8");
+    process.env["LLAMACTL_WORKLOADS_DIR"] = notADir;
+    const parsed = await applyCompositeDryRun(compositeYaml([{ node: "gpu1" }]));
+
+    expect(parsed["dryRun"]).toBe(true);
+    expect(parsed["order"]).toHaveLength(1);
+    expect(Object.keys(parsed).sort()).toEqual(["dryRun", "impliedEdges", "manifest", "order"]);
+  });
+
+  test("C8: node=auto workloads are not warning scopes", async () => {
+    writeNodeRun("auto-tuning", "auto-tuning", "auto", { ratio: 0.6 });
+    writeNodeRun("auto", "auto", "gpu9", { memoryGiB: 8 });
+    const parsed = await applyCompositeDryRun(compositeYaml([{ node: "auto" }]));
+
+    expect(parsed["dryRun"]).toBe(true);
+    expect(Object.hasOwn(parsed, "knobScopeWarnings")).toBe(false);
+  });
 });

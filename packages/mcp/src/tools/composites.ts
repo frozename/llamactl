@@ -1,6 +1,11 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
-import { noderunSchema, noderunStore, opsChatStopRefusal, router } from "@llamactl/remote";
+import {
+  nodeRunKnobScopeWarnings,
+  noderunStore,
+  opsChatStopRefusal,
+  router,
+} from "@llamactl/remote";
 import { appendAudit, toTextContent } from "@novaproto/mcp-shared";
 import { z } from "zod";
 
@@ -18,28 +23,43 @@ function readableNodeRuns(): ReturnType<typeof noderunStore.listNodeRuns> {
   }
 }
 
-// Part of #519: advisory projection over the MCP server's local NodeRun store.
-// Only workloads that would actually be applied against a known node count as
-// scopes: enabled, not a gateway registration, and not `auto` (an auto
-// workload's node is unknown until placement). One entry per NodeRun, ordered
-// by metadata.name, mirroring nodeRunKnobScopeWarnings.
-function compositeKnobScopeWarnings(spec: {
-  workloads: readonly CompositeKnobScopeWorkload[];
-}): string[] {
+function knobScopeNodes(workloads: readonly CompositeKnobScopeWorkload[]): Set<string> {
   const nodes = new Set<string>();
-  for (const workload of spec.workloads) {
+  for (const workload of workloads) {
     if (!workload.enabled || workload.gateway || workload.node === "auto") continue;
     nodes.add(workload.node);
   }
+  return nodes;
+}
+
+// Part of #519: advisory projection over the MCP server's local NodeRun store.
+// Only workloads that would actually be applied against a known node count as
+// scopes: enabled, not a gateway registration, and not `auto` (an auto
+// workload's node is unknown until placement). Each scope node goes through
+// nodeRunKnobScopeWarnings, one NodeRun at a time so a NodeRun matched by two
+// nodes is listed once (deduped by metadata.name), then ordered by
+// metadata.name with code-unit comparison, as nodeRunKnobScopeWarnings does.
+function compositeKnobScopeWarnings(spec: {
+  workloads: readonly CompositeKnobScopeWorkload[];
+}): string[] {
+  const nodes = knobScopeNodes(spec.workloads);
   if (nodes.size === 0) return [];
-  const matches: { name: string; warning: string }[] = [];
-  for (const run of readableNodeRuns()) {
-    if (!nodes.has(run.metadata.name) && !nodes.has(run.spec.node)) continue;
-    const warning = noderunSchema.nodeRunKnobScopeMismatch(run);
-    if (warning !== null) matches.push({ name: run.metadata.name, warning });
+  const runs = readableNodeRuns();
+  const byName = new Map<string, string>();
+  for (const node of nodes) {
+    for (const run of runs) {
+      if (byName.has(run.metadata.name)) continue;
+      const [warning] = nodeRunKnobScopeWarnings(node, [run]);
+      if (warning !== undefined) byName.set(run.metadata.name, warning);
+    }
   }
-  matches.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  return matches.map((m) => m.warning);
+  return [...byName].sort(([a], [b]) => compareStrings(a, b)).map(([, warning]) => warning);
+}
+
+function compareStrings(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
 }
 
 export function registerCompositeTools(server: McpServer): void {
