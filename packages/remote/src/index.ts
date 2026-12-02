@@ -216,6 +216,7 @@ export {
 } from "./residency/managed-operator-control.js";
 export {
   effectiveResidencyPolicy,
+  nodeRunKnobScopeWarnings,
   RESIDENCY_POLICY_KNOBS,
   type ResidencyPolicyKnob,
   type ResidencyStatusEffectivePolicy,
