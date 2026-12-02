@@ -166,10 +166,12 @@ function admitMeasureResidencyRels(modelRel: string, modelsDir: string): readonl
 // as the planner and the lifecycle decorator: a trimmed non-empty label wins
 // even when it names an undeclared group, and a missing, blank or
 // whitespace-only label hands membership to the catalog fallback. The ModelRun
-// catalog fallback canonicalizes the rel under LLAMA_CPP_MODELS first (#517)
-// and keeps the raw spelling as a fallback. yaml.parse can yield non-string
-// label values, and the normalizer trims what it reads, so the record is
-// filtered to strings first.
+// and oMLX ModelHost catalog fallbacks both canonicalize the rel under
+// LLAMA_CPP_MODELS first (#517) and keep the raw spelling as a fallback, which
+// matches the agent's modelhost.ts modelHostResidencyGroup and router.ts
+// directStartGroupRels for ModelHost first hosted rels. yaml.parse can yield
+// non-string label values, and the normalizer trims what it reads, so the
+// record is filtered to strings first.
 function resolveResidencyGroup(
   meta: Record<string, unknown>,
   rels: readonly string[],
@@ -210,13 +212,13 @@ function readLaunchConfig(target: string, manifestPath: string): LaunchConfig | 
   let healthPath: string;
   let timeoutSecs: number;
   let residencyGroup: string | undefined;
+  const modelsDir = process.env["LLAMA_CPP_MODELS"] ?? "";
 
   if (kind === "ModelRun") {
     engineKind = "llama.cpp";
     binary = (spec["binary"] as string | undefined) ?? "llama-server";
     const targetSpec = (spec["target"] ?? {}) as Record<string, unknown>;
     const modelRel = (targetSpec["value"] as string | undefined) ?? "";
-    const modelsDir = process.env["LLAMA_CPP_MODELS"] ?? "";
     const resolvedModel = modelsDir ? `${modelsDir}/${modelRel}` : modelRel;
     modelKey = `${modelRel}::`;
     const extraArgs = stripPortHost((spec["extraArgs"] as string[] | undefined) ?? []);
@@ -241,7 +243,7 @@ function readLaunchConfig(target: string, manifestPath: string): LaunchConfig | 
     launchArgs = ["serve", modelRel, ...extraArgs];
     healthPath = "/v1/models";
     timeoutSecs = (spec["timeoutSeconds"] as number | undefined) ?? 60;
-    residencyGroup = resolveResidencyGroup(meta, [modelRel]);
+    residencyGroup = resolveResidencyGroup(meta, admitMeasureResidencyRels(modelRel, modelsDir));
   } else {
     return { error: `admit measure: unsupported manifest kind '${kind ?? "none"}'` };
   }

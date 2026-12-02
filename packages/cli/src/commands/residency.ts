@@ -126,8 +126,14 @@ type EvictIdleRow = {
   detail?: string;
 };
 type EvictIdleResult =
-  | { ok: false; reason: string }
-  | { ok: true; dryRun: boolean; windowSeconds: number; rows: EvictIdleRow[] };
+  | { ok: false; reason: string; knobScopeWarnings?: string[] | undefined }
+  | {
+      ok: true;
+      dryRun: boolean;
+      windowSeconds: number;
+      rows: EvictIdleRow[];
+      knobScopeWarnings?: string[] | undefined;
+    };
 
 // #519 ranking view: an agent older than the cooldown/tier read-out omits
 // cooldownCharged/drainTier/degradedTier/loadCredited even though the
@@ -1085,6 +1091,10 @@ export function renderResidencyApplyProfile(
     ),
   );
   lines.push(renderResidencyPlanLabel("Outcome:", r.outcome));
+  // Part of #519: advisory only; the switch result is unchanged.
+  for (const w of r.inertKnobWarnings ?? []) {
+    lines.push(renderResidencyPlanLabel("Warning:", w));
+  }
   if (r.operationId !== undefined && r.operationId !== null) {
     lines.push(renderResidencyPlanLabel("Operation:", r.operationId));
   }
@@ -1260,6 +1270,12 @@ async function runResidencyApplyProfile(args: string[], deps: ResidencyDeps): Pr
     }
     if (!result.ok) {
       process.stderr.write(applyProfileFailureLine(result));
+      // Part of #519: advisory only; the refusal or failure result is unchanged.
+      process.stderr.write(
+        (result.inertKnobWarnings ?? [])
+          .map((w) => `residency apply-profile: warning: ${w}\n`)
+          .join(""),
+      );
       return 1;
     }
     process.stdout.write(
@@ -1724,12 +1740,16 @@ function renderEvictIdle(
   dryRun: boolean,
   windowSeconds: number,
   rows: readonly EvictIdleRow[],
+  warnings: readonly string[] | undefined,
   nowMs: number,
 ): string {
   const head = dryRun
     ? `Idle eviction (dry run): window ${String(windowSeconds)}s`
     : `Idle eviction: window ${String(windowSeconds)}s`;
   const lines = [head];
+  if (warnings !== undefined) {
+    for (const warning of warnings) lines.push(`Warning: ${warning}`);
+  }
   if (rows.length === 0) {
     lines.push("  no ready workloads");
   } else {
@@ -1773,13 +1793,26 @@ function emitEvictView(
   dryRun: boolean,
   windowSeconds: number,
   rows: readonly EvictIdleRow[],
+  warnings: readonly string[] | undefined,
   nowMs: number,
 ): void {
   if (json) {
-    process.stdout.write(`${JSON.stringify({ ok: true, dryRun, windowSeconds, rows }, null, 2)}\n`);
+    process.stdout.write(
+      `${JSON.stringify(
+        {
+          ok: true,
+          dryRun,
+          windowSeconds,
+          rows,
+          ...(warnings !== undefined && warnings.length > 0 ? { knobScopeWarnings: warnings } : {}),
+        },
+        null,
+        2,
+      )}\n`,
+    );
     return;
   }
-  process.stdout.write(renderEvictIdle(dryRun, windowSeconds, rows, nowMs));
+  process.stdout.write(renderEvictIdle(dryRun, windowSeconds, rows, warnings, nowMs));
 }
 
 function stampEvictHolds(
@@ -1843,10 +1876,20 @@ async function runWetEvict(
   if (!wet.ok) {
     clearEvictHolds(stamped, dir);
     process.stderr.write(`residency evict-idle: ${wet.reason}\n`);
+    for (const warning of wet.knobScopeWarnings ?? []) {
+      process.stderr.write(`Warning: ${warning}\n`);
+    }
     return 1;
   }
   keepOnlyEvictedHolds(candidates, wet.rows, dir);
-  emitEvictView(json, false, wet.windowSeconds, [...wet.rows, ...notHeld], nowMs);
+  emitEvictView(
+    json,
+    false,
+    wet.windowSeconds,
+    [...wet.rows, ...notHeld],
+    wet.knobScopeWarnings,
+    nowMs,
+  );
   return wet.rows.some((row) => row.reason === "StopFailed") ? 1 : 0;
 }
 
@@ -1876,13 +1919,16 @@ async function runResidencyEvictIdle(args: string[], deps: ResidencyDeps): Promi
   }
   if (!dry.ok) {
     process.stderr.write(`residency evict-idle: ${dry.reason}\n`);
+    for (const warning of dry.knobScopeWarnings ?? []) {
+      process.stderr.write(`Warning: ${warning}\n`);
+    }
     return 1;
   }
 
   const nowMs = now().getTime();
   const { display, notHeld, candidates } = classifyEvictRows(dry.rows, dir);
   if (!parsed.yes || candidates.length === 0) {
-    emitEvictView(parsed.json, true, dry.windowSeconds, display, nowMs);
+    emitEvictView(parsed.json, true, dry.windowSeconds, display, dry.knobScopeWarnings, nowMs);
     return 0;
   }
   return await runWetEvict(

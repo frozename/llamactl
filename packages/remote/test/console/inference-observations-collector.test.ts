@@ -476,6 +476,113 @@ test("R5: libosmos capacity accepts an osmos.json one byte under one MiB", async
   });
 });
 
+// Part of #557
+test("O1: libosmos capacity refuses a .osmos dir symlinked outside the runtime root", async () => {
+  const root = useTempRuntime();
+  const outsideHome = join(root, "outside-osmos-home");
+  mkdirSync(outsideHome, { recursive: true });
+  writeFileSync(join(outsideHome, "osmos.json"), osmosConfig({ max_context: 65536, parallel: 2 }));
+  const workload = join(fixture.runtimeRoot, "osmos-dirlink");
+  mkdirSync(workload, { recursive: true });
+  symlinkSync(outsideHome, join(workload, ".osmos"));
+  fixture.routes = [libosmosRoute("osmos-dirlink")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-dirlink").capacity).toBeNull();
+});
+
+test("O2: libosmos capacity refuses a .osmos dir symlinked to another workload's .osmos", async () => {
+  useTempRuntime();
+  writeOsmosConfig("osmos-owner", osmosConfig({ max_context: 32768, parallel: 3 }));
+  const borrower = join(fixture.runtimeRoot, "osmos-borrower");
+  mkdirSync(borrower, { recursive: true });
+  symlinkSync(join(fixture.runtimeRoot, "osmos-owner", ".osmos"), join(borrower, ".osmos"));
+  fixture.routes = [libosmosRoute("osmos-owner"), libosmosRoute("osmos-borrower")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-borrower").capacity).toBeNull();
+  expect(requireWorkload(observations, "osmos-owner").capacity).toEqual({
+    slots: 3,
+    context: 32768,
+  });
+});
+
+test("O4: libosmos capacity refuses a .osmos dir symlinked to a workload whose name extends its own", async () => {
+  useTempRuntime();
+  writeOsmosConfig("osmos-ab", osmosConfig({ max_context: 32768, parallel: 3 }));
+  const borrower = join(fixture.runtimeRoot, "osmos-a");
+  mkdirSync(borrower, { recursive: true });
+  symlinkSync(join(fixture.runtimeRoot, "osmos-ab", ".osmos"), join(borrower, ".osmos"));
+  fixture.routes = [libosmosRoute("osmos-ab"), libosmosRoute("osmos-a")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-a").capacity).toBeNull();
+  expect(requireWorkload(observations, "osmos-ab").capacity).toEqual({
+    slots: 3,
+    context: 32768,
+  });
+});
+
+test("O5: libosmos capacity refuses a .osmos dir symlinked to a subdirectory of the same workload", async () => {
+  useTempRuntime();
+  const workload = join(fixture.runtimeRoot, "osmos-innerlink");
+  const innerHome = join(workload, "inner-osmos-home");
+  mkdirSync(innerHome, { recursive: true });
+  writeFileSync(join(innerHome, "osmos.json"), osmosConfig({ max_context: 65536, parallel: 2 }));
+  symlinkSync(innerHome, join(workload, ".osmos"));
+  fixture.routes = [libosmosRoute("osmos-innerlink")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-innerlink").capacity).toBeNull();
+});
+
+test("O3: a symlinked .osmos dir falls back to the HTTP slots capacity", async () => {
+  const root = useTempRuntime();
+  const outsideHome = join(root, "outside-osmos-home");
+  mkdirSync(outsideHome, { recursive: true });
+  writeFileSync(join(outsideHome, "osmos.json"), osmosConfig({ max_context: 65536, parallel: 2 }));
+  const workload = join(fixture.runtimeRoot, "osmos-dirlink");
+  mkdirSync(workload, { recursive: true });
+  symlinkSync(outsideHome, join(workload, ".osmos"));
+  fixture.slots = { available: true, slots: slotFixture(4) };
+  fixture.routes = [libosmosRoute("osmos-dirlink")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-dirlink").capacity).toEqual({
+    slots: 4,
+    context: 4096,
+  });
+});
+
+test("G8: a dangling .osmos symlink gives a null capacity (guard, passes at base)", async () => {
+  useTempRuntime();
+  const workload = join(fixture.runtimeRoot, "osmos-dangling");
+  mkdirSync(workload, { recursive: true });
+  symlinkSync(join(fixture.runtimeRoot, "missing-osmos-home"), join(workload, ".osmos"));
+  fixture.routes = [libosmosRoute("osmos-dangling")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-dangling").capacity).toBeNull();
+});
+
+test("G9: a regular file named .osmos gives a null capacity (guard, passes at base)", async () => {
+  useTempRuntime();
+  const workload = join(fixture.runtimeRoot, "osmos-file");
+  mkdirSync(workload, { recursive: true });
+  writeFileSync(join(workload, ".osmos"), "not a directory");
+  fixture.routes = [libosmosRoute("osmos-file")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-file").capacity).toBeNull();
+});
+
 test("G7: libosmos capacity is null when osmos.json is a directory", async () => {
   useTempRuntime();
   mkdirSync(join(fixture.runtimeRoot, "osmos-dir", ".osmos", "osmos.json"), { recursive: true });
@@ -543,6 +650,219 @@ test("falls back from the Kapitsa socket to HTTP capacity and the boot log", asy
     expect(workload.capacity).toEqual({ slots: 7, context: 8192 });
     expect(workload.queued).toBe(3);
     expect(workload.runs?.map((run) => run.id)).toEqual(["r4"]);
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});
+
+function kapitsaModelJson(): string {
+  return JSON.stringify({ active: true, slots: 7, context_length: 8192 });
+}
+
+function paddedKapitsaModel(size: number): string {
+  const json = kapitsaModelJson();
+  const body = `${json}${" ".repeat(size - Buffer.byteLength(json))}`;
+  expect(Buffer.byteLength(body)).toBe(size);
+  return body;
+}
+
+test("refuses a Kapitsa model capacity body over 64 KiB", async () => {
+  useTempRuntime();
+  fixture.routes = [
+    routeFor("kapitsa", {
+      engine: "kapitsa",
+      host: "127.0.0.1",
+      model: "kapitsa-model",
+      port: 18200,
+    }),
+  ];
+  const body = paddedKapitsaModel(64 * 1024 + 1);
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+    asFetch((input) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      expect(url.pathname).toBe("/v1/models/kapitsa-model");
+      return Promise.resolve(
+        new Response(body, { headers: { "content-type": "application/json" } }),
+      );
+    }),
+  );
+  try {
+    const observations = await inferenceObservations();
+
+    expect(requireWorkload(observations, "kapitsa").capacity).toBeNull();
+    expect(fetchSpy.mock.calls).toHaveLength(1);
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});
+
+test("accepts a Kapitsa model capacity body of exactly 64 KiB", async () => {
+  useTempRuntime();
+  fixture.routes = [
+    routeFor("kapitsa", {
+      engine: "kapitsa",
+      host: "127.0.0.1",
+      model: "kapitsa-model",
+      port: 18200,
+    }),
+  ];
+  const body = paddedKapitsaModel(64 * 1024);
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+    asFetch((input) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      expect(url.pathname).toBe("/v1/models/kapitsa-model");
+      return Promise.resolve(
+        new Response(body, { headers: { "content-type": "application/json" } }),
+      );
+    }),
+  );
+  try {
+    const observations = await inferenceObservations();
+
+    expect(requireWorkload(observations, "kapitsa").capacity).toEqual({ slots: 7, context: 8192 });
+    expect(fetchSpy.mock.calls).toHaveLength(1);
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});
+
+test("cancels an unread non-ok Kapitsa model capacity body", async () => {
+  useTempRuntime();
+  fixture.routes = [
+    routeFor("kapitsa", {
+      engine: "kapitsa",
+      host: "127.0.0.1",
+      model: "kapitsa-model",
+      port: 18200,
+    }),
+  ];
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller): void {
+      controller.enqueue(new Uint8Array(1024));
+    },
+    cancel(): void {
+      cancelled = true;
+    },
+  });
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+    asFetch((input) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      expect(url.pathname).toBe("/v1/models/kapitsa-model");
+      return Promise.resolve(new Response(stream, { status: 503 }));
+    }),
+  );
+  try {
+    const observations = await inferenceObservations();
+
+    expect(requireWorkload(observations, "kapitsa").capacity).toBeNull();
+    expect(cancelled).toBe(true);
+    expect(fetchSpy.mock.calls).toHaveLength(1);
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});
+
+test.each([404, 429, 503])(
+  "rejects a non-ok (%i) Kapitsa model capacity response with a valid body and cancels it",
+  async (status) => {
+    useTempRuntime();
+    fixture.routes = [
+      routeFor("kapitsa", {
+        engine: "kapitsa",
+        host: "127.0.0.1",
+        model: "kapitsa-model",
+        port: 18200,
+      }),
+    ];
+    const bytes = new TextEncoder().encode(kapitsaModelJson());
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller): void {
+        controller.enqueue(bytes);
+      },
+      pull(controller): void {
+        controller.close();
+      },
+      cancel(): void {
+        cancelled = true;
+      },
+    });
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+      asFetch((input) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        expect(url.pathname).toBe("/v1/models/kapitsa-model");
+        return Promise.resolve(
+          new Response(stream, { status, headers: { "content-type": "application/json" } }),
+        );
+      }),
+    );
+    try {
+      const observations = await inferenceObservations();
+
+      expect(requireWorkload(observations, "kapitsa").capacity).toBeNull();
+      expect(cancelled).toBe(true);
+      expect(fetchSpy.mock.calls).toHaveLength(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  },
+);
+
+test("stops pulling a streamed Kapitsa model capacity body past the cap", async () => {
+  useTempRuntime();
+  fixture.routes = [
+    routeFor("kapitsa", {
+      engine: "kapitsa",
+      host: "127.0.0.1",
+      model: "kapitsa-model",
+      port: 18200,
+    }),
+  ];
+  const encoder = new TextEncoder();
+  const json = kapitsaModelJson();
+  const padding = new Uint8Array(16 * 1024).fill(32);
+  let prefixSent = false;
+  let pulled = 0;
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller): void {
+      if (!prefixSent) {
+        prefixSent = true;
+        const bytes = encoder.encode(json);
+        pulled += bytes.byteLength;
+        controller.enqueue(bytes);
+        return;
+      }
+      const remaining = 4 * 1024 * 1024 - pulled;
+      if (remaining <= 0) {
+        controller.close();
+        return;
+      }
+      const chunk = remaining < padding.byteLength ? padding.subarray(0, remaining) : padding;
+      pulled += chunk.byteLength;
+      controller.enqueue(chunk);
+    },
+    cancel(): void {
+      cancelled = true;
+    },
+  });
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+    asFetch((input) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      expect(url.pathname).toBe("/v1/models/kapitsa-model");
+      return Promise.resolve(
+        new Response(stream, { headers: { "content-type": "application/json" } }),
+      );
+    }),
+  );
+  try {
+    const observations = await inferenceObservations();
+
+    expect(requireWorkload(observations, "kapitsa").capacity).toBeNull();
+    expect(pulled).toBeLessThanOrEqual(64 * 1024 + 2 * 16 * 1024 + json.length);
+    expect(cancelled).toBe(true);
+    expect(fetchSpy.mock.calls).toHaveLength(1);
   } finally {
     fetchSpy.mockRestore();
   }
