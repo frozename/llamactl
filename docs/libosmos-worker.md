@@ -122,6 +122,16 @@ so unified routing falls through to another arm of the same rel — a `llamacpp`
 arm, where one is deployed — for embeddings, token counting and structured
 output.
 
+osmos-api serves no other POST endpoint, so the proxy refuses any other endpoint
+a request names for a libosmos route — `/v1/completions` or
+`/v1/messages/count_tokens`, for example — with a 400 `unsupported-endpoint`
+before osmos-api sees it. Route capabilities do not model endpoints, so a
+unified request the libosmos arm admits gets the same refusal rather than
+falling through to another arm.
+
+Only `/v1/chat/completions` reaches osmos-api; `/v1/completions` and every other
+untranslated endpoint are refused with `unsupported-endpoint` before forwarding.
+
 ## Capacity
 
 osmos-api exposes no `/slots` and no `/metrics` endpoint, so the workload

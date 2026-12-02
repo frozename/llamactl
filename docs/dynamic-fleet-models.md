@@ -797,6 +797,15 @@ and the flag is a signal only: it reports which generated nodes the demotion
 above applies to, without changing which nodes exist. Coverage is
 `packages/mcp/test/embersynth-sync-degraded-nodes.test.ts`.
 
+The CLI reports the same fallback (#518): `llamactl embersynth sync` and
+`llamactl embersynth init` (`packages/cli/src/commands/embersynth.ts`) print,
+after their summary, one
+`qualification=degraded: node <id> serves <modelId> at priority <priority>`
+line per generated node whose `modelId`'s routing stage (read through
+`embersynthQualificationStages`) is degraded, in node order, and print no line
+otherwise. The line never changes the YAML or the exit code. Coverage is
+`packages/cli/test/embersynth-sync-degraded-nodes.test.ts`.
+
 `/v1/models?include=declared` reads the same stages: each `unavailable`
 entry's `qualification.stage` is the routing stage from
 `catalogQualificationStages` (so a pin replaces the catalog stage), and a
@@ -1241,8 +1250,11 @@ leave the output byte-identical.
 
 The stage comes from this node's catalog and overrides file, even with `--node` pointing
 at another node. The flag is a signal only: it never changes routing or the exit code.
-MCP and Ops Chat `llamactl.server.status` return the status unchanged and carry no flag.
-Coverage is `packages/cli/test/server-status-qualification.test.ts`.
+MCP `llamactl.server.status` adds `qualificationStage` under the same rule, read from the
+control plane's catalog and overrides file; every other stage, and no rel, leave its result
+unchanged. Ops Chat `llamactl.server.status` returns the status unchanged and carries no flag.
+Coverage is `packages/cli/test/server-status-qualification.test.ts` and
+`packages/mcp/test/server-status-qualification-tool.test.ts`.
 
 ### Demotion
 
@@ -1782,6 +1794,39 @@ routing.
 
 Covered by
 `packages/remote/test/ops-chat-catalog-workload-qualification.test.ts`.
+
+### Qualification flag in the MCP workload.apply dry-run preview
+
+`llamactl.workload.apply` (`packages/mcp/src/tools/mutations.ts`, Part of
+#518) is the MCP apply tool for a single ModelRun or ModelHost manifest. With
+`dryRun` set it parses the YAML and returns `dryRun: true`, a `would`
+preview of the parsed `kind`, `name` and `node`, and a `message`; it applies
+nothing.
+
+The flag keys off the rel the manifest itself names: a ModelRun's
+`spec.target.value`, or a ModelHost's first `hostedModels` rel. That rel is
+matched exactly against the stage map, so a ModelRun that targets an alias
+carries the alias string and is not flagged, the same as `workload.list`.
+
+The stage comes from `catalogQualificationStages`
+(`packages/core/src/workloadRuntime.ts`), built from `envMod.resolveEnv()`:
+the catalog row's stage first, then every `applied` row, then every `pin`
+row, so `pin` rows win; `freeze` rows do not change the stage.
+
+`qualificationStage` is added to `would` only when that stage is `experimental`
+or `degraded`. Any other stage, and a rel with no stage, leaves the preview as
+the plain kind/name/node. `message` is unchanged, and so is the audit row.
+A manifest that names no rel keeps that base shape, and an invalid manifest is
+still the same `invalid workload manifest` tool error with no preview.
+
+An `experimental` rel is served only on an exact model pin, and a `degraded`
+one is served but ranked behind healthy routes. The key is a signal for the
+consumer only: it never changes routing or what the wet apply does, and the
+wet path is untouched. Ops Chat `llamactl.workload.apply` still previews only
+`wouldApply.bytes` and carries no flag.
+
+Covered by
+`packages/mcp/test/workload-apply-dry-run-qualification-tool.test.ts`.
 
 ## Exclusive-window runbook
 
@@ -2481,6 +2526,7 @@ tokens; the decode stream produced <n>`, and the engine's rate is not stored.
 `ttft_ms` and `spec_acceptance` are still read from the same stream.
 
 `--binary` gives the engine version, the engine commit and the `binary_sha256`.
+A `--version` line of `version: 0 (unknown)`, which llama.cpp prints for a build without git metadata, records `engine_version` null with the reason "engine --version reported version 0, the placeholder llama.cpp prints for a build without git metadata" instead of the placeholder `0`.
 `--gguf` gives `gguf_sha256`. `hf_revision` is derived from an HF
 `snapshots/<rev>/` path unless `--hf-revision` is given. `--hf-revision` must
 be a 40-character lowercase hex commit hash, the same check
@@ -2567,6 +2613,118 @@ before the engine is contacted and before a perf store is opened.
 Coverage: `packages/cli/test/eval-perf-strict-flags.test.ts`. `perf-diff`
 applies the same contract with its own `perf-diff:` prefix, see
 [Comparing perf runs for an arm](#comparing-perf-runs-for-an-arm).
+
+### Eval run, report and leaderboard arguments and output
+
+`runEval` (`packages/cli/src/commands/eval.ts`) dispatches on the first
+argument: `run`, `report`, `leaderboard`, `perf` and `perf-diff`. Typed
+with no subcommand it prints the eval usage on stdout and exits 1.
+`help`, `-h` or `--help` prints the same usage on stdout and exits 0.
+Any other subcommand prints `Unknown eval subcommand: <subcommand>`, a
+blank line, then the usage, all on stderr, and exits 1. None of these
+carries a prefix, unlike the strict parser described in
+[Flag refusals for eval perf](#flag-refusals-for-eval-perf).
+
+`eval run <model>` takes the model as its first argument, and nothing
+else is positional (`runEvalRun`). With no model it writes the full eval
+usage to stderr and exits 1. Flags are read only after the model, so a
+second positional is neither a model nor a flag. `--url` and `--ub` take
+their value in the `--flag value` or `--flag=value` form
+(`parseEvalRunFlags`); every other token prints `Unknown flag: <arg>` on
+stderr with no prefix and exits 1. The first bad token wins, so
+`eval run <model> --typo --help` refuses instead of printing help.
+
+Neither valued flag validates what it was given. `--url` takes the next
+token verbatim, even one that starts with `--`, and never checks that it
+is a URL. A `--url` with no value, or `--url=` with an empty value, reads
+as no remote and falls back to a local spawn. Any `--ub` value other
+than `256` runs at 512, including a missing value: `--ub=25`, `--ub 256k`
+and a bare `--ub` all run the 512 unit budget. `--all` runs 256 and then
+512, in that order, in one run directory. `-h` and `--help` after the
+model print the usage on stdout and exit 0, while `eval run --help` reads
+`--help` as the model and never reaches that branch.
+
+`--node` is not an eval flag. `extractGlobalFlags`
+(`packages/cli/src/dispatcher.ts`) plucks `--node` out of argv in both
+the spaced and the `=` form before eval sees anything, but `-n` only in
+the spaced form: `splitEqFlag` splits on `=` only for arguments that
+start with `--`. `-n=<name>` therefore reaches `eval run`, which refuses
+it after the model with `Unknown flag: -n=<name>` and exits 1. When a
+global flag does name a node, `eval run` never dispatches to it: the run happens in the local
+CLI process and the node name is only a label stamped on the leaderboard
+row, `local` when unset. `eval leaderboard --node <name>` is not a filter
+either, for the same reason: it lists every node. Only
+`llamactl eval leaderboard -- --node <name>` filters, because the global
+scan stops at `--` and passes the rest through untouched.
+
+A local run launches inside the exclusive window, so the refusals in
+`runEvalRun` happen in a fixed order:
+
+1. The residency pre-launch gate, the `eval run: <refusal>` line of
+   step 8 of the runbook. It only reads the residency store, so it runs
+   before any filesystem write.
+2. `$DEV_STORAGE` must be set. Unset, it throws the verbatim message
+   `DEV_STORAGE is not set; run eval "$(bun packages/cli/src/bin.ts env --eval)" first`.
+   Neither `runEval` nor `main` in `packages/cli/src/bin.ts` catches it,
+   so the CLI exits non-zero with the unhandled error.
+3. `$DEV_STORAGE/eval/<run-ts>/` is created and `leaderboard.sqlite` is
+   opened read-write, which creates the file when none existed.
+4. For a local run only, in this order: `LLAMA_CPP_MODELS is not set`
+   (thrown), then `missing model: <path>` when the resolved file does not
+   exist (exit 1), then `LLAMA_CPP_BIN is not set` (exit 1). A `--url`
+   run skips all three because it spawns nothing.
+
+A run refused at step 4 leaves an empty run directory behind, plus a new
+empty `leaderboard.sqlite` when none existed. While that file holds no
+table, `eval leaderboard` and `eval report` fail with
+`attempt to write a readonly database`: both open it read-only and
+`queryRows` (`packages/eval/src/store/sqlite.ts`) begins with
+`CREATE TABLE IF NOT EXISTS`, which a read-only connection cannot run.
+It clears once any run reaches its first row write. With no file at all
+they fail with `unable to open database file`.
+
+Per unit budget, a local run spawns `$LLAMA_CPP_BIN/llama-server` on port
+18181 with a 20480 context, logging to `server-ub<ub>.log` in the run
+directory, and stops the server afterwards even when a sub-bench throws.
+The four sub-benches then run in order: throughput, tool calling, context
+retrieval, JSON output. Their result is one row upserted keyed on
+`(model, node, ub)`, so re-running the same model, node and unit budget
+replaces the row instead of adding another.
+
+Three things are written. `<model basename>-ub<ub>.json` in the run
+directory holds the raw sub-bench output and the row. The card goes to
+`docs/superpowers/specs/<YYYY-MM-DD>-model-eval-<model>.md`, a path
+relative to the current directory, not to the repository, and that path
+is what prints on stdout. `<YYYY-MM-DD>` is the UTC date of the run and
+`<model>` is the model basename without `.gguf`. With `--all` the same
+path prints twice and the 512 card replaces the 256 card, because both
+unit budgets compute the same name from the same run timestamp. With
+`--url` the card's source line reads `(remote: <url>)` where a GGUF path
+would be.
+
+`eval report <model>` (`runEvalReport`) rebuilds the card from the
+leaderboard and never touches a server. With no model it exits 1 and
+prints nothing. It opens `leaderboard.sqlite` read-only and takes the
+highest-composite row for that model across every node and both unit
+budgets. It still needs `LLAMA_CPP_MODELS` set, because the card's source
+line is rebuilt from the model rel, and it does not check that the file
+exists: a missing GGUF is reported as zero bytes. With no rows for the
+model it still writes a card, with no sub-bench sections, and exits 0.
+The card is dated today, not the date of the run it reports, so
+regenerating it later writes a different file. Its context-retrieval
+section is coarser than the run's: the 4096 depth repeats the 8k score,
+and 16k falls back to the 8k score when the row's 16k score is null.
+
+`eval leaderboard` (`runEvalLeaderboard`) prints a Markdown table with
+the columns model, node, ub, throughput_tps, tool_call_score,
+context_8k_score, context_16k_score, json_score, composite and asof, and
+a null 16k score reads `n/a`. There is no `--json` output, and unknown
+arguments are ignored rather than refused. The only other flag is
+`--sort-by`: given `--sort-by <field>`, it accepts any of the eleven row
+fields, including `ttft_ms`, which is stored but is not one of the
+columns. Any other value, or a missing one, falls back to
+composite. The order is always descending, then model, node and ub
+ascending, so `--sort-by ttft_ms` lists the slowest rows first.
 
 ### Scheduled perf suites for an arm
 
@@ -2886,6 +3044,125 @@ So when an exclusive-group arm has finished its window, prefer
 `bench schedule toggle <id> off` over deleting the schedule, and toggle it
 `on` again at the next window: pausing keeps one row with the whole run
 history, and removing and re-adding starts that history over.
+
+Coverage: `packages/cli/test/bench-schedule.test.ts` and
+`packages/remote/test/bench/schedule-loop.test.ts`.
+
+### Running the schedule loop and kicking a tick
+
+Part of #522. Schedules only fire while a process is running the tick
+loop, and there is exactly one loop host:
+`llamactl bench schedule run [--interval=<seconds>]` (`runLoop`,
+`parseRunArgs`, `packages/cli/src/commands/bench-schedule.ts`). It runs in
+the foreground and stays up until it is signalled, so the usual setup
+puts it under launchd or systemd. `llamactl bench schedule kick` runs one
+tick in the caller instead.
+
+`--interval` is the tick interval in seconds, and both `--interval 120`
+and `--interval=120` are accepted. The value must be all digits and lie
+between 30 and 3600; the default is 60. Any other value prints
+`--interval must be an integer between 30 and 3600` on stderr and exits 1
+(`parseIntervalSeconds`, `intervalError`). Any other argument prints
+`Unknown flag: <arg>` on stderr, with no `bench schedule run:` prefix,
+and exits 1. `-h` and `--help` print the schedule usage and exit 0.
+
+On start the loop host takes the run lock, and the first tick fires at
+once: a schedule that is already due benches immediately instead of one
+interval later (`startBenchScheduler`, `acquireRunLock`,
+`packages/remote/src/bench/scheduleLoop.ts`). It then prints
+`bench-scheduler: running (tick every <n>s); Ctrl-C to stop` on stderr,
+where `<n>` is the interval in seconds.
+
+SIGINT and SIGTERM stop it. A stop request schedules no further ticks and
+starts no further due schedules in the tick already under way, because
+that tick stops at its schedule list before the next entry
+(`packages/remote/src/bench/scheduleLoop.ts`). A bench already in flight
+is not aborted: the host prints
+`bench-scheduler: stop requested, waiting for in-flight bench to finish`
+once and waits for it (`drainInflight`). It then prints
+`bench-scheduler: stopped` and exits 0. The worst-case stop time is one
+bench timeout, 15 minutes, so set the launchd or systemd stop timeout to
+at least that, or the supervisor kills a bench in mid-run.
+
+A refused start prints `bench schedule run: <message>` on stderr and
+exits 1, and in practice the only refusal is the run lock described
+below.
+
+`llamactl bench schedule start` and `llamactl bench schedule stop` are
+not daemon controls: both print the refusal and exit 1. The refusal
+points at `bench schedule run` as the command that hosts the loop, and at
+Ctrl-C or SIGTERM as the way to stop it.
+
+The lock is one file, `bench-schedule-run.lock`, kept beside
+`bench-schedules.yaml` (`benchRunLockPath`,
+`packages/remote/src/bench/schedule.ts`). It records the holder's pid and
+start time. A `run` holds it for its whole lifetime; a `kick` holds it for
+one tick. While a live pid holds it, both refuse with
+`a bench scheduler run already holds the run lock (pid <pid>, started
+<startedAt>); stop it before kicking or starting another run`, and
+`<startedAt>` reads `unknown` when the file carries no start time.
+
+The lock is never waited for: it is taken or refused. It is reclaimed
+when the pid inside it is dead or is the caller's own pid, and an empty
+lockfile, or one that is not valid JSON, reads as no holder at all and is
+reclaimed too. A `run` that was killed outright therefore leaves a lock
+the next `run` or `kick` clears. Contention that survives four reclaim
+attempts gives up with `bench scheduler run lock at <path> stayed
+contended; try again`.
+
+`llamactl bench schedule kick` (`runKick`) takes no arguments and ignores
+any it is given. It has no help of its own, so
+`bench schedule kick --help` runs a real tick instead of printing help;
+use `llamactl bench schedule --help`, which covers every subcommand.
+
+That tick runs in the kicking process and fires every due, enabled
+schedule in turn. For each bench that ran it prints `<ts> <id> <node> ok`
+or `<ts> <id> <node> FAIL <message>`, one line per bench, and the rel is
+not printed (`formatRecentEntry`). It exits 1 when any of those lines is
+a FAIL and 0 when every bench succeeded. When nothing is due it prints
+`no schedules due` and exits 0. While a `run` holds the run lock it prints
+`bench schedule kick: <message>` on stderr and exits 1.
+
+A FAIL message is the bench's own error. The two that matter in a window
+are the run cap, `bench run timed out after 15m`, and a runner rejection
+such as `unknown engine '<engine>' for schedule '<id>'`, which the perf
+suite runner raises before it resolves any endpoint
+(`createPerfBenchSuiteRunner`,
+`packages/cli/src/commands/bench-schedule.ts`). The CLI always configures
+that runner, so a suite schedule with a bad engine is refused by the
+runner and lands in the schedule's `lastError` rather than being skipped.
+
+A failed bench still stamps `lastRunAt` together with `lastError`
+(`recordRunOutcome`). A schedule that just failed is not due again until
+its `EVERY` interval has elapsed, so a `kick` straight after a failure
+prints `no schedules due`.
+
+`llamactl bench schedule status [--json]` (`runStatus`) prints the
+schedule table first. It has the same columns as `list`, and no
+`No bench schedules` line when the store is empty: an empty store prints
+no rows. Then it prints one loop line, and after it that process's recent
+entries.
+
+Because the CLI calls the scheduler in-process, the loop line describes
+the printing process, never another one. A separate `status` therefore
+prints
+``loop: not running in this process (start it with `llamactl bench schedule run`)``
+and no recent lines, even while a `run` is alive in another process
+(`formatLoopLine`). The running form `loop: running (tick every <n>s, last
+tick <time|->, next tick <time|->, inflight: yes|no)` appears only from
+the process hosting the loop.
+
+So checking for a live `run` means reading the lock, not the loop line:
+the pid in `bench-schedule-run.lock` is that of whichever `run` or `kick`
+last took it, and a `run` that crashed leaves its own dead pid there until
+the next `run` or `kick` reclaims it. Confirm the pid is alive and that it
+is a `bench schedule run` (for example with `ps -p <pid>`) before
+trusting it, or read the `LAST_RUN` and `LAST_ERROR` columns: a schedule
+whose `LAST_RUN` keeps advancing on its own interval has a live loop
+behind it.
+
+`--json` prints one `{ loop, schedules }` object, whose `loop` is that
+same process-local state.
 
 Coverage: `packages/cli/test/bench-schedule.test.ts` and
 `packages/remote/test/bench/schedule-loop.test.ts`.

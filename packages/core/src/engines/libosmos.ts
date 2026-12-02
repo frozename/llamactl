@@ -25,7 +25,10 @@
 // is chmodded or written. A concurrent swap after that check is out of scope.
 // osmos-api serves the model through an `osmos-serve` it execs from the
 // directory of its own resolved binary, so that sibling must be an executable
-// regular file beside the real `osmos-api` before a host is accepted.
+// regular file beside the real `osmos-api` before a host is accepted. osmos-api
+// itself must be an executable regular file too, with symlinks followed, and it
+// is checked before its osmos-serve sibling so that a start is refused before
+// the prior host is reaped.
 
 import { randomBytes } from "node:crypto";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
@@ -318,6 +321,33 @@ function osmosServeRefusal(serve: string): string {
   return `libosmos requires an executable osmos-serve beside the resolved osmos-api binary (osmos-api execs it; --engine is adapter-owned): ${serve}`;
 }
 
+// #557: an osmos-api that is a directory or a non-executable file would fail at
+// spawn, after the prior host was reaped, so the adapter refuses it on the same
+// resolved (symlink-followed) path that osmos-serve is looked up beside.
+function osmosApiRefusal(real: string): string {
+  return `libosmos requires osmos-api to be an executable regular file (spawned as the host binary): ${real}`;
+}
+
+function osmosApiError(binary: string): string | null {
+  let real: string;
+  try {
+    real = realpathSync(binary);
+  } catch {
+    // validateSpec already refused a binary that is not there at all, and a
+    // dangling link fails existsSync, so nothing left to report here.
+    return null;
+  }
+  try {
+    // statSync follows a symlinked osmos-api, so an executable regular file
+    // behind a link passes; a directory or a non-executable file is refused.
+    if (!statSync(real).isFile()) return osmosApiRefusal(real);
+    accessSync(real, constants.X_OK);
+  } catch {
+    return osmosApiRefusal(real);
+  }
+  return null;
+}
+
 function osmosServeError(binary: string): string | null {
   let real: string;
   try {
@@ -336,6 +366,14 @@ function osmosServeError(binary: string): string | null {
     return osmosServeRefusal(serve);
   }
   return null;
+}
+
+// Both host-binary checks in order: osmos-api itself first, then the osmos-serve
+// sibling it execs, so a bad binary is refused before the prior host is reaped.
+function hostBinaryError(binary: string): string | null {
+  const apiErr = osmosApiError(binary);
+  if (apiErr !== null) return apiErr;
+  return osmosServeError(binary);
 }
 
 function validateArgsAndReadiness(
@@ -573,8 +611,8 @@ export const libosmosEngine: EngineAdapter = {
     if (shardError !== null) return { ok: false, error: shardError };
     const args = validateArgsAndReadiness(spec);
     if (!args.ok) return args;
-    const serveErr = osmosServeError(spec.binary);
-    if (serveErr !== null) return { ok: false, error: serveErr };
+    const binaryError = hostBinaryError(spec.binary);
+    if (binaryError !== null) return { ok: false, error: binaryError };
     return { ok: true };
   },
 
