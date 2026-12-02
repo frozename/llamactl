@@ -241,4 +241,15 @@ describe("#557 libosmos worker doc", () => {
     );
     expect(SRC).toContain('"osmos-serve"');
   });
+
+  test("L-osmos-dir", () => {
+    const start = DOC.indexOf("## Config and launch");
+    const fromHeading = start === -1 ? "" : DOC.slice(start);
+    const nextHeading = fromHeading.indexOf("\n## ", 1);
+    const section = flat(nextHeading === -1 ? fromHeading : fromHeading.slice(0, nextHeading));
+    expect(section).toContain(
+      "A `.osmos` that is already a symlink, live or dangling, or anything other than a directory when launch starts is refused before anything is chmodded or written.",
+    );
+    expect(SRC).toContain("libosmos refuses a symlinked or non-directory runtime dir");
+  });
 });
