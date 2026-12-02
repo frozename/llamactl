@@ -13,13 +13,15 @@
 import type { ResidencyState } from "@llamactl/core/residency/lifecycle";
 import type { SpawnSyncReturns } from "node:child_process";
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import * as remote from "@llamactl/remote";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { RESIDENCY_APPLY_PROFILE_FENCE_OWNER } from "../../remote/src/residency/apply-profile.js";
 import { openResidencyOperationStore } from "../../remote/src/residency/store.js";
+import { runAdmitMeasure } from "../src/commands/admit-measure.js";
 import {
   chmodSync,
   existsSync,
@@ -191,6 +193,79 @@ describe("#517 admit measure retry exclusive-group refusal", () => {
     expect(markerLines()).toEqual(["ran"]);
     expect(countOccurrences(r.stderr, EXIT_BEFORE_HEALTH)).toBe(1);
     expect(r.stderr).toContain(REFUSAL);
+    // the refusal ends the run: it is printed once, not once per remaining
+    // attempt
+    expect(countOccurrences(r.stderr, REFUSAL)).toBe(1);
+    expect(existsSync(cachePath)).toBe(false);
+  }, 30_000);
+
+  // Kills: a refusal branch that `continue`s to the next attempt. The run is
+  // in-process so the group can be released deterministically right after the
+  // first refusal: the real gate reads the occupied store, then the store is
+  // removed before the gate returns. A run that kept retrying would see a free
+  // group and spawn the marker binary; the refusal must end the run with no
+  // spawn at all.
+  test("R2: a group freed right after the first refusal is never retried", async () => {
+    seedReady("qwen-prod");
+    rmSync(storePath, { force: true });
+    writeFileSync(storePath, readFileSync(occupiedStorePath));
+    for (const suffix of ["-wal", "-shm"]) {
+      if (existsSync(`${occupiedStorePath}${suffix}`)) {
+        writeFileSync(`${storePath}${suffix}`, readFileSync(`${occupiedStorePath}${suffix}`));
+      }
+    }
+    writeBinary(`#!/bin/sh\necho ran >> "${markerPath}"\nexit 1\n`);
+    const yamlPath = writeManifest();
+
+    const realGate = remote.exclusiveGroupLaunchRefusal;
+    const gateResults: (string | null)[] = [];
+    const gate = spyOn(remote, "exclusiveGroupLaunchRefusal").mockImplementation((opts) => {
+      const result = realGate(opts);
+      gateResults.push(result);
+      if (result !== null) {
+        // the peer releases the group immediately after the refusal
+        for (const suffix of ["", "-wal", "-shm"]) {
+          rmSync(`${storePath}${suffix}`, { force: true });
+        }
+      }
+      return result;
+    });
+    const errors: string[] = [];
+    const consoleError = spyOn(console, "error").mockImplementation((...parts: unknown[]) => {
+      errors.push(parts.map(String).join(" "));
+    });
+    const envKeys = [
+      "LLAMACTL_RESIDENCY_STORE",
+      "LLAMACTL_MEASURED_MEMORY_PATH",
+      "LOCAL_AI_CUSTOM_CATALOG_FILE",
+      "LLAMA_CPP_MODELS",
+    ] as const;
+    const savedEnv = new Map(envKeys.map((key) => [key, process.env[key]]));
+    process.env["LLAMACTL_RESIDENCY_STORE"] = storePath;
+    process.env["LLAMACTL_MEASURED_MEMORY_PATH"] = cachePath;
+    process.env["LOCAL_AI_CUSTOM_CATALOG_FILE"] = join(tmp, "missing-custom-catalog.tsv");
+    process.env["LLAMA_CPP_MODELS"] = modelsDir;
+    let code: number;
+    try {
+      code = await runAdmitMeasure([yamlPath]);
+    } finally {
+      gate.mockRestore();
+      consoleError.mockRestore();
+      for (const [key, value] of savedEnv) {
+        if (value === undefined) {
+          Reflect.deleteProperty(process.env, key);
+        } else {
+          process.env[key] = value;
+        }
+      }
+    }
+
+    expect(code).toBe(1);
+    expect(gateResults).toEqual([REFUSAL.slice("admit measure: ".length)]);
+    expect(errors).toEqual([REFUSAL]);
+    // spawn counter: the marker binary never ran
+    expect(existsSync(markerPath)).toBe(false);
+    expect(existsSync(storePath)).toBe(false);
     expect(existsSync(cachePath)).toBe(false);
   }, 30_000);
 
