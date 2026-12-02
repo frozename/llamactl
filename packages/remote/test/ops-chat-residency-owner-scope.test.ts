@@ -2,7 +2,7 @@
 // caller's managed ownership context. These tests are RED at the pinned base:
 // operatorRunTool builds an unscoped caller for read tools, so the managed
 // status projection and the owner serving-node provenance are lost.
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -181,5 +181,43 @@ describe("owner-scoped residency Ops Chat reads", () => {
     expect(anonymousPlan.ok).toBe(true);
     expect((anonymousPlan.result as PlanPayload).ok).toBe(true);
     expect((anonymousPlan.result as PlanPayload).servingNode).toBeNull();
+  });
+});
+
+describe("tools outside the owner-scoped allow-list", () => {
+  // Widening the allow-list (e.g. to `true || ...`) would hand mutations such
+  // as workloadApply/serverStop the serving agent's managed owner context.
+  test("dispatch through an unscoped caller even when the request is owner-scoped", async () => {
+    saveWorkload(runManifest("w1"), workloadsDir);
+    const { owned } = ownerFixture();
+    const contexts: unknown[] = [];
+    const original = router.createCaller.bind(router);
+    const spy = spyOn(router, "createCaller").mockImplementation(
+      (...callerArgs: Parameters<typeof router.createCaller>) => {
+        contexts.push(callerArgs[0]);
+        return original(...callerArgs);
+      },
+    );
+    try {
+      for (const name of ["llamactl.residency.profiles", "llamactl.server.stop"]) {
+        contexts.length = 0;
+        await owned.operatorRunTool({
+          name,
+          arguments: { node: NODE, workload: "w1" },
+          dryRun: true,
+        });
+        expect(contexts).toEqual([{}]);
+      }
+
+      contexts.length = 0;
+      await owned.operatorRunTool({
+        name: "llamactl.residency.status",
+        arguments: { node: NODE },
+      });
+      expect(contexts).toHaveLength(1);
+      expect(contexts[0]).toHaveProperty("managedLaunchAdmission");
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
