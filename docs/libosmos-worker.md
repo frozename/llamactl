@@ -82,8 +82,11 @@ anything:
   whitespace. `"auto"` writes no budget key at all and leaves the choice to
   osmos-api.
 - The asset flags `--picks` and `--dspark` take a path that is absolute or
-  inside the models dir, and it must exist at launch. A directory is allowed,
-  because the shipped DSpark drafter assets are directories.
+  inside the models dir, and it must exist at launch. `--picks` must name a
+  regular file (osmos-serve reads a ranking file); `--dspark` must name a
+  directory (the drafter's directory, as the shipped DSpark assets are). Both
+  are checked at launch with symlinks followed, before `osmos.json` is
+  replaced.
 
 ## Readiness
 
