@@ -98,12 +98,11 @@ const CLI_INVOCATIONS: readonly (readonly string[])[] = [
   ["release-session", "sess-1", "--dry-run", "--node", "gpu1"],
 ];
 
-// Residency verbs that dispatch but do not answer `--help` with exit 0: they
-// parse the workload positional first and reject `--help` as an argument.
-// This is a real gap to be filed (no per-verb help), not a waiver: the entry
-// test still requires `bin.ts` to route them (no "Unknown residency
-// subcommand"), and fails once the verb answers --help so the row is removed.
-const HELP_PENDING: ReadonlySet<string> = new Set(["load", "unload"]);
+// Every residency verb answers `--help` today. This set stays as the place to
+// record a verb that does not, as a gap rather than a waiver: the entry test
+// still requires `bin.ts` to route it (no "Unknown residency subcommand"),
+// and fails once the verb answers --help so the row is removed.
+const HELP_PENDING: ReadonlySet<string> = new Set<string>();
 
 // An MCP projection that is not `llamactl.residency.<rest>` of the procedure:
 // `tool` is the advertised tool and, when set, `input` is the input field that
