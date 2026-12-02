@@ -73,10 +73,14 @@ describe("profileMutationSchema", () => {
     expect(result.data).toEqual({ node: "n", to: "b", dryRun: true, confirm: false });
   });
 
-  test("requires non-empty node and from", () => {
+  test("requires non-empty node, to and from", () => {
     expect(
       rejectedCodePaths(profileMutationSchema.safeParse({ node: "", to: "b" }), "empty node"),
     ).toEqual([["too_small", ["node"]]]);
+    expect(
+      rejectedCodePaths(profileMutationSchema.safeParse({ node: "n", to: "" }), "empty to"),
+    ).toEqual([["too_small", ["to"]]]);
+    expect(profileMutationSchema.safeParse({ node: "n", to: "b", from: "a" }).success).toBe(true);
     expect(
       rejectedCodePaths(
         profileMutationSchema.safeParse({ node: "n", to: "b", from: "" }),
@@ -145,38 +149,44 @@ describe("reservedProfileMutationSchema", () => {
     ).toEqual([["invalid_value", ["confirm"]]]);
   });
 
-  test("bounds node and expectedOperationId at 128 characters", () => {
-    expect(
-      reservedProfileMutationSchema.safeParse({ ...reserved, node: "x".repeat(128) }).success,
-    ).toBe(true);
-    expect(
-      rejectedCodePaths(
-        reservedProfileMutationSchema.safeParse({ ...reserved, node: "x".repeat(129) }),
-        "node over 128",
-      ),
-    ).toEqual([["too_big", ["node"]]]);
-    expect(
-      rejectedCodePaths(
-        reservedProfileMutationSchema.safeParse({
-          ...reserved,
-          expectedOperationId: "x".repeat(129),
-        }),
-        "expectedOperationId over 128",
-      ),
-    ).toEqual([["too_big", ["expectedOperationId"]]]);
-  });
+  const boundedStrings = [
+    ["node", 128],
+    ["expectedOperationId", 128],
+    ["from", 256],
+    ["to", 256],
+  ] as const;
 
-  test("bounds from and to at 256 characters", () => {
-    expect(
-      reservedProfileMutationSchema.safeParse({ ...reserved, to: "x".repeat(256) }).success,
-    ).toBe(true);
-    expect(
-      rejectedCodePaths(
-        reservedProfileMutationSchema.safeParse({ ...reserved, from: "x".repeat(257) }),
-        "from over 256",
-      ),
-    ).toEqual([["too_big", ["from"]]]);
-  });
+  for (const [field, max] of boundedStrings) {
+    test(`bounds ${field} to 1..${String(max)} characters`, () => {
+      expect(
+        reservedProfileMutationSchema.safeParse({ ...reserved, [field]: "x".repeat(max) }).success,
+      ).toBe(true);
+      expect(
+        rejectedCodePaths(
+          reservedProfileMutationSchema.safeParse({ ...reserved, [field]: "x".repeat(max + 1) }),
+          `${field} over ${String(max)}`,
+        ),
+      ).toEqual([["too_big", [field]]]);
+      expect(
+        rejectedCodePaths(
+          reservedProfileMutationSchema.safeParse({ ...reserved, [field]: "" }),
+          `empty ${field}`,
+        ),
+      ).toEqual([["too_small", [field]]]);
+    });
+
+    test(`requires ${field}`, () => {
+      const withoutField = Object.fromEntries(
+        Object.entries(reserved).filter(([key]) => key !== field),
+      );
+      expect(
+        rejectedCodePaths(
+          reservedProfileMutationSchema.safeParse(withoutField),
+          `omitted ${field}`,
+        ),
+      ).toEqual([["invalid_type", [field]]]);
+    });
+  }
 
   test("requires a positive integer deadlineMs", () => {
     expect(
