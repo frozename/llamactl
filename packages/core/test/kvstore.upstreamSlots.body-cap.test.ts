@@ -221,3 +221,56 @@ test("supportsRequestHandle accepts a small props body with the capability", asy
     globalThis.fetch = originalFetch;
   }
 });
+
+async function withNon2xxBody(
+  status: number,
+  run: (client: UpstreamSlotClient) => Promise<void>,
+): Promise<BodyState> {
+  const { stream, state } = createChunkedBodyStream(paddedSlotJson(4 * CAP));
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = ((_input: Request | URL | string, _init?: RequestInit) =>
+    Promise.resolve(
+      new Response(stream, {
+        status,
+        headers: { "content-type": "application/json" },
+      }),
+    )) as typeof fetch;
+  try {
+    await run(new UpstreamSlotClient("http://127.0.0.1:1"));
+    // Let the fire-and-forget cancel settle before the caller inspects state.
+    await Promise.resolve();
+    return state;
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+test("save cancels the unread body of a 500 response without pulling it", async () => {
+  const state = await withNon2xxBody(500, async (client) => {
+    const result = await client.save(1, "slot.bin");
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected save failure");
+    expect(result.reason).toBe("http_error");
+  });
+  expect(state.cancelled).toBe(true);
+  expect(state.pulledBytes).toBe(0);
+});
+
+test("restore cancels the unread body of a 404 response without pulling it", async () => {
+  const state = await withNon2xxBody(404, async (client) => {
+    const result = await client.restore(1, "slot.bin");
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected restore failure");
+    expect(result.reason).toBe("not_found");
+  });
+  expect(state.cancelled).toBe(true);
+  expect(state.pulledBytes).toBe(0);
+});
+
+test("supportsRequestHandle cancels the unread body of a non-2xx props response", async () => {
+  const state = await withNon2xxBody(503, async (client) => {
+    expect(await client.supportsRequestHandle()).toBe(false);
+  });
+  expect(state.cancelled).toBe(true);
+  expect(state.pulledBytes).toBe(0);
+});
