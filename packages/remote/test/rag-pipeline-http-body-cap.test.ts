@@ -118,12 +118,14 @@ function expectBigSkipped(docs: RawDoc[], logs: LogEvent[], origin: string): voi
 }
 
 let srv: FakeServer | null = null;
+const realFetch = globalThis.fetch;
 
 beforeEach(() => {
   srv = null;
 });
 
 afterEach(async () => {
+  globalThis.fetch = realFetch;
   if (srv) await srv.stop();
   srv = null;
 });
@@ -165,6 +167,51 @@ describe("httpFetcher body caps (#367)", () => {
     const { docs, logs } = await runCrawl(origin);
 
     expectBigSkipped(docs, logs, origin);
+  });
+
+  test("a declared content-length past the page cap skips the page before its body is read", async () => {
+    // Stubbed at the fetch seam, not Bun.serve: a real server drains the
+    // stream server-side, so the client could not tell a short-circuit
+    // from a full streamed read. Here every byte the fetcher pulls is
+    // counted, and the body would cross the cap only if it were read.
+    const origin = "http://127.0.0.1:9";
+    let pulledBytes = 0;
+    let cancelled = false;
+    const countedBody = new ReadableStream<Uint8Array>({
+      // Unbounded: only a cancel (or a read stopping at the cap) ends it.
+      pull(controller): void {
+        controller.enqueue(new Uint8Array(STREAM_CHUNK_BYTES).fill(97));
+        pulledBytes += STREAM_CHUNK_BYTES;
+      },
+      cancel(): void {
+        cancelled = true;
+      },
+    });
+    const respondTo = (u: string): Response => {
+      if (u === `${origin}/`) return htmlResponse(linkedRootHtml());
+      if (u === `${origin}/big`) {
+        return new Response(countedBody, {
+          headers: {
+            "content-type": "text/plain",
+            "content-length": String(PAGE_CAP + STREAM_CHUNK_BYTES),
+          },
+        });
+      }
+      if (u === `${origin}/small`) return htmlResponse("<html><body>small</body></html>");
+      return new Response("not found", { status: 404 });
+    };
+    globalThis.fetch = ((input: string | URL | Request): Promise<Response> => {
+      const u =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      return Promise.resolve(respondTo(u));
+    }) as typeof fetch;
+
+    const { docs, logs } = await runCrawl(origin);
+
+    expectBigSkipped(docs, logs, origin);
+    // At most the stream's own start-up prefetch, never anything near the cap.
+    expect(pulledBytes).toBeLessThanOrEqual(STREAM_CHUNK_BYTES);
+    expect(cancelled).toBe(true);
   });
 
   test("a page exactly at the page cap is yielded", async () => {
