@@ -187,6 +187,7 @@ function maskLineSecrets(value: unknown): unknown {
 }
 
 const residencyDisplayId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
+const residencyTimestampMs = z.number().nonnegative().optional().catch(undefined);
 const servingProcess = z.literal("serving-process");
 const consoleResidencyStatus = z.object({
   node: residencyDisplayId,
@@ -254,7 +255,12 @@ const consoleResidencyStatus = z.object({
       present: z.boolean(),
       nonterminal: z
         .array(
-          z.object({ operationId: residencyDisplayId, phase: z.enum(["pending", "committed"]) }),
+          z.object({
+            operationId: residencyDisplayId,
+            phase: z.enum(["pending", "committed"]),
+            createdAtMs: residencyTimestampMs,
+            updatedAtMs: residencyTimestampMs,
+          }),
         )
         .optional(),
     })

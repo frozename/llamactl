@@ -136,6 +136,8 @@ export type ResidencyApplyProfileResult = {
   operationId?: string | null;
   inFlightOperationId?: string | null;
   controllerPid?: number;
+  // Part of #519: copied from the plan when a NodeRun's knobs are mis-scoped; omitted otherwise
+  knobScopeWarnings?: string[];
   // Part of #519: copied from the plan when its noderun budget makes safetyMarginRatio inert; omitted otherwise
   inertKnobWarnings?: string[];
 };
@@ -786,21 +788,32 @@ function unavailableApplyModelRun(): Promise<unknown> {
   throw new Error("applyModelRun is required for a wet profile switch");
 }
 
-function withInertKnobWarnings(
+function withKnobWarnings(
   result: ResidencyApplyProfileResult,
-  warnings: readonly string[] | undefined,
+  knobScopeWarnings: readonly string[] | undefined,
+  inertKnobWarnings: readonly string[] | undefined,
 ): ResidencyApplyProfileResult {
-  if (warnings === undefined || warnings.length === 0) {
+  const hasKnobScopeWarnings = knobScopeWarnings !== undefined && knobScopeWarnings.length > 0;
+  const hasInertKnobWarnings = inertKnobWarnings !== undefined && inertKnobWarnings.length > 0;
+  if (!hasKnobScopeWarnings && !hasInertKnobWarnings) {
     return result;
   }
-  return { ...result, inertKnobWarnings: [...warnings] };
+  return {
+    ...result,
+    ...(hasKnobScopeWarnings ? { knobScopeWarnings: [...knobScopeWarnings] } : {}),
+    ...(hasInertKnobWarnings ? { inertKnobWarnings: [...inertKnobWarnings] } : {}),
+  };
 }
 
 export async function applyResidencyProfile(
   args: ApplyResidencyProfileArgs,
 ): Promise<ResidencyApplyProfileResult> {
   if (!args.plan.ok) {
-    return withInertKnobWarnings(plannerRefusal(args.plan, args), args.plan.inertKnobWarnings);
+    return withKnobWarnings(
+      plannerRefusal(args.plan, args),
+      args.plan.knobScopeWarnings,
+      args.plan.inertKnobWarnings,
+    );
   }
   const plan = args.plan;
   const steps = resolveResidencyApplyProfileSteps(() =>
@@ -813,14 +826,15 @@ export async function applyResidencyProfile(
     }),
   );
   if (args.dryRun) {
-    return withInertKnobWarnings(
+    return withKnobWarnings(
       mapReport(await executeProfileSwitch(plan, steps, { dryRun: true, registry: args.registry })),
+      plan.knobScopeWarnings,
       plan.inertKnobWarnings,
     );
   }
   const stale = checkDesiredProfile(plan, args);
   if (stale !== null) {
-    return withInertKnobWarnings(
+    return withKnobWarnings(
       residencyApplyProfileRefusal({
         node: plan.node,
         to: plan.to,
@@ -828,6 +842,7 @@ export async function applyResidencyProfile(
         reason: "DesiredStateChanged",
         detail: stale,
       }),
+      plan.knobScopeWarnings,
       plan.inertKnobWarnings,
     );
   }
@@ -842,7 +857,7 @@ export async function applyResidencyProfile(
     };
     const refusal = preflight();
     if (refusal !== undefined) {
-      return withInertKnobWarnings(
+      return withKnobWarnings(
         residencyApplyProfileRefusal({
           reason: "ManagedProfilePreflight",
           detail: refusal,
@@ -850,15 +865,21 @@ export async function applyResidencyProfile(
           from: plan.from,
           to: plan.to,
         }),
+        plan.knobScopeWarnings,
         plan.inertKnobWarnings,
       );
     }
-    return withInertKnobWarnings(
+    return withKnobWarnings(
       await runWet(plan, { ...steps, beforeTeardown: preflight }, args),
+      plan.knobScopeWarnings,
       plan.inertKnobWarnings,
     );
   }
-  return withInertKnobWarnings(await runWet(plan, steps, args), plan.inertKnobWarnings);
+  return withKnobWarnings(
+    await runWet(plan, steps, args),
+    plan.knobScopeWarnings,
+    plan.inertKnobWarnings,
+  );
 }
 
 type CancelStoreLookup = { absent: boolean; record: ResidencyOperationRecord | null };
