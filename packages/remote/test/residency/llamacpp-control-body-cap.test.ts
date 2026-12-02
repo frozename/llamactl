@@ -24,6 +24,9 @@ import { createTargetAdmissionAuthority } from "../../src/workload/admission.js"
 
 const CAP = 1024 * 1024;
 const CHUNK = 64 * 1024;
+// Several chunks past the cap, so a reader that drains the whole body pulls
+// well beyond CAP + CHUNK and the bounded-pull assertions can fail.
+const OVER_CAP_BYTES = CAP + 4 * CHUNK;
 const ENDPOINT = { host: "127.0.0.1", port: 9 };
 
 const GUARDED_CAPABILITY: SleepCapability = {
@@ -174,6 +177,82 @@ function wakeControlFetch(routes: WakeFetchRoutes): typeof globalThis.fetch {
   });
 }
 
+type ErroringSlotBody = {
+  /** Resolves once the driver has started pulling the slot restore body. */
+  readonly pulling: Promise<void>;
+  readonly errored: boolean;
+};
+
+/**
+ * Wake routes whose slot restore reply sends a partial JSON prefix and then
+ * stalls until the request signal aborts, at which point the body stream
+ * errors. This drives readSlotRestoreBody's thrown-read classification.
+ */
+function erroringSlotWakeFetch(propsBytes: Uint8Array): {
+  fetch: typeof globalThis.fetch;
+  slot: ErroringSlotBody;
+} {
+  const state = { errored: false };
+  let markPulling: () => void = () => undefined;
+  const pulling = new Promise<void>((resolve) => {
+    markPulling = resolve;
+  });
+  const fetch = asFetch((input, init) => {
+    const url = requestUrl(input);
+    if (init?.method === "POST" && url.pathname === "/wake") {
+      return Promise.resolve(Response.json({}));
+    }
+    if (init?.method === "GET" && url.pathname === "/props") {
+      return Promise.resolve(streamedJsonResponse(makeBodySource(propsBytes)));
+    }
+    if (init?.method === "POST" && url.pathname.startsWith("/slots/")) {
+      const signal = init.signal;
+      if (signal === undefined || signal === null) {
+        return Promise.resolve(new Response("slot request carried no signal", { status: 500 }));
+      }
+      let sentPrefix = false;
+      const stream = new ReadableStream<Uint8Array>(
+        {
+          pull(controller): Promise<void> | undefined {
+            if (!sentPrefix) {
+              sentPrefix = true;
+              controller.enqueue(asciiBytes('{"n_restored":'));
+              return undefined;
+            }
+            markPulling();
+            return new Promise<void>((resolve) => {
+              const fail = (): void => {
+                state.errored = true;
+                controller.error(new Error("slot restore body stream failed"));
+                resolve();
+              };
+              if (signal.aborted) {
+                fail();
+                return;
+              }
+              signal.addEventListener("abort", fail, { once: true });
+            });
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      return Promise.resolve(
+        new Response(stream, { status: 200, headers: { "content-type": "application/json" } }),
+      );
+    }
+    return Promise.resolve(new Response("not found", { status: 404 }));
+  });
+  return {
+    fetch,
+    slot: {
+      pulling,
+      get errored(): boolean {
+        return state.errored;
+      },
+    },
+  };
+}
+
 function memberSpec(id: string): SleepMember {
   return {
     id,
@@ -227,8 +306,8 @@ describe("#367 llama.cpp control body cap", () => {
   });
 
   test("sleep confirmation over the cap is unconfirmed, cancelled, and stopped", async () => {
-    const propsBytes = paddedPropsBytes(true, CAP + CHUNK);
-    expect(propsBytes.byteLength).toBe(CAP + CHUNK);
+    const propsBytes = paddedPropsBytes(true, OVER_CAP_BYTES);
+    expect(propsBytes.byteLength).toBe(OVER_CAP_BYTES);
     const propsBodies: BodySource[] = [];
     const controller = makeSharedSleepController();
     const stops: StopCounter = { count: 0 };
@@ -252,10 +331,11 @@ describe("#367 llama.cpp control body cap", () => {
     expect(propsBodies).toHaveLength(1);
     expect(propsBodies[0]?.cancelled).toBe(true);
     expect(propsBodies[0]?.pulledBytes).toBeLessThanOrEqual(CAP + CHUNK);
+    expect(propsBodies[0]?.pulledBytes).toBeLessThan(OVER_CAP_BYTES);
   });
 
   test("wake readiness over the cap never qualifies and every props stream is cancelled", async () => {
-    const propsBytes = paddedPropsBytes(false, CAP + CHUNK);
+    const propsBytes = paddedPropsBytes(false, OVER_CAP_BYTES);
     const propsBodies: BodySource[] = [];
     const slotBodies: BodySource[] = [];
     const controller = makeWakeController();
@@ -281,14 +361,15 @@ describe("#367 llama.cpp control body cap", () => {
     for (const body of propsBodies) {
       expect(body.cancelled).toBe(true);
       expect(body.pulledBytes).toBeLessThanOrEqual(CAP + CHUNK);
+      expect(body.pulledBytes).toBeLessThan(OVER_CAP_BYTES);
     }
     expect(slotBodies).toHaveLength(0);
   });
 
   test("slot restore over the cap is invalid, cancelled, and leaves the cache cold", async () => {
     const propsBytes = asciiBytes(JSON.stringify({ is_sleeping: false }));
-    const slotBytes = paddedSlotRestoreBytes(CAP + CHUNK);
-    expect(slotBytes.byteLength).toBe(CAP + CHUNK);
+    const slotBytes = paddedSlotRestoreBytes(OVER_CAP_BYTES);
+    expect(slotBytes.byteLength).toBe(OVER_CAP_BYTES);
     const propsBodies: BodySource[] = [];
     const slotBodies: BodySource[] = [];
     const controller = sleptController("kv-1");
@@ -319,6 +400,7 @@ describe("#367 llama.cpp control body cap", () => {
     expect(slotBodies).toHaveLength(1);
     expect(slotBodies[0]?.cancelled).toBe(true);
     expect(slotBodies[0]?.pulledBytes).toBeLessThanOrEqual(CAP + CHUNK);
+    expect(slotBodies[0]?.pulledBytes).toBeLessThan(OVER_CAP_BYTES);
   });
 
   test("a valid props body exactly at the cap still confirms sleep", async () => {
@@ -375,5 +457,59 @@ describe("#367 llama.cpp control body cap", () => {
     expect(outcome).toEqual({ kind: "woke", slots: "discard" });
     expect(propsBodies).toHaveLength(1);
     expect(propsBodies[0]?.pulledBytes).toBe(propsBytes.byteLength);
+  });
+
+  test("a slot restore body that errors after the external abort is a cancelled wake", async () => {
+    const propsBytes = asciiBytes(JSON.stringify({ is_sleeping: false }));
+    const routes = erroringSlotWakeFetch(propsBytes);
+    const controller = sleptController("kv-1");
+    const external = new AbortController();
+    const driver = createLlamacppWakeDriver({
+      controller,
+      memberId: "b",
+      endpoint: ENDPOINT,
+      cacheIdentity: "kv-1",
+      slot: { id: 0, filename: "b.kvslot" },
+      wakeTimeoutMs: 200,
+      readinessTimeoutMs: 300,
+      readinessPollMs: 20,
+      slotRestoreTimeoutMs: 10_000,
+      fetch: routes.fetch,
+    });
+
+    const pending = driver.wake({ signal: external.signal, cacheIdentity: "kv-1" });
+    await routes.slot.pulling;
+    external.abort();
+    const outcome = await pending;
+
+    expect(routes.slot.errored).toBe(true);
+    expect(outcome).toEqual({ kind: "wake-failed", outcome: "cancelled" });
+  });
+
+  test("a slot restore body that errors after the slot timeout is SlotRestoreTimedOut", async () => {
+    const propsBytes = asciiBytes(JSON.stringify({ is_sleeping: false }));
+    const routes = erroringSlotWakeFetch(propsBytes);
+    const controller = sleptController("kv-1");
+    const driver = createLlamacppWakeDriver({
+      controller,
+      memberId: "b",
+      endpoint: ENDPOINT,
+      cacheIdentity: "kv-1",
+      slot: { id: 0, filename: "b.kvslot" },
+      wakeTimeoutMs: 200,
+      readinessTimeoutMs: 300,
+      readinessPollMs: 20,
+      slotRestoreTimeoutMs: 50,
+      fetch: routes.fetch,
+    });
+
+    const outcome = await driver.wake({ cacheIdentity: "kv-1" });
+
+    expect(routes.slot.errored).toBe(true);
+    expect(outcome).toEqual({
+      kind: "woke",
+      slots: "discard",
+      slotRestore: { ok: false, reason: "SlotRestoreTimedOut" },
+    });
   });
 });

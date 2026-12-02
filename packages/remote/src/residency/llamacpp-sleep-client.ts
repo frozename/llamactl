@@ -49,9 +49,9 @@ import {
 // ── Public types ──────────────────────────────────────────────────────────
 
 /**
- * Part of #367: control-plane llama-server replies (the `/props` sleep observation and
- * the wake slot restore body) are small JSON, so a larger body is broken or
- * hostile and is released unread. Mirrors ENGINE_PROBE_MAX_BODY_BYTES and
+ * Part of #367: control-plane llama-server replies (the `/props` sleep observation,
+ * the wake readiness `/props` probe, and the wake slot restore body) are small
+ * JSON, so a larger body is broken or hostile and is released unread. Mirrors ENGINE_PROBE_MAX_BODY_BYTES and
  * SLOT_RESPONSE_MAX_BODY_BYTES.
  */
 export const LLAMACPP_CONTROL_MAX_BODY_BYTES = 1024 * 1024;
