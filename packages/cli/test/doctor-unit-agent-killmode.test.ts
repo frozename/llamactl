@@ -254,4 +254,47 @@ describe("doctor [units] agent KillMode probe (#806)", () => {
     expect(result).toBe(0);
     expectAgentKillModeQuiet(out);
   });
+
+  test("G9: KillMode=none with engine scopes disabled stays quiet", async () => {
+    writeAgentUnit();
+    writeDropIn("llamactl-agent.service", "20-km.conf", "[Service]\nKillMode=none\n");
+
+    const { result, out } = await runWithUnits([]);
+
+    expect(result).toBe(0);
+    expectAgentKillModeQuiet(out);
+  });
+
+  test("G10: an empty EnvironmentFile drop-in resets earlier env files", async () => {
+    writeAgentUnit(buildAgentUnit({}, "mixed"));
+    const envFile = join(unitDir, "agent-off.env");
+    writeFileSync(envFile, "LLAMACTL_ENGINE_SCOPE=off\n");
+    writeDropIn(
+      "llamactl-agent.service",
+      "10-envfile.conf",
+      `[Service]\nEnvironmentFile=${envFile}\n`,
+    );
+    writeDropIn("llamactl-agent.service", "20-reset.conf", "[Service]\nEnvironmentFile=\n");
+
+    const { result, out } = await runWithUnits([]);
+
+    expect(result).toBe(0);
+    expectAgentKillModeQuiet(out);
+  });
+
+  test("G11: an EnvironmentFile path with a % specifier is not read literally", async () => {
+    writeAgentUnit(buildAgentUnit({}, "mixed"));
+    const specifierPath = join(unitDir, "%i.env");
+    writeFileSync(specifierPath, "LLAMACTL_ENGINE_SCOPE=off\n");
+    writeDropIn(
+      "llamactl-agent.service",
+      "10-envfile.conf",
+      `[Service]\nEnvironmentFile=-${specifierPath}\n`,
+    );
+
+    const { result, out } = await runWithUnits([]);
+
+    expect(result).toBe(0);
+    expectAgentKillModeQuiet(out);
+  });
 });
