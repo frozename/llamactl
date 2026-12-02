@@ -187,6 +187,20 @@ describe("#557 libosmos worker doc", () => {
     );
   });
 
+  test("L-endpoint", () => {
+    const start = DOC.indexOf("## Capabilities");
+    const fromHeading = start === -1 ? "" : DOC.slice(start);
+    const nextHeading = fromHeading.indexOf("\n## ", 1);
+    const section = flat(nextHeading === -1 ? fromHeading : fromHeading.slice(0, nextHeading));
+    expect(section).toContain(
+      "Only `/v1/chat/completions` reaches osmos-api; `/v1/completions` and every other untranslated endpoint are refused with `unsupported-endpoint` before forwarding.",
+    );
+    expect(section).toContain("`unsupported-endpoint`");
+    expect(section).toContain("`/v1/completions`");
+    expect(section).not.toContain("`/infill`");
+    expect(PROXY).toContain('"unsupported-endpoint"');
+  });
+
   test("L9: identity and models root", () => {
     expect(DOC).not.toBe("");
     expect(SRC).toContain('const OS_ID_PREFIX = "osmos-";');
