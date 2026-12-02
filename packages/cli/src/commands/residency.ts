@@ -1085,6 +1085,10 @@ export function renderResidencyApplyProfile(
     ),
   );
   lines.push(renderResidencyPlanLabel("Outcome:", r.outcome));
+  // Part of #519: advisory only; the switch result is unchanged.
+  for (const w of r.inertKnobWarnings ?? []) {
+    lines.push(renderResidencyPlanLabel("Warning:", w));
+  }
   if (r.operationId !== undefined && r.operationId !== null) {
     lines.push(renderResidencyPlanLabel("Operation:", r.operationId));
   }
@@ -1260,6 +1264,12 @@ async function runResidencyApplyProfile(args: string[], deps: ResidencyDeps): Pr
     }
     if (!result.ok) {
       process.stderr.write(applyProfileFailureLine(result));
+      // Part of #519: advisory only; the refusal or failure result is unchanged.
+      process.stderr.write(
+        (result.inertKnobWarnings ?? [])
+          .map((w) => `residency apply-profile: warning: ${w}\n`)
+          .join(""),
+      );
       return 1;
     }
     process.stdout.write(

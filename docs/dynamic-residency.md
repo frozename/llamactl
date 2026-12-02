@@ -167,6 +167,8 @@ An explicit NodeRun `spec.budget.memoryGiB` next to `spec.residency.safetyMargin
 
 `residencyApplyProfile` copies the plan's `inertKnobWarnings` onto dry-run and wet results, onto planner refusals that report a `noderun` budget, and onto the `DesiredStateChanged` and `ManagedProfilePreflight` refusals made after an ok plan; a managed profile sent through `residencyApplyManagedProfile` returns the owner's field unchanged; `llamactl residency apply-profile --node <name> --to <profile> --json` and the Ops Chat applyProfile dispatch return it unchanged, as does the `llamactl.residency.applyProfile` MCP tool. `NotServingNode` and `ControllerActive` refusals carry no `inertKnobWarnings` because they happen before planning, and neither does a managed refusal the router returns before planning, such as `ManagedOwnerRequired`, and nothing is refused. (Part of #519)
 
+`llamactl residency apply-profile --node <name> --to <profile>` without `--json` prints each `inertKnobWarnings` entry as a `Warning:` line directly after its `Outcome:` line (`renderResidencyApplyProfile` in `packages/cli/src/commands/residency.ts`). On a refusal or a failed switch, it writes each entry to stderr after the refusal line as `residency apply-profile: warning: <text>`. A result without the field (an older agent, or nothing inert) prints no warning line. `--json` is unchanged, and nothing is refused. (Part of #519)
+
 ## Bounded peer cold gateway
 
 A TLS-authenticated gateway with a named `agent.yaml` can opt in to peer cold
