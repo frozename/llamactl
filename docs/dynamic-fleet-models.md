@@ -1008,11 +1008,14 @@ off-catalog rel), or when the lookup is disabled or nothing was fetched or cache
 the lookup, cached entries included, and the cache TTL is `LOCAL_AI_HF_CACHE_TTL_SECONDS`.
 
 With `--node` (or `-n`) the same blocks come from the target agent. The CLI checks `isLocalDispatch`
-(`packages/cli/src/dispatcher.ts`) and, when the effective node is not local, queries the
+(`packages/cli/src/dispatcher.ts`) and, when the effective node is not a local node, queries the
 `recommendations` procedure (`packages/remote/src/router.ts`), whose input defaults to `current`,
 then prints the returned rows in the format above. The effective node is either the explicit
 `--node` or the current context's `defaultNode`, so the agent path runs whenever the effective node
-is not `local`, whether from an explicit `--node` or from the current context's `defaultNode`.
+is not a local node, whether from an explicit `--node` or from the current context's `defaultNode`.
+A node counts as local when the current context's cluster lists it with an endpoint equal to
+`LOCAL_NODE_ENDPOINT`, or, when the context or cluster does not list it, when it is named `local`;
+a node named anything else whose endpoint is `LOCAL_NODE_ENDPOINT` stays on the local path.
 `current`, the fallback, the presets and the HF lookup then resolve on that node, so the rows
 describe that machine rather than the one the command was typed on.
 

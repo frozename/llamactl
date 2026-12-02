@@ -165,6 +165,7 @@ describe("#522 llamactl recommendations output and arguments", () => {
       expect(cliSrc, pin).toContain(pin);
     }
     expect(cliSrc).toContain("             hf=");
+    expect(/`( *)hf=/.exec(cliSrc)?.[1]?.length, "hf= indent in source").toBe(13);
     expect(cliSrc).toContain('process.stdout.write("\\n")');
 
     expectNeedles(s, [
@@ -179,8 +180,18 @@ describe("#522 llamactl recommendations output and arguments", () => {
       "padding never truncates",
       "hf=",
       "a blank line after each profile block",
+      "an `hf=` line is indented 13 spaces",
     ]);
-    expectAscending(s, ["best", "vision", "balanced", "fast", "qwen", "qwen27"]);
+    expect(coreSrc).toContain(
+      'const PRESET_TARGETS: readonly PresetName[] = ["best", "vision", "balanced", "fast"];',
+    );
+    expect(coreSrc).toContain(
+      'const TARGET_ORDER: readonly string[] = [...PRESET_TARGETS, "qwen", "qwen27"];',
+    );
+    expect(coreSrc).toContain("for (const target of TARGET_ORDER)");
+    expect(s).toContain(
+      "one row per slot in the order `best`, `vision`, `balanced`, `fast`, `qwen`, `qwen27`, then",
+    );
   });
 
   test("T4: off-catalog rows are documented", () => {
@@ -280,13 +291,21 @@ describe("#522 llamactl recommendations output and arguments", () => {
     );
     expect(cliSrc).toContain("if (!isLocalDispatch())");
     expect(dispSrc).toContain('return ctx?.defaultNode ?? "local";');
+    const isLocalBody = enclosingBody(dispSrc, "export function isLocalDispatch(");
+    expect(isLocalBody).toContain('if (!ctx) return name === "local";');
+    expect(isLocalBody).toContain('if (!node) return name === "local";');
+    expect(isLocalBody).toContain("return node.endpoint === LOCAL_NODE_ENDPOINT;");
 
+    expect(s).not.toContain("effective node is not `local`");
     expectNeedles(s, [
       "`--node`",
       "`defaultNode`",
       "`recommendations` procedure",
       "`packages/remote/src/router.ts`",
-      "the agent path runs whenever the effective node is not `local`, whether from an explicit `--node` or from the current context's `defaultNode`",
+      "when the effective node is not a local node, queries the `recommendations` procedure",
+      "the agent path runs whenever the effective node is not a local node, whether from an explicit `--node` or from the current context's `defaultNode`",
+      "A node counts as local when the current context's cluster lists it with an endpoint equal to `LOCAL_NODE_ENDPOINT`, or, when the context or cluster does not list it, when it is named `local`",
+      "a node named anything else whose endpoint is `LOCAL_NODE_ENDPOINT` stays on the local path",
       "`current`, the fallback, the presets and the HF lookup then resolve on that node",
     ]);
   });
