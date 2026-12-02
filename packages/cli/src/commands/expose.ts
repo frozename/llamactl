@@ -1,3 +1,4 @@
+import { env as envMod, workloadRuntime } from "@llamactl/core";
 import {
   config as kubecfg,
   type noderunStore,
@@ -33,6 +34,18 @@ Flags:
   --extra-args="..." forwarded to llama-server verbatim
   --timeout=<s>      startServer timeout (default 60)
   --json             machine-readable output
+
+When <target> is a rel whose routing stage (catalog stage with qualification
+pin/applied overrides, #518) is experimental or degraded, the summary prints
+'qualification=<stage>' after the manifest line and --json adds
+'qualificationStage'.
+
+An experimental rel is served only on an exact model pin, so clients must
+request that rel by name. A degraded rel is still served but ranked behind
+healthy routes.
+
+The stage is read from this machine's catalog and overrides file, even with
+--node naming another node. A preset alias target is never flagged.
 `;
 
 interface ExposeFlags {
@@ -183,6 +196,20 @@ function parseFlags(args: string[]): ExposeFlags | { error: string } {
   };
 }
 
+/**
+ * Part of #518, consumer signal only: the routing stage behind the two stages
+ * that change serving (experimental needs an exact pin, degraded ranks behind
+ * healthy routes). Never touches the manifest, the apply or the exit code.
+ */
+function exposeStageFlag(
+  targetKind: "rel" | "alias",
+  target: string,
+): { qualificationStage?: "experimental" | "degraded" } {
+  if (targetKind !== "rel") return {};
+  const stage = workloadRuntime.catalogQualificationStages(envMod.resolveEnv()).get(target);
+  return stage === "experimental" || stage === "degraded" ? { qualificationStage: stage } : {};
+}
+
 export async function runExpose(args: string[], deps: ExposeDeps = {}): Promise<number> {
   const parsed = parseFlags(args);
   if ("error" in parsed) {
@@ -222,6 +249,8 @@ export async function runExpose(args: string[], deps: ExposeDeps = {}): Promise<
     return 1;
   }
 
+  const flag = exposeStageFlag(targetKind, target);
+
   const persisted: workloadSchema.ModelRun = { ...manifest, status: result.statusSection };
   const save = deps.saveWorkload ?? workloadStore.saveWorkload;
   const savedPath = save(persisted);
@@ -249,6 +278,7 @@ export async function runExpose(args: string[], deps: ExposeDeps = {}): Promise<
           manifest: savedPath,
           advertisedEndpoint: advertised,
           openaiBaseUrl: openaiUrl,
+          ...flag,
         },
         null,
         2,
@@ -257,7 +287,7 @@ export async function runExpose(args: string[], deps: ExposeDeps = {}): Promise<
     return 0;
   }
 
-  printExposeSummary({ result, workloadName, node, savedPath, advertised, openaiUrl });
+  printExposeSummary({ result, workloadName, node, savedPath, advertised, openaiUrl, ...flag });
   return 0;
 }
 
@@ -314,10 +344,14 @@ function printExposeSummary(opts: {
   savedPath: string;
   advertised: string | null;
   openaiUrl: string | null;
+  qualificationStage?: "experimental" | "degraded" | undefined;
 }): void {
-  const { result, workloadName, node, savedPath, advertised, openaiUrl } = opts;
+  const { result, workloadName, node, savedPath, advertised, openaiUrl, qualificationStage } = opts;
   process.stdout.write(`${result.action} modelrun/${workloadName} on node ${node}\n`);
   process.stdout.write(`  manifest:  ${savedPath}\n`);
+  if (qualificationStage !== undefined) {
+    process.stdout.write(`  qualification=${qualificationStage}\n`);
+  }
   if (result.statusSection.serverPid) {
     process.stdout.write(`  pid:       ${String(result.statusSection.serverPid)}\n`);
   }

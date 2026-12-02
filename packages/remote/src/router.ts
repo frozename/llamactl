@@ -169,6 +169,7 @@ import {
   type IdleEvictRow,
   type IdleEvictStopResult,
   mergeResidencyLeaseAudit,
+  nodeRunKnobScopeWarnings,
   type ResidencyPlan,
   runIdleEviction,
 } from "./residency/procedures.js";
@@ -3604,6 +3605,8 @@ export const router = t.router({
     const ratioKnob = effectiveResidencyPolicy(node?.spec.residency).knobs.find(
       (k) => k.name === "safetyMarginRatio",
     );
+    // Part of #519: advisory only.
+    const knobScopeWarnings = nodeRunKnobScopeWarnings(input.node, nodeRuns);
     // Part of #519: advisory only — an explicit spec.budget.memoryGiB makes
     // safetyMarginRatio inert; nothing is refused and the budget is unchanged.
     const inertKnobWarnings = node !== undefined ? nodeRunInertKnobWarnings(node) : [];
@@ -3617,6 +3620,7 @@ export const router = t.router({
         value: ratioKnob?.value ?? DEFAULT_RESIDENCY_POLICY.safetyMarginRatio,
         defaulted: ratioKnob?.defaulted ?? true,
       },
+      ...(knobScopeWarnings.length > 0 ? { knobScopeWarnings } : {}),
       ...(inertKnobWarnings.length > 0 ? { inertKnobWarnings } : {}),
       reserved,
       workloads,
