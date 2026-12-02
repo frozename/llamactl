@@ -744,6 +744,15 @@ unbenched default 5 and ahead of the cloud provider default 10, so the
 `preferLowerPriority` profiles prefer any node serving a healthy model; every
 degraded node shares that priority.
 
+The MCP `llamactl.embersynth.sync` result reports that fallback (#518): dry-run
+and wet alike it carries `degradedNodes`, listing `{ id, modelId }` for each
+generated node whose `modelId`'s routing stage (read through
+`embersynthQualificationStages`) is degraded, and the key is omitted when no
+node fell back to a degraded rel. The audit record and the YAML are unchanged,
+and the flag is a signal only: it reports which generated nodes the demotion
+above applies to, without changing which nodes exist. Coverage is
+`packages/mcp/test/embersynth-sync-degraded-nodes.test.ts`.
+
 `/v1/models?include=declared` reads the same stages: each `unavailable`
 entry's `qualification.stage` is the routing stage from
 `catalogQualificationStages` (so a pin replaces the catalog stage), and a
