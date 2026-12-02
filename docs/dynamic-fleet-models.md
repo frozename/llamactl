@@ -797,6 +797,15 @@ and the flag is a signal only: it reports which generated nodes the demotion
 above applies to, without changing which nodes exist. Coverage is
 `packages/mcp/test/embersynth-sync-degraded-nodes.test.ts`.
 
+The CLI reports the same fallback (#518): `llamactl embersynth sync` and
+`llamactl embersynth init` (`packages/cli/src/commands/embersynth.ts`) print,
+after their summary, one
+`qualification=degraded: node <id> serves <modelId> at priority <priority>`
+line per generated node whose `modelId`'s routing stage (read through
+`embersynthQualificationStages`) is degraded, in node order, and print no line
+otherwise. The line never changes the YAML or the exit code. Coverage is
+`packages/cli/test/embersynth-sync-degraded-nodes.test.ts`.
+
 `/v1/models?include=declared` reads the same stages: each `unavailable`
 entry's `qualification.stage` is the routing stage from
 `catalogQualificationStages` (so a pin replaces the catalog stage), and a
