@@ -30,7 +30,7 @@ describe("#521 perf host reader failure reasons", () => {
     expect(readerErrorBody).toContain("instanceof Error");
   });
 
-  test("linux host readers let a failed /proc read reject; darwin still maps failures to null", () => {
+  test("linux host readers let a failed /proc read reject; darwin rejects a failed proc_pid_rusage call", () => {
     const linuxPart = hostReadersBody.slice(hostReadersBody.indexOf('if (platform !== "linux")'));
     expect(linuxPart).not.toContain("catch");
 
@@ -38,8 +38,10 @@ describe("#521 perf host reader failure reasons", () => {
       hostReadersBody.indexOf('if (platform === "darwin")'),
       hostReadersBody.indexOf('if (platform !== "linux")'),
     );
-    expect(darwinPart).toContain("catch {");
-    expect(darwinPart).toContain("return null;");
+    expect(darwinPart).toContain("RUSAGE_INFO_V2) returned ");
+    expect(darwinPart).toContain("RUSAGE_INFO_V4) returned ");
+    expect(darwinPart).not.toContain("catch {");
+    expect(darwinPart).not.toContain("if (rc !== 0) return null");
   });
 
   test("doc subsection sits after the load and prefill metrics subsection", () => {
@@ -91,5 +93,20 @@ describe("#521 perf host reader failure reasons", () => {
     ]) {
       expect(sec, needle).toContain(needle);
     }
+  });
+
+  test("doc pins the darwin proc_pid_rusage failure contract", () => {
+    for (const needle of [
+      "a non-zero `proc_pid_rusage` return",
+      "`I/O reader failed: proc_pid_rusage(<pid>, RUSAGE_INFO_V2) returned <rc>`",
+      "`peak-RSS reader failed: proc_pid_rusage(<pid>, RUSAGE_INFO_V4) returned <rc>`",
+      "a throwing `proc_pid_rusage` call rejects with its own error",
+    ]) {
+      expect(sec, needle).toContain(needle);
+    }
+  });
+
+  test("doc no longer pins darwin rusage failures as null", () => {
+    expect(sec).not.toContain("into null the same way");
   });
 });
