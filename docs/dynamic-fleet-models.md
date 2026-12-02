@@ -2953,7 +2953,13 @@ A caller that passes neither hooks nor a reason gets
 records `<metric> failed: <message>`, and a non-finite or negative elapsed
 time records `non-finite load time`. Because an `unavailable` metric never
 counts as a regression, the perf diff reports both load metrics `unavailable`
-for runs from these commands, never `regressed`.
+for runs from these commands, never `regressed`. When the cold hook throws,
+`beforeWarm` and the warm hook still run, so the engine can serve the rest of
+the suite, but the warm hook's time is not stored: `load_warm_ms` records
+`load_warm_ms is not a warm load: the cold load before it failed: <message>`
+(`runLoadPhase`, `packages/eval/src/perf/runner.ts`), because no cold load
+completed before the relaunch. A warm hook or `beforeWarm` that throws itself
+still records `load_warm_ms failed: <message>`.
 
 A scheduled suite never measures prefill, even when the schedule declares
 `--ctx`. The suite runner sets `prefillReason` to
