@@ -281,6 +281,50 @@ prints `Usage: llamactl catalog status <rel> [--json]` and exits 1. `catalog
 status` has no node dispatch: it always reads the local catalog and the local
 `$LLAMA_CPP_MODELS`.
 
+### Catalog subcommand help and argument handling
+
+Part of #522. `runCatalog` in `packages/cli/src/commands/catalog.ts` dispatches
+the five catalog subcommands — `list`, `status`, `add`, `promote` and
+`promotions` — after `extractGlobalFlags` in `packages/cli/src/dispatcher.ts`
+has taken `--node` and `--context` out of argv. The global flags are removed
+wherever they sit before any `--`, so a subcommand never sees one placed
+there; the scan stops at `--`, which passes through with everything after it.
+That means only `catalog list` fans out for `--node all`; `status`, `add`,
+`promote` and `promotions` do not treat `--node all` as a fan-out.
+
+`llamactl catalog` with no subcommand, or with `help`, `-h` or `--help`,
+prints the catalog usage on stdout and exits 0. Any other subcommand prints
+`Unknown catalog subcommand: <subcommand>`, a blank line, then the usage, all
+on stderr, and exits 1. There is no `unpromote` or `remove` subcommand, so
+`catalog unpromote` and `catalog remove` are refused this way; see the rollback
+section for removal and unpromotion operations.
+
+`catalog list` has no help flag. `--help` is refused as
+`Unknown flag for catalog list: --help`, while `-h` is read as a scope and
+refused as `Unknown scope: -h (expected all | builtin | custom)`. Both errors
+print on stderr and exit 1. The argv scan goes left to right and the first
+error wins. When both `--json` and `--tsv` are given, the last one wins.
+
+`catalog status` treats every argument starting with `--` as a flag, but reads
+only `--json`. `--help`, `--tsv` and any other `--` flag are therefore silently
+ignored. A single-dash argument is positional, so `catalog status -h` reads
+`-h` as the rel and prints its report: `catalog=none`, the class from the path
+pattern, and no HF lookup because the rel has no `/`. It then exits 0. A second
+positional prints `Unexpected extra argument: <arg>` on stderr with no
+`catalog status:` prefix and exits 1. With no rel — `catalog status --help`
+included, since `--help` is only an ignored flag — it prints
+`Usage: llamactl catalog status <rel> [--json]` on stderr and exits 1.
+
+`catalog promotions` does have help: `-h` or `--help` anywhere in its arguments
+prints the full catalog usage on stdout and exits 0. Every other argument is
+ignored, `--json` included, so there is no JSON form; use the MCP
+`llamactl.promotions.list` tool for JSON. A failed remote call prints
+`promotions: remote call to '<node>' failed: <message>` on stderr and exits 1.
+`<node>` is the `--node` value and reads empty (`''`) when the node comes from
+the context's default node; the same holds for `catalog list:` and `promote:`
+remote failures. Contrast this with `catalog promote`, whose usage goes to
+stderr, as the rollback section says.
+
 ### What declared availability does at the proxy
 
 Catalog metadata. The legacy proxy reads catalog `availability` in
@@ -744,6 +788,15 @@ unbenched default 5 and ahead of the cloud provider default 10, so the
 `preferLowerPriority` profiles prefer any node serving a healthy model; every
 degraded node shares that priority.
 
+The MCP `llamactl.embersynth.sync` result reports that fallback (#518): dry-run
+and wet alike it carries `degradedNodes`, listing `{ id, modelId }` for each
+generated node whose `modelId`'s routing stage (read through
+`embersynthQualificationStages`) is degraded, and the key is omitted when no
+node fell back to a degraded rel. The audit record and the YAML are unchanged,
+and the flag is a signal only: it reports which generated nodes the demotion
+above applies to, without changing which nodes exist. Coverage is
+`packages/mcp/test/embersynth-sync-degraded-nodes.test.ts`.
+
 `/v1/models?include=declared` reads the same stages: each `unavailable`
 entry's `qualification.stage` is the routing stage from
 `catalogQualificationStages` (so a pin replaces the catalog stage), and a
@@ -978,6 +1031,104 @@ shows the current stage, not the stage at bench or apply time, so a rel pinned `
 after its workload was created is flagged on the next call, and lifting the pin unflags it.
 Coverage: `packages/cli/test/candidate-compare-qualification.test.ts` and
 `packages/mcp/test/workload-list-qualification-tool.test.ts`.
+
+### Reading `llamactl candidate test` output and refusals
+
+Part of #522. `llamactl candidate test <hf-repo> [gguf-file] [profile] [--json]`
+(`packages/cli/src/commands/candidate.ts`) is one pipeline, `candidateTest`
+(`packages/core/src/candidateTest.ts`), in a fixed order: `pickCandidateFile` resolves the
+file — a supplied `gguf-file` is used verbatim, otherwise the HF file list is filtered to
+usable GGUF siblings and ranked by the machine profile `[profile]` overrides; then, when the
+rel is in no catalog row, `addCurated` appends a custom row with scope `candidate`; then
+`pullRepoFile` pulls the file plus its mmproj sibling; then the preset step; then the vision
+step; then a `benchCompare` filtered to the class of the candidate row, or `all` when that row
+is gone, whose tuned rows carry the flag described in
+[Reading the qualification flag in candidate test and workload.list](#reading-the-qualification-flag-in-candidate-test-and-workloadlist).
+
+The order is what keeps the row: the candidate row stays after a failed pull, because the add
+happens before the pull and nothing takes it back afterwards, so the rel shows in
+`catalog list`. Because the row has scope `candidate`, `llamactl uninstall <rel>` removes it
+without `--force`: `packages/core/src/uninstall.ts` refuses only a non-candidate scope. The
+add is skipped whenever a row already exists, so a re-run reports `curated_added=no`.
+
+A summary prints only for a success result (`formatCandidateSummary`): `rel=<rel>`, then
+`machine=<machine> mode=<mode> ctx=<ctx> build=<build>` — the tuned-profile key, from
+`machineLabel`, `defaultModeForRel`, `ctxForModel` and `resolveBuildId` — then
+`curated_added=yes|no`, then `pull_code=<code> wasMissing=<bool>`, where `mmproj=<file>` is
+optional and shares that line only when the repo has a projector sibling. `pull_code` is
+always 0 in a printed summary: a non-zero pull returns the error first, so the pull line never
+carries a failing code. Then one of `preset: profile=<p> gen_tps=<g> prompt_tps=<p>` or
+`preset skipped: <reason>`, then one of `vision: load_ms=` — followed by `encode_ms=`,
+`prompt_tps=` and `gen_tps=` — or `vision skipped: <reason>`, then a blank line, `compare:`
+and the compare table. Only the summary is written to stdout: the `hf download` and bench
+subprocess output, including the `$ hf download ...` command line, is forwarded to stderr by
+`forwardStream`, so `--json` output stays pipeable while that log scrolls past.
+
+The preset step (`runPresetStep`) answers in this order: `llama-bench binary not found: <path>`
+when `llama-bench` is not under `LLAMA_CPP_BIN`; then `Reusing tuned profile for <rel>
+(mode=<mode> ctx=<ctx> build=<build>)` when a tuned record already covers
+(machine, rel, mode, ctx, build); then the exclusive-group launch refusal text, when the
+injected `launchRefusal` gate (#517) reports the rel's residency group occupied. The CLI
+passes `benchLaunchRefusal` and the agent passes its own copy
+(`packages/remote/src/router.ts`), both reading that node's residency store, so a refusal
+never starts `llama-bench`. `LLAMA_CPP_AUTO_TUNE_ON_PULL` is not consulted: that knob gates
+the auto-tune after a plain `llamactl pull`, and here the bench was asked for by name. A bench
+that launches and fails is not a skip — a failed `benchPreset` ends the whole run with an
+error, and no vision step, compare table or summary follows.
+
+The vision step (`runVisionStep`) answers in this order:
+`Not multimodal (class=<class|unknown>)`, where `<class>` is the candidate row's class and
+`unknown` when it has none; then `llama-mtmd-cli binary not found: <path>`; then
+`LLAMA_CPP_AUTO_BENCH_VISION=off`; then `No local mmproj sibling for <rel>`; then
+`Reusing vision bench record for <rel>` when (machine, rel, build) is already benched; then
+the same exclusive-group launch refusal. A freshly pulled rel often lands its projector before
+the classifier knows it is multimodal, so a local mmproj counts as multimodal and wins even
+when the catalog class is not multimodal. Unlike the preset step, a failed bench here never
+ends the run: a vision failure becomes a `vision skipped:` reason and the run continues to the
+compare table.
+
+Three results end the run before any bench: `Unable to resolve a candidate file for <repo>`,
+when no file was given and HF model-info is unreachable or leaves nothing eligible; an
+`addCurated` refusal passed through verbatim, which is how the `llamactl catalog add` errors
+reach the operator; and `Pull failed (code=<n>) for <rel>`, where `<n>` is the
+`hf download` exit code. `runTest` prints each one as the bare message on stderr, or as
+`{"error": ...}` on stdout when `--json` was given, and exits 1.
+
+`parseCandidateTestArgs` scans left to right, so `--json` may sit anywhere and `-h`/`--help`
+anywhere in the args prints the full `llamactl candidate` usage on stdout and exits 0 — unless
+an unknown `--` flag seen earlier wins, because the first other argument starting with `--`
+prints `Unknown flag: <arg>` on stderr and exits 1. Only a double dash opens a flag, so
+single-dash arguments other than `-h` are positionals and `-x` is taken as the repo.
+`candidate test` with no repo prints
+`Usage: llamactl candidate test <hf-repo> [gguf-file] [profile] [--json]`
+on stderr and exits 1 — that one line, not the parent usage block. Only the first three
+positionals are read, as repo, file and profile, and positionals after the third are ignored.
+The parent (`runCandidate`) sends `test` here; `llamactl candidate` with no subcommand prints
+that same usage on stdout but exits 1, `help`/`-h`/`--help` exit 0, and any other word prints
+`Unknown candidate subcommand: <sub>` on stderr, then a blank line and the usage, and exits 1.
+
+On success `--json` prints the result unchanged on stdout with exit 0: the same fields the
+summary shows, plus the two step objects with their `ran`, `reason` and `result` and the raw
+compare rows; without it the summary prints, also with exit 0. An error keeps the stream
+contract: `{"error": ...}` on stdout with exit 1 under `--json`, and without `--json` the
+error goes to stderr.
+
+The same pipeline runs on another node with `--node` through the `candidateTestRun`
+subscription (`packages/remote/src/router.ts`), whose input is a non-empty `repo` plus an
+optional `file` and `profile`, and which forwards the same pull and bench events for the CLI
+to print on stderr. No error result ever comes back on that path: `candidateTestRun` throws on
+an error result, so the subscription rejects and the CLI prints
+`candidate test: remote call to '<node>' failed: <message>` on stderr and exits 1, even with
+`--json`. There is no JSON error and no summary from a remote failure, and `<message>` is the
+pipeline message named above. Nothing on the machine that ran the command changes: the row,
+the pull and the bench records all land on the target node.
+
+Coverage:
+`packages/core/test/docs/dynamic-fleet-models/522-candidate-test-output-refusals.test.ts`
+pins every literal above to `parseCandidateTestArgs`, `runTest`, `runCandidate`,
+`formatCandidateSummary`, `candidateTest`, `runPresetStep`, `runVisionStep` and
+`candidateTestRun`, and runs `candidateTest` hermetically with a stubbed `hf` runner and an
+empty `LLAMA_CPP_BIN`.
 
 ### Reading the qualification flag in get workloads
 
@@ -2837,10 +2988,18 @@ through the engine's `/tokenize` endpoint (the `tokenizePath` default in
 `createHttpPerfEngineClient`, `packages/eval/src/perf/client.ts`) before the
 context guard, so a missing tokenize endpoint is reported the same way at
 every size. An HTTP error records
-`<metric> failed: tokenize HTTP <status> at /tokenize`, and a prompt that
-cannot be matched to the target count records
-`could not build a token-exact prompt`. A size whose tokens plus the suite's
-decode tokens (16 for `perf-quick`, 64 for `perf-full`; `PERF_SUITES`,
+`<metric> failed: tokenize HTTP <status> at /tokenize`. A prompt that cannot be
+matched to the target count records
+`could not build a token-exact prompt` with the mismatch named. The filler is
+the target plus 16 words, so a tokenizer that yields fewer tokens than the
+target records
+`could not build a token-exact prompt: the tokenizer split a <words>-word filler into <n> tokens, fewer than the <target>-token target`,
+and a prompt whose first `<target>` pieces do not re-tokenize to exactly
+`<target>` tokens records
+`could not build a token-exact prompt: the first <target> token pieces re-tokenize to <n> tokens`
+(`buildTokenExactPrompt`, `packages/eval/src/perf/runner.ts`). A size whose
+tokens plus the suite's decode tokens (16 for `perf-quick`, 64 for
+`perf-full`; `PERF_SUITES`,
 `packages/eval/src/perf/suites.ts`) exceed the context records
 `prefill <n> tokens exceeds model context <ctx>`. An engine whose own
 prompt-token count is more than 8 off the target records
@@ -2984,9 +3143,13 @@ engine running as another user that reads
 `I/O reader failed: EACCES: permission denied, open '/proc/<pid>/io'`. /proc
 text it cannot parse still resolves null and records
 `I/O reader returned no sample` or `peak-RSS reader returned no sample`. On
-macOS it turns a non-zero `proc_pid_rusage` return, or a counter above
-`Number.MAX_SAFE_INTEGER`, into null the same way, so `eval perf` records the
-`... returned no sample` reasons there. The GTT probe `probeGpuGtt`
+macOS, `createPerfHostReaders` rejects on a non-zero `proc_pid_rusage` return,
+so `eval perf` records
+`I/O reader failed: proc_pid_rusage(<pid>, RUSAGE_INFO_V2) returned <rc>` or
+`peak-RSS reader failed: proc_pid_rusage(<pid>, RUSAGE_INFO_V4) returned <rc>`;
+a throwing `proc_pid_rusage` call rejects with its own error. A counter above
+`Number.MAX_SAFE_INTEGER`, or a zero lifetime footprint, still resolves null
+and records the `... returned no sample` reasons there. The GTT probe `probeGpuGtt`
 (packages/fleet-supervisor/src/node-probe.ts) reports `denied` when the
 counters are not readable, `unavailable` when no card exposes them, and
 `unsupported` off Linux, and reports an empty source for each of them. On
