@@ -188,6 +188,12 @@ export function createLaunchLoadHooks(
 
   const ensure = async (): Promise<void> => {
     try {
+      // #517: the relaunch follows the cold teardown and a sandbox launch records no
+      // residency_states row, so a peer admitted during the cold measurement must
+      // refuse the relaunch.
+      const refusal = launchRefusal(spec.name, spec.gguf_path);
+      if (refusal !== null) throw new Error(refusal);
+
       const next = await deps.ensure(spec);
       boot = next;
       if (!next.owned) {
