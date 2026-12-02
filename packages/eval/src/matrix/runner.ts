@@ -34,6 +34,10 @@ export interface RunMatrixOpts {
   // returns the refusal text for a model whose exclusive residency group is
   // occupied, or null to let the boot proceed.
   launchRefusal?: ((model: ModelSpec) => string | null) | undefined;
+  // #517: returns a model's declared-exclusive residency group, or null when it
+  // has none; used to keep a judge boot out of the group this run's own model
+  // engine holds.
+  exclusiveGroupOf?: ((model: ModelSpec) => string | null) | undefined;
 }
 
 async function loadCorpusRows(
@@ -441,13 +445,21 @@ async function runWorkloadCell(
   workload: WorkloadEval,
   runId: string,
   concurrency: number,
+  heldGroup: string | null,
 ): Promise<void> {
   let judgeBoot: Awaited<ReturnType<typeof ensureModelServing>> | undefined;
   const judge = workload.judge_model;
+  // #517: when this run spawned the model under test, its engine is invisible to
+  // the residency store, so a judge that declares the same exclusive group is
+  // refused here; every other judge falls through to the store gate.
+  const judgeLaunchRefusal = (candidate: ModelSpec): string | null =>
+    heldGroup !== null && opts.exclusiveGroupOf?.(candidate) === heldGroup
+      ? `residency lifecycle refused ${candidate.name} downloaded -> loading: ExclusiveGroupOccupied: exclusive group ${heldGroup} is held by ${model.name} (booted by this eval matrix run)`
+      : (opts.launchRefusal?.(candidate) ?? null);
   if (judge) {
     try {
       judgeBoot = await ensureModelServing(judge, {
-        launchRefusal: opts.launchRefusal,
+        launchRefusal: judgeLaunchRefusal,
       });
     } catch (err) {
       const reason = bootErrorReason(`judge ${judge.name} boot failed`, err);
@@ -549,10 +561,11 @@ async function runModelCells(
     );
     return cellsWritten;
   }
+  const heldGroup = boot.owned ? (opts.exclusiveGroupOf?.(model) ?? null) : null;
   let cellsWritten = 0;
   try {
     for (const workload of opts.workloads) {
-      await runWorkloadCell(opts, model, workload, runId, concurrency);
+      await runWorkloadCell(opts, model, workload, runId, concurrency, heldGroup);
       cellsWritten += 1;
     }
   } finally {
