@@ -150,8 +150,8 @@ describe("#521 darwin SSD I/O via proc_pid_rusage", () => {
     expect(typeof readers.peakRss).toBe("function");
   });
 
-  test("R3 a non-zero proc_pid_rusage return resolves null", async () => {
-    // Kills: decoding a failed call as zeros, or throwing for a non-zero rc.
+  test("R3 a non-zero proc_pid_rusage return rejects with pid flavor and rc", async () => {
+    // Kills: mapping a failed call to null, or omitting the pid/flavor/rc.
     const fake = createRusageFake(1n, 1n, -1);
     const { readers } = hostReaders()({
       pid: 4242,
@@ -161,11 +161,13 @@ describe("#521 darwin SSD I/O via proc_pid_rusage", () => {
     });
 
     expect(readers.io).toBeDefined();
-    expect(await readers.io!()).toBeNull();
+    const err = await rejectionOf(Promise.resolve().then(() => readers.io!()));
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe("proc_pid_rusage(4242, RUSAGE_INFO_V2) returned -1");
   });
 
-  test("R4 a throwing proc_pid_rusage loader resolves null", async () => {
-    // Kills: an uncaught loader error escaping the reader.
+  test("R4 a throwing proc_pid_rusage loader rejects with its own error", async () => {
+    // Kills: flattening a loader error to null, or wrapping it in another error.
     const { readers } = hostReaders()({
       pid: 4242,
       platform: "darwin",
@@ -176,7 +178,9 @@ describe("#521 darwin SSD I/O via proc_pid_rusage", () => {
     });
 
     expect(readers.io).toBeDefined();
-    expect(await readers.io!()).toBeNull();
+    const err = await rejectionOf(Promise.resolve().then(() => readers.io!()));
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe("dlopen failed");
   });
 
   test("R5 a counter outside the safe integer range resolves null", async () => {

@@ -1072,7 +1072,8 @@ export function buildRankingSnapshot(input: {
 // clock that has not reached dueAtMs, a registry that cannot confirm idle)
 // reports NoLongerIdle instead of stopping. A refused stop reports StopRefused
 // with the fence detail; a throwing stop reports StopFailed, and later targets
-// still run.
+// still run. Advisory knobScopeWarnings may accompany every result and never
+// alter rows, reasons, or exit codes. Part of #519
 export type IdleEvictKind = "modelrun" | "modelhost";
 
 export type IdleEvictTarget = { workload: string; kind: IdleEvictKind };
@@ -1090,8 +1091,14 @@ export type IdleEvictRow = {
 };
 
 export type IdleEvictResult =
-  | { ok: false; reason: string }
-  | { ok: true; dryRun: boolean; windowSeconds: number; rows: IdleEvictRow[] };
+  | { ok: false; reason: string; knobScopeWarnings?: string[] }
+  | {
+      ok: true;
+      dryRun: boolean;
+      windowSeconds: number;
+      rows: IdleEvictRow[];
+      knobScopeWarnings?: string[];
+    };
 
 // The lease-registry surface the pre-stop re-check reads: the per-workload
 // phase/active snapshot plus the optional last-activity read-out. Optional so a
@@ -1253,14 +1260,19 @@ export async function runIdleEviction(input: {
   sessions?: IdleEvictSessionProbe | null;
   nowMs: number;
   targets: readonly IdleEvictTarget[] | null;
+  knobScope?: { node: string; nodeRuns: readonly NodeRun[] };
   stop: (workload: string, kind: IdleEvictKind) => Promise<IdleEvictStopResult>;
 }): Promise<IdleEvictResult> {
   const snapshot = input.idleEviction;
+  const knobScopeWarnings =
+    input.knobScope === undefined
+      ? {}
+      : warningsFor(input.knobScope.node, input.knobScope.nodeRuns);
   if (snapshot.status === "disabled") {
-    return { ok: false, reason: "Disabled" };
+    return { ok: false, reason: "Disabled", ...knobScopeWarnings };
   }
   if (snapshot.status === "unavailable") {
-    return { ok: false, reason: snapshot.reason };
+    return { ok: false, reason: snapshot.reason, ...knobScopeWarnings };
   }
   if (input.targets === null) {
     return {
@@ -1272,6 +1284,7 @@ export async function runIdleEviction(input: {
           ? (idleEvictSessionHold(row.workload, input.sessions) ?? idleEvictWouldEvict(row))
           : idleEvictHeld(row, input.nowMs),
       ),
+      ...knobScopeWarnings,
     };
   }
   const kindByWorkload = new Map(input.targets.map((t) => [t.workload, t.kind] as const));
@@ -1297,7 +1310,13 @@ export async function runIdleEviction(input: {
       rows.push(idleEvictSkipped(target.workload, "NotReady"));
     }
   }
-  return { ok: true, dryRun: false, windowSeconds: snapshot.idleEvictSeconds, rows };
+  return {
+    ok: true,
+    dryRun: false,
+    windowSeconds: snapshot.idleEvictSeconds,
+    rows,
+    ...knobScopeWarnings,
+  };
 }
 
 function storeWithScope(store: ResidencyStoreSnapshot): ResidencyStatus["store"] {

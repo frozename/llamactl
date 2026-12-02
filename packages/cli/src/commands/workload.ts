@@ -14,6 +14,7 @@ import {
   config as kubecfg,
   type NodeClient,
   noderunApply,
+  nodeRunKnobScopeWarnings,
   noderunSchema,
   noderunStore,
   workloadApply,
@@ -483,6 +484,16 @@ async function applyManagedFromRaw(
   }
 }
 
+// #519: advisory only — a persisted NodeRun whose budget or residency knobs are
+// mis-scoped for this node is surfaced on stderr as `apply: warning:` lines
+// before admission, in human and --json mode alike. It never refuses, never
+// touches stdout and never changes the exit code.
+function writeNodeRunKnobScopeApplyWarnings(node: string): void {
+  for (const w of nodeRunKnobScopeWarnings(node, noderunStore.listNodeRuns())) {
+    process.stderr.write(`apply: warning: ${w}\n`);
+  }
+}
+
 async function applyModelRunFromRaw(
   raw: string,
   json: boolean,
@@ -495,6 +506,9 @@ async function applyModelRunFromRaw(
   } catch (err) {
     process.stderr.write(`apply: manifest rejected: ${(err as Error).message}\n`);
     return 1;
+  }
+  if (manifest.spec.enabled && !manifest.spec.gateway) {
+    writeNodeRunKnobScopeApplyWarnings(manifest.spec.node);
   }
 
   let result: workloadApply.ApplyResult;
@@ -857,6 +871,10 @@ async function applyModelHostFromRaw(
   // A failed stop must retain disabled intent. Enabled starts receive the
   // manifest inline and do not need a local pre-save.
   preserveDisabledModelHostIntent(parsedHost);
+
+  if (parsedHost.spec.enabled) {
+    writeNodeRunKnobScopeApplyWarnings(parsedHost.spec.node);
+  }
 
   try {
     const outcome = await workloadApply.applyManifest({
