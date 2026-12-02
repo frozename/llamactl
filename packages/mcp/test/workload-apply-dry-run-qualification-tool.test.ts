@@ -85,7 +85,7 @@ function modelRunYaml(name: string, value: string, targetKind = "rel"): string {
   ].join("\n");
 }
 
-function modelHostYaml(name: string, rel: string): string {
+function modelHostYaml(name: string, ...rels: readonly string[]): string {
   return [
     "apiVersion: llamactl/v1",
     "kind: ModelHost",
@@ -94,7 +94,7 @@ function modelHostYaml(name: string, rel: string): string {
     "spec:",
     "  node: local",
     "  hostedModels:",
-    `    - rel: ${rel}`,
+    ...rels.map((rel) => `    - rel: ${rel}`),
     "",
   ].join("\n");
 }
@@ -147,6 +147,30 @@ describe("llamactl.workload.apply dry-run qualificationStage", () => {
       node: "local",
       qualificationStage: "degraded",
     });
+  });
+
+  test("A2b: a ModelHost is judged by its FIRST hosted rel, matching workload.list", async () => {
+    writeQualificationRows([qualificationLine("acme/deg.gguf", "degraded")]);
+
+    const firstDegraded = await applyDryRun(
+      modelHostYaml("host-first-deg", "acme/deg.gguf", "acme/plain.gguf"),
+    );
+    const secondDegraded = await applyDryRun(
+      modelHostYaml("host-second-deg", "acme/plain.gguf", "acme/deg.gguf"),
+    );
+
+    expect(wouldOf(firstDegraded)).toEqual({
+      kind: "ModelHost",
+      name: "host-first-deg",
+      node: "local",
+      qualificationStage: "degraded",
+    });
+    expect(wouldOf(secondDegraded)).toEqual({
+      kind: "ModelHost",
+      name: "host-second-deg",
+      node: "local",
+    });
+    expectNoQualificationStage(wouldOf(secondDegraded));
   });
 
   test("A3 guard: a validated pin on an experimental catalog rel keeps the exact base shape", async () => {
