@@ -97,6 +97,18 @@ describe("#522 bench schedule run, kick, status and the run lock", () => {
       "if (opts.forLoop && !state.running) break;",
     );
 
+    expect(flat(parseRun)).toContain(
+      'if (arg === "-h" || arg === "--help") { process.stdout.write(USAGE); return { bail: 0 }; }',
+    );
+    expect(flat(runLoopBody)).toContain('if ("bail" in parsed) return parsed.bail;');
+
+    // The 15 minute worst-case stop is the bench timer, not only its message.
+    for (const signature of ["async function runOne(", "function runSuiteWithCap("]) {
+      expect(flat(enclosingBody(loop, signature)), signature).toContain(
+        'reject(new Error("bench run timed out after 15m")); }, 15 * 60_000);',
+      );
+    }
+
     for (const needle of [
       "`llamactl bench schedule run [--interval=<seconds>]`",
       "`--interval 120`",
@@ -107,8 +119,10 @@ describe("#522 bench schedule run, kick, status and the run lock", () => {
       "`bench-scheduler: stop requested, waiting for in-flight bench to finish`",
       "`bench-scheduler: stopped`",
       "`bench schedule run: <message>`",
-      "the first tick fires at once",
-      "15 minutes",
+      "The value must be all digits and lie between 30 and 3600; the default is 60.",
+      "`-h` and `--help` print the schedule usage and exit 0.",
+      "On start the loop host takes the run lock, and the first tick fires at once: a schedule that is already due benches immediately instead of one interval later",
+      "The worst-case stop time is one bench timeout, 15 minutes, so set the launchd or systemd stop timeout to at least that, or the supervisor kills a bench in mid-run.",
     ]) {
       expect(sec, needle).toContain(needle);
     }
@@ -128,8 +142,7 @@ describe("#522 bench schedule run, kick, status and the run lock", () => {
     expect(refusalAt).toBeGreaterThan(stopAt);
 
     for (const needle of [
-      "`llamactl bench schedule start` and `llamactl bench schedule stop` are not daemon controls",
-      "print the refusal and exit 1",
+      "`llamactl bench schedule start` and `llamactl bench schedule stop` are not daemon controls: both print the refusal and exit 1.",
     ]) {
       expect(sec, needle).toContain(needle);
     }
@@ -150,7 +163,24 @@ describe("#522 bench schedule run, kick, status and the run lock", () => {
     expect(enclosingBody(loop, "function runLockIsStale(")).toContain(
       "holder.pid === process.pid || !pidAlive(holder.pid)",
     );
-    expect(enclosingBody(loop, "function readRunLock(")).toContain('"unknown"');
+    const readLock = enclosingBody(loop, "function readRunLock(");
+    expect(readLock).toContain('"unknown"');
+    expect(flat(readLock)).toContain(
+      'try { parsed = JSON.parse(readFileSync(path, "utf8")); } catch { return null; }',
+    );
+    expect(flat(acquire)).toContain(
+      "for (let attempt = 0; attempt < RUN_LOCK_RECLAIM_ATTEMPTS; attempt += 1) {",
+    );
+    expect(flat(acquire)).toContain(
+      "const holder = readRunLock(path); if (holder !== null && !runLockIsStale(holder)) throw new Error(lockHeldMessage(holder)); unlinkRunLock(path);",
+    );
+    expect(loop).toMatch(/^const RUN_LOCK_RECLAIM_ATTEMPTS = 4;$/m);
+    expect(flat(enclosingBody(loop, "function pidAlive("))).toContain(
+      'try { process.kill(pid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === "EPERM"; }',
+    );
+    expect(flat(enclosingBody(loop, "export async function kickBenchScheduler("))).toContain(
+      "acquireRunLock(); try { await tick(getClient, { forLoop: false }, opts.runSuite); } finally { releaseRunLockIfIdle(); }",
+    );
     expect(enclosingBody(loop, "export function startBenchScheduler(")).toContain(
       "acquireRunLock();",
     );
@@ -163,7 +193,10 @@ describe("#522 bench schedule run, kick, status and the run lock", () => {
       "`bench-schedules.yaml`",
       "`a bench scheduler run already holds the run lock (pid <pid>, started <startedAt>); stop it before kicking or starting another run`",
       "`bench scheduler run lock at <path> stayed contended; try again`",
-      "dead",
+      "A `run` holds it for its whole lifetime; a `kick` holds it for one tick.",
+      "It is reclaimed when the pid inside it is dead or is the caller's own pid, and an empty lockfile, or one that is not valid JSON, reads as no holder at all and is reclaimed too.",
+      "A `run` that was killed outright therefore leaves a lock the next `run` or `kick` clears.",
+      "Contention that survives four reclaim attempts gives up with `bench scheduler run lock at <path> stayed contended; try again`.",
       "`acquireRunLock`",
       "`benchRunLockPath`",
       "whichever `run` or `kick` last took it",
@@ -208,6 +241,8 @@ describe("#522 bench schedule run, kick, status and the run lock", () => {
       "`<ts> <id> <node> ok`",
       "`<ts> <id> <node> FAIL <message>`",
       "`bench schedule kick: <message>`",
+      "It exits 1 when any of those lines is a FAIL and 0 when every bench succeeded.",
+      "When nothing is due it prints `no schedules due` and exits 0.",
       "`bench run timed out after 15m`",
       "`unknown engine '<engine>' for schedule '<id>'`",
       "`lastRunAt`",
@@ -236,8 +271,8 @@ describe("#522 bench schedule run, kick, status and the run lock", () => {
     for (const needle of [
       "``loop: not running in this process (start it with `llamactl bench schedule run`)``",
       "`loop: running (tick every <n>s, last tick <time|->, next tick <time|->, inflight: yes|no)`",
-      "in-process",
-      "even while",
+      "Because the CLI calls the scheduler in-process, the loop line describes the printing process, never another one.",
+      "and no recent lines, even while a `run` is alive in another process (`formatLoopLine`).",
       "`--json`",
       "`{ loop, schedules }`",
     ]) {
