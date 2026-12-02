@@ -139,6 +139,13 @@ true` only if you own the site or have explicit permission. The
 token reference is resolved at fetch time via the shared
 `env:`/`keychain:`/`file:` resolver and sent as a Bearer header.
 
+Two caps bound what a crawl buffers: a page body is read up to 8 MiB
+(`RAG_HTTP_PAGE_MAX_BODY_BYTES`) and `/robots.txt` is parsed from its
+first 512 KiB only (`RAG_HTTP_ROBOTS_MAX_BODY_BYTES`; RFC 9309 allows a
+parsing limit of at least 500 KiB). A page whose declared length or
+running byte count passes 8 MiB is skipped with a warning and the crawl
+continues with the next URL.
+
 ### `kind: git`
 
 ```yaml
