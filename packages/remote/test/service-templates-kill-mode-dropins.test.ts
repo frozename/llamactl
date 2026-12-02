@@ -573,6 +573,48 @@ describe("renderSystemdKillModeGuard drop-in line continuations (#806)", () => {
 
     expectScopeRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), dropIn);
   });
+
+  test("C8: refuses scope off on a final line ending in a backslash with no newline", () => {
+    const dropIn = writeSingleDropIn(
+      "continuation.conf",
+      "[Service]\nEnvironment=LLAMACTL_ENGINE_SCOPE=off\\",
+    );
+
+    expectScopeRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), dropIn);
+  });
+
+  test("C9: a continuation line without leading whitespace joins with a space", () => {
+    const dropIn = writeSingleDropIn(
+      "continuation.conf",
+      "[Service]\nEnvironment=FOO=1\\\nLLAMACTL_ENGINE_SCOPE=off\n",
+    );
+
+    expectScopeRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), dropIn);
+  });
+
+  test("C10: joins a continuation in a later drop-in", () => {
+    const dir = makeTempDir("llamactl-killmode-dropins-");
+    const first = writeDropIn(dir, "10-a.conf", "[Service]\nEnvironment=FOO=1\n");
+    const later = writeDropIn(
+      dir,
+      "20-b.conf",
+      "[Service]\nEnvironment=FOO=1 \\\n  LLAMACTL_ENGINE_SCOPE=off\n",
+    );
+
+    const result = runKillModeGuard({ dropInPaths: [first, later] });
+
+    expectScopeRefusal(result, later);
+    expect(result.stderr).not.toContain(first);
+  });
+
+  test("C11: flushes a pending continuation at the end of the file", () => {
+    const dropIn = writeSingleDropIn(
+      "continuation.conf",
+      "[Service]\nEnvironment=LLAMACTL_ENGINE_SCOPE=off \\\n",
+    );
+
+    expectScopeRefusal(runKillModeGuard({ dropInPaths: [dropIn] }), dropIn);
+  });
 });
 
 function serviceManagersSection(): string {

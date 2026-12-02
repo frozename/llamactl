@@ -264,11 +264,11 @@ function dropInScopeBlock(): string {
     '        while IFS= read -r KM_RAW || { KM_EOF=1; [ -n "$KM_RAW" ] || [ -n "$KM_PEND" ]; }; do',
     '          KM_RAW=${KM_RAW%"$KM_CR"}',
     "          case \"$(printf '%s\\n' \"$KM_RAW\" | sed 's/^[[:space:]]*//')\" in \\#*|\\;*) continue ;; esac",
-    '          if [ "$KM_EOF" != 1 ]; then',
-    "            KM_TAIL=$KM_RAW",
-    '            while :; do case "$KM_TAIL" in *\\\\\\\\) KM_TAIL=${KM_TAIL%\\\\\\\\} ;; *) break ;; esac; done',
-    '            case "$KM_TAIL" in *\\\\) KM_RAW=${KM_RAW%\\\\}; KM_PEND="$KM_PEND$KM_RAW "; continue ;; esac',
-    "          fi",
+    "          KM_TAIL=$KM_RAW",
+    '          while :; do case "$KM_TAIL" in *\\\\\\\\) KM_TAIL=${KM_TAIL%\\\\\\\\} ;; *) break ;; esac; done',
+    // A final unterminated line still loses its continuation backslash, the way
+    // systemd reads it; at end of file the pending text is joined right away.
+    '          case "$KM_TAIL" in *\\\\) KM_RAW=${KM_RAW%\\\\}; KM_PEND="$KM_PEND$KM_RAW "; KM_RAW=""; [ "$KM_EOF" = 1 ] || continue ;; esac',
     '          KM_LINE=$KM_PEND$KM_RAW; KM_PEND=""',
     "          KM_LINE=$(printf '%s\\n' \"$KM_LINE\" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')",
     '          case "$KM_LINE" in',
