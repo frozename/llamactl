@@ -1176,8 +1176,11 @@ leave the output byte-identical.
 
 The stage comes from this node's catalog and overrides file, even with `--node` pointing
 at another node. The flag is a signal only: it never changes routing or the exit code.
-MCP and Ops Chat `llamactl.server.status` return the status unchanged and carry no flag.
-Coverage is `packages/cli/test/server-status-qualification.test.ts`.
+MCP `llamactl.server.status` adds `qualificationStage` under the same rule, read from the
+control plane's catalog and overrides file; every other stage, and no rel, leave its result
+unchanged. Ops Chat `llamactl.server.status` returns the status unchanged and carries no flag.
+Coverage is `packages/cli/test/server-status-qualification.test.ts` and
+`packages/mcp/test/server-status-qualification-tool.test.ts`.
 
 ### Demotion
 
