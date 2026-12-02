@@ -5,9 +5,12 @@ import { existsSync } from "../../../src/safe-fs.js";
 import { enclosingBody, flat, readOrEmpty, REPO, sectionBody } from "./helpers.js";
 
 const DOC_INVOCATION = "`bun packages/eval/src/matrix/cli.ts --models <json> --workloads <names>`";
-const DOC_OUT_DB_DEFAULT = "`--out-db` defaults to `packages/eval/results/matrix.db`";
-const DOC_CONCURRENCY_DEFAULT = "`--concurrency` defaults to 1";
-const DOC_CONCURRENCY_RANGE = "an integer from 1 to 8";
+const DOC_OUT_DB_DEFAULT =
+  "`--out-db` defaults to `packages/eval/results/matrix.db`, and that path is relative to the working directory, so the same command run from another directory writes a different db.";
+const DOC_CONCURRENCY_DEFAULT =
+  "`--concurrency` defaults to 1, and an empty value also falls back to 1.";
+const DOC_CONCURRENCY_PARSE =
+  "Its value is read with `Number.parseInt(value, 10)`, which keeps the leading integer and drops the rest, so `2.5` runs as 2 and `3x` runs as 3; the run refuses when that leading integer is missing or outside 1 to 8.";
 
 const BASE_WORKLOAD_NAME_NEEDLES = [
   "`code-humaneval`",
@@ -28,7 +31,10 @@ const BASE_WORKLOAD_NAME_NEEDLES = [
 const DOC_REFUSALS_BEFORE_DB = "before the matrix db is opened";
 const DOC_REFUSALS_DO_NOT_WRITE_DB = "none of the refusals above opens or writes the db";
 
-const DOC_EXTERNAL_ENGINE_MANAGED = "`gufo` and `kapitsa` specs cannot set `managed: true`";
+const DOC_EXTERNAL_ENGINE_MANAGED = "So `gufo` and `kapitsa` specs cannot set `managed: true`.";
+const DOC_QUARANTINE_LISTS_REASONS =
+  "and then `refusing to run quarantined models spec <path>`, which lists each quarantined entry with its reason.";
+const DOC_USAGE_WHEN_MISSING = "then the usage line when `--models` or `--workloads` is missing.";
 const DOC_QUARANTINED_INVALID_FIELD =
   "a quarantined entry with an invalid field refuses as `invalid ModelSpec`, not as quarantined";
 
@@ -36,6 +42,7 @@ const ORDER = [
   "`unknown report format: <value>`",
   "`--concurrency must be an integer between 1 and 8`",
   "`--run-id and --report-all-runs are mutually exclusive`",
+  "the usage line when `--models` or `--workloads` is missing",
   "`--corpus-override entry must be workload=path, got: <entry>`",
   "`--corpus-override has duplicate entry for workload: <workload>`",
   "`invalid ModelSpec: unknown engine <engine>`",
@@ -46,9 +53,10 @@ const ORDER = [
   "`--corpus-override references workload <name> which is not in --workloads`",
 ] as const;
 
-const DOC_RUN_ID_LINE = "`runId=<id> cellsWritten=<n>`";
-const DOC_ALL_RUNS_LINE = "`report-mode=all-runs`";
-const DOC_REPORT_OUTPUTS = "`<path>.md` and `<path>.csv`";
+const DOC_STDOUT_LINES =
+  "On success the command prints `runId=<id> cellsWritten=<n>` on stdout, followed by `report-mode=all-runs` when `--report-all-runs` is set.";
+const DOC_REPORT_OUTPUTS =
+  "`--report md` or `--report csv` writes the `--report-out` path as given, and `--report both` writes `<path>.md` and `<path>.csv`.";
 const DOC_REPORT_OUT_REQUIRED = "`--report-out is required when --report is set`";
 const DOC_REPORT_AFTER_CELLS = "after the run's cells are already in the db";
 const DOC_NO_RUN_ID_LINE = "prints no `runId=` line";
@@ -56,7 +64,8 @@ const DOC_RUN_ID_DEFAULT =
   "`--run-id <id>` names the run; without it the id is the start time in ISO form plus 8 hex characters";
 
 const DOC_ERROR_EXIT = "prints the error message on stderr and exits 1";
-const DOC_HELP_EXIT = "`-h` or `--help` prints the usage on stdout and exits 0";
+const DOC_HELP_EXIT = "`-h` or `--help` prints the usage on stdout and exits 0.";
+const HELP_BRANCH = 'if (process.argv.includes("--help") || process.argv.includes("-h")) {';
 
 const PINNED = [
   "packages/eval/src/matrix/cli.ts",
@@ -78,6 +87,20 @@ describe("#522 running the eval matrix for an arm", () => {
   const report = enclosingBody(cli, "export async function writeReport(");
   const main = enclosingBody(cli, "async function main(");
   const known = enclosingBody(cli, "function getKnownWorkloads(");
+  const overrides = flat(enclosingBody(cli, "export function parseCorpusOverrides("));
+  const quarantine = flat(enclosingBody(cli, "export function assertNoQuarantinedModels("));
+  const validate = flat(enclosingBody(cli, "function validateModelSpec("));
+  const notManaged = flat(enclosingBody(cli, "function assertEngineNotManaged("));
+  const isEngine = flat(enclosingBody(cli, "function isEvalEngine("));
+  const help = enclosingBody(cli, HELP_BRANCH);
+
+  // The engine list is derived from the source, so adding an engine to
+  // EVAL_ENGINES without documenting it fails the engine test.
+  const enginesLiteral =
+    /export const EVAL_ENGINES = \[([^\]]*)\] as const;/.exec(types)?.[1] ?? "";
+  const engines = Array.from(enginesLiteral.matchAll(/"([a-z0-9-]+)"/g))
+    .map((match) => match[1])
+    .filter((name): name is string => name !== undefined);
 
   // Kills: changing the invocation shape, the db default, the concurrency
   // default, or the accepted concurrency range.
@@ -86,7 +109,7 @@ describe("#522 running the eval matrix for an arm", () => {
       DOC_INVOCATION,
       DOC_OUT_DB_DEFAULT,
       DOC_CONCURRENCY_DEFAULT,
-      DOC_CONCURRENCY_RANGE,
+      DOC_CONCURRENCY_PARSE,
     ]) {
       expect(S, needle).toContain(needle);
     }
@@ -98,12 +121,40 @@ describe("#522 running the eval matrix for an arm", () => {
       ["report", report],
       ["main", main],
       ["known", known],
+      ["overrides", overrides],
+      ["quarantine", quarantine],
+      ["validate", validate],
+      ["notManaged", notManaged],
+      ["isEngine", isEngine],
+      ["help", help],
     ] as const) {
       expect(body.length, name).toBeGreaterThan(0);
     }
-    expect(parse).toContain('readArg("--out-db") ?? "packages/eval/results/matrix.db"');
-    expect(parse).toContain("concurrencyRaw ? Number.parseInt(concurrencyRaw, 10) : 1");
-    expect(parse).toContain("concurrency < 1 || concurrency > 8");
+
+    // The db path is the raw flag value (or the relative default), opened
+    // as-is with no path resolution, so it is relative to the working dir.
+    expect(parse).toContain(
+      'const outDb = readArg("--out-db") ?? "packages/eval/results/matrix.db";',
+    );
+    expect(cli).not.toContain('from "node:path"');
+    expect(cli).not.toContain("import.meta.dir");
+    expect(flat(main)).toContain(
+      "outDb, concurrency, report, reportOut, runId, reportAllRuns, corpusOverrides, } = parseArgs(process.argv.slice(2));",
+    );
+    expect(main).toContain("const db = new Database(outDb);");
+    expect(main.split("outDb").length).toBe(3);
+
+    // Concurrency: parseInt of the raw value, empty/missing falls back to 1,
+    // then the 1..8 range check.
+    expect(parse).toContain(
+      "const concurrency = concurrencyRaw ? Number.parseInt(concurrencyRaw, 10) : 1;",
+    );
+    expect(parse).toContain(
+      "if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 8) {",
+    );
+    expect(Number.parseInt("2.5", 10)).toBe(2);
+    expect(Number.parseInt("3x", 10)).toBe(3);
+    expect(Number.isInteger(Number.parseInt("x", 10))).toBe(false);
   });
 
   // Kills: dropping or renaming a workload key without documenting it, or
@@ -132,8 +183,15 @@ describe("#522 running the eval matrix for an arm", () => {
     }
 
     expect(cli).toContain("unknown report format: ${raw}");
-    expect(cli).toContain("--corpus-override entry must be workload=path, got: ${trimmed}");
-    expect(cli).toContain("--corpus-override has duplicate entry for workload: ${workload}");
+    expect(overrides).toContain(
+      'const eq = trimmed.indexOf("="); if (eq <= 0 || eq === trimmed.length - 1) { throw new Error(`--corpus-override entry must be workload=path, got: ${trimmed}`); }',
+    );
+    expect(overrides).toContain(
+      "if (out.has(workload)) { throw new Error(`--corpus-override has duplicate entry for workload: ${workload}`); } out.set(workload, path);",
+    );
+    expect(flat(parse)).toContain(
+      'if (!modelsPath || !workloadsArg) { throw new Error( "usage: --models <json> --workloads <names>',
+    );
     expect(parse).toContain("--concurrency must be an integer between 1 and 8");
     expect(parse).toContain("--run-id and --report-all-runs are mutually exclusive");
 
@@ -174,9 +232,29 @@ describe("#522 running the eval matrix for an arm", () => {
   // list refusal, permitting managed external engines, or reversing the
   // workload and corpus-override refusals.
   test("models-file and workload refusals and their order in the source", () => {
-    for (const needle of [DOC_EXTERNAL_ENGINE_MANAGED, DOC_QUARANTINED_INVALID_FIELD]) {
+    for (const needle of [
+      DOC_EXTERNAL_ENGINE_MANAGED,
+      DOC_QUARANTINED_INVALID_FIELD,
+      DOC_QUARANTINE_LISTS_REASONS,
+      DOC_USAGE_WHEN_MISSING,
+    ]) {
       expect(S, needle).toContain(needle);
     }
+
+    // External engines: the managed check is called from validateModelSpec,
+    // after the field checks, for every spec.
+    expect(notManaged).toContain("if (isExternalOnlyEngine(engine) && managed === true) {");
+    expect(validate).toContain('assertEngineNotManaged(engine, spec["managed"]);');
+    expect(validate.indexOf("const engine = parseEngine(")).toBeGreaterThanOrEqual(0);
+    expect(validate.indexOf("const engine = parseEngine(")).toBeLessThan(
+      validate.indexOf("assertEngineNotManaged(engine,"),
+    );
+
+    // Quarantine refusal lists each quarantined entry with its reason.
+    expect(quarantine).toContain(
+      'const lines = quarantined.map( (m) => ` - ${m.name}: ${m.quarantined?.reason ?? "(no reason recorded)"}`, );',
+    );
+    expect(quarantine).toContain('quarantined and cannot be executed:\\n${lines.join("\\n")}`');
 
     expect(load).toContain("--models points to an empty list (${modelsPath}); nothing to bench");
     expect(cli).toContain("refusing to run quarantined models spec ${sourcePath}: ");
@@ -202,6 +280,17 @@ describe("#522 running the eval matrix for an arm", () => {
     expect(unknownWorkloadAt).toBeLessThan(overrideNotRequestedAt);
   });
 
+  // Kills: adding, removing or renaming an engine in EVAL_ENGINES without
+  // updating the documented list, or validating against another list.
+  test("engine list matches EVAL_ENGINES", () => {
+    expect(engines.length).toBeGreaterThanOrEqual(4);
+    const ticked = engines.map((engine) => "`" + engine + "`");
+    const list = `${ticked.slice(0, -1).join(", ")} and ${ticked.at(-1) ?? ""}`;
+    const needle = `so an engine outside ${list} refuses as \`invalid ModelSpec: unknown engine <engine>\``;
+    expect(S, needle).toContain(needle);
+    expect(isEngine).toContain("return (EVAL_ENGINES as readonly string[]).includes(value);");
+  });
+
   // Kills: omitting a documented refusal, duplicating one, or changing the
   // documented precedence order.
   test("documented refusal order", () => {
@@ -221,8 +310,7 @@ describe("#522 running the eval matrix for an arm", () => {
   // changing report output names, or changing generated run-id composition.
   test("stdout and the report step", () => {
     for (const needle of [
-      DOC_RUN_ID_LINE,
-      DOC_ALL_RUNS_LINE,
+      DOC_STDOUT_LINES,
       DOC_REPORT_OUTPUTS,
       DOC_REPORT_OUT_REQUIRED,
       DOC_REPORT_AFTER_CELLS,
@@ -239,6 +327,22 @@ describe("#522 running the eval matrix for an arm", () => {
     expect(writeReportAt).toBeGreaterThanOrEqual(0);
     expect(runIdLineAt).toBeGreaterThanOrEqual(0);
     expect(writeReportAt).toBeLessThan(runIdLineAt);
+    expect(flat(main)).toContain(
+      'process.stdout.write(`runId=${result.runId} cellsWritten=${String(result.cellsWritten)}\\n`); if (reportAllRuns) { process.stdout.write("report-mode=all-runs\\n"); }',
+    );
+    const reportModeAt = main.indexOf('"report-mode=all-runs');
+    expect(runIdLineAt).toBeLessThan(reportModeAt);
+
+    const flatReport = flat(report);
+    expect(flatReport).toContain(
+      'if (opts.report === "md") { await Bun.write(opts.reportOut, renderMarkdownReport(cells, reportOpts)); return; }',
+    );
+    expect(flatReport).toContain(
+      'if (opts.report === "csv") { await Bun.write(opts.reportOut, renderCsvReport(cells, reportOpts)); return; }',
+    );
+    expect(flatReport).toContain(
+      "await Bun.write(`${opts.reportOut}.md`, renderMarkdownReport(cells, reportOpts)); await Bun.write(`${opts.reportOut}.csv`, renderCsvReport(cells, reportOpts));",
+    );
 
     expect(report).toContain('"--report-out is required when --report is set"');
     expect(report).toContain("`${opts.reportOut}.md`");
@@ -257,7 +361,15 @@ describe("#522 running the eval matrix for an arm", () => {
 
     expect(cli).toContain("console.error(error instanceof Error ? error.message : String(error));");
     expect(cli).toContain("process.exit(1);");
-    expect(main).toContain('process.argv.includes("--help") || process.argv.includes("-h")');
+    expect(main).toContain(HELP_BRANCH);
+    // The help branch writes only to stdout and returns normally (exit 0).
+    expect(help).toContain(
+      'process.stdout.write(\n      "usage: --models <json> --workloads <names>',
+    );
+    expect(help.trimEnd().endsWith("    return;\n  }")).toBe(true);
+    for (const forbidden of ["process.exit", "stderr", "console.", "throw "]) {
+      expect(help, forbidden).not.toContain(forbidden);
+    }
   });
 
   // Kills: dropping a source citation, citing a non-matrix file, or renaming

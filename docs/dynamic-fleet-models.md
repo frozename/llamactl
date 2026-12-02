@@ -3342,8 +3342,11 @@ optional flags are `--out-db <path>`, `--concurrency <n>`,
 
 `--out-db` defaults to `packages/eval/results/matrix.db`, and that path is
 relative to the working directory, so the same command run from another
-directory writes a different db. `--concurrency` defaults to 1 and must be an
-integer from 1 to 8. `--workloads` is a comma-separated list of known names
+directory writes a different db. `--concurrency` defaults to 1, and an empty
+value also falls back to 1. Its value is read with
+`Number.parseInt(value, 10)`, which keeps the leading integer and drops the
+rest, so `2.5` runs as 2 and `3x` runs as 3; the run refuses when that leading
+integer is missing or outside 1 to 8. `--workloads` is a comma-separated list of known names
 (`getKnownWorkloads`): `code-humaneval`, `code-mbpp`, `kv-warm-bench`,
 `memory-efficacy-binary`, `memory-efficacy-4way`,
 `memory-efficacy-4way-balanced`, `memory-recall`, `project-brief-gen`,
