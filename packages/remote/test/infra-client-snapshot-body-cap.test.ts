@@ -182,6 +182,51 @@ describe("infra client snapshot body cap", () => {
     }
   });
 
+  for (const status of [401, 404]) {
+    test(`a ${String(status)} health snapshot rejects and cancels the response body (#367)`, async () => {
+      const { meters } = stubMeteredFetch(
+        new TextEncoder().encode(JSON.stringify({ error: "denied" })),
+        { status },
+      );
+
+      const outcome = await infraClientModule
+        .makeInfraClient(peer)
+        .pollHealth(pollOptions)
+        .then(
+          (value) => value,
+          (error: unknown) => error,
+        );
+
+      expect(outcome).toBeInstanceOf(Error);
+      expect((outcome as Error).message).toContain(`peer mac-mini returned ${String(status)}`);
+      expect(meters.length).toBeGreaterThan(0);
+      for (const meter of meters) {
+        expect(meter.cancelled()).toBe(true);
+      }
+    });
+  }
+
+  test("a 204 health snapshot resolves to timeout and cancels the response body (#367)", async () => {
+    const { meters } = stubMeteredFetch(
+      new TextEncoder().encode(JSON.stringify({ workloads: [] })),
+      { status: 204 },
+    );
+
+    const outcome = await infraClientModule
+      .makeInfraClient(peer)
+      .pollHealth(pollOptions)
+      .then(
+        (value) => value,
+        (error: unknown) => error,
+      );
+
+    expect(outcome).toBe("timeout");
+    expect(meters.length).toBeGreaterThan(0);
+    for (const meter of meters) {
+      expect(meter.cancelled()).toBe(true);
+    }
+  });
+
   test("the infra health snapshot byte cap is exported and matches the peer snapshot cap", () => {
     const exportedCap = Reflect.get(infraClientModule, "INFRA_HEALTH_SNAPSHOT_MAX_BODY_BYTES");
 
