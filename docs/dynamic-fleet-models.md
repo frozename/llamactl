@@ -2499,8 +2499,12 @@ valued flags refuse an empty value with their own message. `--flags=`
 stays an explicit empty launch-flag list, recorded as `flags: []` rather
 than null.
 
-The argv is parsed first in `runEvalPerf`, so every refusal here happens
-before the engine is contacted and before a perf store is opened.
+`runEvalPerf` parses the argv first (`parsePerfArgv`) and then checks the
+parsed values (`resolveRunInput`, which owns the
+`--pid must be a positive integer` refusal), and both refusals return
+before it builds the engine client, reads `/v1/models` or opens the perf
+store. So every refusal here happens before the engine is contacted and
+before a perf store is opened.
 
 Coverage: `packages/cli/test/eval-perf-strict-flags.test.ts`. `perf-diff`
 applies the same contract with its own `perf-diff:` prefix, see
