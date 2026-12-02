@@ -84,6 +84,8 @@ describe("#522 bench show/history/compare output and arguments", () => {
   test("(3) show output and target arguments", () => {
     const body = enclosingBody(BENCH, "async function runShow(");
     expect(body).toContain('const target = args[0] ?? "current";');
+    expect(body).not.toMatch(/args\[[1-9]\]/);
+    expect(body).not.toContain("process.stderr.write(`No tuned launch profile recorded");
     expect(body).toContain(
       "process.stdout.write(`No tuned launch profile recorded for ${rel}\\n`);",
     );
@@ -121,6 +123,8 @@ describe("#522 bench show/history/compare output and arguments", () => {
       "`serverProfileArgs`",
       "`packages/core/src/bench/launchArgs.ts`",
       "`No tuned launch profile recorded for <rel>`",
+      "reads only its first argument, and that argument is the target whatever it is: later arguments are ignored",
+      "`No tuned launch profile recorded for <rel>` on stdout (not stderr) and exits 1",
     ]);
   });
 
@@ -130,6 +134,7 @@ describe("#522 bench show/history/compare output and arguments", () => {
     expect(body).toContain('targetArg !== "all" && targetArg !== ""');
     expect(body).toContain("lines.sort((a, b) => a.updated_at.localeCompare(b.updated_at));");
     expect(body).toContain("lines.slice(-20)");
+    expect(body).not.toContain(".reverse(");
     expect(body).toContain('process.stdout.write("No benchmark history recorded yet\\n");');
     expect(STORE).toContain("export function readBenchHistory(");
 
@@ -143,6 +148,7 @@ describe("#522 bench show/history/compare output and arguments", () => {
       "`<updated_at> | legacy | model=<rel> | profile=<profile> | gen_tps=<gen_tps> | prompt_tps=<prompt_tps> | launch_args=<launch_args>`",
       "`updated_at`",
       "last 20",
+      "sorted by comparing their `updated_at` strings with `localeCompare`, and the last 20 print oldest first",
       "`No benchmark history recorded yet`",
       "prints nothing and exits 0",
     ]);
@@ -158,6 +164,10 @@ describe("#522 bench show/history/compare output and arguments", () => {
     const tunedRow = enclosingBody(BENCH, "function printTunedCompareRow(");
     expect(tunedRow).toContain("gen=${gen} prompt=${prompt} tuned=${profile}");
     expect(tunedRow).toContain("encode_ms=${encodeMs}");
+
+    const compareRows = enclosingBody(BENCH, "function compareTunedRows(");
+    expect(compareRows).toContain("if (gb !== ga) return gb - ga;");
+    expect(compareRows).toContain("return pb - pa;");
 
     const missingBenchmarks = enclosingBody(BENCH, "function printMissingBenchmarks(");
     expect(missingBenchmarks).toContain('"\\nmissing_benchmarks:\\n"');
@@ -188,6 +198,7 @@ describe("#522 bench show/history/compare output and arguments", () => {
       "`encode_ms=`",
       "`updated=`",
       "`missing_benchmarks:`",
+      "sorted by gen tokens per second and then by prompt tokens per second, both descending",
     ]);
   });
 

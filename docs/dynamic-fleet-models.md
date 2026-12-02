@@ -1035,9 +1035,10 @@ come from `llama-bench-history.tsv` through `readBenchHistory`
 and a legacy row prints as
 `<updated_at> | legacy | model=<rel> | profile=<profile> | gen_tps=<gen_tps> | prompt_tps=<prompt_tps> | launch_args=<launch_args>`.
 Here `launch_args` is the stored column, not a recomputed one. Both kinds are merged and
-sorted by `updated_at` as strings, and the last 20 print oldest first. A file with no rows at
-all prints `No benchmark history recorded yet` on stdout and exits 1, while a filter that
-matches no row while the file does hold rows prints nothing and exits 0.
+sorted by comparing their `updated_at` strings with `localeCompare`, and the last 20 print
+oldest first. A file with no rows at all prints `No benchmark history recorded yet` on
+stdout and exits 1, while a filter that matches no row while the file does hold rows prints
+nothing and exits 0.
 
 `llamactl bench compare [class] [scope]` defaults both arguments to `all`, and both are
 plain filters, not validated catalog names. `benchCompare` (`packages/core/src/bench/compare.ts`)
