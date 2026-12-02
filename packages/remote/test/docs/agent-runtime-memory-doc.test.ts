@@ -9,6 +9,7 @@ import { PEER_FETCH_MAX_BODY_BYTES } from "@llamactl/fleet-supervisor/peer-fetch
 import { describe, expect, test } from "bun:test";
 import { join, resolve } from "node:path";
 
+import * as ragHttpFetcher from "../../src/rag/pipeline/fetchers/http.js";
 import { existsSync, readFileSync } from "../../src/safe-fs.js";
 import {
   SESSIONS_INGEST_MAX_QUEUED_BYTES,
@@ -273,7 +274,29 @@ describe("docs/agent-runtime-memory.md (#367)", () => {
             ? ragChatEndpoint.RAG_CHAT_MAX_BODY_BYTES
             : undefined,
       },
+      {
+        name: "RAG_HTTP_PAGE_MAX_BODY_BYTES",
+        expected: 8 * 1024 * 1024,
+        label: "8 MiB",
+        file: "packages/remote/src/rag/pipeline/fetchers/http.ts",
+        imported:
+          "RAG_HTTP_PAGE_MAX_BODY_BYTES" in ragHttpFetcher
+            ? ragHttpFetcher.RAG_HTTP_PAGE_MAX_BODY_BYTES
+            : undefined,
+      },
+      {
+        name: "RAG_HTTP_ROBOTS_MAX_BODY_BYTES",
+        expected: 512 * 1024,
+        label: "512 KiB",
+        file: "packages/remote/src/rag/pipeline/fetchers/http.ts",
+        imported:
+          "RAG_HTTP_ROBOTS_MAX_BODY_BYTES" in ragHttpFetcher
+            ? ragHttpFetcher.RAG_HTTP_ROBOTS_MAX_BODY_BYTES
+            : undefined,
+      },
     ];
+
+    expect(doc).toContain("robots.txt is parsed from its first 512 KiB only");
 
     for (const row of rows) {
       expect(doc).toContain(`| \`${row.name}\` | ${row.label} | \`${row.file}\` |`);
