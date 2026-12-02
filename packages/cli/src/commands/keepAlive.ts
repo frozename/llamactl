@@ -218,17 +218,20 @@ function keepAliveLifecycleOpts(group: string | undefined): DirectLifecycleOpts 
 /**
  * The worker's engine start with its `residency_states` row recorded (#517). The
  * row is keyed by the workload name — the `<target>` as given — and grouped by
- * the catalog row of the rel being started, read through the canonical spelling
- * first so a raw-spelling target still carries its catalog group. A failed start
- * leaves it `failed` with that group. A walk that refuses before the dep returns
- * its detail as the start error, so the worker takes its unchanged start-failed path.
+ * the catalog row of the rel being started. The canonical spelling is looked up
+ * first and the first spelling with a catalog row decides the group, even when
+ * that row has no residencyGroup, matching keepAliveLaunchRefusal, router.ts
+ * directStartGroupRels and coordinator.ts catalogResidencyGroupOf (#517). A
+ * failed start leaves it `failed` with that group. A walk that refuses before
+ * the dep returns its detail as the start error, so the worker takes its
+ * unchanged start-failed path.
  */
 async function keepAliveRecordedStart(
   o: server.StartServerOptions,
 ): Promise<server.StartServerResult> {
-  const group =
-    catalog.findByRel(keepAliveGateRel(o.target))?.residencyGroup ??
-    catalog.findByRel(o.target)?.residencyGroup;
+  const gateRel = keepAliveGateRel(o.target);
+  const gateRow = gateRel !== o.target ? catalog.findByRel(gateRel) : undefined;
+  const group = gateRow ? gateRow.residencyGroup : catalog.findByRel(o.target)?.residencyGroup;
   const outcome = await runDirectResidencyStart(
     o.key.name,
     () => server.startServer(o),
