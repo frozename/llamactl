@@ -1721,6 +1721,39 @@ routing.
 Covered by
 `packages/remote/test/ops-chat-catalog-workload-qualification.test.ts`.
 
+### Qualification flag in the MCP workload.apply dry-run preview
+
+`llamactl.workload.apply` (`packages/mcp/src/tools/mutations.ts`, Part of
+#518) is the MCP apply tool for a single ModelRun or ModelHost manifest. With
+`dryRun` set it parses the YAML and returns `dryRun: true`, a `would`
+preview of the parsed `kind`, `name` and `node`, and a `message`; it applies
+nothing.
+
+The flag keys off the rel the manifest itself names: a ModelRun's
+`spec.target.value`, or a ModelHost's first `hostedModels` rel. That rel is
+matched exactly against the stage map, so a ModelRun that targets an alias
+carries the alias string and is not flagged, the same as `workload.list`.
+
+The stage comes from `catalogQualificationStages`
+(`packages/core/src/workloadRuntime.ts`), built from `envMod.resolveEnv()`:
+the catalog row's stage first, then every `applied` row, then every `pin`
+row, so `pin` rows win; `freeze` rows do not change the stage.
+
+`qualificationStage` is added to `would` only when that stage is `experimental`
+or `degraded`. Any other stage, and a rel with no stage, leaves the preview as
+the plain kind/name/node. `message` is unchanged, and so is the audit row.
+A manifest that names no rel keeps that base shape, and an invalid manifest is
+still the same `invalid workload manifest` tool error with no preview.
+
+An `experimental` rel is served only on an exact model pin, and a `degraded`
+one is served but ranked behind healthy routes. The key is a signal for the
+consumer only: it never changes routing or what the wet apply does, and the
+wet path is untouched. Ops Chat `llamactl.workload.apply` still previews only
+`wouldApply.bytes` and carries no flag.
+
+Covered by
+`packages/mcp/test/workload-apply-dry-run-qualification-tool.test.ts`.
+
 ## Exclusive-window runbook
 
 Manual procedure, before DF-06 / #279 automates the swap.
