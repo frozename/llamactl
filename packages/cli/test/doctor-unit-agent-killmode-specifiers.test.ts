@@ -190,6 +190,44 @@ describe("doctor [units] agent KillMode EnvironmentFile specifiers (#806)", () =
     expectAgentKillModeQuiet(out);
   });
 
+  test("S6: expands %i to empty for the non-template agent unit", async () => {
+    writeAgentUnit(buildAgentUnit({}, "mixed"));
+    writeDropIn(
+      "llamactl-agent.service",
+      "10-envfile.conf",
+      "[Service]\nEnvironmentFile=%h/scope%i.env\n",
+    );
+    const envFile = join(home, "scope.env");
+    writeFileSync(envFile, "LLAMACTL_ENGINE_SCOPE=off\n");
+
+    const { result, out } = await runWithUnits();
+
+    expect(result).toBe(1);
+    const line = warningLines(out).find((warning) => warning.includes(envFile));
+    expect(line).toBeDefined();
+    expect(line ?? "").toContain("LLAMACTL_ENGINE_SCOPE=off");
+    expect(line ?? "").toContain("KillMode=mixed");
+  });
+
+  test("S7: expands %I to empty for the non-template agent unit", async () => {
+    writeAgentUnit(buildAgentUnit({}, "mixed"));
+    writeDropIn(
+      "llamactl-agent.service",
+      "10-envfile.conf",
+      "[Service]\nEnvironmentFile=%h/scope%I.env\n",
+    );
+    const envFile = join(home, "scope.env");
+    writeFileSync(envFile, "LLAMACTL_ENGINE_SCOPE=off\n");
+
+    const { result, out } = await runWithUnits();
+
+    expect(result).toBe(1);
+    const line = warningLines(out).find((warning) => warning.includes(envFile));
+    expect(line).toBeDefined();
+    expect(line ?? "").toContain("LLAMACTL_ENGINE_SCOPE=off");
+    expect(line ?? "").toContain("KillMode=mixed");
+  });
+
   test("G1: %t stays quiet when XDG_RUNTIME_DIR is not injected", async () => {
     writeAgentUnit(buildAgentUnit({}, "mixed"));
     writeDropIn(
