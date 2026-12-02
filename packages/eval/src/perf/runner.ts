@@ -287,19 +287,33 @@ async function resolveModelCtx(
   }
 }
 
+type TokenExactPrompt = { readonly prompt: string } | { readonly reason: string };
+
+// The cause is returned without the metric's label so the two tokenizer
+// mismatches read as one reason family at the record site.
 async function buildTokenExactPrompt(
   client: PerfEngineClient,
   tokens: number,
-): Promise<string | null> {
-  const filler = wordPrompt(`perf-${String(tokens)}`, tokens + 16);
+): Promise<TokenExactPrompt> {
+  const fillerWords = tokens + 16;
+  const filler = wordPrompt(`perf-${String(tokens)}`, fillerWords);
   const first = await client.tokenize(filler);
-  if (first.length < tokens) return null;
+  if (first.length < tokens) {
+    return {
+      reason: `the tokenizer split a ${String(fillerWords)}-word filler into ${String(first.length)} tokens, fewer than the ${String(tokens)}-token target`,
+    };
+  }
   const prompt = first
     .slice(0, tokens)
     .map((token) => token.piece)
     .join("");
   const second = await client.tokenize(prompt);
-  return second.length === tokens ? prompt : null;
+  if (second.length !== tokens) {
+    return {
+      reason: `the first ${String(tokens)} token pieces re-tokenize to ${String(second.length)} tokens`,
+    };
+  }
+  return { prompt };
 }
 
 function prefillMetric(stream: PerfStreamResult, tokens: number): MetricValue {
@@ -329,11 +343,13 @@ async function runPrefillSize(
     // The token-exact build runs before the context guard so a missing or
     // broken tokenize endpoint reports uniformly across every prefill
     // size instead of being masked by the context bound on large N.
-    const prompt = await buildTokenExactPrompt(run.client, tokens);
-    if (prompt === null) {
-      run.record(metricName, unavailableMetric("could not build a token-exact prompt"));
+    const built = await buildTokenExactPrompt(run.client, tokens);
+    if ("reason" in built) {
+      const label = "could not build a token-exact prompt";
+      run.record(metricName, unavailableMetric(`${label}: ${built.reason}`));
       return;
     }
+    const { prompt } = built;
     if (tokens + run.decodeTokens > ctx) {
       run.record(
         metricName,
