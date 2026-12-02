@@ -165,9 +165,28 @@ describe("libosmos asset kinds", () => {
 
   test("K8: the kind refusal names the operator-supplied path", async () => {
     expect(adapter?.name).toBe("libosmos" as EngineName);
-    await expect(launch("k8-error-names-path", ["--picks", "picks/as-dir"])).rejects.toThrow(
-      "picks/as-dir",
+    const refusal = async (workloadName: string, assetArgs: string[]): Promise<string> => {
+      try {
+        await launch(workloadName, assetArgs);
+      } catch (error) {
+        return (error as Error).message;
+      }
+      throw new Error(`expected ${workloadName} to be refused`);
+    };
+
+    const picks = await refusal("k8-picks-names-path", ["--picks", "picks/as-dir"]);
+    expect(picks).toBe(
+      "libosmos requires --picks to be a regular file (osmos-serve reads it as a ranking file): picks/as-dir",
     );
+    expect(picks.endsWith(": picks/as-dir")).toBe(true);
+    expect(picks).not.toContain(modelsDir);
+
+    const dspark = await refusal("k8-dspark-names-path", ["--dspark", "dspark/drafter.gguf"]);
+    expect(dspark).toBe(
+      "libosmos requires --dspark to be a directory (osmos-serve loads the drafter from a directory): dspark/drafter.gguf",
+    );
+    expect(dspark.endsWith(": dspark/drafter.gguf")).toBe(true);
+    expect(dspark).not.toContain(modelsDir);
   });
 
   test("G1: prepareLaunch accepts a regular relative --picks file", async () => {
