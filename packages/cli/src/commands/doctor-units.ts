@@ -1,6 +1,7 @@
 /**
  * `llamactl doctor [units]` — read-only probe for Linux systemd user
- * unit OOMScoreAdjust and controller KillMode. It inspects
+ * unit OOMScoreAdjust, controller KillMode, and the agent
+ * KillMode/LLAMACTL_ENGINE_SCOPE pair. It inspects
  * `<unitDir>/<unit>` and `<unitDir>/<unit>.d/*.conf` (where
  * `<unitDir>` comes from XDG_CONFIG_HOME or ~/.config/systemd/user)
  * and merges assignments the way systemd does (last wins, empty
@@ -15,7 +16,7 @@ import { join } from "node:path";
 import type { CheckResult } from "./doctor.js";
 
 import { existsSync, readdirSync, readFileSync } from "../safe-fs.js";
-import { DEFAULT_UNITS } from "./update/services.js";
+import { DEFAULT_UNITS, parseEnvFile, parseEnvironmentAssignments } from "./update/services.js";
 
 export interface UnitOomProbeOptions {
   platform: NodeJS.Platform;
@@ -186,6 +187,94 @@ function effectiveKillMode(unitDir: string, sources: string[]): FileAssignment |
   return eff;
 }
 
+const ENGINE_SCOPE_KEY = "LLAMACTL_ENGINE_SCOPE";
+
+function inlineEnvironmentScope(
+  text: string,
+  initial: FileAssignment | undefined,
+  source: string,
+): FileAssignment | undefined {
+  let scope = initial;
+  for (const assignment of parseServiceAssignments(text, "Environment")) {
+    if (assignment === null) {
+      scope = undefined;
+      continue;
+    }
+    const value = parseEnvironmentAssignments(assignment)[ENGINE_SCOPE_KEY];
+    if (value !== undefined) scope = { raw: value, source };
+  }
+  return scope;
+}
+
+function environmentFileList(text: string, initial: string[]): string[] {
+  let files = initial;
+  for (const assignment of parseServiceAssignments(text, "EnvironmentFile")) {
+    if (assignment === null) {
+      files = [];
+      continue;
+    }
+    files.push(assignment.startsWith("-") ? assignment.slice(1) : assignment);
+  }
+  return files;
+}
+
+function environmentFileScope(file: string): FileAssignment | undefined {
+  if (file.includes("%")) return undefined;
+  try {
+    const value = parseEnvFile(readFileSync(file, "utf8"))[ENGINE_SCOPE_KEY];
+    return value === undefined ? undefined : { raw: value, source: file };
+  } catch {
+    return undefined;
+  }
+}
+
+function applyEnvironmentFiles(
+  initial: FileAssignment | undefined,
+  files: string[],
+): FileAssignment | undefined {
+  let scope = initial;
+  for (const file of files) {
+    const fileScope = environmentFileScope(file);
+    if (fileScope !== undefined) scope = fileScope;
+  }
+  return scope;
+}
+
+function effectiveEngineScope(unitDir: string, sources: string[]): FileAssignment | undefined {
+  let scope: FileAssignment | undefined;
+  let environmentFiles: string[] = [];
+  for (const source of sources) {
+    const text = readFileSync(join(unitDir, source), "utf8");
+    scope = inlineEnvironmentScope(text, scope, source);
+    environmentFiles = environmentFileList(text, environmentFiles);
+  }
+  return applyEnvironmentFiles(scope, environmentFiles);
+}
+
+function agentKillModeEngineScopeCheckResult(
+  unit: string,
+  killMode: FileAssignment | undefined,
+  scope: FileAssignment,
+  unitDir: string,
+): CheckResult {
+  const scopeClause = `but LLAMACTL_ENGINE_SCOPE=off (${scope.source}): engines the agent launches are direct spawns inside its cgroup, so stopping or restarting it kills them (#806)`;
+  const fix = `remove LLAMACTL_ENGINE_SCOPE=off (unit, drop-in or EnvironmentFile), or add ${join(unitDir, unit + ".d", "killmode.conf")} with [Service] KillMode=process, then systemctl --user daemon-reload before the next stop or restart (only ${unitDir} is inspected — drop-ins under /etc/systemd/user and user.control are not read)`;
+  if (killMode === undefined) {
+    return {
+      system: "units",
+      status: "warn",
+      message: `${unit} sets no KillMode: systemd's default control-group ${scopeClause}`,
+      fix,
+    };
+  }
+  return {
+    system: "units",
+    status: "warn",
+    message: `${unit} KillMode=${killMode.raw} (${killMode.source}) ${scopeClause}`,
+    fix,
+  };
+}
+
 function killModeCheckResult(
   unit: string,
   eff: FileAssignment | undefined,
@@ -235,4 +324,17 @@ export function checkControllerKillMode(opts: UnitOomProbeOptions): CheckResult[
   const sources = listUnitSources(unitDir, unit);
   if (sources.length === 0) return [];
   return [killModeCheckResult(unit, effectiveKillMode(unitDir, sources), unitDir)];
+}
+
+export function checkAgentKillModeEngineScope(opts: UnitOomProbeOptions): CheckResult[] {
+  if (opts.platform !== "linux") return [];
+  const unitDir = opts.unitDir;
+  const unit = DEFAULT_UNITS.systemd.agent;
+  const sources = listUnitSources(unitDir, unit);
+  if (sources.length === 0) return [];
+  const killMode = effectiveKillMode(unitDir, sources);
+  if (killMode !== undefined && (killMode.raw === "process" || killMode.raw === "none")) return [];
+  const scope = effectiveEngineScope(unitDir, sources);
+  if (scope?.raw !== "off") return [];
+  return [agentKillModeEngineScopeCheckResult(unit, killMode, scope, unitDir)];
 }
