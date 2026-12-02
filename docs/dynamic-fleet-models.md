@@ -3386,6 +3386,12 @@ The markdown report adds a `## Unavailable cells` section, between
 <reason>` line per unscored cell, and omits the section when every cell
 scored.
 
+The CSV report adds one `unavailable_reason,<model>,<workload>,<reason>`
+row per unscored cell after its `errors` rows, carrying the same reason as
+the `## Unavailable cells` line and quoted like any other CSV field, and
+adds none when every cell scored (verify `renderCsvReport`,
+`packages/eval/src/matrix/report.ts`).
+
 The per-workload winner skips unscored cells, and a workload where no cell
 scored reads `- <workload>: unavailable (no cell scored any rows)`.
 
