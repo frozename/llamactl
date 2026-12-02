@@ -61,6 +61,19 @@ describe("parseEnvFile systemd EnvironmentFile grammar (#806)", () => {
     expect(parseEnvFile("A=x\\\n\nB=1\n")).toEqual({ A: "x", B: "1" });
   });
 
+  test("P13: whitespace before an unquoted backslash escape is not trimmed", () => {
+    // systemd resets last_value_whitespace on the backslash, so the space before
+    // it and the escaped space after it both survive the trailing-space strip.
+    expect(parseEnvFile("A=x \\ \n")["A"]).toBe("x  ");
+  });
+
+  test("P14: a space before a continuation then an empty line is kept", () => {
+    expect(parseEnvFile("LLAMACTL_ENGINE_SCOPE=off \\\n\nB=1\n")).toEqual({
+      LLAMACTL_ENGINE_SCOPE: "off ",
+      B: "1",
+    });
+  });
+
   test("G1: the existing fixture still parses", () => {
     expect(parseEnvFile("# c\nA=1\nexport B='x y'\n\nC=\"q\"\n; ini comment\nbad line\n")).toEqual({
       A: "1",
