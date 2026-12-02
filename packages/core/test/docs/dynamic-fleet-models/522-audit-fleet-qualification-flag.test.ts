@@ -128,6 +128,7 @@ describe("#522 audit-fleet runbook qualification flag", () => {
       "never changes routing",
     ]);
 
+    expect(AUDIT).toContain("count: workloads.count,");
     expect(AUDIT).toContain("workloads: workloads.workloads,");
     expect(AUDIT).toContain(
       'experimental: benchStages.filter((stage) => stage === "experimental").length,',

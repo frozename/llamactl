@@ -48,6 +48,7 @@ type AuditOverrides = {
   promotions?: unknown;
   bench?: BenchInputRow[];
   workloads?: unknown[];
+  workloadCount?: number;
 };
 
 function responses(overrides: AuditOverrides = {}): Record<string, unknown> {
@@ -57,7 +58,10 @@ function responses(overrides: AuditOverrides = {}): Record<string, unknown> {
     "llamactl.workload.list":
       overrides.workloads === undefined
         ? { count: 0, workloads: [] }
-        : { count: overrides.workloads.length, workloads: overrides.workloads },
+        : {
+            count: overrides.workloadCount ?? overrides.workloads.length,
+            workloads: overrides.workloads,
+          },
     "llamactl.server.status": { state: "down" },
     "llamactl.bench.compare": overrides.bench ?? [],
   };
@@ -296,5 +300,23 @@ describe("audit-fleet qualificationStage reporting", () => {
       degraded: 2,
     });
     expect((result.summary as { workloads: unknown[] }).workloads).toEqual(workloads);
+  });
+
+  test("Q9: workload.list reports the tool payload count, not the length of the rows it was sent", async () => {
+    const workloads = Array.from({ length: 6 }, (_, index) => ({
+      name: `w${String(index)}`,
+      node: "gpu1",
+      rel: `healthy/model-${String(index)}.gguf`,
+      gateway: false,
+      status: null,
+      ...(index === 0 ? { qualificationStage: "experimental" } : {}),
+    }));
+    const result = await runAudit({ workloads, workloadCount: 9 });
+
+    expect(stepResult(result, "llamactl.workload.list")).toEqual({
+      count: 9,
+      experimental: 1,
+      degraded: 0,
+    });
   });
 });
