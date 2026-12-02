@@ -3322,6 +3322,77 @@ therefore the status-only form, for example `GTT reader returned no sample
 (status: denied)`. The source clause appears only for an injected reader
 that names a source.
 
+### Reading swap observations in the supervisor journal
+
+Part of #522. `llamactl supervisor serve` and `llamactl supervisor tick`
+(the alias for `--once`) append one fleet-snapshot entry per tick to
+`$DEV_STORAGE/fleet-supervisor/journal.jsonl`. When DEV_STORAGE is unset
+the path is `~/.llamactl/fleet-supervisor/journal.jsonl`, and
+`--journal=<path>` overrides both forms. The path resolution is
+`defaultFleetJournalPath` in `packages/fleet-supervisor/src/journal.ts`;
+the CLI usage text is in `packages/cli/src/commands/supervisor.ts`.
+
+`appendFleetJournal` writes each entry as compact JSON, one entry per line,
+so the kind key appears as `"kind":"fleet-snapshot"` with no space after
+the colon. The swap readings ride on that fleet-snapshot line
+(`FleetSnapshotEntry`, `packages/fleet-supervisor/src/types.ts`): the
+sample is `swap_io` under `node_mem`, and the derived rate is `swapRate`
+at the top level. Filter the journal with:
+
+```sh
+jq -c 'select(.kind=="fleet-snapshot") | {at: .ts, swap_io: .node_mem.swap_io, swapRate}'
+```
+
+`node_mem.swap_io` (`probeNodeMem`,
+`packages/fleet-supervisor/src/node-probe.ts`) carries `status`, `source`,
+`observedAtMs`, `swapInBytes` and `swapOutBytes`. The source is
+`/proc/vmstat` on Linux and `vm_stat` on macOS. When a counter or the page
+size cannot be read, the sample is `"status":"unavailable"` with
+`observedAtMs`, `swapInBytes` and `swapOutBytes` null, and the source is
+still named. A null reading is unknown, never zero.
+
+`swapRate` is either `{"known":true,...}` or
+`{"known":false,"reason":...}` (`deriveSwapRate`,
+`packages/core/src/resources/memory.ts`). A known rate carries
+`swapInBytesPerSec`, `swapOutBytesPerSec`, `intervalMs` and `source`. The
+rates are the counter deltas in bytes per second over the `intervalMs`
+between the two samples' `observedAtMs`; `source` is the current sample's
+source.
+
+The unknown-rate reasons are:
+
+- `unknown-source`: no previous sample. Because loop state is memory-only,
+  a rate needs two consecutive ticks of one running loop; the first tick of
+  every serve loop has no previous sample. The single tick of
+  `llamactl supervisor tick` or `--once` always reads `unknown-source`
+  (`observeSwapRate`, `packages/fleet-supervisor/src/loop.ts`). It also
+  applies when either sample is not ok, has an empty source or has a null
+  counter.
+- `stale-source`: a sample is older than `2 × max(--interval, 5 s)`; the
+  5 s is the probe timeout. That is 60 s with the default --interval=30.
+- `counter-reset`: a cumulative counter went down, for example after a
+  reboot.
+- `source-changed`: the two samples name different sources.
+- `invalid-input`: a negative or non-finite counter, a future timestamp, or
+  a current sample not later than the previous one.
+
+When a probe has no swap counters at all — the `unsupported-platform`
+snapshot, on a platform that is neither darwin nor linux — the fleet
+snapshot journals no `swapRate` key at all. Do not read an unreadable
+darwin or linux probe this way: those still carry an unavailable `swap_io`
+sample and therefore an unknown rate.
+
+`llamactl supervisor status` (`readSupervisorStatus`,
+`packages/fleet-supervisor/src/status-reader.ts`) reads only
+`fleet-transition` and `fleet-pressure-status` entries, so its text and
+`--json` output never shows swap. Use the journal filter above instead.
+
+The older `node_mem.swap_in` and `swap_out` fields are raw `vm_stat` page
+counts on macOS and always 0 on Linux. They are not bytes, and `swapRate`
+never reads them.
+
+Coverage: `packages/fleet-supervisor/test/swap-telemetry.test.ts`.
+
 ### Supervisor swap observations
 
 The supervisor's fleet snapshot carries host swap-page traffic in
