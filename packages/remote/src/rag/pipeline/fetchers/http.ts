@@ -25,6 +25,12 @@ import { assertPublicUrl, SsrfBlockedError } from "./ssrf-guard.js";
 /** Cap on redirect hops we will follow before giving up. */
 const MAX_REDIRECTS = 5;
 
+/** #367: cap on one crawled page body; a longer page is skipped, never buffered. */
+export const RAG_HTTP_PAGE_MAX_BODY_BYTES = 8 * 1024 * 1024;
+
+/** #367: cap on the robots.txt we parse; RFC 9309 allows a parsing limit of at least 500 KiB. */
+export const RAG_HTTP_ROBOTS_MAX_BODY_BYTES = 512 * 1024;
+
 type HttpSourceSpec = ReturnType<typeof HttpSourceSpecSchema.parse>;
 
 interface QueueItem {
@@ -117,6 +123,96 @@ async function fetchPage(url: string, state: CrawlState): Promise<Response | nul
     return null;
   }
   return res;
+}
+
+function concatBytes(chunks: Uint8Array[]): Uint8Array {
+  const size = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  const merged = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+// Bun's Response hands back node's stream types, so the body type is
+// derived from it rather than named from the DOM global.
+type ResponseBody = NonNullable<Response["body"]>;
+
+/**
+ * Read at most `maxBytes` of the response body, so an oversized body is
+ * never buffered whole: each chunk is trimmed to the room left under the
+ * cap, and the read stops the moment a chunk would cross it. The
+ * `finally` releases the connection with `reader.cancel()` unless the
+ * stream already reached done. A read error propagates unchanged,
+ * matching `res.text()` semantics.
+ */
+async function readBodyPrefix(
+  res: Response,
+  maxBytes: number,
+): Promise<{ text: string; truncated: boolean }> {
+  // Response.body is typed non-nullable here but a bodyless response
+  // really does hand back null at runtime.
+  const body: ResponseBody | null = res.body;
+  if (body === null) return { text: "", truncated: false };
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let done = false;
+  let truncated = false;
+  try {
+    for (;;) {
+      const read = await reader.read();
+      if (read.done) {
+        done = true;
+        break;
+      }
+      const chunk = read.value.subarray(0, Math.max(maxBytes - total, 0));
+      truncated = chunk.byteLength < read.value.byteLength;
+      chunks.push(chunk);
+      total += chunk.byteLength;
+      if (truncated) break;
+    }
+  } finally {
+    if (!done) await reader.cancel().catch(() => undefined);
+  }
+  // UTF-8 decoding, same as res.text().
+  return { text: new TextDecoder().decode(concatBytes(chunks)), truncated };
+}
+
+/** Declared body length, when the header carries a finite number. */
+function declaredBodyBytes(res: Response): number | undefined {
+  const raw = res.headers.get("content-length");
+  if (raw === null) return undefined;
+  const declared = Number(raw);
+  return Number.isFinite(declared) ? declared : undefined;
+}
+
+/**
+ * Read one crawled page under the page cap. `null` means the page is
+ * over the cap — by declared length or by running byte count — and is
+ * logged as a warning so the crawl moves on instead of buffering it.
+ */
+async function readPageBody(
+  res: Response,
+  item: QueueItem,
+  state: CrawlState,
+): Promise<string | null> {
+  const overCap = (): null => {
+    state.ctx.log({
+      level: "warn",
+      msg: `http body over ${String(RAG_HTTP_PAGE_MAX_BODY_BYTES)} bytes for ${item.url}`,
+    });
+    return null;
+  };
+  const declared = declaredBodyBytes(res);
+  if (declared !== undefined && declared > RAG_HTTP_PAGE_MAX_BODY_BYTES) {
+    await res.body?.cancel().catch(() => undefined);
+    return overCap();
+  }
+  const page = await readBodyPrefix(res, RAG_HTTP_PAGE_MAX_BODY_BYTES);
+  return page.truncated ? overCap() : page.text;
 }
 
 /**
@@ -225,7 +321,9 @@ async function crawlOne(
   if (res === null) return { stop: false };
 
   const contentType = res.headers.get("content-type") ?? "";
-  const html = await res.text();
+
+  const html = await readPageBody(res, item, state);
+  if (html === null) return { stop: false };
   const isHtml = contentType.includes("html") || /<html[\s>]/i.test(html.slice(0, 512));
   const text = isHtml ? extractReadableText(html) : html;
   const doc: RawDoc = {
@@ -427,6 +525,37 @@ class RateLimiter {
 }
 
 /**
+ * Fetch and parse a host's robots.txt, bounded by
+ * `RAG_HTTP_ROBOTS_MAX_BODY_BYTES`.
+ */
+async function robotsDisallows(host: string, state: CrawlState): Promise<string[]> {
+  try {
+    // Route robots.txt through the same guarded fetch the page path uses
+    // (manual redirects + per-hop assertPublicUrl + hop cap), so a public
+    // host whose /robots.txt 302s to a private target (loopback admin,
+    // 169.254.169.254) has that hop refused before it is issued, instead
+    // of being auto-followed unguarded.
+    const res = await guardedFetch(`${host}/robots.txt`, state);
+    if (!res.ok) return [];
+    // Read the prefix even when content-length declares more: the cap
+    // bounds the buffering, not the declared size. A partial trailing
+    // line is dropped so a cut rule cannot disallow a path it never
+    // fully named.
+    const robots = await readBodyPrefix(res, RAG_HTTP_ROBOTS_MAX_BODY_BYTES);
+    const text = robots.truncated
+      ? robots.text.slice(0, robots.text.lastIndexOf("\n") + 1)
+      : robots.text;
+    return parseRobots(text);
+  } catch {
+    // Any failure (transport, timeout, or an SSRF-blocked redirect) leaves
+    // the host with no Disallow rules — permissive, matching the prior
+    // missing-robots behavior. The blocked private target is never
+    // fetched: guardedFetch checks each hop before issuing.
+    return [];
+  }
+}
+
+/**
  * One-robots-fetch-per-host cache. Parses `User-agent: *` Disallow
  * entries; any other user-agent block is ignored for v1.
  */
@@ -438,26 +567,7 @@ class RobotsCache {
     const host = url.origin;
     if (!this.fetched.has(host)) {
       this.fetched.add(host);
-      try {
-        // Route robots.txt through the same guarded fetch the page path
-        // uses (manual redirects + per-hop assertPublicUrl + hop cap), so
-        // a public host whose /robots.txt 302s to a private target
-        // (loopback admin, 169.254.169.254) has that hop refused before
-        // it is issued, instead of being auto-followed unguarded.
-        const res = await guardedFetch(`${host}/robots.txt`, state);
-        if (res.ok) {
-          const body = await res.text();
-          this.disallows.set(host, parseRobots(body));
-        } else {
-          this.disallows.set(host, []);
-        }
-      } catch {
-        // Any failure (transport, timeout, or an SSRF-blocked redirect)
-        // leaves the host with no Disallow rules — permissive, matching
-        // the prior missing-robots behavior. The blocked private target
-        // is never fetched: guardedFetch checks each hop before issuing.
-        this.disallows.set(host, []);
-      }
+      this.disallows.set(host, await robotsDisallows(host, state));
     }
     const rules = this.disallows.get(host) ?? [];
     const path = url.pathname + url.search;
