@@ -1,6 +1,6 @@
 import { catalog, env } from "@llamactl/core";
 import { defaultResidencyStorePath, exclusiveGroupLaunchRefusal } from "@llamactl/remote";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import type { ModelSpec } from "./types.js";
 
@@ -32,6 +32,18 @@ function realRelUnder(root: string, ggufPath: string): string | null {
 }
 
 /**
+ * #517: canonical spelling of a catalog-rel `name` under `root` — the same lexical rule
+ * as `evalSandboxLaunchRel` (#1087) and `benchLaunchGateRel` (#1116): `./`, `//` and
+ * interior `..` spellings that stay inside the root collapse to the canonical rel, a
+ * spelling that escapes the root keeps its raw form. Deliberately lexical with no
+ * realpath, so a name that only resolves through a symlink stays raw.
+ */
+function nameGateRel(root: string, name: string): string {
+  const canon = relative(resolve(root), resolve(join(root, name)));
+  return isBeneathRoot(canon) ? canon : name;
+}
+
+/**
  * #517: the pre-spawn exclusive-group gate shared by the eval matrix runner and
  * `llamactl eval perf --launch`. The residency group comes from the catalog row
  * of `ggufPath` under the resolved `LLAMA_CPP_MODELS` (the variable when set and
@@ -40,8 +52,10 @@ function realRelUnder(root: string, ggufPath: string): string | null {
  * variable exported still maps its gguf to a catalog rel. The gguf is matched
  * lexically under that root first, and then by real path, with symlinks resolved
  * on both sides; a rel whose subdirectory is symlinked off the root is matched
- * only by the lexical spelling. When neither match finds a catalogued rel, the row
- * whose `rel` is `name` is the fallback. The local residency store is read
+ * only by the lexical spelling. When neither match finds a catalogued rel, `name`
+ * is the fallback: it is looked up by its canonical spelling under the models root
+ * first and by its raw spelling second, the first spelling with a row decides, and a
+ * spelling that escapes the root stays raw (#517). The local residency store is read
  * read-only.
  */
 export function launchGateRefusal(name: string, ggufPath: string): string | null {
@@ -49,12 +63,10 @@ export function launchGateRefusal(name: string, ggufPath: string): string | null
   let matchedRel: string | null = null;
   let row: ReturnType<typeof catalog.findByRel> = null;
 
-  if (isBeneathRoot(rel)) {
-    const found = catalog.findByRel(rel);
-    if (found !== null) {
-      matchedRel = rel;
-      row = found;
-    }
+  const lexical = isBeneathRoot(rel) ? catalog.findByRel(rel) : null;
+  if (lexical !== null) {
+    matchedRel = rel;
+    row = lexical;
   }
   if (row === null) {
     const realRel = realRelUnder(env.resolveEnv().LLAMA_CPP_MODELS, ggufPath);
@@ -62,6 +74,14 @@ export function launchGateRefusal(name: string, ggufPath: string): string | null
     if (realRow !== null) {
       matchedRel = realRel;
       row = realRow;
+    }
+  }
+  if (row === null) {
+    const nameRel = nameGateRel(env.resolveEnv().LLAMA_CPP_MODELS, name);
+    const nameRow = nameRel === name ? null : catalog.findByRel(nameRel);
+    if (nameRow !== null) {
+      matchedRel = nameRel;
+      row = nameRow;
     }
   }
   row ??= catalog.findByRel(name);
