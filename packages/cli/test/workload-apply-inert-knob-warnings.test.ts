@@ -398,3 +398,37 @@ test("G5: a gateway ModelRun prints no inert-knob warning", async () => {
 
   expect(stderr).not.toContain(inertWarning("gpu1", 48, 0.5));
 });
+
+function writeSelectedAndNeighbourInertNodeRuns(selectedMemoryGiB: number): void {
+  writeNodeRunFile("gpu1.yaml", "gpu1", "gpu1", { memoryGiB: selectedMemoryGiB, ratio: 0.5 });
+  writeNodeRunFile("gpu1-tuning.yaml", "gpu1-tuning", "gpu1", { memoryGiB: 40, ratio: 0.3 });
+  writeNodeRunFile("gpu2.yaml", "gpu2", "gpu2", { memoryGiB: 32, ratio: 0.25 });
+}
+
+function expectOnlySelectedInertWarning(stderr: string, selectedMemoryGiB: number): void {
+  expect(countOccurrences(stderr, inertWarning("gpu1", selectedMemoryGiB, 0.5))).toBe(1);
+  expect(stderr).not.toContain(inertWarning("gpu1-tuning", 40, 0.3));
+  expect(stderr).not.toContain(inertWarning("gpu2", 32, 0.25));
+}
+
+test("G6: ModelRun apply prints only the name-selected NodeRun's inert warning beside other inert NodeRuns", async () => {
+  writeSelectedAndNeighbourInertNodeRuns(0.5);
+  const manifestPath = writeModelRunManifest();
+  stubModelRunClient();
+
+  const { stderr } = await withCapturedIo(() => runApply(["-f", manifestPath]));
+
+  expectOnlySelectedInertWarning(stderr, 0.5);
+});
+
+test("G7: ModelHost apply prints only the name-selected NodeRun's inert warning beside other inert NodeRuns", async () => {
+  writeSelectedAndNeighbourInertNodeRuns(48);
+  const manifestPath = writeManifest();
+  const { startCalls } = stubStartClient();
+
+  const { result: code, stderr } = await withCapturedIo(() => runApply(["-f", manifestPath]));
+
+  expect(code).toBe(0);
+  expect(startCalls()).toBe(1);
+  expectOnlySelectedInertWarning(stderr, 48);
+});
