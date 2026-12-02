@@ -561,9 +561,11 @@ async function runModelCells(
     );
     return cellsWritten;
   }
-  const heldGroup = boot.owned ? (opts.exclusiveGroupOf?.(model) ?? null) : null;
   let cellsWritten = 0;
   try {
+    // #517: resolved inside the try so a throwing resolver still tears down the
+    // engine this run just booted.
+    const heldGroup = boot.owned ? (opts.exclusiveGroupOf?.(model) ?? null) : null;
     for (const workload of opts.workloads) {
       await runWorkloadCell(opts, model, workload, runId, concurrency, heldGroup);
       cellsWritten += 1;

@@ -1,7 +1,12 @@
+import { catalog } from "@llamactl/core";
+import {
+  RESIDENCY_GROUPS,
+  type ResidencyGroupDeclaration,
+} from "@llamactl/core/residency/lifecycle";
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 
 import {
   launchGateRefusal,
@@ -10,12 +15,15 @@ import {
   runMatrix,
   type WorkloadEval,
 } from "../src/index.js";
+import { matrixExclusiveGroup } from "../src/matrix/launch-gate.js";
+import { __ownedProcsForTests } from "../src/matrix/lifecycle.js";
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "../src/safe-fs.js";
 
@@ -188,6 +196,50 @@ function expectJudgeBootErrorCell(
   );
 }
 
+function withGateEnv(dir: string, modelsDir: string): () => void {
+  const customCatalog = join(dir, "curated-models.tsv");
+  if (!existsSync(customCatalog)) {
+    writeFileSync(customCatalog, "");
+  }
+  const savedEnv = new Map<string, string | undefined>();
+  for (const key of GATE_ENV_KEYS) {
+    savedEnv.set(key, process.env[key]);
+  }
+  process.env["LLAMA_CPP_MODELS"] = modelsDir;
+  process.env["LLAMACTL_RESIDENCY_STORE"] = join(dir, "missing", "operations.sqlite");
+  process.env["LOCAL_AI_CUSTOM_CATALOG_FILE"] = customCatalog;
+  return () => {
+    for (const key of GATE_ENV_KEYS) {
+      const value = savedEnv.get(key);
+      if (value === undefined) {
+        Reflect.deleteProperty(process.env, key);
+      } else {
+        process.env[key] = value;
+      }
+    }
+  };
+}
+
+function writeEmptyFile(path: string): string {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, "");
+  return path;
+}
+
+function customRow(rel: string, id: string, residencyGroup: string): string {
+  return catalog.formatCatalogRow({
+    id,
+    label: id,
+    family: "custom",
+    class: "custom",
+    scope: "test",
+    rel,
+    repo: `test/${id}`,
+    format: "gguf",
+    residencyGroup,
+  });
+}
+
 describe("matrix judge boot held by the run-owned model (#517)", () => {
   test("H1 a same-group judge is refused before spawn when the matrix owns the model", async () => {
     const model = await ownedFakeModel("h1-model");
@@ -219,35 +271,87 @@ describe("matrix judge boot held by the run-owned model (#517)", () => {
     }
   }, 30_000);
 
-  test("H2 the held-group comparison uses the model under test, not another candidate", async () => {
+  test("H2 the held group is the group of the model under test, per model", async () => {
+    const otherModel = await ownedFakeModel("h2-other-model");
     const model = await ownedFakeModel("h2-model");
     const judge = await fakeManagedModel("h2-judge");
     const dir = tempDir();
     const workload = minimalWorkload("h2-wl", dir, judge.model);
     const db = new Database(":memory:");
     const launchRefusal = mock((): string | null => null);
+    const resolverCalls: string[] = [];
     try {
       await captureWarnings(async (warnings) => {
+        const opts = {
+          models: [otherModel, model],
+          workloads: [workload],
+          db,
+          // The judge and the second model declare GROUP; the first model declares
+          // a different exclusive group, so a held group taken from the judge, or
+          // carried over from another model, refuses the wrong cell.
+          exclusiveGroupOf: (candidate: ModelSpec): string | null => {
+            resolverCalls.push(candidate.name);
+            return candidate.name === otherModel.name ? "other-exclusive-group" : GROUP;
+          },
+          launchRefusal,
+        };
+        await runMatrix(opts);
+        const text = warnings.join("\n");
+
+        expect(text).not.toContain(`is held by ${otherModel.name}`);
+        expect(text).not.toContain("exclusive group other-exclusive-group");
+        expect(text).toContain(
+          `[matrix] failed to boot judge for h2-wl: eval matrix: ${heldJudgeRefusal(judge.model, model)}`,
+        );
+        // The first model's judge cell reached the store gate and spawned.
+        expect(launchRefusal).toHaveBeenCalledWith(judge.model);
+        expect(existsSync(judge.marker)).toBe(true);
+        expect(resolverCalls).toContain(otherModel.name);
+        expect(resolverCalls).toContain(model.name);
+      });
+    } finally {
+      db.close();
+    }
+  }, 60_000);
+
+  test("H3 a throwing resolver still tears down the engine this run booted", async () => {
+    const model = await ownedFakeModel("h3-model");
+    const judge = await fakeManagedModel("h3-judge");
+    const dir = tempDir();
+    const workload = minimalWorkload("h3-wl", dir, judge.model);
+    const db = new Database(":memory:");
+    const ownedBefore = new Set(__ownedProcsForTests());
+    try {
+      await captureWarnings(async () => {
         const opts = {
           models: [model],
           workloads: [workload],
           db,
-          exclusiveGroupOf: (candidate: ModelSpec): string | null =>
-            candidate.name === judge.model.name
-              ? GROUP
-              : candidate.name === model.name
-                ? GROUP
-                : null,
-          launchRefusal,
+          exclusiveGroupOf: (): string | null => {
+            throw new Error("h3 resolver failure");
+          },
+          launchRefusal: (): string | null => null,
         };
-        const result = await runMatrix(opts);
-        const expected = heldJudgeRefusal(judge.model, model);
+        let thrown: unknown;
+        try {
+          await runMatrix(opts);
+        } catch (err) {
+          thrown = err;
+        }
+        expect(thrown).toBeInstanceOf(Error);
+        expect((thrown as Error).message).toBe("h3 resolver failure");
 
-        expect(warnings.join("\n")).toContain(
-          `[matrix] failed to boot judge for h2-wl: eval matrix: ${expected}`,
+        const leaked = [...__ownedProcsForTests()].filter((proc) => !ownedBefore.has(proc));
+        for (const proc of leaked) {
+          proc.kill("SIGKILL");
+        }
+        expect(leaked).toHaveLength(0);
+        const health = await fetch(`http://127.0.0.1:${String(model.port)}/health`).then(
+          (res) => res.status,
+          () => null,
         );
+        expect(health).toBeNull();
         expect(existsSync(judge.marker)).toBe(false);
-        expectJudgeBootErrorCell(db, result.runId, judge.model, expected);
       });
     } finally {
       db.close();
@@ -383,11 +487,6 @@ describe("matrix judge boot held by the run-owned model (#517)", () => {
     process.env["LLAMACTL_RESIDENCY_STORE"] = storePath;
     process.env["LOCAL_AI_CUSTOM_CATALOG_FILE"] = customCatalog;
     try {
-      const mod: Record<string, unknown> = await import("../src/matrix/launch-gate.js");
-      expect(typeof mod["matrixExclusiveGroup"]).toBe("function");
-      const matrixExclusiveGroup = mod["matrixExclusiveGroup"] as (
-        model: ModelSpec,
-      ) => string | null;
       const port = await freePort();
       const glmByPath = baseModel({
         name: "unrelated-name",
@@ -407,6 +506,18 @@ describe("matrix judge boot held by the run-owned model (#517)", () => {
         matrixExclusiveGroup(
           baseModel({
             name: canonicalName,
+            gguf_path: outsideGguf,
+            port,
+          }),
+        ),
+      ).toBe(GROUP);
+
+      // The canonical rel itself as `name` misses the canonical-spelling step
+      // (it equals its own canonical form) and must hit the raw-name lookup.
+      expect(
+        matrixExclusiveGroup(
+          baseModel({
+            name: GLM_REL,
             gguf_path: outsideGguf,
             port,
           }),
@@ -439,6 +550,77 @@ describe("matrix judge boot held by the run-owned model (#517)", () => {
         } else {
           process.env[key] = value;
         }
+      }
+    }
+  });
+  test("M2 matrixExclusiveGroup maps a gguf through a symlinked models root or alias", () => {
+    const dir = tempDir();
+    const realModels = join(dir, "real-models");
+    const realGlm = writeEmptyFile(join(realModels, GLM_REL));
+    const linkModels = join(dir, "link-models");
+    symlinkSync(realModels, linkModels, "dir");
+    const alias = join(dir, "alias");
+    symlinkSync(realModels, alias, "dir");
+
+    // Symlinked root: the real gguf path is lexically outside the link root.
+    const restoreLinked = withGateEnv(dir, linkModels);
+    try {
+      expect(relative(resolve(linkModels), resolve(realGlm)).startsWith("..")).toBe(true);
+      expect(matrixExclusiveGroup(baseModel({ name: "glm-linked-root", gguf_path: realGlm }))).toBe(
+        GROUP,
+      );
+    } finally {
+      restoreLinked();
+    }
+
+    // Symlinked gguf spelling: an alias of the real models root.
+    const restoreAlias = withGateEnv(dir, realModels);
+    try {
+      expect(
+        matrixExclusiveGroup(
+          baseModel({ name: "glm-alias-spelling", gguf_path: join(alias, GLM_REL) }),
+        ),
+      ).toBe(GROUP);
+    } finally {
+      restoreAlias();
+    }
+  });
+
+  test("M3 a catalog group that is undeclared or declared non-exclusive yields null", () => {
+    const dir = tempDir();
+    const modelsDir = join(dir, "models");
+    const sharedRel = "shared-model/shared.gguf";
+    const undeclaredRel = "undeclared-model/undeclared.gguf";
+    const exclusiveRel = "exclusive-model/exclusive.gguf";
+    writeFileSync(
+      join(dir, "curated-models.tsv"),
+      `${[
+        customRow(sharedRel, "m3-shared", "m3-shared-group"),
+        customRow(undeclaredRel, "m3-undeclared", "m3-undeclared-group"),
+        customRow(exclusiveRel, "m3-exclusive", GROUP),
+      ].join("\n")}\n`,
+    );
+    const declarations = RESIDENCY_GROUPS as ResidencyGroupDeclaration[];
+    declarations.push({ name: "m3-shared-group", exclusive: false });
+    const restore = withGateEnv(dir, modelsDir);
+    try {
+      expect(
+        matrixExclusiveGroup(baseModel({ name: "m3-a", gguf_path: join(modelsDir, sharedRel) })),
+      ).toBeNull();
+      expect(
+        matrixExclusiveGroup(
+          baseModel({ name: "m3-b", gguf_path: join(modelsDir, undeclaredRel) }),
+        ),
+      ).toBeNull();
+      // Control: the same custom catalog does resolve an exclusive group.
+      expect(
+        matrixExclusiveGroup(baseModel({ name: "m3-c", gguf_path: join(modelsDir, exclusiveRel) })),
+      ).toBe(GROUP);
+    } finally {
+      restore();
+      const index = declarations.findIndex((d) => d.name === "m3-shared-group");
+      if (index !== -1) {
+        declarations.splice(index, 1);
       }
     }
   });
