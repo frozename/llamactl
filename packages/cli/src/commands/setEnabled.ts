@@ -4,7 +4,8 @@ import { resolveEnv } from "@llamactl/core/env";
 import { hasManagedRuntimeMarker } from "@llamactl/core/residency/managed-runtime";
 import {
   config as kubecfg,
-  type noderunStore,
+  nodeRunKnobScopeWarnings,
+  noderunStore,
   workloadApply,
   type workloadSchema,
   workloadStore,
@@ -28,6 +29,15 @@ export interface SetEnabledResult {
   message?: string;
   /** #274: set when the apply failed on an admission refusal. */
   reason?: AdmissionRefusalReason;
+  /**
+   * Part of #519: the advisory `nodeRunKnobScopeMismatch` texts for the
+   * manifest's `spec.node`. Advisory only — admission, the exit code and the
+   * message are untouched. Computed on first read of the key (or an `in` check
+   * or key enumeration), so a caller that never reads it (the supervisor
+   * executor) costs no NodeRun listing, and absent as a key entirely when
+   * there are none.
+   */
+  warnings?: string[];
 }
 
 interface ApplyFailure {
@@ -62,6 +72,28 @@ function loadManifest(
       return null;
     }
   }
+}
+
+// Part of #519: an enabled ModelRun (not a `spec.gateway` manifest) or an
+// enabled ModelHost is the only shape that can carry a mis-scoped NodeRun knob,
+// and it reports the knob-scope projection over the NodeRuns on disk for
+// `spec.node`. The projection is advisory, so it is handed over as a thunk that
+// reads nothing until something asks: the budget and residency lookups stay the
+// only listings an enable performs. A listing failure warns about nothing.
+function knobScopeWarnings(
+  manifest: workloadSchema.ModelRun | ModelHostManifest,
+  enabled: boolean,
+  deps: SetEnabledDeps,
+): (() => string[]) | undefined {
+  if (!enabled || (manifest.kind !== "ModelHost" && manifest.spec.gateway)) return undefined;
+  return (): string[] => {
+    try {
+      const listNodeRuns = deps.listNodeRuns ?? noderunStore.listNodeRuns;
+      return nodeRunKnobScopeWarnings(manifest.spec.node, listNodeRuns());
+    } catch {
+      return [];
+    }
+  };
 }
 
 async function applyModelRunManifest(
@@ -116,6 +148,53 @@ async function applyModelHostManifest(
   };
 }
 
+// Part of #519: the thunk runs at most once, on the first read of `warnings`,
+// an `in` check for it, or a key enumeration (Object.keys, a spread, JSON).
+// A non-empty list then becomes a plain own data property; an empty one leaves
+// no key at all, so a clean enable result stays byte-exact and any JSON body
+// keeps its shape. Until then nothing is listed.
+function withWarnings(
+  result: SetEnabledResult,
+  compute: (() => string[]) | undefined,
+): SetEnabledResult {
+  if (compute === undefined) return result;
+  let pending: (() => string[]) | undefined = compute;
+  const materialize = (): void => {
+    if (pending === undefined) return;
+    const run = pending;
+    pending = undefined;
+    const warnings = run();
+    if (warnings.length > 0) result.warnings = warnings;
+  };
+  return new Proxy(result, {
+    get: (target, key, receiver): unknown => {
+      if (key === "warnings") materialize();
+      return Reflect.get(target, key, receiver);
+    },
+    has: (target, key): boolean => {
+      if (key === "warnings") materialize();
+      return Reflect.has(target, key);
+    },
+    ownKeys: (target): (string | symbol)[] => {
+      materialize();
+      return Reflect.ownKeys(target);
+    },
+    getOwnPropertyDescriptor: (target, key): PropertyDescriptor | undefined => {
+      if (key === "warnings") materialize();
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    },
+  });
+}
+
+function failureResult(verb: string, failure: ApplyFailure): SetEnabledResult {
+  if (failure.reason === undefined) return { code: 1, message: `${verb}: ${failure.error}\n` };
+  return {
+    code: 1,
+    message: `${verb}: ${failure.error}\n${verb}: admission refused: ${failure.reason}\n`,
+    reason: failure.reason,
+  };
+}
+
 export async function setWorkloadEnabledWithDeps(
   name: string,
   enabled: boolean,
@@ -131,26 +210,23 @@ export async function setWorkloadEnabledWithDeps(
 
   manifest.spec.enabled = enabled;
 
+  const warnings = knobScopeWarnings(manifest, enabled, deps);
+  const verb = enabled ? "enable" : "disable";
+
   const failure =
     manifest.kind === "ModelRun"
       ? await applyModelRunManifest(manifest, deps)
       : await applyModelHostManifest(manifest, deps);
 
-  if (failure) {
-    const verb = enabled ? "enable" : "disable";
-    const reasonLine =
-      failure.reason !== undefined ? `${verb}: admission refused: ${failure.reason}\n` : "";
-    return {
-      code: 1,
-      message: `${verb}: ${failure.error}\n${reasonLine}`,
-      ...(failure.reason !== undefined ? { reason: failure.reason } : {}),
-    };
-  }
+  if (failure) return withWarnings(failureResult(verb, failure), warnings);
 
-  return {
-    code: 0,
-    message: `${enabled ? "enabled" : "disabled"} ${manifest.kind.toLowerCase()}/${name}\n`,
-  };
+  return withWarnings(
+    {
+      code: 0,
+      message: `${enabled ? "enabled" : "disabled"} ${manifest.kind.toLowerCase()}/${name}\n`,
+    },
+    warnings,
+  );
 }
 
 export async function setManagedWorkloadEnabled(

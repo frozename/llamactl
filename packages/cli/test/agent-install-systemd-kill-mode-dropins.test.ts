@@ -180,6 +180,7 @@ interface InstallFixtureOptions {
   guardStdout?: string;
   dropIns?: DropInFixture[];
   dropInLoadState?: string;
+  env?: Record<string, string>;
 }
 
 interface InstallFixture {
@@ -325,7 +326,7 @@ function makeInstallFixture(opts: InstallFixtureOptions): InstallFixture {
     fs,
     getuid: () => 501,
     platform: "linux",
-    env: { HOME: tmp, USER: "tester" },
+    env: { HOME: tmp, USER: "tester", ...(opts.env ?? {}) },
   });
 
   return {
@@ -930,5 +931,223 @@ describe("install-systemd KillMode drop-in line continuations", () => {
         expectNoInstallMutation(fixture);
       },
     );
+  });
+});
+
+describe("install-systemd KillMode drop-in EnvironmentFile specifiers (#806)", () => {
+  test("S1 expands %h before reading a drop-in EnvironmentFile", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content: "[Service]\nEnvironmentFile=%h/scope.env\n",
+          },
+        ],
+      },
+      async (fixture) => {
+        const scopeEnv = join(fixture.tmp, "scope.env");
+        writeFileSync(scopeEnv, "LLAMACTL_ENGINE_SCOPE=off\n");
+        const path = dropInPath(fixture.tmp, "10-scope.conf");
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(1);
+        const stderr = fixture.stderrChunks.join("");
+        expect(stderr).toContain("LLAMACTL_ENGINE_SCOPE=off");
+        expect(stderr).toContain(scopeEnv);
+        expect(stderr).toContain(path);
+        expectNoInstallMutation(fixture);
+      },
+    );
+  });
+
+  test("S2 expands %h, %u, and %U after the optional EnvironmentFile dash", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content: "[Service]\nEnvironmentFile=-%h/%u-%U.env\n",
+          },
+        ],
+      },
+      async (fixture) => {
+        const scopeEnv = join(fixture.tmp, "tester-501.env");
+        writeFileSync(scopeEnv, "LLAMACTL_ENGINE_SCOPE=off\n");
+        const path = dropInPath(fixture.tmp, "10-scope.conf");
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(1);
+        const stderr = fixture.stderrChunks.join("");
+        expect(stderr).toContain("LLAMACTL_ENGINE_SCOPE=off");
+        expect(stderr).toContain(scopeEnv);
+        expect(stderr).toContain(path);
+        expectNoInstallMutation(fixture);
+      },
+    );
+  });
+
+  test("S3 expands %t from XDG_RUNTIME_DIR before reading a drop-in EnvironmentFile", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content: "[Service]\nEnvironmentFile=%t/scope.env\n",
+          },
+        ],
+      },
+      async (fixture) => {
+        const runtimeDir = join(fixture.tmp, "run");
+        mkdirSync(runtimeDir, { recursive: true });
+        fixture.deps.env["XDG_RUNTIME_DIR"] = runtimeDir;
+        const scopeEnv = join(runtimeDir, "scope.env");
+        writeFileSync(scopeEnv, "LLAMACTL_ENGINE_SCOPE=off\n");
+        const path = dropInPath(fixture.tmp, "10-scope.conf");
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(1);
+        const stderr = fixture.stderrChunks.join("");
+        expect(stderr).toContain("LLAMACTL_ENGINE_SCOPE=off");
+        expect(stderr).toContain(scopeEnv);
+        expect(stderr).toContain(path);
+        expectNoInstallMutation(fixture);
+      },
+    );
+  });
+
+  test("S4 expands the literal-percent escape before reading a drop-in EnvironmentFile", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content: "[Service]\nEnvironmentFile=%h/100%%.env\n",
+          },
+        ],
+      },
+      async (fixture) => {
+        const scopeEnv = join(fixture.tmp, "100%.env");
+        writeFileSync(scopeEnv, "LLAMACTL_ENGINE_SCOPE=off\n");
+        const path = dropInPath(fixture.tmp, "10-scope.conf");
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(1);
+        const stderr = fixture.stderrChunks.join("");
+        expect(stderr).toContain("LLAMACTL_ENGINE_SCOPE=off");
+        expect(stderr).toContain(scopeEnv);
+        expect(stderr).toContain(path);
+        expectNoInstallMutation(fixture);
+      },
+    );
+  });
+
+  test("S5 fails closed for an unresolvable EnvironmentFile specifier", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content: "[Service]\nEnvironmentFile=-%N/scope.env\n",
+          },
+        ],
+      },
+      async (fixture) => {
+        const path = dropInPath(fixture.tmp, "10-scope.conf");
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(1);
+        const stderr = fixture.stderrChunks.join("");
+        expect(stderr).toContain("refusing --kill-mode=mixed");
+        expect(stderr).toContain("%N/scope.env");
+        expect(stderr).toContain(path);
+        expectNoInstallMutation(fixture);
+      },
+    );
+  });
+
+  test("S6 fails closed for %t when XDG_RUNTIME_DIR is unavailable", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content: "[Service]\nEnvironmentFile=%t/scope.env\n",
+          },
+        ],
+      },
+      async (fixture) => {
+        const path = dropInPath(fixture.tmp, "10-scope.conf");
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(1);
+        const stderr = fixture.stderrChunks.join("");
+        expect(stderr).toContain("refusing --kill-mode=mixed");
+        expect(stderr).toContain("%t/scope.env");
+        expect(stderr).toContain(path);
+        expectNoInstallMutation(fixture);
+      },
+    );
+  });
+
+  test("G-S1 accepts an expanded drop-in EnvironmentFile that enables engine scopes", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content: "[Service]\nEnvironmentFile=%h/scope.env\n",
+          },
+        ],
+      },
+      async (fixture) => {
+        writeFileSync(join(fixture.tmp, "scope.env"), "LLAMACTL_ENGINE_SCOPE=on\n");
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(0);
+        expect(readFileSync(fixture.unitPath, "utf8")).toContain("KillMode=mixed");
+      },
+    );
+  });
+
+  test("G-S2 skips a resolvable but absent optional drop-in EnvironmentFile", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "10-scope.conf",
+            content: "[Service]\nEnvironmentFile=-%h/missing.env\n",
+          },
+        ],
+      },
+      async (fixture) => {
+        expect(existsSync(join(fixture.tmp, "missing.env"))).toBe(false);
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(0);
+        expect(readFileSync(fixture.unitPath, "utf8")).toContain("KillMode=mixed");
+      },
+    );
+  });
+
+  test("G-S3 reads an --env-file path literally because systemd escapes its percent signs", async () => {
+    await withInstallFixture({ cgroupProcs: "1000\n" }, async (fixture) => {
+      const literalEnvFile = join(fixture.tmp, "%u.env");
+      const expandedIfWrong = join(fixture.tmp, "tester.env");
+      writeFileSync(literalEnvFile, "LLAMACTL_ENGINE_SCOPE=on\n");
+      writeFileSync(expandedIfWrong, "LLAMACTL_ENGINE_SCOPE=off\n");
+      const code = await runMixedInstall(fixture, [`--env-file=${literalEnvFile}`]);
+
+      expect(code).toBe(0);
+      expect(readFileSync(fixture.unitPath, "utf8")).toContain("KillMode=mixed");
+    });
   });
 });
