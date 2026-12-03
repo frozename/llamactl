@@ -7,7 +7,11 @@ import { afterAll, beforeAll, expect, mock, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { readModelHostState } from "../../../core/src/engines/state.js";
+import {
+  modelhostStateFile,
+  readModelHostState,
+  writeModelHostStarting,
+} from "../../../core/src/engines/state.js";
 import { resolveEnv } from "../../../core/src/env.js";
 import { isProcessAlive } from "../../../core/src/pidIdentity.js";
 import { reapFakeProcesses } from "../../../core/test/fake-process-reaper.js";
@@ -269,6 +273,62 @@ test("R4: an unchanged manifest is adopted without requiring the model file agai
     manifest: hostManifest,
   });
 
+  expect(adopted.ok).toBe(true);
+  expect(adopted.pid).toBe(pid);
+  expect(adopted.adopted).toBe(true);
+  expect(isProcessAlive(pid)).toBe(true);
+
+  const stopped = await stopHost(name);
+  expect(stopped.ok).toBe(true);
+  await waitDead(pid);
+}, 60_000);
+
+test("R4b: an unchanged-spec starting record is adopted without requiring the model file", async () => {
+  const name = "libosmos-pf-r4b";
+  const ctx = await setupCase(name);
+  const hostManifest = manifest(name, REL, ctx.port);
+  const resolved = resolveEnv({ LOCAL_AI_RUNTIME_DIR: runtimeDir });
+
+  const started = await startHost({
+    key: { name },
+    runtimeDir,
+    workloadsDir: ctx.workloadsDir,
+    env: ctx.env,
+    manifest: hostManifest,
+  });
+  expect(started.ok).toBe(true);
+  if (started.pid === null) throw new Error("startModelHost returned no pid");
+  const pid = started.pid;
+
+  // Recast the ready host as a still-starting one: a starting record carrying
+  // the current spec hash and no state sidecar.
+  const state = readModelHostState({ name }, resolved);
+  if (state?.specHash === undefined) throw new Error("ready host recorded no spec hash");
+  writeModelHostStarting(
+    {
+      kind: "ModelHostStarting",
+      engine: state.engine,
+      pid: state.pid,
+      startedAt: state.startedAt,
+      specHash: state.specHash,
+      ...(state.binaryNames !== undefined ? { binaryNames: state.binaryNames } : {}),
+    },
+    { name },
+    resolved,
+  );
+  unlinkSync(modelhostStateFile(resolved, { name }));
+  expect(readModelHostState({ name }, resolved)).toBeNull();
+
+  unlinkSync(join(ctx.modelsDir, REL));
+  const adopted = await startHost({
+    key: { name },
+    runtimeDir,
+    workloadsDir: ctx.workloadsDir,
+    env: ctx.env,
+    manifest: hostManifest,
+  });
+
+  expect(adopted.error).not.toBe(missingModelError(REL));
   expect(adopted.ok).toBe(true);
   expect(adopted.pid).toBe(pid);
   expect(adopted.adopted).toBe(true);
