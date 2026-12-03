@@ -3,9 +3,19 @@ import { type AgentBuildManifest, infraArtifactsFetch } from "@llamactl/remote";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { homedir, arch as nodeArch, platform as nodePlatform } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync } from "../safe-fs.js";
+
+/**
+ * Oldest Bun `artifacts build-agent` compiles with. A compiled agent embeds
+ * the Bun that built it, and Bun 1.3.14 cancels an AbortSignal.timeout
+ * timer once its last abort listener is removed — so the llama.cpp wake
+ * readiness deadline never fires in an agent built with it. Kept equal to
+ * the `bun-version` pin in .github/workflows/check.yml and
+ * release-agent.yml by test/artifacts-bun-floor.test.ts.
+ */
+export const MIN_BUILD_BUN_VERSION = "1.4.3";
 
 const USAGE = `llamactl artifacts — manage pre-built llamactl-agent binaries
 
@@ -26,7 +36,11 @@ and the top-level llamactl-agent symlink follows it. fetch puts
 GitHub releases under versions/<tag>/.
 
 build-agent runs \`bun build --compile\` against packages/cli/src/bin.ts
-to produce a self-contained binary. Works only from a source checkout;
+to produce a self-contained binary. The compile uses the Bun running
+llamactl (or \`bun\` on PATH when llamactl is itself a compiled binary)
+and refuses one older than Bun ${MIN_BUILD_BUN_VERSION}, the version CI and
+release-agent.yml pin: the binary embeds that Bun, and older ones break
+AbortSignal.timeout deadlines in the agent. Works only from a source checkout;
 pre-compiled llamactl binaries can't rebuild themselves. Pass --src to
 override the source path when the heuristic (relative to this module's
 own __dirname) doesn't find bin.ts.
@@ -124,12 +138,97 @@ export function resolveSourceDefault(): string | null {
   return existsSync(candidate) ? candidate : null;
 }
 
+/** The Bun that will run `bun build --compile`, and its version. */
+export interface BuildBun {
+  path: string;
+  /** null when the version could not be determined. */
+  version: string | null;
+}
+
+const BUN_VERSION_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+
+/**
+ * Compare a Bun version against the build floor. Semver ordering: a
+ * prerelease of the floor itself (1.4.3-canary.1) sorts below it and is
+ * refused; a prerelease of a later version is accepted; build metadata is
+ * ignored. An unknown or unparseable version (including a leading "v")
+ * fails closed.
+ */
+export function checkBuildBunVersion(
+  version: string | null,
+  min: string = MIN_BUILD_BUN_VERSION,
+): { ok: true } | { ok: false; reason: string } {
+  const floor = BUN_VERSION_RE.exec(min);
+  if (!floor) throw new Error(`invalid Bun floor ${min}`);
+  const got = version === null ? null : BUN_VERSION_RE.exec(version.trim());
+  if (!got) {
+    return {
+      ok: false,
+      reason: `could not determine the version of the Bun that would compile (got ${JSON.stringify(version)}); the minimum is Bun ${min}`,
+    };
+  }
+  for (let i = 1; i <= 3; i++) {
+    const diff = Number(got[i]) - Number(floor[i]);
+    if (diff !== 0) {
+      return diff > 0
+        ? { ok: true }
+        : { ok: false, reason: `Bun ${String(version)} is older than the minimum Bun ${min}` };
+    }
+  }
+  if (got[4] !== undefined) {
+    return {
+      ok: false,
+      reason: `Bun ${String(version)} is a prerelease of the minimum Bun ${min}`,
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * Resolve the Bun that compiles the agent: the running Bun when llamactl
+ * runs from source (so `/path/to/newer/bun run bin.ts artifacts build-agent`
+ * really compiles with that Bun, whatever `bun` is first on PATH), else
+ * `bun` on PATH with its version probed.
+ */
+export function resolveBuildBun(
+  exec: (file: string, args: string[]) => string = defaultBuildExec,
+): BuildBun {
+  if (/^bun(?:\.exe)?$/i.test(basename(process.execPath))) {
+    return { path: process.execPath, version: Bun.version };
+  }
+  try {
+    return { path: "bun", version: exec("bun", ["--version"]).trim() };
+  } catch {
+    return { path: "bun", version: null };
+  }
+}
+
+/** The refusal text for a Bun below the floor, or null when it may compile. */
+export function buildBunRefusal(bun: BuildBun): string | null {
+  const verdict = checkBuildBunVersion(bun.version);
+  if (verdict.ok) return null;
+  const head =
+    bun.version !== null && BUN_VERSION_RE.test(bun.version.trim())
+      ? `refusing to compile with Bun ${bun.version} (${bun.path}): the minimum is Bun ${MIN_BUILD_BUN_VERSION}, the version CI and release-agent.yml pin`
+      : `refusing to compile: ${verdict.reason} (${bun.path})`;
+  return (
+    `${head}.\n` +
+    "  The agent binary embeds the Bun that compiles it, and older Bun cancels an\n" +
+    "  AbortSignal.timeout timer once its last abort listener is removed, so the\n" +
+    "  llama.cpp wake readiness deadline never fires.\n" +
+    `  Run with Bun ${MIN_BUILD_BUN_VERSION} or newer: \`bun upgrade\`, or invoke a newer Bun directly,\n` +
+    `  e.g. \`~/.bun/versions/${MIN_BUILD_BUN_VERSION}/bun run packages/cli/src/bin.ts artifacts build-agent\`.`
+  );
+}
+
 export interface BuildAgentBinaryDeps {
   exec?: (file: string, args: string[]) => string;
   spawn?: (cmd: string[]) => Promise<number>;
   now?: () => Date;
   /** Test seam for the codesign invocation (#744). */
   codesign?: (binaryPath: string, identity: string) => Promise<number>;
+  /** Test seam: the Bun that compiles, and its version. */
+  buildBun?: () => BuildBun;
 }
 
 export interface BuildAgentBinaryOptions {
@@ -276,6 +375,12 @@ export async function buildAgentBinary(
   const now = opts.deps?.now ?? ((): Date => new Date());
   const sourceDir = dirname(opts.src);
 
+  const bun = (opts.deps?.buildBun ?? ((): BuildBun => resolveBuildBun(exec)))();
+  const refusal = buildBunRefusal(bun);
+  if (refusal !== null) {
+    return { ok: false, outPath: legacyPath, code: 1, reason: refusal };
+  }
+
   const probed = probeSourceStamp(sourceDir, exec, opts.allowDirty === true);
   if (!probed.ok) {
     return { ok: false, outPath: legacyPath, code: 1, reason: probed.reason };
@@ -298,7 +403,7 @@ export async function buildAgentBinary(
     `llamactl-agent.partial-${String(process.pid)}-${String(Date.now())}`,
   );
   const cmd = [
-    "bun",
+    bun.path,
     "build",
     "--compile",
     `--target=bun-${opts.target}`,
@@ -527,7 +632,37 @@ function reportBuildFailure(result: BuildAgentBinaryResult): void {
   }
 }
 
-async function runBuildAgent(argv: string[]): Promise<number> {
+function reportBuildSuccess(
+  result: BuildAgentBinaryResult,
+  signIdentity: string | undefined,
+): void {
+  if (result.stamp) {
+    writeStampLog(result.stamp);
+  }
+  process.stderr.write(`artifacts build-agent: wrote ${result.outPath}\n`);
+  if (result.manifest) {
+    process.stderr.write(`artifacts build-agent: sha256 ${result.manifest.sha256}\n`);
+  }
+  if (result.buildName) {
+    process.stderr.write(`artifacts build-agent: current -> ${result.buildName}\n`);
+  }
+  if (result.signCode === 0) {
+    const identity = signIdentity ?? process.env["LLAMACTL_SIGN_IDENTITY"];
+    process.stderr.write(
+      `artifacts build-agent: re-signed with codesign -s '${String(identity)}'\n`,
+    );
+  } else if (result.signCode !== undefined) {
+    process.stderr.write(
+      `artifacts build-agent: WARNING — codesign failed (exit ${String(result.signCode)}); ` +
+        `binary still written but TCC will re-prompt on first removable-volume access\n`,
+    );
+  }
+}
+
+export async function runBuildAgent(
+  argv: string[],
+  deps: BuildAgentBinaryDeps = {},
+): Promise<number> {
   const parsed = parseBuildFlags(argv);
   if ("error" in parsed) {
     if (parsed.error === "__help") {
@@ -545,14 +680,23 @@ async function runBuildAgent(argv: string[]): Promise<number> {
     );
     return 1;
   }
+  // Resolve and check the compiling Bun once, before announcing a compile.
+  const bun = (deps.buildBun ?? ((): BuildBun => resolveBuildBun(deps.exec)))();
+  const refusal = buildBunRefusal(bun);
+  if (refusal !== null) {
+    process.stderr.write(`artifacts build-agent: ${refusal}\n`);
+    return 1;
+  }
   process.stderr.write(
     `artifacts build-agent: bun build --compile --target=bun-${parsed.target}\n` +
+      `  bun: ${bun.path} (${String(bun.version)})\n` +
       `  src: ${parsed.src}\n  dir: ${join(parsed.dir, "agent", parsed.target)}\n`,
   );
   const result = await buildAgentBinary({
     target: parsed.target,
     src: parsed.src,
     dir: parsed.dir,
+    deps: { ...deps, buildBun: (): BuildBun => bun },
     ...(parsed.allowDirty === true ? { allowDirty: true } : {}),
     ...(parsed.signIdentity !== undefined ? { signIdentity: parsed.signIdentity } : {}),
   });
@@ -560,27 +704,7 @@ async function runBuildAgent(argv: string[]): Promise<number> {
     reportBuildFailure(result);
     return 1;
   }
-  if (result.stamp) {
-    writeStampLog(result.stamp);
-  }
-  process.stderr.write(`artifacts build-agent: wrote ${result.outPath}\n`);
-  if (result.manifest) {
-    process.stderr.write(`artifacts build-agent: sha256 ${result.manifest.sha256}\n`);
-  }
-  if (result.buildName) {
-    process.stderr.write(`artifacts build-agent: current -> ${result.buildName}\n`);
-  }
-  if (result.signCode === 0) {
-    const identity = parsed.signIdentity ?? process.env["LLAMACTL_SIGN_IDENTITY"];
-    process.stderr.write(
-      `artifacts build-agent: re-signed with codesign -s '${String(identity)}'\n`,
-    );
-  } else if (result.signCode !== undefined) {
-    process.stderr.write(
-      `artifacts build-agent: WARNING — codesign failed (exit ${String(result.signCode)}); ` +
-        `binary still written but TCC will re-prompt on first removable-volume access\n`,
-    );
-  }
+  reportBuildSuccess(result, parsed.signIdentity);
   return 0;
 }
 
