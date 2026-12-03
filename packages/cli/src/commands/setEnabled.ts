@@ -65,6 +65,8 @@ export interface SetEnabledDeps {
   resolveNode?: typeof kubecfg.resolveNode | undefined;
   getNodeClientByName?: typeof getNodeClientByName | undefined;
   listNodeRuns?: typeof noderunStore.listNodeRuns | undefined;
+  /** Part of #518: test seam for the routing-stage catalog read. */
+  catalogQualificationStages?: typeof catalogQualificationStages | undefined;
 }
 
 function loadManifest(
@@ -199,7 +201,10 @@ function withWarnings(
 // way get/describe key a workload (#522) — a ModelRun by its target rel, a
 // ModelHost by its first hosted model. A catalog read must never change what
 // enable did, so any throw reads as "no flag".
-function enabledQualificationFlag(manifest: workloadSchema.ModelRun | ModelHostManifest): {
+function enabledQualificationFlag(
+  manifest: workloadSchema.ModelRun | ModelHostManifest,
+  deps: SetEnabledDeps,
+): {
   qualificationStage?: "experimental" | "degraded";
 } {
   try {
@@ -207,7 +212,8 @@ function enabledQualificationFlag(manifest: workloadSchema.ModelRun | ModelHostM
       manifest.kind === "ModelRun"
         ? manifest.spec.target.value
         : (manifest.spec.hostedModels[0]?.rel ?? "");
-    const stage = catalogQualificationStages(resolveEnv()).get(rel);
+    const readStages = deps.catalogQualificationStages ?? catalogQualificationStages;
+    const stage = readStages(resolveEnv()).get(rel);
     return stage === "experimental" || stage === "degraded" ? { qualificationStage: stage } : {};
   } catch {
     return {};
@@ -251,7 +257,7 @@ export async function setWorkloadEnabledWithDeps(
   // Part of #518: spread in before withWarnings, so an unflagged enable keeps
   // the same keys it always had. The message text is untouched because
   // supervisor.ts prints `r.message`.
-  const flag = enabled ? enabledQualificationFlag(manifest) : {};
+  const flag = enabled ? enabledQualificationFlag(manifest, deps) : {};
   return withWarnings(
     {
       code: 0,

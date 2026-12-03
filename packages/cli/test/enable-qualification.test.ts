@@ -303,4 +303,33 @@ describe("llamactl enable qualification flags (#518)", () => {
       "enabled modelrun/x\n  qualification: experimental (served only on an exact model pin)\n",
     );
   });
+
+  test("G7: a throwing catalog read leaves the enable result exact and unflagged", async () => {
+    saveGlmRun();
+    let reads = 0;
+    const throwingDeps = (): SetEnabledDeps => ({
+      ...deps(),
+      catalogQualificationStages: (): never => {
+        reads += 1;
+        throw new Error("catalog unreadable");
+      },
+    });
+
+    const result = await setWorkloadEnabledWithDeps("glm-run", true, throwingDeps());
+
+    expect(reads).toBe(1);
+    expect(result).toEqual({ code: 0, message: "enabled modelrun/glm-run\n" });
+    expect(Object.keys(result).sort()).toEqual(["code", "message"]);
+
+    saveGlmRun();
+    const code = await runEnable(["glm-run"], {
+      setWorkloadEnabled: (name, enabled) =>
+        setWorkloadEnabledWithDeps(name, enabled, throwingDeps()),
+    });
+
+    expect(reads).toBe(2);
+    expect(code).toBe(0);
+    expect(stdoutText).toBe("enabled modelrun/glm-run\n");
+    expect(stderrText).toBe("");
+  });
 });
