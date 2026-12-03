@@ -797,6 +797,16 @@ and the flag is a signal only: it reports which generated nodes the demotion
 above applies to, without changing which nodes exist. Coverage is
 `packages/mcp/test/embersynth-sync-degraded-nodes.test.ts`.
 
+`llamactl composite apply --dry-run`
+(`packages/cli/src/commands/composite.ts`) ends each workload component line
+with `workload/<name> qualification=<stage>` when the line's rel target has
+the routing stage experimental or degraded. The stage is read through
+`catalogQualificationStages`, so a builtin or custom catalog stage counts and
+a pin wins over it. `<name>` is the workload's `spec.node`. Alias targets,
+other stages and non-workload components are unchanged, and the wet apply
+output is unchanged. The suffix never changes the dry-run result or the exit
+code. Coverage is `packages/cli/test/composite-apply-dry-run-qualification.test.ts`.
+
 The CLI reports the same fallback (#518): `llamactl embersynth sync` and
 `llamactl embersynth init` (`packages/cli/src/commands/embersynth.ts`) print,
 after their summary, one
