@@ -148,6 +148,11 @@ describe("#522 enable and disable arguments, output and refusals", () => {
     expect(enableSrc).toContain("enable: warning: ");
     expect(enableSrc).toContain("for (const warning of result.warnings ?? [])");
     expect(disableSrc, "disable prints no knob-scope warnings").not.toContain("warning");
+    expect(setEnabledSrc, "shared toggle writes nothing to stderr").not.toContain("process.stderr");
+    expect(setEnabledSrc, "shared toggle prints no warning lines").not.toContain("warning: ");
+    expect(setEnabledSrc, "knob-scope warnings skipped on disable").toContain(
+      'if (!enabled || (manifest.kind !== "ModelHost" && manifest.spec.gateway)) return undefined;',
+    );
     for (const needle of [
       "workload not found: ",
       "admission refused: ",
