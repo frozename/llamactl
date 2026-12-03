@@ -19,7 +19,8 @@
  *                 (and .d drop-ins) keep OOMScoreAdjust ≤ 100 (#196); the controller unit keeps KillMode=process (#806);
  *                 the agent unit warns when a KillMode that kills its
  *                 cgroup (mixed or the control-group default) meets
- *                 LLAMACTL_ENGINE_SCOPE=off (#806)
+ *                 LLAMACTL_ENGINE_SCOPE=off, including the systemd user
+ *                 manager environment (#806)
  */
 import type { KubernetesClient } from "@llamactl/remote";
 
@@ -36,6 +37,7 @@ import {
   checkControllerKillMode,
   checkUnitOomScores,
   defaultUnitDir,
+  readManagerEnvironment,
 } from "./doctor-units.js";
 
 export type Status = "ok" | "warn" | "fail" | "info";
@@ -153,7 +155,11 @@ export async function runDoctor(argv: string[], deps: DoctorDeps = {}): Promise<
       opts.timeoutMs,
       // eslint-disable-next-line @typescript-eslint/require-await -- Async signature mirrors the command or client interface.
       async () => {
-        const units = deps.units ?? { platform: platform(), unitDir: defaultUnitDir() };
+        const units = deps.units ?? {
+          platform: platform(),
+          unitDir: defaultUnitDir(),
+          managerEnvironment: readManagerEnvironment,
+        };
         results.push(
           ...checkUnitOomScores(units),
           ...checkControllerKillMode(units),
