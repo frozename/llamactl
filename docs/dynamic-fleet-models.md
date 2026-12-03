@@ -1067,6 +1067,72 @@ These three views are local: they read this node's bench TSVs
 `bench-vision.tsv`) and this node's qualification overrides file. Unlike `bench preset` and `bench vision`, they never dispatch to
 `--node`, so the stage they print is the one on the machine the command ran on.
 
+### Reading bench show, history and compare output and arguments
+
+Part of #522. `show`, `history` and `compare` (`packages/cli/src/commands/bench.ts`) are the
+three read-only views over this node's bench TSVs. They share one dispatch and one target
+resolver, and each takes its arguments positionally.
+
+Passing `-h` or `--help` anywhere in the arguments of `show`, `history` or `compare` prints
+the whole `llamactl bench` usage on stdout and exits 0. So do a bare `llamactl bench`,
+`llamactl bench help`, `llamactl bench -h` and `llamactl bench --help`. An unknown
+subcommand prints `Unknown bench subcommand: <subcommand>`, a blank line and that same
+usage on stderr, and exits 1.
+
+`llamactl bench show [target]` reads only its first argument, and that argument is the
+target whatever it is: later arguments are ignored, and none of the three views has a
+`--json`. The target defaults to `current` and goes through `resolveTarget`
+(`packages/core/src/target.ts`). `current` resolves to `LOCAL_AI_SOURCE_MODEL`; the named
+presets (`best`/`quality`, `vision`/`image`, `balanced`/`daily`, `fast`/`small`, `qwen` and
+the `gemma` or `qwen` aliases) resolve to their rels; and any other value that ends in
+`.gguf` or contains `/` is taken verbatim as the rel. Anything else is unresolvable, so the
+command prints `Unknown model target: <target>` on stderr and exits 1 — which is why
+`llamactl bench show --json` prints `Unknown model target: --json`.
+
+On success `show` prints ten lines on stdout, in this order: `machine=`, `model=`, `mode=`,
+`ctx=`, `build=`, `profile=`, `gen_tps=`, `prompt_tps=`, `updated_at=`, `launch_args=`. The
+optional qualification line from the previous section can follow them. The record printed is
+the latest tuned row from `findLatestProfile`, matching this machine's label, the rel, the
+rel's default mode, its ctx and the current build; when there is none, the rel-only legacy
+row from `findLegacyProfile` is used and printed with `machine=legacy` and mode, ctx and
+build all `legacy`. `launch_args=` is recomputed from the profile by `serverProfileArgs`
+(`packages/core/src/bench/launchArgs.ts`) rather than read from the file. When no record
+exists at all, the command prints `No tuned launch profile recorded for <rel>` on stdout
+(not stderr) and exits 1.
+
+`llamactl bench history [target]` defaults the target to `all`, and `all` or an empty string
+means no filter; any other value resolves through `resolveTarget` the same way `show`
+resolves it, so an unknown one prints `Unknown model target: <target>` and exits 1. The rows
+come from `llama-bench-history.tsv` through `readBenchHistory`
+(`packages/core/src/bench/store.ts`). A current row prints as
+`<updated_at> | <machine> | model=<rel> | mode=<mode> | ctx=<ctx> | build=<build> | profile=<profile> | gen_tps=<gen_tps> | prompt_tps=<prompt_tps> | launch_args=<launch_args>`
+and a legacy row prints as
+`<updated_at> | legacy | model=<rel> | profile=<profile> | gen_tps=<gen_tps> | prompt_tps=<prompt_tps> | launch_args=<launch_args>`.
+Here `launch_args` is the stored column, not a recomputed one. Both kinds are merged and
+sorted by comparing their `updated_at` strings with `localeCompare`, and the last 20 print
+oldest first. A file with no rows at all prints `No benchmark history recorded yet` on
+stdout and exits 1, while a filter that matches no row while the file does hold rows prints
+nothing and exits 0.
+
+`llamactl bench compare [class] [scope]` defaults both arguments to `all`, and both are
+plain filters, not validated catalog names. `benchCompare` (`packages/core/src/bench/compare.ts`)
+builds one row per `listCatalog("all")` entry whose class and scope match, so an unknown
+class or scope prints only the `class=<class> scope=<scope>` header and exits 0 —
+`llamactl bench compare --json` prints `class=--json scope=all`. When rows match but none of
+them has a tuned record (`hasAnyTunedRecord`), the command prints
+`No tuned launch profiles recorded yet` on stdout, with no header, and exits 1. Otherwise the
+header comes first, then the tuned rows sorted by gen tokens per second and then by prompt
+tokens per second, both descending.
+
+Each tuned row is
+`<label> class=<class> scope=<scope> gen=<gen_tps> prompt=<prompt_tps> tuned=<profile> mode=<mode> ctx=<ctx> installed=<yes|no> model=<rel>`
+with its columns padded, and it uses the `gen=`, `prompt=` and `tuned=` field names where
+`show` and `history` use `gen_tps=` and `prompt_tps=`. `installed=<yes|no>` reports whether
+`$LLAMA_CPP_MODELS/<rel>` exists. A row with a recorded vision bench is followed by a
+`vision=` line carrying `load_ms=`, `encode_ms=`, `prompt_tps=`, `gen_tps=` and `updated=`.
+A legacy-only match prints `mode=legacy ctx=legacy`. Rows with no tuned record follow a blank
+line and `missing_benchmarks:`, printed without the gen, prompt or tuned fields.
+
 ### Reading the qualification flag in candidate test and workload.list
 
 `llamactl candidate test <hf-repo> [gguf-file] [profile]` ends its human summary with a
