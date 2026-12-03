@@ -64,6 +64,9 @@ describe("#522 c2/c4 slot discovery (#775)", () => {
       'values["--engine"] ?? "llamacpp"',
     );
     expect(enclosingBody(evalPerfSrc, "export async function runEvalPerf(")).toContain(
+      "await resolveSlotsForRun(",
+    );
+    expect(enclosingBody(evalPerfSrc, "async function resolveSlotsForRun(")).toContain(
       "await resolveSlots(",
     );
     for (const needle of [
