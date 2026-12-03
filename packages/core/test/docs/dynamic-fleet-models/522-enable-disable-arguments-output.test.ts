@@ -60,6 +60,9 @@ describe("#522 enable and disable arguments, output and refusals", () => {
       "The current context's default node does not count.",
       "`<action> <workload> on <owner>`",
       "`ManagedOwnerRequired`",
+      "`enable` of a ModelRun that is not a `spec.gateway` manifest, or of a ModelHost, can print `enable: warning:` lines on stderr before the result line, even before a refusal: one for each mis-scoped NodeRun named by or matching the manifest's `spec.node`.",
+      "`disable` never prints `enable: warning:` lines.",
+      "Managed success prints `<action> <workload> on <owner>` on stdout, where `<action>` is what the owner reports and `<workload>` is the workload name as the owner reports it.",
     ]) {
       expect(section, sentence.slice(0, 80)).toContain(sentence);
     }
@@ -143,6 +146,8 @@ describe("#522 enable and disable arguments, output and refusals", () => {
     }
 
     expect(enableSrc).toContain("enable: warning: ");
+    expect(enableSrc).toContain("for (const warning of result.warnings ?? [])");
+    expect(disableSrc, "disable prints no knob-scope warnings").not.toContain("warning");
     for (const needle of [
       "workload not found: ",
       "admission refused: ",

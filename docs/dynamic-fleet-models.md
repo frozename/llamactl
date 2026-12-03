@@ -574,8 +574,11 @@ line `<verb>: admission refused: <reason>` follows, where `<reason>` is
 (`AdmissionRefusalReason`, `packages/remote/src/workload/apply.ts`).
 
 `enable` of a ModelRun that is not a `spec.gateway` manifest, or of a
-ModelHost, prints `enable: warning:` lines on stderr before the result
-line, even before a refusal. `disable` never prints them. See
+ModelHost, can print `enable: warning:` lines on stderr before the
+result line, even before a refusal: one for each mis-scoped NodeRun
+named by or matching the manifest's `spec.node`. When no such NodeRun
+exists it prints none. `disable` never prints `enable: warning:` lines.
+See
 [dynamic-residency.md](dynamic-residency.md#noderun-residency-policy-knobs).
 
 `--managed` sends the toggle to the owner's authenticated
@@ -585,7 +588,8 @@ it prints `enable: --managed requires --node <owner>` (or the `disable:`
 form) and exits 1. The current context's default node does not count.
 
 Managed success prints `<action> <workload> on <owner>` on stdout, where
-`<action>` is what the owner reports. Any failure, for example
+`<action>` is what the owner reports and `<workload>` is the workload
+name as the owner reports it. Any failure, for example
 `ManagedOwnerRequired` from an agent that is not a managed owner, prints
 `<verb>: <message>` on stderr and exits 1. The managed path prints no
 `enable: warning:` line and no admission line. See
