@@ -963,6 +963,71 @@ model <m> workload <w>` when a baseline cell's run_id and model match
 The command opens the matrix db read-only and never writes the overrides
 file, the db, or any state — it is strictly read-only.
 
+### Reading `llamactl recommendations` output
+
+Part of #522. `llamactl recommendations` (`packages/cli/src/commands/recommendations.ts`) prints
+the preset ladder a machine profile would serve: one block per profile, one row per target slot,
+with the class, scope, quant, ctx and rel that resolution picked. It only resolves and reports —
+nothing is pulled, promoted or started.
+
+Usage is `llamactl recommendations [current|all|<profile>]`. `-h` or `--help` anywhere in the
+arguments prints the usage on stdout and exits 0. The first argument is the requested profile and
+defaults to `current` (`args[0] ?? "current"`); later arguments are ignored.
+`expandRequestedProfile` (`packages/core/src/recommendations.ts`) maps that argument: `all` prints
+one block per profile, in the order `mac-mini-16g`, `balanced`, `macbook-pro-48g`, `large-128g`;
+`current` or an empty string uses the active profile. The active profile comes from
+`resolveProfile` (`packages/core/src/profile.ts`): `LLAMA_CPP_MACHINE_PROFILE` when it normalizes,
+and when `LLAMA_CPP_MACHINE_PROFILE` is unset or does not normalize, the active profile is
+detected from installed memory (`profileFromMemory`). Any other name goes through
+`normalizeProfile`, which accepts aliases such as `mini` and `16g`, `mid` and `32g`, `mbp`, `48g`
+and `64g`, and `large`, `128g` and `96g`, so an unrecognized profile name is not refused and falls
+back to the active profile. Every local path exits 0.
+
+Each block is a `profile=<profile>` line, then one row per slot in the order `best`, `vision`,
+`balanced`, `fast`, `qwen`, `qwen27`, then a blank line after each profile block. A row is two
+spaces, then `<target> <label> class=<class> scope=<scope> quant=<quant> ctx=<ctx> model=<rel>`,
+with the leading fields right-padded so the columns line up: target width 9, label width 24,
+class width 11, scope width 16, quant width 6, ctx width 6; padding never truncates, so a long
+label simply pushes the tail of that row to the right. The `promoted=`, `skipped-experimental=`
+and `qualification=` notes follow the model rel in that order and mean what they mean in the
+paragraphs above. The `best`, `vision`, `balanced` and `fast` rels come from `resolvePreset`
+(`packages/core/src/presets.ts`) — env, then file, then builtin — while the `qwen` and `qwen27`
+rels are fixed per profile.
+
+A rel that no catalog row covers still prints a row: the label is the file basename, the row shows
+`class=custom`, the scope is the slot name, and `quant=` is the short label `quantFromRel`
+(`packages/core/src/quant.ts`) reads off the rel name. A slot pointed at such a rel by a preset
+override file carries the `promoted=file` note like any other override.
+
+`ctx` comes from a fixed per-profile table: ctx is the per-profile table value and is not read from
+the environment, so `LLAMA_CPP_*_CTX_SIZE` never changes this output — the `all` view has to report
+the ctx of the profile it is showing, not of the machine running the command. A rel starting with
+`Qwen3.6-35B-A3B-GGUF/` or `Qwen3.5-27B-GGUF/` uses the qwen table: 16384 for `mac-mini-16g`,
+32768 for `balanced`, 65536 for `macbook-pro-48g`, 131072 for `large-128g`. Every other rel uses
+the gemma table: 16384, 24576, 32768 and 65536 for the same four profiles, which is why a promoted
+custom rel shows a gemma-sized ctx.
+
+Under each row, an `hf=` line is indented 13 spaces and reads
+`hf=repo=<repo> downloads=<downloads> likes=<likes> updated=<updated> task=<task> file=<file>`,
+with `n/a` standing in for any field the payload lacks (`summaryForRel`,
+`packages/core/src/hf.ts`). It prints only when the rel has a catalog repo and model info was
+fetched or read from the cache, so no `hf=` line prints when the rel has no catalog repo (an
+off-catalog rel), or when the lookup is disabled or nothing was fetched or cached.
+`LOCAL_AI_RECOMMENDATIONS_SOURCE` set to `off`, `none`, `local`, `false`, `FALSE` or `0` disables
+the lookup, cached entries included, and the cache TTL is `LOCAL_AI_HF_CACHE_TTL_SECONDS`.
+
+With `--node` (or `-n`) the same blocks come from the target agent. The CLI checks `isLocalDispatch`
+(`packages/cli/src/dispatcher.ts`) and, when the effective node is not a local node, queries the
+`recommendations` procedure (`packages/remote/src/router.ts`), whose input defaults to `current`,
+then prints the returned rows in the format above. The effective node is either the explicit
+`--node` or the current context's `defaultNode`, so the agent path runs whenever the effective node
+is not a local node, whether from an explicit `--node` or from the current context's `defaultNode`.
+A node counts as local when the current context's cluster lists it with an endpoint equal to
+`LOCAL_NODE_ENDPOINT`, or, when the context or cluster does not list it, when it is named `local`;
+a node named anything else whose endpoint is `LOCAL_NODE_ENDPOINT` stays on the local path.
+`current`, the fallback, the presets and the HF lookup then resolve on that node, so the rows
+describe that machine rather than the one the command was typed on.
+
 ### Reading the qualification flag in bench show, history and compare
 
 `llamactl bench show <target>` reads the target rel's effective stage through
@@ -1001,6 +1066,72 @@ These three views are local: they read this node's bench TSVs
 (`llama-bench-profiles.tsv`, `llama-bench-history.tsv`, and for the vision rows
 `bench-vision.tsv`) and this node's qualification overrides file. Unlike `bench preset` and `bench vision`, they never dispatch to
 `--node`, so the stage they print is the one on the machine the command ran on.
+
+### Reading bench show, history and compare output and arguments
+
+Part of #522. `show`, `history` and `compare` (`packages/cli/src/commands/bench.ts`) are the
+three read-only views over this node's bench TSVs. They share one dispatch and one target
+resolver, and each takes its arguments positionally.
+
+Passing `-h` or `--help` anywhere in the arguments of `show`, `history` or `compare` prints
+the whole `llamactl bench` usage on stdout and exits 0. So do a bare `llamactl bench`,
+`llamactl bench help`, `llamactl bench -h` and `llamactl bench --help`. An unknown
+subcommand prints `Unknown bench subcommand: <subcommand>`, a blank line and that same
+usage on stderr, and exits 1.
+
+`llamactl bench show [target]` reads only its first argument, and that argument is the
+target whatever it is: later arguments are ignored, and none of the three views has a
+`--json`. The target defaults to `current` and goes through `resolveTarget`
+(`packages/core/src/target.ts`). `current` resolves to `LOCAL_AI_SOURCE_MODEL`; the named
+presets (`best`/`quality`, `vision`/`image`, `balanced`/`daily`, `fast`/`small`, `qwen` and
+the `gemma` or `qwen` aliases) resolve to their rels; and any other value that ends in
+`.gguf` or contains `/` is taken verbatim as the rel. Anything else is unresolvable, so the
+command prints `Unknown model target: <target>` on stderr and exits 1 — which is why
+`llamactl bench show --json` prints `Unknown model target: --json`.
+
+On success `show` prints ten lines on stdout, in this order: `machine=`, `model=`, `mode=`,
+`ctx=`, `build=`, `profile=`, `gen_tps=`, `prompt_tps=`, `updated_at=`, `launch_args=`. The
+optional qualification line from the previous section can follow them. The record printed is
+the latest tuned row from `findLatestProfile`, matching this machine's label, the rel, the
+rel's default mode, its ctx and the current build; when there is none, the rel-only legacy
+row from `findLegacyProfile` is used and printed with `machine=legacy` and mode, ctx and
+build all `legacy`. `launch_args=` is recomputed from the profile by `serverProfileArgs`
+(`packages/core/src/bench/launchArgs.ts`) rather than read from the file. When no record
+exists at all, the command prints `No tuned launch profile recorded for <rel>` on stdout
+(not stderr) and exits 1.
+
+`llamactl bench history [target]` defaults the target to `all`, and `all` or an empty string
+means no filter; any other value resolves through `resolveTarget` the same way `show`
+resolves it, so an unknown one prints `Unknown model target: <target>` and exits 1. The rows
+come from `llama-bench-history.tsv` through `readBenchHistory`
+(`packages/core/src/bench/store.ts`). A current row prints as
+`<updated_at> | <machine> | model=<rel> | mode=<mode> | ctx=<ctx> | build=<build> | profile=<profile> | gen_tps=<gen_tps> | prompt_tps=<prompt_tps> | launch_args=<launch_args>`
+and a legacy row prints as
+`<updated_at> | legacy | model=<rel> | profile=<profile> | gen_tps=<gen_tps> | prompt_tps=<prompt_tps> | launch_args=<launch_args>`.
+Here `launch_args` is the stored column, not a recomputed one. Both kinds are merged and
+sorted by comparing their `updated_at` strings with `localeCompare`, and the last 20 print
+oldest first. A file with no rows at all prints `No benchmark history recorded yet` on
+stdout and exits 1, while a filter that matches no row while the file does hold rows prints
+nothing and exits 0.
+
+`llamactl bench compare [class] [scope]` defaults both arguments to `all`, and both are
+plain filters, not validated catalog names. `benchCompare` (`packages/core/src/bench/compare.ts`)
+builds one row per `listCatalog("all")` entry whose class and scope match, so an unknown
+class or scope prints only the `class=<class> scope=<scope>` header and exits 0 —
+`llamactl bench compare --json` prints `class=--json scope=all`. When rows match but none of
+them has a tuned record (`hasAnyTunedRecord`), the command prints
+`No tuned launch profiles recorded yet` on stdout, with no header, and exits 1. Otherwise the
+header comes first, then the tuned rows sorted by gen tokens per second and then by prompt
+tokens per second, both descending.
+
+Each tuned row is
+`<label> class=<class> scope=<scope> gen=<gen_tps> prompt=<prompt_tps> tuned=<profile> mode=<mode> ctx=<ctx> installed=<yes|no> model=<rel>`
+with its columns padded, and it uses the `gen=`, `prompt=` and `tuned=` field names where
+`show` and `history` use `gen_tps=` and `prompt_tps=`. `installed=<yes|no>` reports whether
+`$LLAMA_CPP_MODELS/<rel>` exists. A row with a recorded vision bench is followed by a
+`vision=` line carrying `load_ms=`, `encode_ms=`, `prompt_tps=`, `gen_tps=` and `updated=`.
+A legacy-only match prints `mode=legacy ctx=legacy`. Rows with no tuned record follow a blank
+line and `missing_benchmarks:`, printed without the gen, prompt or tuned fields.
 
 ### Reading the qualification flag in candidate test and workload.list
 
@@ -1187,9 +1318,12 @@ The stage comes from this node's catalog and overrides file, even with `--node` 
 at another node. The flag is a signal only: it never changes routing or the exit code.
 MCP `llamactl.server.status` adds `qualificationStage` under the same rule, read from the
 control plane's catalog and overrides file; every other stage, and no rel, leave its result
-unchanged. Ops Chat `llamactl.server.status` returns the status unchanged and carries no flag.
-Coverage is `packages/cli/test/server-status-qualification.test.ts` and
-`packages/mcp/test/server-status-qualification-tool.test.ts`.
+unchanged. Ops Chat `llamactl.server.status` adds `qualificationStage` under the same rule,
+read from the router process's catalog and overrides file; every other stage, and no rel, leave
+the result unchanged.
+Coverage is `packages/cli/test/server-status-qualification.test.ts`,
+`packages/mcp/test/server-status-qualification-tool.test.ts` and
+`packages/remote/test/ops-chat-server-status-qualification.test.ts`.
 
 ### Demotion
 
@@ -1692,8 +1826,10 @@ cover installed+benched rows only. The `llamactl.promotions.list` step
 result is `count`, `experimental` and `degraded`. `summary.promotions`
 passes the tool rows through unchanged, with the `qualificationStage` that
 `flagPromotionStages` (`packages/core/src/presets.ts`) set. The
-`llamactl.workload.list` step result is `{ count }` only, with no stage
-counts. `summary.workloads` passes the rows through with the key that
+`llamactl.workload.list` step result is `count`, `experimental` and
+`degraded`; the two counts are taken over the tool rows' `qualificationStage`,
+narrowed by `routingFlag`, so a ModelRun that targets an alias (not flagged by
+the tool) is not counted. `summary.workloads` passes the rows through with the key that
 `withQualificationStage` (`packages/mcp/src/tools/shared.ts`, applied in
 `packages/mcp/src/tools/reads.ts`) added.
 
@@ -2392,7 +2528,11 @@ the exclusive window after step 7 of the runbook. `--engine` defaults to
 `llamacpp`. `--suite` defaults to `perf-quick`; the other choice is
 `perf-full`. It reads `/v1/models` first, and when `--model` is not listed it
 exits 1 with `engine at <url> is not serving '<model>' (serving: ...)`
-(`runEvalPerf`, `packages/cli/src/commands/eval-perf.ts`).
+(`runEvalPerf`, `packages/cli/src/commands/eval-perf.ts`). When that
+`/v1/models` read fails, because the engine is unreachable, answers with an HTTP
+error or returns a body that is not JSON, it exits 1 with `eval perf: could not
+list the models served at <url>: <error>` before any suite step runs and without
+opening the perf store (`runEvalPerf`, `packages/cli/src/commands/eval-perf.ts`).
 
 Rows go to `perf.sqlite` under `eval/` in the llamactl home, which is
 `$DEV_STORAGE` or `~/.llamactl` (`defaultPerfDbPath`,
@@ -2461,6 +2601,7 @@ tokens; the decode stream produced <n>`, and the engine's rate is not stored.
 `ttft_ms` and `spec_acceptance` are still read from the same stream.
 
 `--binary` gives the engine version, the engine commit and the `binary_sha256`.
+A `--version` line of `version: 0 (unknown)`, which llama.cpp prints for a build without git metadata, records `engine_version` null with the reason "engine --version reported version 0, the placeholder llama.cpp prints for a build without git metadata" instead of the placeholder `0`.
 `--gguf` gives `gguf_sha256`. `hf_revision` is derived from an HF
 `snapshots/<rev>/` path unless `--hf-revision` is given. `--hf-revision` must
 be a 40-character lowercase hex commit hash, the same check
@@ -2541,12 +2682,128 @@ valued flags refuse an empty value with their own message. `--flags=`
 stays an explicit empty launch-flag list, recorded as `flags: []` rather
 than null.
 
-The argv is parsed first in `runEvalPerf`, so every refusal here happens
-before the engine is contacted and before a perf store is opened.
+`runEvalPerf` parses the argv first (`parsePerfArgv`) and then checks the
+parsed values (`resolveRunInput`, which owns the
+`--pid must be a positive integer` refusal), and both refusals return
+before it builds the engine client, reads `/v1/models` or opens the perf
+store. So every refusal here happens before the engine is contacted and
+before a perf store is opened.
 
 Coverage: `packages/cli/test/eval-perf-strict-flags.test.ts`. `perf-diff`
 applies the same contract with its own `perf-diff:` prefix, see
 [Comparing perf runs for an arm](#comparing-perf-runs-for-an-arm).
+
+### Eval run, report and leaderboard arguments and output
+
+`runEval` (`packages/cli/src/commands/eval.ts`) dispatches on the first
+argument: `run`, `report`, `leaderboard`, `perf` and `perf-diff`. Typed
+with no subcommand it prints the eval usage on stdout and exits 1.
+`help`, `-h` or `--help` prints the same usage on stdout and exits 0.
+Any other subcommand prints `Unknown eval subcommand: <subcommand>`, a
+blank line, then the usage, all on stderr, and exits 1. None of these
+carries a prefix, unlike the strict parser described in
+[Flag refusals for eval perf](#flag-refusals-for-eval-perf).
+
+`eval run <model>` takes the model as its first argument, and nothing
+else is positional (`runEvalRun`). With no model it writes the full eval
+usage to stderr and exits 1. Flags are read only after the model, so a
+second positional is neither a model nor a flag. `--url` and `--ub` take
+their value in the `--flag value` or `--flag=value` form
+(`parseEvalRunFlags`); every other token prints `Unknown flag: <arg>` on
+stderr with no prefix and exits 1. The first bad token wins, so
+`eval run <model> --typo --help` refuses instead of printing help.
+
+Neither valued flag validates what it was given. `--url` takes the next
+token verbatim, even one that starts with `--`, and never checks that it
+is a URL. A `--url` with no value, or `--url=` with an empty value, reads
+as no remote and falls back to a local spawn. Any `--ub` value other
+than `256` runs at 512, including a missing value: `--ub=25`, `--ub 256k`
+and a bare `--ub` all run the 512 unit budget. `--all` runs 256 and then
+512, in that order, in one run directory. `-h` and `--help` after the
+model print the usage on stdout and exit 0, while `eval run --help` reads
+`--help` as the model and never reaches that branch.
+
+`--node` is not an eval flag. `extractGlobalFlags`
+(`packages/cli/src/dispatcher.ts`) plucks `--node` out of argv in both
+the spaced and the `=` form before eval sees anything, but `-n` only in
+the spaced form: `splitEqFlag` splits on `=` only for arguments that
+start with `--`. `-n=<name>` therefore reaches `eval run`, which refuses
+it after the model with `Unknown flag: -n=<name>` and exits 1. When a
+global flag does name a node, `eval run` never dispatches to it: the run happens in the local
+CLI process and the node name is only a label stamped on the leaderboard
+row, `local` when unset. `eval leaderboard --node <name>` is not a filter
+either, for the same reason: it lists every node. Only
+`llamactl eval leaderboard -- --node <name>` filters, because the global
+scan stops at `--` and passes the rest through untouched.
+
+A local run launches inside the exclusive window, so the refusals in
+`runEvalRun` happen in a fixed order:
+
+1. The residency pre-launch gate, the `eval run: <refusal>` line of
+   step 8 of the runbook. It only reads the residency store, so it runs
+   before any filesystem write.
+2. `$DEV_STORAGE` must be set. Unset, it throws the verbatim message
+   `DEV_STORAGE is not set; run eval "$(bun packages/cli/src/bin.ts env --eval)" first`.
+   Neither `runEval` nor `main` in `packages/cli/src/bin.ts` catches it,
+   so the CLI exits non-zero with the unhandled error.
+3. `$DEV_STORAGE/eval/<run-ts>/` is created and `leaderboard.sqlite` is
+   opened read-write, which creates the file when none existed.
+4. For a local run only, in this order: `LLAMA_CPP_MODELS is not set`
+   (thrown), then `missing model: <path>` when the resolved file does not
+   exist (exit 1), then `LLAMA_CPP_BIN is not set` (exit 1). A `--url`
+   run skips all three because it spawns nothing.
+
+A run refused at step 4 leaves an empty run directory behind, plus a new
+empty `leaderboard.sqlite` when none existed. While that file holds no
+table, `eval leaderboard` and `eval report` fail with
+`attempt to write a readonly database`: both open it read-only and
+`queryRows` (`packages/eval/src/store/sqlite.ts`) begins with
+`CREATE TABLE IF NOT EXISTS`, which a read-only connection cannot run.
+It clears once any run reaches its first row write. With no file at all
+they fail with `unable to open database file`.
+
+Per unit budget, a local run spawns `$LLAMA_CPP_BIN/llama-server` on port
+18181 with a 20480 context, logging to `server-ub<ub>.log` in the run
+directory, and stops the server afterwards even when a sub-bench throws.
+The four sub-benches then run in order: throughput, tool calling, context
+retrieval, JSON output. Their result is one row upserted keyed on
+`(model, node, ub)`, so re-running the same model, node and unit budget
+replaces the row instead of adding another.
+
+Three things are written. `<model basename>-ub<ub>.json` in the run
+directory holds the raw sub-bench output and the row. The card goes to
+`docs/superpowers/specs/<YYYY-MM-DD>-model-eval-<model>.md`, a path
+relative to the current directory, not to the repository, and that path
+is what prints on stdout. `<YYYY-MM-DD>` is the UTC date of the run and
+`<model>` is the model basename without `.gguf`. With `--all` the same
+path prints twice and the 512 card replaces the 256 card, because both
+unit budgets compute the same name from the same run timestamp. With
+`--url` the card's source line reads `(remote: <url>)` where a GGUF path
+would be.
+
+`eval report <model>` (`runEvalReport`) rebuilds the card from the
+leaderboard and never touches a server. With no model it exits 1 and
+prints nothing. It opens `leaderboard.sqlite` read-only and takes the
+highest-composite row for that model across every node and both unit
+budgets. It still needs `LLAMA_CPP_MODELS` set, because the card's source
+line is rebuilt from the model rel, and it does not check that the file
+exists: a missing GGUF is reported as zero bytes. With no rows for the
+model it still writes a card, with no sub-bench sections, and exits 0.
+The card is dated today, not the date of the run it reports, so
+regenerating it later writes a different file. Its context-retrieval
+section is coarser than the run's: the 4096 depth repeats the 8k score,
+and 16k falls back to the 8k score when the row's 16k score is null.
+
+`eval leaderboard` (`runEvalLeaderboard`) prints a Markdown table with
+the columns model, node, ub, throughput_tps, tool_call_score,
+context_8k_score, context_16k_score, json_score, composite and asof, and
+a null 16k score reads `n/a`. There is no `--json` output, and unknown
+arguments are ignored rather than refused. The only other flag is
+`--sort-by`: given `--sort-by <field>`, it accepts any of the eleven row
+fields, including `ttft_ms`, which is stored but is not one of the
+columns. Any other value, or a missing one, falls back to
+composite. The order is always descending, then model, node and ub
+ascending, so `--sort-by ttft_ms` lists the slowest rows first.
 
 ### Scheduled perf suites for an arm
 
@@ -3114,7 +3371,13 @@ A caller that passes neither hooks nor a reason gets
 records `<metric> failed: <message>`, and a non-finite or negative elapsed
 time records `non-finite load time`. Because an `unavailable` metric never
 counts as a regression, the perf diff reports both load metrics `unavailable`
-for runs from these commands, never `regressed`.
+for runs from these commands, never `regressed`. When the cold hook throws,
+`beforeWarm` and the warm hook still run, so the engine can serve the rest of
+the suite, but the warm hook's time is not stored: `load_warm_ms` records
+`load_warm_ms is not a warm load: the cold load before it failed: <message>`
+(`runLoadPhase`, `packages/eval/src/perf/runner.ts`), because no cold load
+completed before the relaunch. A warm hook or `beforeWarm` that throws itself
+still records `load_warm_ms failed: <message>`.
 
 A scheduled suite never measures prefill, even when the schedule declares
 `--ctx`. The suite runner sets `prefillReason` to
@@ -3322,6 +3585,77 @@ therefore the status-only form, for example `GTT reader returned no sample
 (status: denied)`. The source clause appears only for an injected reader
 that names a source.
 
+### Reading swap observations in the supervisor journal
+
+Part of #522. `llamactl supervisor serve` and `llamactl supervisor tick`
+(the alias for `--once`) append one fleet-snapshot entry per tick to
+`$DEV_STORAGE/fleet-supervisor/journal.jsonl`. When DEV_STORAGE is unset
+the path is `~/.llamactl/fleet-supervisor/journal.jsonl`, and
+`--journal=<path>` overrides both forms. The path resolution is
+`defaultFleetJournalPath` in `packages/fleet-supervisor/src/journal.ts`;
+the CLI usage text is in `packages/cli/src/commands/supervisor.ts`.
+
+`appendFleetJournal` writes each entry as compact JSON, one entry per line,
+so the kind key appears as `"kind":"fleet-snapshot"` with no space after
+the colon. The swap readings ride on that fleet-snapshot line
+(`FleetSnapshotEntry`, `packages/fleet-supervisor/src/types.ts`): the
+sample is `swap_io` under `node_mem`, and the derived rate is `swapRate`
+at the top level. Filter the journal with:
+
+```sh
+jq -c 'select(.kind=="fleet-snapshot") | {at: .ts, swap_io: .node_mem.swap_io, swapRate}'
+```
+
+`node_mem.swap_io` (`probeNodeMem`,
+`packages/fleet-supervisor/src/node-probe.ts`) carries `status`, `source`,
+`observedAtMs`, `swapInBytes` and `swapOutBytes`. The source is
+`/proc/vmstat` on Linux and `vm_stat` on macOS. When a counter or the page
+size cannot be read, the sample is `"status":"unavailable"` with
+`observedAtMs`, `swapInBytes` and `swapOutBytes` null, and the source is
+still named. A null reading is unknown, never zero.
+
+`swapRate` is either `{"known":true,...}` or
+`{"known":false,"reason":...}` (`deriveSwapRate`,
+`packages/core/src/resources/memory.ts`). A known rate carries
+`swapInBytesPerSec`, `swapOutBytesPerSec`, `intervalMs` and `source`. The
+rates are the counter deltas in bytes per second over the `intervalMs`
+between the two samples' `observedAtMs`; `source` is the current sample's
+source.
+
+The unknown-rate reasons are:
+
+- `unknown-source`: no previous sample. Because loop state is memory-only,
+  a rate needs two consecutive ticks of one running loop; the first tick of
+  every serve loop has no previous sample. The single tick of
+  `llamactl supervisor tick` or `--once` always reads `unknown-source`
+  (`observeSwapRate`, `packages/fleet-supervisor/src/loop.ts`). It also
+  applies when either sample is not ok, has an empty source or has a null
+  counter.
+- `stale-source`: a sample is older than `2 × max(--interval, 5 s)`; the
+  5 s is the probe timeout. That is 60 s with the default --interval=30.
+- `counter-reset`: a cumulative counter went down, for example after a
+  reboot.
+- `source-changed`: the two samples name different sources.
+- `invalid-input`: a negative or non-finite counter, a future timestamp, or
+  a current sample not later than the previous one.
+
+When a probe has no swap counters at all — the `unsupported-platform`
+snapshot, on a platform that is neither darwin nor linux — the fleet
+snapshot journals no `swapRate` key at all. Do not read an unreadable
+darwin or linux probe this way: those still carry an unavailable `swap_io`
+sample and therefore an unknown rate.
+
+`llamactl supervisor status` (`readSupervisorStatus`,
+`packages/fleet-supervisor/src/status-reader.ts`) reads only
+`fleet-transition` and `fleet-pressure-status` entries, so its text and
+`--json` output never shows swap. Use the journal filter above instead.
+
+The older `node_mem.swap_in` and `swap_out` fields are raw `vm_stat` page
+counts on macOS and always 0 on Linux. They are not bytes, and `swapRate`
+never reads them.
+
+Coverage: `packages/fleet-supervisor/test/swap-telemetry.test.ts`.
+
 ### Supervisor swap observations
 
 The supervisor's fleet snapshot carries host swap-page traffic in
@@ -3339,6 +3673,80 @@ sample, missing readings, stale readings and reset counters give an unknown
 rate with a reason. This measures host-wide swap traffic in page bytes.
 The existing pressure thresholds and routing decisions keep their existing
 inputs.
+
+### Running the eval matrix for an arm
+
+Run the matrix from the repo root with
+`bun packages/eval/src/matrix/cli.ts --models <json> --workloads <names>`. The
+optional flags are `--out-db <path>`, `--concurrency <n>`,
+`--report md|csv|both`, `--report-out <path>`, `--run-id <id>`,
+`--report-all-runs` and `--corpus-override workload=path[,...]` (`parseArgs`,
+`packages/eval/src/matrix/cli.ts`).
+
+`--out-db` defaults to `packages/eval/results/matrix.db`, and that path is
+relative to the working directory, so the same command run from another
+directory writes a different db. `--concurrency` defaults to 1, and an empty
+value also falls back to 1. Its value is read with
+`Number.parseInt(value, 10)`, which keeps the leading integer and drops the
+rest, so `2.5` runs as 2 and `3x` runs as 3; the run refuses when that leading
+integer is missing or outside 1 to 8. `--workloads` is a comma-separated list of known names
+(`getKnownWorkloads`): `code-humaneval`, `code-mbpp`, `kv-warm-bench`,
+`memory-efficacy-binary`, `memory-efficacy-4way`,
+`memory-efficacy-4way-balanced`, `memory-recall`, `project-brief-gen`,
+`reasoning-arc`, `reasoning-gsm8k`, `reasoning-mmlu-pro`,
+`task-refiner-rubric`, `tool-call-grammar`.
+`--run-id <id>` names the run; without it the id is the start time in ISO form
+plus 8 hex characters (`runMatrix`, `packages/eval/src/matrix/runner.ts`).
+
+Each refusal prints the error message on stderr and exits 1, and the order
+below is the order the checks run. `parseArgs` runs first: it refuses
+`unknown report format: <value>` for a `--report` value other than `md`, `csv`
+or `both`, then `--concurrency must be an integer between 1 and 8`, then
+`--run-id and --report-all-runs are mutually exclusive`, then the usage line
+when `--models` or `--workloads` is missing. It then parses
+`--corpus-override`, refusing
+`--corpus-override entry must be workload=path, got: <entry>` for an entry with
+no `=`, and
+`--corpus-override has duplicate entry for workload: <workload>` when one
+workload is listed twice.
+
+`loadModels` then reads the `--models` file and validates every entry before
+any other model-file check runs. A per-entry field error refuses as
+`invalid ModelSpec: ...`, so an engine outside `llamacpp`, `omlx`, `gufo` and
+`kapitsa` refuses as `invalid ModelSpec: unknown engine <engine>`, and
+`managed: true` on an engine eval never boots refuses as
+`invalid ModelSpec: engine <engine> is not managed by eval; set managed=false
+and run the server externally` (`isExternalOnlyEngine`,
+`packages/eval/src/matrix/types.ts`). So `gufo` and `kapitsa` specs cannot set
+`managed: true`. Because validation runs first, a quarantined entry with an
+invalid field refuses as `invalid ModelSpec`, not as quarantined.
+
+Only then comes `--models points to an empty list (<path>); nothing to bench`,
+and then `refusing to run quarantined models spec <path>`, which lists each
+quarantined entry with its reason.
+
+Next `resolveWorkloads` refuses `unknown workload: <name>` for a name the
+matrix does not know, then
+`--corpus-override references workload <name> which is not in --workloads`
+when an override names a workload the run did not ask for.
+
+All of this happens before the matrix db is opened, so none of the refusals
+above opens or writes the db.
+
+On success the command prints `runId=<id> cellsWritten=<n>` on stdout, followed
+by `report-mode=all-runs` when `--report-all-runs` is set. `--report md` or
+`--report csv` writes the `--report-out` path as given, and `--report both`
+writes `<path>.md` and `<path>.csv`. The exception is `--report` without
+`--report-out`: it refuses with `--report-out is required when --report is set`
+after the run's cells are already in the db, and it then prints no `runId=`
+line, so the operator reads the run id from the db or reruns with
+`--report-out`.
+
+`-h` or `--help` prints the usage on stdout and exits 0.
+
+For how a cell that scored no rows reads in a report, see Unscored matrix
+cells for an arm; for the provenance table at the end of a markdown report, see
+Provenance in a matrix report.
 
 ### Unscored matrix cells for an arm
 
@@ -3409,6 +3817,20 @@ numeric fields (verify `packages/eval/src/matrix/diff.ts`).
 
 Without `--all-runs` the diff keeps the latest cell per model and
 workload by `started_at`, scored or not.
+
+### Matrix diff flag refusals
+
+`bun packages/eval/src/matrix/diff.ts` takes `--db`, `--models`,
+`--workloads` and `--format` as `--flag value` or `--flag=value`, plus the
+bare `--all-runs` switch (`parseArgs`, `packages/eval/src/matrix/diff.ts`).
+An unknown flag exits 1 with `diff: unknown flag '<arg>'`. A bare argument
+exits 1 with `diff: unexpected argument '<arg>'`. A flag with no value, an
+empty value, or another `--` flag where its value should be exits 1 with
+`diff: missing value for <flag>`. A flag given twice exits 1 with
+`diff: <flag> given more than once`. `--all-runs=<x>` exits 1 with
+`diff: --all-runs takes no value`. So a mistyped `--model` no longer diffs
+every model, and a valueless `--db` no longer reads the default store.
+`--models ,,` still means no model filter.
 
 ### Provenance in a matrix report
 
