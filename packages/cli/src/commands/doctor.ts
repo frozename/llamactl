@@ -16,7 +16,10 @@
  *                 llamactl launchd plists / systemd units that inline a
  *                 tunnel bearer or other secret-looking env (#289)
  *   [units]       Linux: installed llamactl-controller/agent user units
- *                 (and .d drop-ins) keep OOMScoreAdjust ≤ 100 (#196); the controller unit keeps KillMode=process (#806)
+ *                 (and .d drop-ins) keep OOMScoreAdjust ≤ 100 (#196); the controller unit keeps KillMode=process (#806);
+ *                 the agent unit warns when a KillMode that kills its
+ *                 cgroup (mixed or the control-group default) meets
+ *                 LLAMACTL_ENGINE_SCOPE=off (#806)
  */
 import type { KubernetesClient } from "@llamactl/remote";
 
@@ -28,7 +31,12 @@ import type { UnitOomProbeOptions } from "./doctor-units.js";
 
 import { existsSync, readdirSync, readFileSync } from "../safe-fs.js";
 import { checkUnitSecrets, defaultUnitSecretOptions } from "./doctor-unit-secrets.js";
-import { checkControllerKillMode, checkUnitOomScores, defaultUnitDir } from "./doctor-units.js";
+import {
+  checkAgentKillModeEngineScope,
+  checkControllerKillMode,
+  checkUnitOomScores,
+  defaultUnitDir,
+} from "./doctor-units.js";
 
 export type Status = "ok" | "warn" | "fail" | "info";
 
@@ -146,7 +154,11 @@ export async function runDoctor(argv: string[], deps: DoctorDeps = {}): Promise<
       // eslint-disable-next-line @typescript-eslint/require-await -- Async signature mirrors the command or client interface.
       async () => {
         const units = deps.units ?? { platform: platform(), unitDir: defaultUnitDir() };
-        results.push(...checkUnitOomScores(units), ...checkControllerKillMode(units));
+        results.push(
+          ...checkUnitOomScores(units),
+          ...checkControllerKillMode(units),
+          ...checkAgentKillModeEngineScope(units),
+        );
       },
       (err) =>
         results.push({
@@ -570,7 +582,10 @@ Checks:
                 the tunnel bearer or other secret-looking env (#289).
                 Key names only — values are never printed.
   [units]       Linux: installed llamactl-controller/agent user units
-                (and .d drop-ins) keep OOMScoreAdjust ≤ 100 (#196); the controller unit keeps KillMode=process (#806)
+                (and .d drop-ins) keep OOMScoreAdjust ≤ 100 (#196); the controller unit keeps KillMode=process (#806);
+                the agent unit warns when a KillMode that kills its
+                cgroup (mixed or the control-group default) meets
+                LLAMACTL_ENGINE_SCOPE=off (#806)
 
 Exit 0 when every probe is ✓ or ℹ; exit 1 on ⚠ / ✗.
 `;
