@@ -15,7 +15,7 @@ import {
 describe("#519 residency apply-profile warning text", () => {
   test("D1: the status/plan/apply section documents text warning propagation", () => {
     expectPins(flat(sectionBody(SECTIONS.statusPlanApply) ?? ""), "statusPlanApply", [
-      "`llamactl residency apply-profile --node <name> --to <profile>` without `--json` prints each `inertKnobWarnings` entry as a `Warning:` line directly after its `Outcome:` line",
+      "`llamactl residency apply-profile --node <name> --to <profile>` without `--json` prints each `knobScopeWarnings` entry and then each `inertKnobWarnings` entry as a `Warning:` line directly after its `Outcome:` line",
       "`residency apply-profile: warning: <text>`",
     ]);
   });
