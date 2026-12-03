@@ -231,11 +231,17 @@ function budgetError(value: string | undefined): string | null {
     : '--budget value must be a positive decimal number of GiB (e.g. 80 or 80.5) or "auto"';
 }
 
+// normalize keeps a trailing separator, so "sub/../" is "./": the models dir
+// itself, which resolveAssetPath refuses at launch once the prior host is reaped.
 function assetFlagError(flag: string, value: string | undefined): string | null {
   if (value === undefined) return null;
   if (value.trim() === "") return `${flag} must not be empty`;
   if (isAbsolute(value)) return null;
-  const lexical = normalize(value);
+  const normalized = normalize(value);
+  const lexical =
+    normalized.length > 1 && normalized.endsWith(sep)
+      ? normalized.slice(0, -sep.length)
+      : normalized;
   if (lexical === "." || lexical === ".." || lexical.startsWith(`..${sep}`)) {
     return `${flag} path escapes models dir: ${value}`;
   }
