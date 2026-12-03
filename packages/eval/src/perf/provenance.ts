@@ -39,6 +39,12 @@ export interface ProvenanceInput {
 
 const DIGEST_RE = /^[0-9a-f]{64}$/;
 const ENGINE_VERSION_RE = /version:?\s+(\S+)(?:\s+\(([0-9a-f]{7,40})\))?/i;
+// llama.cpp's cmake/build-info.cmake defaults BUILD_NUMBER to 0 and
+// BUILD_COMMIT to "unknown" when git metadata is missing, and `--version`
+// then prints "version: 0 (unknown)". "0" is that placeholder, not a
+// version (#521).
+const ENGINE_VERSION_PLACEHOLDER_REASON =
+  "engine --version reported version 0, the placeholder llama.cpp prints for a build without git metadata";
 // Captures whole snapshot segments; HF_COMMIT_RE decides whether one is a
 // revision, so an over-long hash becomes a named reason instead of a silent
 // truncated match. Every occurrence is scanned so an unrelated earlier
@@ -137,7 +143,10 @@ async function readBinaryFields(
     draft.unavailable.engine_version = versioned.reason;
     draft.unavailable.engine_commit = versioned.reason;
   } else {
-    if (draft.engine_version === null) {
+    if (draft.engine_version === "0") {
+      draft.engine_version = null;
+      draft.unavailable.engine_version = ENGINE_VERSION_PLACEHOLDER_REASON;
+    } else if (draft.engine_version === null) {
       draft.unavailable.engine_version = "engine --version output reported no version";
     }
     if (draft.engine_commit === null) {

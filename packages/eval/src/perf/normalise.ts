@@ -133,7 +133,12 @@ export function parseProcIo(text: string): IoByteCounts | null {
 }
 
 function parseByteCount(raw: string): number | null {
-  const value = Number(raw.trim());
+  const trimmed = raw.trim();
+  // A blank, signed, hex, or exponent spelling is unparseable and resolves
+  // null, never a guessed counter: an unmeasurable metric is never coerced
+  // to 0 (#521).
+  if (!/^\d+$/.test(trimmed)) return null;
+  const value = Number(trimmed);
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
