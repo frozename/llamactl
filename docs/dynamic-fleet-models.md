@@ -2515,7 +2515,18 @@ survived.
 drafted tokens records `no draft tokens proposed`. An engine that reports more
 accepted than drafted tokens records `unavailable` with
 `engine reported <accepted> accepted draft tokens of <drafted> drafted; acceptance
-cannot exceed 1`, and the ratio is never clamped to 1.
+cannot exceed 1`, and the ratio is never clamped to 1. A source whose drafted
+count is negative or not an integer, that has no accepted count, or whose
+accepted count is negative or not an integer gives no ratio, and the next
+source is read. When no later source gives a ratio, `spec_acceptance` records
+`unavailable` with the first such reason:
+`engine reported <drafted> drafted tokens; a drafted token count must be a non-negative integer`,
+`engine reported <drafted> drafted tokens but no accepted draft token count`,
+or
+`engine reported <accepted> accepted draft tokens of <drafted> drafted; an accepted draft token count must be a non-negative integer`.
+A later source that reports zero drafted tokens or a ratio above 1 still
+records that reason. A payload with no numeric drafted count in any source
+records `engine reports no draft acceptance`.
 
 `decode_tps` needs at least 2 completion tokens from the decode stream
 (`runDecodePhase`, `packages/eval/src/perf/runner.ts`). One generated token has
