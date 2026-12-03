@@ -1161,12 +1161,14 @@ differs from `bench show`, which reports `Unknown model target` with the target 
 bare `.gguf` name can produce because `resolveTarget` passes a name through verbatim only when
 it ends in `.gguf` and every preset rel contains a `/`;
 `No mmproj sibling found for <rel>; vision bench requires a multimodal projector`;
-`LOCAL_AI_BENCH_IMAGE=<path>: file not found`; `llama-mtmd-cli failed (code=<n>)` followed by
+`LOCAL_AI_BENCH_IMAGE=<path>: file not found`; `Bench vision aborted` when the run's abort
+signal has already fired before the spawn, which only the remote `benchVisionRun` path can
+produce because the local path passes `benchVision` no signal; `llama-mtmd-cli failed (code=<n>)` followed by
 the last 20 lines of the CLI's stderr; and `Failed to parse timing from llama-mtmd-cli output`
 when the prompt or the gen tokens-per-second value is missing from that stderr. For the
 projector error, `findLocalMmproj` (`packages/core/src/mmproj.ts`) walks the directory of the
-rel and returns the first entry, in directory order, whose name ends in `.gguf` and whose
-lowercased name contains `mmproj`: `Foo-mmproj.Q6_K.gguf` matches, `mmproj.bin` does not.
+rel and returns the first entry, in directory order, whose lowercased name ends in `.gguf`
+and contains `mmproj`: `Foo-mmproj.Q6_K.gguf` matches, `mmproj.bin` does not.
 Without `--json` the text error prints on stderr, `{"error": ...}` prints on stdout under
 `--json`, and both exit 1.
 
@@ -1174,18 +1176,22 @@ The gate runs before any of those checks. `runVision` consults `benchLaunchRefus
 (`packages/cli/src/commands/bench.ts`) first, so an occupied residency group prints
 `bench vision: residency lifecycle refused <rel> downloaded -> loading: ExclusiveGroupOccupied: ...`
 on stderr and exits 1 without spawning `llama-mtmd-cli`, and the exclusive-group refusal
-prints on stderr even under `--json`, the one refusal in this command that never gains a JSON
-form. The gate itself — which rows occupy a group, and the full refusal text — is in
+prints on stderr even under `--json`: on the local path it is the one refusal that never gains a
+JSON form, since every core error above does. The `Unknown flag: <flag>` argument error also
+prints on stderr under `--json`, and remote failures, covered below, never gain a JSON form
+either. The gate itself — which rows occupy a group, and the full refusal text — is in
 [dynamic-residency.md](dynamic-residency.md#direct-modelhost-start-and-stop).
 
 The run is one `llama-mtmd-cli` invocation: `-m <model>`, `--mmproj <mmproj>`,
 `--image <image>`, `-p` with the fixed prompt `Describe the image in one sentence.`, `-n 32`,
-`-ngl 999` and `--no-warmup`. The `$ <command>` line and every line the CLI writes are
-forwarded to the command's own stderr, so that transcript is what you read back, and it is the
-only thing the timings are parsed from. `load_ms` and `image_encode_ms` read `0` when no
-`load time =` or `image slice encoded in` line is present, and `prompt_tps` and `gen_tps` are
-the first tokens-per-second numbers on a `prompt eval time =` line and on an `eval time =` line
-that is not a prompt line. The image is `LOCAL_AI_BENCH_IMAGE` when that variable is set, and
+`-ngl 999` and `--no-warmup`. The `$ <command>` line and every line the CLI writes, on its
+stdout or its stderr, are forwarded to the command's own stderr as a transcript, but the timings
+are parsed from the CLI's stderr alone: `parseMtmdCliStats` (`packages/core/src/bench/runner.ts`)
+reads the captured stderr and never the CLI's stdout. `load_ms` and `image_encode_ms` read `0`
+when no `load time =` or `image slice encoded in` line is present. `prompt_tps` is the first
+tokens-per-second number on a `prompt eval time =` line, and `gen_tps` is the first one on an
+`eval time =` line that does not contain `prompt`, so a `prompt eval time =` line never supplies
+the gen value. The image is `LOCAL_AI_BENCH_IMAGE` when that variable is set, and
 then the file has to exist, which is the `LOCAL_AI_BENCH_IMAGE=<path>: file not found` error
 above; otherwise it is a 1x1 PNG written once to `bench-assets/reference-1x1.png` under
 `$LOCAL_AI_RUNTIME_DIR` and reused by every later run.

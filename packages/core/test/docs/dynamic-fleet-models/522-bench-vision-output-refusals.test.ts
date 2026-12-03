@@ -2,8 +2,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 
-import { benchVision, type RunCli } from "../../../src/bench/runner.js";
+import { benchVision, parseMtmdCliStats, type RunCli } from "../../../src/bench/runner.js";
 import { resolveEnv } from "../../../src/env.js";
+import { findLocalMmproj } from "../../../src/mmproj.js";
 import {
   chmodSync,
   existsSync,
@@ -149,6 +150,8 @@ describe("#522 bench vision output and refusals", () => {
       "Model file not found: ${modelPath}",
       "Invalid rel: ${rel}",
       "No mmproj sibling found for ${rel}; vision bench requires a multimodal projector",
+      "image = resolveReferenceImage(resolved);",
+      'return { error: "Bench vision aborted" };',
       "llama-mtmd-cli failed (code=${String(result.code)})",
       "Failed to parse timing from llama-mtmd-cli output",
     ]);
@@ -170,6 +173,7 @@ describe("#522 bench vision output and refusals", () => {
       "`Invalid rel: <rel>`",
       "`No mmproj sibling found for <rel>; vision bench requires a multimodal projector`",
       "`LOCAL_AI_BENCH_IMAGE=<path>: file not found`",
+      "`Bench vision aborted`",
       "`llama-mtmd-cli failed (code=<n>)`",
       "last 20",
       "`Failed to parse timing from llama-mtmd-cli output`",
@@ -417,5 +421,139 @@ describe("#522 bench vision output and refusals", () => {
       expect(existsSync(join(REPO, path)), path).toBe(true);
       expect(pinned.has(path), path).toBe(true);
     }
+  });
+  test("(9) parseMtmdCliStats defaults and the gen line rule", () => {
+    expectDocNeedles([
+      "`load_ms` and `image_encode_ms` read `0` when no `load time =` or `image slice encoded in` line is present.",
+      "`prompt_tps` is the first tokens-per-second number on a `prompt eval time =` line, and `gen_tps` is the first one on an `eval time =` line that does not contain `prompt`, so a `prompt eval time =` line never supplies the gen value.",
+    ]);
+
+    const full = parseMtmdCliStats(MTMD_STDERR);
+    expect(full).toEqual({
+      load_ms: "1234.56",
+      image_encode_ms: "789.0",
+      prompt_tps: "55.5",
+      gen_tps: "10.2",
+    });
+
+    const noLoadOrEncode = parseMtmdCliStats(
+      [
+        "llama-mtmd-cli: prompt eval time =  50.25 ms per token (  55.5 tokens per second)",
+        "llama-mtmd-cli: eval time =  100.0 ms per token (   10.2 tokens per second)",
+      ].join("\n"),
+    );
+    expect(noLoadOrEncode.load_ms).toBe("0");
+    expect(noLoadOrEncode.image_encode_ms).toBe("0");
+    expect(noLoadOrEncode.prompt_tps).toBe("55.5");
+    expect(noLoadOrEncode.gen_tps).toBe("10.2");
+
+    const promptOnly = parseMtmdCliStats(
+      "llama-mtmd-cli: prompt eval time =  50.25 ms per token (  55.5 tokens per second)",
+    );
+    expect(promptOnly.prompt_tps).toBe("55.5");
+    expect(promptOnly.gen_tps).toBe("");
+
+    const genFirst = parseMtmdCliStats(
+      [
+        "llama-mtmd-cli: eval time =  100.0 ms per token (   10.2 tokens per second)",
+        "llama-mtmd-cli: prompt eval time =  50.25 ms per token (  55.5 tokens per second)",
+        "llama-mtmd-cli: eval time =  90.0 ms per token (   11.1 tokens per second)",
+      ].join("\n"),
+    );
+    expect(genFirst.gen_tps).toBe("10.2");
+    expect(genFirst.prompt_tps).toBe("55.5");
+  });
+
+  test("(10) findLocalMmproj match rule", () => {
+    expectDocNeedles([
+      "returns the first entry, in directory order, whose lowercased name ends in `.gguf` and contains `mmproj`: `Foo-mmproj.Q6_K.gguf` matches, `mmproj.bin` does not.",
+    ]);
+
+    const noMatch = join(temp.devStorage, "mmproj-none");
+    mkdirSync(noMatch, { recursive: true });
+    writeFileSync(join(noMatch, "mmproj.bin"), "");
+    writeFileSync(join(noMatch, "model.gguf"), "");
+    expect(findLocalMmproj(noMatch)).toBeNull();
+
+    const match = join(temp.devStorage, "mmproj-match");
+    mkdirSync(match, { recursive: true });
+    writeFileSync(join(match, "Foo-mmproj.Q6_K.gguf"), "");
+    expect(findLocalMmproj(match)).toBe(join(match, "Foo-mmproj.Q6_K.gguf"));
+
+    const upper = join(temp.devStorage, "mmproj-upper");
+    mkdirSync(upper, { recursive: true });
+    writeFileSync(join(upper, "Bar-MMPROJ.GGUF"), "");
+    expect(findLocalMmproj(upper)).toBe(join(upper, "Bar-MMPROJ.GGUF"));
+  });
+
+  test("(11) help and unknown-flag worked example", () => {
+    expectDocNeedles([
+      "`-h` or `--help` prints the whole `llamactl bench` usage on stdout and exits 0",
+      "any other argument that starts with `--` prints `Unknown flag: <flag>` on stderr and exits 1",
+      "`bench vision -h --bogus` prints the usage and `bench vision --bogus -h` prints `Unknown flag: --bogus`",
+    ]);
+
+    expect(BENCH).toContain("const USAGE = `Usage: llamactl bench <subcommand>");
+    const parser = enclosingBody(BENCH, "function parseBenchRunArgs(");
+    expect(parser, "parseBenchRunArgs body").not.toBe("");
+    expect(parser).toContain("for (const arg of args) {");
+    expect(parser).toContain(
+      'arg === "--help") {\n      process.stdout.write(USAGE);\n      return { exit: 0 };\n    }',
+    );
+    expect(parser).toContain(
+      'arg.startsWith("--")) {\n      process.stderr.write(`Unknown flag: ${arg}\\n`);\n      return { exit: 1 };\n    }',
+    );
+    expect(parser).not.toContain("process.stderr.write(USAGE)");
+  });
+
+  test("(12) timings parse from stderr only, and the abort return", async () => {
+    expectDocNeedles([
+      "every line the CLI writes, on its stdout or its stderr, are forwarded to the command's own stderr as a transcript, but the timings are parsed from the CLI's stderr alone",
+      "`Bench vision aborted` when the run's abort signal has already fired before the spawn, which only the remote `benchVisionRun` path can produce because the local path passes `benchVision` no signal;",
+      "on the local path it is the one refusal that never gains a JSON form, since every core error above does.",
+    ]);
+
+    const forward = enclosingBody(BENCH, "function forwardBenchEvent(");
+    expect(forward).toContain('if (e.type === "stderr" || e.type === "stdout") {');
+    expect(forward).toContain("process.stderr.write(`${e.line}\\n`);");
+    const vision = enclosingBody(RUNNER, "export async function benchVision(");
+    expect(vision).toContain("const parsed = parseMtmdCliStats(result.stderr);");
+    expect(vision).not.toContain("result.stdout");
+
+    const runVisionBody = enclosingBody(BENCH, "async function runVision(");
+    expect(runVisionBody).toContain(
+      "result = await bench.benchVision({ target, onEvent: forwardBenchEvent });",
+    );
+    expect(runVisionBody).not.toContain("signal");
+
+    const fixture = makeVisionFixture(temp);
+    writeFileSync(fixture.modelPath, "");
+    writeFileSync(fixture.mmprojPath, "");
+
+    const stdoutOnly: RunCli = () => Promise.resolve({ code: 0, stdout: MTMD_STDERR, stderr: "" });
+    const fromStdout = await benchVision({
+      target: TARGET_REL,
+      runCli: stdoutOnly,
+      resolved: fixture.resolved,
+    });
+    expect("error" in fromStdout && fromStdout.error).toBe(
+      "Failed to parse timing from llama-mtmd-cli output",
+    );
+
+    let runs = 0;
+    const counting: RunCli = () => {
+      runs += 1;
+      return Promise.resolve({ code: 0, stdout: "", stderr: MTMD_STDERR });
+    };
+    const controller = new AbortController();
+    controller.abort();
+    const aborted = await benchVision({
+      target: TARGET_REL,
+      runCli: counting,
+      resolved: fixture.resolved,
+      signal: controller.signal,
+    });
+    expect("error" in aborted && aborted.error).toBe("Bench vision aborted");
+    expect(runs).toBe(0);
   });
 });
