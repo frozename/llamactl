@@ -140,6 +140,21 @@ describe("docker response body caps", () => {
     expect(body.cancelled).toBe(true);
   });
 
+  test("parseJsonOrThrow refuses a declared Content-Length over 16 MiB before reading", async () => {
+    const body = trackedStream(1024 * 1024, JSON_BODY_CAP_BYTES + 1, "x");
+    const res = new Response(body, {
+      status: 200,
+      headers: { "content-length": String(JSON_BODY_CAP_BYTES + 1) },
+    });
+    const err = asRuntimeError(
+      await captureRejection(parseJsonOrThrow(res, "create-failed", "create svc")),
+    );
+    expect(err.code).toBe("create-failed");
+    expect(err.message).toMatch(/exceeds 16777216 bytes/);
+    expect(body.cancelled).toBe(true);
+    expect(body.pulledBytes).toBe(0);
+  });
+
   test("parseJsonOrThrow still parses a 2xx body under the cap", async () => {
     const res = new Response('{"Id":"abc"}', { status: 200 });
     expect(await parseJsonOrThrow<{ Id: string }>(res, "create-failed", "create svc")).toEqual({
@@ -192,6 +207,62 @@ describe("docker response body caps", () => {
     );
     expect(err.code).toBe("image-pull-failed");
     expect(err.message).toContain("x");
+  });
+
+  test("DockerBackend pullImage does not retain image-pull progress lines", async () => {
+    // Every parsed progress object is tracked through a WeakRef. The
+    // stream forces a full GC after the last progress line, while
+    // drainNdjson is still awaiting the next chunk: a retained `lines`
+    // array would keep every object reachable at that point.
+    const progressLines = 200;
+    const refs: WeakRef<object>[] = [];
+    let aliveAtEnd = -1;
+    const encoder = new TextEncoder();
+    let emitted = 0;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller): void {
+          if (emitted < progressLines) {
+            controller.enqueue(
+              encoder.encode(`${JSON.stringify({ status: "Downloading", id: String(emitted) })}\n`),
+            );
+            emitted += 1;
+            return;
+          }
+          Bun.gc(true);
+          aliveAtEnd = refs.filter((ref) => ref.deref() !== undefined).length;
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const seen: string[] = [];
+    const pullFetch = withPreconnect((input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      seen.push(url);
+      return Promise.resolve(new Response(body, { status: 200 }));
+    });
+    const backend = new DockerBackend({ socketPath: SOCKET, fetch: pullFetch });
+
+    const realParse = JSON.parse;
+    JSON.parse = ((text: string, reviver?: Parameters<typeof JSON.parse>[1]): unknown => {
+      const parsed: unknown = realParse(text, reviver);
+      if (typeof parsed === "object" && parsed !== null) refs.push(new WeakRef(parsed));
+      return parsed;
+    }) as typeof JSON.parse;
+    try {
+      await backend.pullImage({ repository: "example/progress", tag: "latest" });
+    } finally {
+      JSON.parse = realParse;
+    }
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toContain("/images/create");
+    expect(refs).toHaveLength(progressLines);
+    expect(aliveAtEnd).toBeGreaterThanOrEqual(0);
+    // Conservative stack scanning may pin a handful; a kept array pins all.
+    expect(aliveAtEnd).toBeLessThan(progressLines / 4);
   });
 
   test("DockerBackend ping releases the response body instead of draining it", async () => {
