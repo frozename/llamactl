@@ -145,7 +145,11 @@ describe("#522 llamactl apply -f output and refusals for a z13 template", () => 
     const row = BUILTIN_CATALOG.find((entry) => entry.rel === rel);
     expect(row, `catalog row for ${rel}`).toBeDefined();
     expect(row?.id).toBe("glm53-flash-aj-iq2xxs");
-    expect(row?.qualification?.stage).toBe("experimental");
+    const stage = row?.qualification?.stage ?? "";
+    expect(stage).toBe("experimental");
+    expect(s).toContain(
+      `The \`gufo-glm53-exp\` rel is the \`${row?.id ?? ""}\` catalog row, whose stage is \`${stage}\`, so this apply prints the ${stage} line`,
+    );
   });
 
   test("T6: file, schema, flag, and disabled-stop refusals match their implementation strings", () => {
@@ -180,6 +184,39 @@ describe("#522 llamactl apply -f output and refusals for a z13 template", () => 
     expect(refusalAt, "--force is refused before a ModelHost apply starts").toBeLessThan(applyAt);
   });
 
+  test("T9: a node client that fails to resolve prints apply: <message> after the disabled save", () => {
+    const s = section();
+
+    expectNeedles(s, ["`apply: <message>`", "`spec.node`", "`applyModelHostFromRaw`"]);
+    expect(s).toContain("The disabled manifest is already stored by then too.");
+
+    const body = enclosingBody(cliSrc, "async function applyModelHostFromRaw(");
+    expect(body, "applyModelHostFromRaw body").not.toBe("");
+    const preserveAt = body.indexOf("preserveDisabledModelHostIntent(parsedHost)");
+    const tryAt = body.indexOf("try {");
+    const clientAt = body.indexOf("getClient: (name) => getWorkloadNodeClient(name),");
+    const catchAt = body.indexOf(
+      "} catch (err) {\n    process.stderr.write(`apply: ${(err as Error).message}\\n`);\n    return 1;",
+    );
+    expect(preserveAt, "disabled intent preservation call").toBeGreaterThanOrEqual(0);
+    expect(preserveAt, "stored before the try").toBeLessThan(tryAt);
+    expect(tryAt, "client resolution is inside the try").toBeLessThan(clientAt);
+    expect(catchAt, "catch-all prints apply: <message> and exits 1").toBeGreaterThan(clientAt);
+
+    const hostBody = enclosingBody(applySrc, "async function applyModelHostManifest(");
+    expect(hostBody, "applyModelHostManifest body").not.toBe("");
+    const resolveAt = hostBody.indexOf("const client = opts.getClient(manifest.spec.node);");
+    const disableAt = hostBody.indexOf(
+      "return await disableModelHost(manifest, client, resolved);",
+    );
+    expect(resolveAt, "client resolution").toBeGreaterThanOrEqual(0);
+    expect(resolveAt, "client resolves before the disable branch").toBeLessThan(disableAt);
+    expect(
+      hostBody.slice(0, resolveAt),
+      "client resolution is not caught in apply.ts",
+    ).not.toContain("try {");
+  });
+
   test("T7: flag errors print the whole usage while help prints it on stdout and exits 0", () => {
     const s = section();
 
@@ -201,12 +238,32 @@ describe("#522 llamactl apply -f output and refusals for a z13 template", () => 
     expect(cliSrc).toContain('arg.startsWith("--file=")');
   });
 
-  test("T8: managed apply is named as out of scope without importing managed-stop refusals", () => {
+  test("T8: managed apply is out of scope, but the non-managed managed-runtime refusal is listed", () => {
     const s = section();
 
     expect(s).toContain("`--managed`");
     expect(s).toContain("out of scope");
     expect(s).not.toContain("ManagedStopIntentRequired");
-    expect(s).not.toContain("use --managed with the owner agent");
+    expectNeedles(s, [
+      "`apply: use --managed with the owner agent for this runtime`",
+      "`LOCAL_AI_RUNTIME_DIR`",
+      "managed-runtime marker",
+      "before the `--force` check and before anything is stored",
+    ]);
+
+    const body = enclosingBody(cliSrc, "async function applyLegacyFromRaw(");
+    expect(body, "applyLegacyFromRaw body").not.toBe("");
+    const markerAt = body.indexOf(
+      "if (hasManagedRuntimeMarker(resolveEnv().LOCAL_AI_RUNTIME_DIR)) {",
+    );
+    const refusalAt = body.indexOf(
+      'process.stderr.write("apply: use --managed with the owner agent for this runtime\\n");\n    return 1;',
+    );
+    const forceAt = body.indexOf("modelHostApplyFlagsRefusal(parsed)");
+    const applyAt = body.indexOf("applyModelHostFromRaw(raw");
+    expect(markerAt, "managed-runtime marker check").toBeGreaterThanOrEqual(0);
+    expect(refusalAt, "managed-runtime refusal string and exit 1").toBeGreaterThan(markerAt);
+    expect(refusalAt, "refused before the --force check").toBeLessThan(forceAt);
+    expect(refusalAt, "refused before the ModelHost apply stores anything").toBeLessThan(applyAt);
   });
 });

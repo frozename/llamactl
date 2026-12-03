@@ -1943,6 +1943,10 @@ Each refusal is on stderr with exit 1:
 - `apply: file not found: <absolute path>`: the path is resolved against
   the working directory first.
 - `apply: manifest YAML is not parseable`.
+- `apply: use --managed with the owner agent for this runtime` when
+  `LOCAL_AI_RUNTIME_DIR` holds the managed-runtime marker: every ModelHost
+  apply without `--managed` is refused there, before the `--force` check
+  and before anything is stored.
 - `apply: --force is not supported for ModelHost manifests`, before
   anything is stored.
 - `apply: ModelHost manifest rejected: <schema error>`, before anything
@@ -1952,6 +1956,9 @@ Each refusal is on stderr with exit 1:
   `apply: modelHostStop failed: <message>` when the stop call throws. In
   both cases the manifest is already stored as disabled, so a retry
   rewrites the same file. A disabled apply is never refused for its bind.
+- `apply: <message>` when resolving the node client for the template's
+  `spec.node` throws inside `applyModelHostFromRaw`. The disabled manifest
+  is already stored by then too.
 
 Covered by
 `packages/core/test/docs/dynamic-fleet-models/522-apply-template-output-refusals.test.ts`.
