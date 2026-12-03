@@ -3662,6 +3662,20 @@ numeric fields (verify `packages/eval/src/matrix/diff.ts`).
 Without `--all-runs` the diff keeps the latest cell per model and
 workload by `started_at`, scored or not.
 
+### Matrix diff flag refusals
+
+`bun packages/eval/src/matrix/diff.ts` takes `--db`, `--models`,
+`--workloads` and `--format` as `--flag value` or `--flag=value`, plus the
+bare `--all-runs` switch (`parseArgs`, `packages/eval/src/matrix/diff.ts`).
+An unknown flag exits 1 with `diff: unknown flag '<arg>'`. A bare argument
+exits 1 with `diff: unexpected argument '<arg>'`. A flag with no value, an
+empty value, or another `--` flag where its value should be exits 1 with
+`diff: missing value for <flag>`. A flag given twice exits 1 with
+`diff: <flag> given more than once`. `--all-runs=<x>` exits 1 with
+`diff: --all-runs takes no value`. So a mistyped `--model` no longer diffs
+every model, and a valueless `--db` no longer reads the default store.
+`--models ,,` still means no model filter.
+
 ### Provenance in a matrix report
 
 Every matrix run collects provenance for each model through `collectEvalProvenance` and stores it in the `matrix_provenance` table (`insertMatrixProvenance`, `packages/eval/src/matrix/store.ts`). The markdown report written with `--report md` or `--report both` ends with a `## Provenance` section (`renderMarkdownReport`, `packages/eval/src/matrix/report.ts`). It is loaded from that table for the report's run, or for every run with `--report-all-runs` (`writeReport`, `packages/eval/src/matrix/cli.ts`). Its table is headed `| Run | Model | Field | Value |` and lists one row per field, in the order of `PERF_PROVENANCE_DIFF_FIELDS` (`packages/eval/src/perf/diff.ts`). A null field renders `unavailable (<reason>)` with the reason recorded in `provenance.unavailable`, or `unavailable (not recorded)` when the row holds none; it never renders a guessed value. An empty `flags` list renders `(none)`. A model that has cells in the report but no provenance row, for example because provenance collection failed, gets a single `(all)` row reading `unavailable (not recorded)`. The section follows `## Unavailable cells` and `## Per-workload winner`, so it comes after the unscored-cell lines described in Unscored matrix cells for an arm. The runner collects provenance before it boots the model, so a model whose cells are unscored because its boot failed or was refused still has a provenance row. The CSV report carries no provenance.
