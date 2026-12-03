@@ -37,7 +37,7 @@ function registerWorkloadApply(server: McpServer): void {
     {
       title: "Apply a workload manifest",
       description:
-        "Apply a ModelRun or ModelHost manifest (YAML) to its target node: validate, run admission, place + start the server, and persist the manifest to the workloads store. `dryRun: true` validates and reports the parsed kind/name/node without applying. The narrow single-workload counterpart to llamactl.composite.apply — prefer this for single-model or single-service asks. A restart or eviction the node stop fence refuses (`StopRefused`, `EvictVictimBusy`, `EvictSessionActive`, `EvictSessionUnknown`) comes back as a tool error (`isError`) with code `apply_refused`: the server keeps running its current spec and a refusal never releases sessions, so the overrides are `llamactl residency release-session` and `llamactl residency force-unload`.",
+        "Apply a ModelRun or ModelHost manifest (YAML) to its target node: validate, run admission, place + start the server, and persist the manifest to the workloads store. `dryRun: true` validates and reports the parsed kind/name/node without applying. The narrow single-workload counterpart to llamactl.composite.apply — prefer this for single-model or single-service asks. A restart or eviction the node stop fence refuses (`StopRefused`, `EvictVictimBusy`, `EvictSessionActive`, `EvictSessionUnknown`) comes back as a tool error (`isError`) with code `apply_refused`: the server keeps running its current spec and a refusal never releases sessions, so the overrides are `llamactl residency release-session` and `llamactl residency force-unload`. When the parsed rel's routing stage (catalog stage with qualification pin/applied overrides, #518) is experimental or degraded, the `dryRun` `would` preview also carries `qualificationStage`: an experimental rel is served only on an exact model pin, and a degraded one is served but ranked behind healthy routes. Other previews are unchanged.",
       inputSchema: {
         yaml: z.string().min(1).describe("Raw YAML body of a ModelRun or ModelHost manifest."),
         dryRun: z.boolean().default(false),
@@ -47,12 +47,14 @@ function registerWorkloadApply(server: McpServer): void {
       const { yaml, dryRun } = input;
       if (dryRun) {
         let preview: { kind: string; name: string; node: string };
+        let parsed: unknown;
         try {
           const manifest = workloadStore.parseManifestYaml(yaml) as {
             kind: string;
             metadata: { name: string };
             spec: { node: string };
           };
+          parsed = manifest;
           preview = { kind: manifest.kind, name: manifest.metadata.name, node: manifest.spec.node };
         } catch (err) {
           appendAudit({
@@ -73,9 +75,22 @@ function registerWorkloadApply(server: McpServer): void {
           input: { dryRun, ...preview },
           dryRun: true,
         });
+        const rel = dryRunManifestRel(parsed);
+        // Part of #518: the same routing stage the fleet reads flag, keyed by the
+        // rel the manifest itself names. A signal for the consumer only — it
+        // never changes routing or what the wet apply below does.
+        const stage =
+          rel === undefined
+            ? undefined
+            : workloadRuntime.catalogQualificationStages(envMod.resolveEnv()).get(rel);
         return toTextContent({
           dryRun: true,
-          would: preview,
+          would: {
+            ...preview,
+            ...(stage === "experimental" || stage === "degraded"
+              ? { qualificationStage: stage }
+              : {}),
+          },
           message: `would apply ${preview.kind} ${preview.name} on node ${preview.node}`,
         });
       }
@@ -92,6 +107,24 @@ function registerWorkloadApply(server: McpServer): void {
       return response;
     },
   );
+}
+
+// The rel a dry-run manifest targets: a ModelHost's first hosted rel, otherwise
+// the target value. The manifest is unvalidated here (an invalid one never gets
+// this far, but a valid one may omit either field), so anything unexpected
+// gives no rel instead of throwing.
+function dryRunManifestRel(manifest: unknown): string | undefined {
+  const record = asRecord(manifest);
+  if (record === null) return undefined;
+  const spec = asRecord(record["spec"]);
+  if (spec === null) return undefined;
+  if (record["kind"] === "ModelHost") {
+    const hosted = spec["hostedModels"];
+    const rel = Array.isArray(hosted) ? asRecord(hosted[0])?.["rel"] : undefined;
+    return typeof rel === "string" ? rel : undefined;
+  }
+  const value = asRecord(spec["target"])?.["value"];
+  return typeof value === "string" ? value : undefined;
 }
 
 // Mirrors APPLY_FENCE_REASONS in the remote ops-chat dispatcher: the MCP audit
