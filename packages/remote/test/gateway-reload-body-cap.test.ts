@@ -13,11 +13,16 @@ import type { ModelRun } from "../src/workload/schema.js";
 import { mkdtempSync, rmSync, writeFileSync } from "../src/safe-fs.js";
 import { reloadAllGatewayNodesOfKind } from "../src/workload/gateway-catalog/reload.js";
 import { embersynthHandler } from "../src/workload/gateway-handlers/embersynth.js";
+import { GATEWAY_RELOAD_ERROR_PREVIEW_MAX_BYTES } from "../src/workload/gateway-handlers/reload-reply.js";
 import { siriusHandler } from "../src/workload/gateway-handlers/sirius.js";
 
 const LARGE_BODY_BYTES = 16 * 1024 * 1024;
-const CHUNK_BYTES = 64 * 1024;
-const MAX_PULLED_BYTES = 128 * 1024;
+const CHUNK_BYTES = 1024;
+// The reader may overshoot the cap by the last chunk it read, and the stream
+// may have queued one more chunk ahead of the reader (highWaterMark 1).
+const MAX_PULLED_BYTES = GATEWAY_RELOAD_ERROR_PREVIEW_MAX_BYTES + 2 * CHUNK_BYTES;
+// Odd-sized prefix chunks split two-byte UTF-8 sequences across reads.
+const PREFIX_CHUNK_BYTES = 3;
 
 interface CountingBody {
   stream: ReadableStream<Uint8Array>;
@@ -39,14 +44,16 @@ function countingBody(totalBytes: number, firstChunk?: Uint8Array): CountingBody
   let pulled = 0;
   let cancelled = false;
   let closed = false;
-  let pendingFirstChunk = firstChunk === undefined ? undefined : new Uint8Array(firstChunk);
+  const prefix = firstChunk === undefined ? new Uint8Array(0) : new Uint8Array(firstChunk);
+  let prefixOffset = 0;
   const stream = new ReadableStream<Uint8Array>({
     pull(controller): void {
       if (cancelled || closed) return;
-      if (pendingFirstChunk !== undefined) {
-        controller.enqueue(pendingFirstChunk);
-        pulled += pendingFirstChunk.byteLength;
-        pendingFirstChunk = undefined;
+      if (prefixOffset < prefix.byteLength) {
+        const piece = prefix.slice(prefixOffset, prefixOffset + PREFIX_CHUNK_BYTES);
+        prefixOffset += piece.byteLength;
+        controller.enqueue(piece);
+        pulled += piece.byteLength;
       } else if (pulled < totalBytes) {
         const size = Math.min(CHUNK_BYTES, totalBytes - pulled);
         controller.enqueue(new Uint8Array(size).fill(0x78));
@@ -293,7 +300,10 @@ describe("gateway reload response body caps (#367)", () => {
     const message = result.statusSection.conditions[0]?.message ?? "";
     expect(result.statusSection.phase).toBe("Failed");
     expect(result.statusSection.conditions[0]?.reason).toBe("SiriusReloadFailed");
-    expect(message).toContain("é".repeat(500));
+    expect(message.endsWith(`: ${"é".repeat(500)}`)).toBe(true);
+    expect(message).not.toContain("\uFFFD");
+    expect(body.pulled).toBeLessThanOrEqual(MAX_PULLED_BYTES);
+    expect(body.cancelled).toBe(true);
   });
 
   test("a non-2xx empty body does not append a trailing preview separator", async () => {
