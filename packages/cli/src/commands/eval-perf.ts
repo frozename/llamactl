@@ -10,6 +10,8 @@ import type {
   PerfSuitePreset,
   PerfSuiteReaderReasons,
   PerfSuiteReaders,
+  ProcPidRusage,
+  ProvenanceInput,
   ProvenanceReaders,
 } from "@llamactl/eval";
 
@@ -19,7 +21,9 @@ import {
   createPerfHostReaders,
   defaultProvenanceReaders,
   EVAL_ENGINES,
+  lastCtxSize,
   listPerfRuns,
+  mdCell,
   probeEngineSlots,
   resolvePerfSuite,
   runPerfSuite,
@@ -28,7 +32,7 @@ import { Database } from "bun:sqlite";
 
 import type { EvalPerfLaunchDeps } from "./eval-perf-launch.js";
 
-import { defaultPerfDbPath, servedModelIds } from "./bench-schedule.js";
+import { defaultPerfDbPath, HF_COMMIT_RE, servedModelIds } from "./bench-schedule.js";
 import {
   createLaunchLoadHooks,
   defaultLaunchDeps,
@@ -54,6 +58,7 @@ export interface EvalPerfTestSeams {
   provenanceReaders?: ProvenanceReaders;
   platform?: NodeJS.Platform;
   readFile?: (path: string) => Promise<string>;
+  procPidRusage?: ProcPidRusage;
   probeGtt?: () => Promise<GttObservation>;
   clock?: { now(): number };
   launch?: EvalPerfLaunchDeps;
@@ -88,7 +93,23 @@ const VALUED_FLAGS: ReadonlySet<string> = new Set([
 
 const BOOLEAN_FLAGS: ReadonlySet<string> = new Set(["--launch"]);
 
+// These valued flags have no later validation, so a blank value would be
+// stored rather than refused: a blank --db opens an anonymous temp store and a
+// blank --run-id stores a run no diff can address. The other valued flags
+// already refuse an empty value with their own message (--url/--model are required,
+// unknown engine, positive-integer pid/ctx/slots, unknown suite, the
+// hf-revision commit refusal) and `--flags=` stays an explicit empty
+// launch-flag list.
+const NON_BLANK_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "--binary",
+  "--db",
+  "--gguf",
+  "--quant",
+  "--run-id",
+]);
+
 type PerfParse = { values: Record<string, string>; launch: boolean } | { error: string };
+type ArgParse = { error: null; launch: boolean } | { error: string };
 
 function parsePerfArgv(argv: string[]): PerfParse {
   const values: Record<string, string> = {};
@@ -97,30 +118,46 @@ function parsePerfArgv(argv: string[]): PerfParse {
   let launch = false;
   while (arg !== undefined) {
     const result = parseSingleArg(arg, rest, values);
-    if (result.error !== null) return { error: result.error, launch: false };
-    launch = launch || result.launch;
+    if (result.error !== null) return { error: result.error };
+    if (result.launch) {
+      if (launch) return { error: "--launch given more than once" };
+      launch = true;
+    }
     arg = rest.shift();
   }
   return { values, launch };
 }
 
-function parseSingleArg(
-  arg: string,
-  rest: string[],
-  values: Record<string, string>,
-): { error: string | null; launch: boolean } {
-  if (!arg.startsWith("--")) return { error: `unexpected argument '${arg}'`, launch: false };
+function parseSingleArg(arg: string, rest: string[], values: Record<string, string>): ArgParse {
+  if (!arg.startsWith("--")) return { error: `unexpected argument '${arg}'` };
   const eq = arg.indexOf("=");
   const name = eq >= 0 ? arg.slice(0, eq) : arg;
   if (BOOLEAN_FLAGS.has(name)) {
-    if (eq >= 0) return { error: `--launch takes no value`, launch: false };
+    if (eq >= 0) return { error: `--launch takes no value` };
     return { error: null, launch: true };
   }
-  if (!VALUED_FLAGS.has(name)) return { error: `unknown flag '${arg}'`, launch: false };
-  const value = eq >= 0 ? arg.slice(eq + 1) : rest.shift();
-  if (value === undefined) return { error: `missing value for ${name}`, launch: false };
+  if (!VALUED_FLAGS.has(name)) return { error: `unknown flag '${arg}'` };
+  if (Object.hasOwn(values, name)) return { error: `${name} given more than once` };
+  const value = eq >= 0 ? arg.slice(eq + 1) : takeSeparateValue(rest);
+  if (value === null || isMissingValue(name, value)) {
+    return { error: `missing value for ${name}` };
+  }
   values[name] = value;
   return { error: null, launch: false };
+}
+
+// A separate token that starts with '--' is the next flag, not this flag's
+// value, so `--quant --launch` refuses instead of swallowing --launch. An
+// inline value may still start with '--' (`--flags=--ctx-size 4096`).
+function takeSeparateValue(rest: string[]): string | null {
+  const next = rest[0];
+  if (next === undefined || next.startsWith("--")) return null;
+  rest.shift();
+  return next;
+}
+
+function isMissingValue(name: string, value: string): boolean {
+  return NON_BLANK_VALUE_FLAGS.has(name) && value.trim() === "";
 }
 
 function fail(message: string): number {
@@ -215,6 +252,10 @@ function resolveRunInput(values: Record<string, string>, launch = false): Resolv
   }
   const location = loopbackFor(url);
   if (location === null) return { error: `invalid --url '${url}'` };
+  const hfRevision = values["--hf-revision"];
+  if (hfRevision !== undefined && !HF_COMMIT_RE.test(hfRevision)) {
+    return { error: "--hf-revision must be a 40-character lowercase hex commit hash" };
+  }
   const ints = readPositiveInts(values, !launch);
   if (ints.error !== null) return { error: ints.error };
   if (ints.pid !== null && !location.loopback && !launch) {
@@ -238,7 +279,24 @@ function resolveRunInput(values: Record<string, string>, launch = false): Resolv
   };
 }
 
-function buildProvenance(values: Record<string, string>, input: RunInput): Promise<EvalProvenance> {
+/** #521: with --launch the context size is whatever the launch flags declare, so
+ * an absent one is the launched server's own choice, not a missing --ctx. */
+function launchCtxReason(launch: boolean, ctx: number | null): string | null {
+  if (!launch || ctx !== null) return null;
+  return "--launch flags declare no positive --ctx-size/-c; the launched llama-server picks its context size itself";
+}
+
+function buildProvenance(
+  values: Record<string, string>,
+  input: RunInput,
+  launch: boolean,
+): Promise<EvalProvenance> {
+  const reasons: NonNullable<ProvenanceInput["reasons"]> = {};
+  if (input.flags === null) {
+    reasons.flags = `no --flags given; the launch flags of the engine at ${input.url} are not known`;
+  }
+  const ctxReason = launchCtxReason(launch, input.ctx);
+  if (ctxReason !== null) reasons.ctx = ctxReason;
   return collectEvalProvenance(
     {
       engine: input.engine,
@@ -248,13 +306,7 @@ function buildProvenance(values: Record<string, string>, input: RunInput): Promi
       ctx: input.ctx,
       flags: input.flags,
       ...(values["--hf-revision"] !== undefined ? { hf_revision: values["--hf-revision"] } : {}),
-      ...(input.flags === null
-        ? {
-            reasons: {
-              flags: `no --flags given; the launch flags of the engine at ${input.url} are not known`,
-            },
-          }
-        : {}),
+      ...(Object.keys(reasons).length > 0 ? { reasons } : {}),
     },
     seams.provenanceReaders ?? defaultProvenanceReaders(),
   );
@@ -295,6 +347,7 @@ function hostReaders(
     pid,
     ...(seams.platform !== undefined ? { platform: seams.platform } : {}),
     ...(seams.readFile !== undefined ? { readFile: seams.readFile } : {}),
+    ...(seams.procPidRusage !== undefined ? { procPidRusage: seams.procPidRusage } : {}),
   });
   const reasons: PerfSuiteReaderReasons = { ...host.reasons };
   const readers: PerfSuiteReaders = { ...host.readers };
@@ -311,7 +364,9 @@ function printPerfTable(rows: readonly PerfRunRow[]): void {
   for (const row of rows) {
     const value = row.metric.status === "ok" ? String(row.metric.value) : "unavailable";
     const reason = row.metric.status === "unavailable" ? row.metric.reason : "";
-    process.stdout.write(`| ${row.metric_name} | ${row.metric.status} | ${value} | ${reason} |\n`);
+    process.stdout.write(
+      `| ${mdCell(row.metric_name)} | ${row.metric.status} | ${value} | ${mdCell(reason)} |\n`,
+    );
   }
 }
 
@@ -445,7 +500,8 @@ async function prepareRequestedLaunch(
 
 function provenanceRunInput(input: RunInput, spec: ModelSpec | null): RunInput {
   if (spec === null) return input;
-  return { ...input, flags: spec.extra_args ?? [] };
+  const flags = spec.extra_args ?? [];
+  return { ...input, flags, ctx: lastCtxSize(flags) };
 }
 
 function pidForRun(
@@ -469,6 +525,21 @@ function launchExitStatus(launch: LaunchHooks | null, url: string, runId: string
   return 0;
 }
 
+type ServedModelsRead = { payload: unknown } | { error: string };
+
+async function readServedModels(client: PerfEngineClientLike): Promise<ServedModelsRead> {
+  try {
+    return { payload: await client.listModels() };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+async function resolveSlotsForRun(input: RunInput, launch: boolean): Promise<SlotResolution> {
+  if (launch) return resolveLaunchSlots(input);
+  return await resolveSlots(input);
+}
+
 export async function runEvalPerf(argv: string[]): Promise<number> {
   const parsed = parsePerfArgv(argv);
   if ("error" in parsed) return fail(parsed.error);
@@ -489,7 +560,11 @@ export async function runEvalPerf(argv: string[]): Promise<number> {
   if ("error" in launchContext) return fail(launchContext.error);
 
   if (!parsed.launch) {
-    const served = servedModelIds(await client.listModels());
+    const models = await readServedModels(client);
+    if ("error" in models) {
+      return fail(`could not list the models served at ${resolved.url}: ${models.error}`);
+    }
+    const served = servedModelIds(models.payload);
     if (!served.includes(resolved.model)) {
       return fail(
         `engine at ${resolved.url} is not serving '${resolved.model}' (serving: ${served.join(", ") || "nothing"})`,
@@ -497,13 +572,9 @@ export async function runEvalPerf(argv: string[]): Promise<number> {
     }
   }
 
-  const provenance = await buildProvenance(
-    values,
-    provenanceRunInput(resolved, launchContext.spec),
-  );
-  const { slots, slotsReason } = parsed.launch
-    ? resolveLaunchSlots(resolved)
-    : await resolveSlots(resolved);
+  const runInput = provenanceRunInput(resolved, launchContext.spec);
+  const provenance = await buildProvenance(values, runInput, parsed.launch);
+  const { slots, slotsReason } = await resolveSlotsForRun(resolved, parsed.launch);
   const launchPid = pidForRun(resolved, launchContext.launch);
   const { readers: hostReadersResult, reasons: readerReasons } = hostReaders(
     resolved.url,
@@ -522,7 +593,7 @@ export async function runEvalPerf(argv: string[]): Promise<number> {
     await runner(
       db,
       buildOpts({
-        ...resolved,
+        ...runInput,
         runId,
         client,
         clock,

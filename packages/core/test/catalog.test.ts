@@ -1,4 +1,4 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import * as childProcess from "node:child_process";
 import * as os from "node:os";
 import { tmpdir } from "node:os";
@@ -20,9 +20,22 @@ import {
   repoKnown,
 } from "../src/catalog.js";
 import * as envModule from "../src/env.js";
-import { mkdtempSync, writeFileSync } from "../src/safe-fs.js";
+import { mkdtempSync, rmSync, writeFileSync } from "../src/safe-fs.js";
 import { curatedMetaFields, CuratedModel } from "../src/schemas.js";
 import { FIXTURE_DIR } from "./helpers.js";
+
+const tempDirs: string[] = [];
+
+/** mkdtemp under os.tmpdir(), removed once this file's tests finish (#870). */
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterAll(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 describe("catalog.BUILTIN_CATALOG", () => {
   const PINNED: Record<string, string> = {
@@ -32,14 +45,15 @@ describe("catalog.BUILTIN_CATALOG", () => {
     "mimo26-flash-mopd-bpw25": "b6e95d58",
   };
 
-  test("has 20 entries in the expected order", () => {
-    expect(BUILTIN_CATALOG.length).toBe(20);
+  test("has 21 entries in the expected order", () => {
+    expect(BUILTIN_CATALOG.length).toBe(21);
     expect(BUILTIN_CATALOG[0]?.id).toBe("gemma4-e4b-q8");
     expect(BUILTIN_CATALOG[11]?.id).toBe("granite41-3b-q4");
     expect(BUILTIN_CATALOG[BUILTIN_CATALOG.length - 1]?.id).toBe("mimo26-flash-mopd-bpw30");
     expect(BUILTIN_CATALOG.slice(12).map((row) => row.id)).toStrictEqual([
       "glm53-flash-aj-iq2xxs",
       "glm53-flash-a4e3s",
+      "glm53-flash-ud-iq2xxs",
       "deepseek41-flash-1017-ud-iq1s",
       "deepseek41-flash-1017-ud-iq1m",
       "deepseek41-flash-1017-gsq-rco-iq1m",
@@ -90,7 +104,7 @@ describe("catalog.readCustomCatalog", () => {
   });
 
   test("treats an explicit empty format column as legacy gguf", () => {
-    const dir = mkdtempSync(join(tmpdir(), "llamactl-catalog-"));
+    const dir = makeTempDir("llamactl-catalog-");
     const file = join(dir, "empty-format.tsv");
     writeFileSync(
       file,
@@ -103,7 +117,7 @@ describe("catalog.readCustomCatalog", () => {
   });
 
   test("parses format=mlx when explicitly present", () => {
-    const dir = mkdtempSync(join(tmpdir(), "llamactl-catalog-"));
+    const dir = makeTempDir("llamactl-catalog-");
     const file = join(dir, "mlx.tsv");
     writeFileSync(
       file,
@@ -330,7 +344,7 @@ describe("catalog candidate metadata (#515)", () => {
     }
 
     const tsv = formatCatalogTsv(BUILTIN_CATALOG);
-    const dir = mkdtempSync(join(tmpdir(), "llamactl-catalog-meta-"));
+    const dir = makeTempDir("llamactl-catalog-meta-");
     const file = join(dir, "builtin.tsv");
     writeFileSync(file, `${tsv}\n`);
 
@@ -468,7 +482,7 @@ describe("catalog candidate metadata (#515)", () => {
     expect(formatted).toBe(`${line}\tgguf`);
     expect(formatted.split("\t")).toHaveLength(8);
 
-    const dir = mkdtempSync(join(tmpdir(), "llamactl-catalog-meta-"));
+    const dir = makeTempDir("llamactl-catalog-meta-");
     const file = join(dir, "legacy-7.tsv");
     writeFileSync(file, `${line}\n`);
 
@@ -521,7 +535,7 @@ describe("catalog candidate metadata (#515)", () => {
     })}`;
     expect(parseCatalogRow!(metaLine).ok).toBe(false);
 
-    const dir = mkdtempSync(join(tmpdir(), "llamactl-catalog-meta-"));
+    const dir = makeTempDir("llamactl-catalog-meta-");
     const file = join(dir, "unavailable-no-reason.tsv");
     writeFileSync(file, `${metaLine}\n`);
 
@@ -597,14 +611,14 @@ describe("catalog candidate metadata (#515)", () => {
     expect(r.entry).toStrictEqual(full);
     expect(formatCatalogRow(r.entry)).toBe(line);
 
-    const dir = mkdtempSync(join(tmpdir(), "llamactl-catalog-meta-"));
+    const dir = makeTempDir("llamactl-catalog-meta-");
     const file = join(dir, "full-meta.tsv");
     writeFileSync(file, `${line}\n`);
     expect(readCustomCatalog(file)).toStrictEqual([full]);
   });
 
   test("meta column null/[]/primitive is skipped with warning; rest loads", () => {
-    const dir = mkdtempSync(join(tmpdir(), "llamactl-catalog-meta-"));
+    const dir = makeTempDir("llamactl-catalog-meta-");
     const file = join(dir, "bad-meta.tsv");
 
     const goodLine = formatCatalogRow({
@@ -644,7 +658,7 @@ describe("catalog candidate metadata (#515)", () => {
   });
 
   test("invalid JSON in meta column is skipped with warning; rest loads", () => {
-    const dir = mkdtempSync(join(tmpdir(), "llamactl-catalog-meta-"));
+    const dir = makeTempDir("llamactl-catalog-meta-");
     const file = join(dir, "bad-json.tsv");
 
     const goodLine = formatCatalogRow({
@@ -697,7 +711,7 @@ describe("catalog candidate metadata (#515)", () => {
       format: "gguf",
     });
 
-    const dir = mkdtempSync(join(tmpdir(), "llamactl-catalog-meta-"));
+    const dir = makeTempDir("llamactl-catalog-meta-");
     const file = join(dir, "trailing-tab.tsv");
     writeFileSync(file, `${base}\t\n`);
 
@@ -756,6 +770,8 @@ describe("catalog candidate metadata (#515)", () => {
 describe("catalog experimental candidate rows (#515)", () => {
   const GLM_REL = "GLM-5.3-Flash-AJ-GGUF/AJ-IQ2_XXS/GLM-5.3-Flash-AJ-IQ2_XXS-00001-of-00002.gguf";
   const GLM_A4E3S = "GLM-5.3-Flash-a4e3s-j2ipper/5716e483/GLM-5.3-Flash-a4e3s-00001-of-00004.gguf";
+  const GLM_UD_IQ2_XXS_REL =
+    "GLM-5.3-Flash-GGUF/UD-IQ2_XXS/GLM-5.3-Flash-UD-IQ2_XXS-00001-of-00004.gguf";
   const HALO_MINBUILD =
     "patched:ggml-org/llama.cpp@529ac893e+nsbradley88/halo-tuning@16da7de2+local-0047";
   const DS_S_REL =
@@ -771,6 +787,7 @@ describe("catalog experimental candidate rows (#515)", () => {
   const EXPERIMENTAL: readonly (readonly [string, string])[] = [
     [GLM_REL, "glm53-flash-aj-iq2xxs"],
     [GLM_A4E3S, "glm53-flash-a4e3s"],
+    [GLM_UD_IQ2_XXS_REL, "glm53-flash-ud-iq2xxs"],
     [DS_S_REL, "deepseek41-flash-1017-ud-iq1s"],
     [DS_M_NEW, "deepseek41-flash-1017-ud-iq1m"],
     [DS_GSQ_REL, "deepseek41-flash-1017-gsq-rco-iq1m"],

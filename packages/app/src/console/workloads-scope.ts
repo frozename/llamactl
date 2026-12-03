@@ -4,6 +4,9 @@
 // pure so a route change (popstate from /workloads/a to /workloads/b)
 // can be pinned without a mounted component.
 
+import type { AppRouter } from "@llamactl/remote";
+import type { inferRouterOutputs } from "@trpc/server";
+
 import type { StatusDotTone } from "@/ui";
 
 import { consoleHref } from "./router";
@@ -95,4 +98,83 @@ export function phaseTone(phase: string): StatusDotTone {
   if (phase === "Mismatch") return "warn";
   if (phase === "Unreachable" || phase === "Foreign") return "err";
   return "idle";
+}
+
+type ResidencyStatus = inferRouterOutputs<AppRouter>["residencyStatus"];
+export type WorkloadResidencyStatus = Pick<ResidencyStatus, "node" | "lifecycle" | "omlxNative"> &
+  Partial<Pick<ResidencyStatus, "leases" | "managed" | "store">>;
+
+export function residencyForNode(
+  status: WorkloadResidencyStatus | null | undefined,
+  node: string,
+): WorkloadResidencyStatus | undefined {
+  return status?.node === node ? status : undefined;
+}
+
+const residencyLabel = {
+  unavailable: "Unavailable",
+  downloaded: "Cold",
+  loading: "Loading",
+  warming: "Loading",
+  ready: "Ready",
+  draining: "Draining",
+  unloading: "Draining",
+  failed: "Failed",
+};
+
+function formatAgeMs(ms: number): string {
+  if (ms < 1000) return `${String(ms)}ms`;
+  const seconds = Math.floor(ms / 1000);
+  if (seconds < 60) return `${String(seconds)}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${String(minutes)}m ${String(seconds % 60)}s`;
+  const hours = Math.floor(minutes / 60);
+  return `${String(hours)}h ${String(minutes % 60)}m`;
+}
+
+export function residencyOperationProgress(
+  operation: { createdAtMs?: number | undefined; updatedAtMs?: number | undefined },
+  nowMs: number,
+): string {
+  const parts: string[] = [];
+  if (typeof operation.createdAtMs === "number" && Number.isFinite(operation.createdAtMs)) {
+    parts.push(`started ${formatAgeMs(Math.max(0, nowMs - operation.createdAtMs))} ago`);
+  }
+  if (typeof operation.updatedAtMs === "number" && Number.isFinite(operation.updatedAtMs)) {
+    parts.push(`last progress ${formatAgeMs(Math.max(0, nowMs - operation.updatedAtMs))} ago`);
+  }
+  return parts.length > 0 ? ` · ${parts.join(" · ")}` : "";
+}
+
+// Part of #284: the managed owner's ledger claim for this exact workload,
+// shown beside the serving-process lifecycle label so a Running PID is not
+// read as resident. Null when there is no managed section, the ledger is
+// unavailable (the overview already says so) or there is no claim.
+export function workloadManagedClaimOf(
+  status: WorkloadResidencyStatus | undefined,
+  workload: string,
+): string | null {
+  const managed = status?.managed;
+  if (managed?.ledger !== "available") return null;
+  const claim = managed.claims.find((entry) => entry.workload === workload);
+  if (claim === undefined) return null;
+  return `Managed ${claim.state} · ${claim.allocationGiB.toFixed(1)} GiB`;
+}
+
+export function workloadResidencyOf(
+  status: WorkloadResidencyStatus | undefined,
+  workload: string,
+): string {
+  const state =
+    status?.lifecycle?.status === "available"
+      ? status.lifecycle.workloads.find((row) => row.model === workload)?.state
+      : undefined;
+  const phase =
+    status?.leases?.status === "available"
+      ? status.leases.workloads.find((row) => row.workload === workload)?.phase
+      : undefined;
+  if (state === "failed") return "Failed";
+  if (phase === "draining") return "Draining";
+  if (state === undefined || (state === "ready" && phase === "unloaded")) return "Unknown";
+  return residencyLabel[state];
 }

@@ -3,13 +3,24 @@ import { basename, join } from "node:path";
 import type { EngineName } from "./engines/index.js";
 import type { ModelHostReadiness } from "./engines/types.js";
 import type { QualificationStage } from "./routing/capabilities.js";
+import type {
+  PeerDeclarationProvenanceV1,
+  PeerEmptyDeclarationInventory,
+  UnmanagedPeerInventory,
+} from "./routing/catalog.js";
 import type { ResolvedEnv } from "./types.js";
 
 import { listCatalog } from "./catalog.js";
-import { checkServingReadiness } from "./engines/lifecycle.js";
-import { modelhostPidFile, readModelHostState } from "./engines/state.js";
+import { checkServingReadiness, formatHostForUrl } from "./engines/lifecycle.js";
+import {
+  modelhostPidFile,
+  modelhostStateFile,
+  readModelHostState,
+  readPrivateOwnerTransportPid,
+} from "./engines/state.js";
 import { resolveEnv } from "./env.js";
 import {
+  isRecordedPidAlive,
   type PidIdentityDeps,
   type PidRecordQuery,
   type PidVerdict,
@@ -19,6 +30,7 @@ import {
   qualificationOverridesFileFor,
   readQualificationOverrides,
 } from "./qualification/overrides.js";
+import { selectLocalEngineReadiness } from "./residency/engine-forwarder.js";
 import { isExperimentalRoute, QUALIFICATION_LABEL } from "./routing/capabilities.js";
 import {
   existsSync,
@@ -29,7 +41,7 @@ import {
   renameSync,
   writeFileSync,
 } from "./safe-fs.js";
-import { readServerState } from "./server.js";
+import { readServerState, type ServerState } from "./server.js";
 
 export interface WorkloadKey {
   name: string;
@@ -61,6 +73,7 @@ export interface LocalRoute {
    *  modelhost sidecar, ModelRun routes from llama-server.state; both are
    *  consumed by partitionServingRoutes and the openaiProxy routing gate. */
   readiness?: ModelHostReadiness;
+  requiresOwnerTransport?: true;
 }
 
 export interface PeerSnapshot {
@@ -77,6 +90,14 @@ export interface PeerSnapshot {
      *  peer route experimental so an experimental-only id stays shadowed. */
     labels?: Record<string, string>;
   }[];
+  /** Explicit negotiated evidence, independent of legacy workload cache revisions. */
+  declaredProvenance?: PeerDeclarationProvenanceV1;
+  declaredInventory?: PeerEmptyDeclarationInventory;
+  unmanagedPeerInventory?: UnmanagedPeerInventory;
+  declarationIdentity?: string;
+  /** Retained denial evidence. It cannot create a route or authorize activation. */
+  declaredDenials?: { aliases: ReadonlySet<string>; saturated: boolean };
+
   pressure: "NORMAL" | "HIGH";
   fetchedAt: number;
 }
@@ -109,7 +130,7 @@ export interface ClusterConfigLike {
   peers: ClusterConfigPeer[];
 }
 
-const PEER_ROUTE_STALE_MS = 30_000;
+export const PEER_ROUTE_STALE_MS = 30_000;
 
 /** Resolved path of the operator's custom catalog file, honouring
  *  LOCAL_AI_CUSTOM_CATALOG_FILE then the runtime-dir default. Never reads
@@ -173,6 +194,12 @@ function endpointPortForUrl(url: URL): number {
 interface PeerAdmissionHolder {
   /** True while every admitted route for this model id is experimental. */
   experimentalOnly: boolean;
+  /** True once a route this node would actually serve for the id is in play:
+   *  any local route (local routes stay authoritative, even a degraded one)
+   *  or a peer route that is neither experimental nor degraded (#518). While
+   *  false the id is held only by routes the router demotes or excludes, so a
+   *  healthy peer is still admitted rather than shadowed. */
+  healthy: boolean;
   /** Qualification stage of the first local route for this id, inherited by
    *  unlabeled peer routes when stageByModel has no entry (#518). */
   stage?: string;
@@ -183,12 +210,15 @@ function seedPeerHolders(localRoutes: readonly LocalRoute[]): Map<string, PeerAd
   for (const route of localRoutes) {
     const holder = holders.get(route.model);
     if (holder === undefined) {
+      const experimental = isExperimentalRoute(route);
       holders.set(route.model, {
-        experimentalOnly: isExperimentalRoute(route),
+        experimentalOnly: experimental,
+        healthy: !experimental,
         ...(route.qualificationStage !== undefined ? { stage: route.qualificationStage } : {}),
       });
     } else if (!isExperimentalRoute(route)) {
       holder.experimentalOnly = false;
+      holder.healthy = true;
     }
   }
   return holders;
@@ -210,11 +240,13 @@ function sanitizePeerLabels(
 }
 
 /**
- * #518 admission: a route is admitted when no route exists for its id yet,
- * or when the id is held only by experimental routes and this route is not
- * experimental (the holder then flips to mixed). An experimental route for
- * an id with a non-experimental holder is skipped, so experimental never
- * shadows a stable route.
+ * #518 admission, evaluated on the route after its stage is set: admit when no
+ * route exists for its id yet, when the id is held only by experimental routes
+ * and this route is not experimental (the holder flips to mixed), or when the
+ * id is held only by degraded/experimental peer routes and this route is
+ * healthy (neither experimental nor degraded). So a degraded peer never
+ * shadows a healthy one, while local routes stay authoritative over every
+ * peer and one healthy peer is enough to close the id.
  */
 function admitPeerRoute(
   holders: Map<string, PeerAdmissionHolder>,
@@ -222,15 +254,37 @@ function admitPeerRoute(
 ): boolean {
   const holder = holders.get(route.model);
   const experimental = isExperimentalRoute(route);
+  const degraded = route.qualificationStage === "degraded";
   if (holder === undefined) {
-    holders.set(route.model, { experimentalOnly: experimental });
+    holders.set(route.model, {
+      experimentalOnly: experimental,
+      healthy: !experimental && !degraded,
+    });
     return true;
   }
   if (holder.experimentalOnly && !experimental) {
     holder.experimentalOnly = false;
+    holder.healthy = !degraded;
+    return true;
+  }
+  if (!holder.healthy && !experimental && !degraded) {
+    holder.healthy = true;
     return true;
   }
   return false;
+}
+
+/** Stage a peer route carries (#518): an explicit `degraded` label demotes the
+ *  peer route but never lifts an inherited experimental stage; any other
+ *  explicit label suppresses inheritance outright, so the route stays
+ *  unstageable from a peer's word alone; an unlabelled route inherits. */
+function peerRouteStage(
+  label: string | undefined,
+  inheritedStage: string | undefined,
+): string | undefined {
+  if (label === undefined) return inheritedStage;
+  if (label !== "degraded") return undefined;
+  return inheritedStage === "experimental" ? "experimental" : "degraded";
 }
 
 function peerTlsFields(peer: ClusterConfigPeer): {
@@ -245,11 +299,12 @@ function peerTlsFields(peer: ClusterConfigPeer): {
   };
 }
 
-/** Append routes for one healthy peer snapshot, admitting per #518.
- *  Unlabeled peer routes inherit a qualification stage (stageByModel first,
- *  then the first local route's stage), so a peer serving a locally
- *  experimental id stays shadowed; an explicit peer label always beats the
- *  inherited stage. */
+/** Append routes for one healthy peer snapshot, admitting per #518. The
+ *  inherited stage (stageByModel first, then the first local route's stage) is
+ *  always computed: an unlabelled peer route carries it, a `degraded` peer
+ *  label demotes to `degraded` unless the inherited stage is `experimental`
+ *  (a peer can add an exclusion, never lift one), and any other explicit peer
+ *  label suppresses the inheritance. */
 function appendPeerRoutes(
   routes: ClusterRoute[],
   holders: Map<string, PeerAdmissionHolder>,
@@ -266,11 +321,9 @@ function appendPeerRoutes(
 
   for (const workload of snapshot.workloads) {
     const labels = sanitizePeerLabels(workload.labels);
-    // An explicit peer qualification label beats any inherited stage.
-    const inherited =
-      labels?.[QUALIFICATION_LABEL] === undefined
-        ? (stageByModel?.get(workload.modelId) ?? holders.get(workload.modelId)?.stage)
-        : undefined;
+    const inheritedStage =
+      stageByModel?.get(workload.modelId) ?? holders.get(workload.modelId)?.stage;
+    const stage = peerRouteStage(labels?.[QUALIFICATION_LABEL], inheritedStage);
     const route: ClusterRoute = {
       workload: `${peer.id}:${workload.modelId}`,
       model: workload.modelId,
@@ -284,7 +337,7 @@ function appendPeerRoutes(
       targetNodeId: peer.id,
       revision: workload.revision ?? null,
       ...(labels !== undefined ? { labels } : {}),
-      ...(inherited !== undefined ? { qualificationStage: inherited } : {}),
+      ...(stage !== undefined ? { qualificationStage: stage } : {}),
     };
     if (!admitPeerRoute(holders, route)) continue;
     routes.push(route);
@@ -298,9 +351,14 @@ function appendPeerRoutes(
  * basename(rel) alias matching, so a peer advertising a basename alias of a
  * locally experimental rel does not inherit the stage; it is instead flagged
  * experimental by the peer's own `llamactl.io/qualification` label, which the
- * peer's local-routes snapshot now carries (#518). Known limitation
- * tracked by the #518 follow-up (create-proxy) alongside the legacyWinner
- * divergence documented on RouteCandidate in routing/catalog.ts.
+ * peer's local-routes snapshot now carries (#518). A peer may also advertise
+ * `llamactl.io/qualification: degraded`, which demotes its own route while
+ * never lifting an inherited experimental stage; because a degraded-only peer
+ * holder no longer closes the id, two peer routes for one id can be admitted.
+ * The legacy order (`orderedProxyRoutes` / `compareDeployments`) ranks a
+ * degraded route behind a healthy one, so the healthy peer leads; a second
+ * admitted peer route still logs a route-map collision, which keeps the
+ * healthy route.
  */
 export function listClusterRoutes(
   localRoutes: LocalRoute[],
@@ -396,6 +454,10 @@ function aliasesFromExtraArgs(extraArgs: readonly string[] | undefined): string[
   return out;
 }
 
+export function modelRunRouteAliases(state: Pick<ServerState, "rel" | "extraArgs">): string[] {
+  return [...new Set([state.rel, ...aliasesFromExtraArgs(state.extraArgs)].filter(Boolean))];
+}
+
 /**
  * Routes for a trusted ModelHost in this workload dir, or null when the
  * state sidecar no longer describes the recorded pid (caller falls through
@@ -424,6 +486,7 @@ function modelHostRoutesForDir(
       engine: state.engine,
       kind: "ModelHost",
       pid: hostPid,
+      ...(state.requiresOwnerTransport === true ? ({ requiresOwnerTransport: true } as const) : {}),
       ...(state.readiness !== undefined ? { readiness: state.readiness } : {}),
     });
   }
@@ -439,29 +502,28 @@ function modelRunRoutesForDir(
 ): LocalRoute[] {
   if (verdict === "dead" || verdict === "reused") return [];
   const state = readServerState({ name }, resolved);
-  if (!state?.rel || !state.host) return [];
+  if (
+    !state?.rel ||
+    !state.host ||
+    state.pid !== runPid ||
+    state.publicationPending !== undefined
+  ) {
+    return [];
+  }
   // Route by the model rel AND any `--alias` the server advertises. The
   // server reports its alias (not the rel) on /v1/models, so peer snapshots
   // and clients that use the alias must resolve to a real route rather than
   // falling through to the node's default endpoint (wrong model).
-  const models = [state.rel, ...aliasesFromExtraArgs(state.extraArgs)];
-  const seen = new Set<string>();
-  const out: LocalRoute[] = [];
-  for (const model of models) {
-    if (!model || seen.has(model)) continue;
-    seen.add(model);
-    out.push({
-      workload: name,
-      model,
-      host: state.host,
-      port: Number(state.port),
-      engine: "llamacpp",
-      kind: "ModelRun",
-      pid: runPid,
-      ...(state.readiness !== undefined ? { readiness: state.readiness } : {}),
-    });
-  }
-  return out;
+  return modelRunRouteAliases(state).map((model) => ({
+    workload: name,
+    model,
+    host: state.host,
+    port: Number(state.port),
+    engine: "llamacpp",
+    kind: "ModelRun",
+    pid: runPid,
+    ...(state.readiness !== undefined ? { readiness: state.readiness } : {}),
+  }));
 }
 
 interface DirPidRecords {
@@ -521,6 +583,65 @@ export function listLocalRoutes(
   );
 }
 
+type LocalEngineIdentity = Pick<LocalRoute, "workload" | "kind" | "pid" | "engine"> & {
+  startedAt: string;
+};
+
+export function identifyLocalEngineAtTarget(
+  target: string,
+  resolved: ResolvedEnv,
+): LocalEngineIdentity | undefined {
+  const endpoint = new URL(target);
+  if (endpoint.protocol !== "http:") return undefined;
+  const port = endpointPortForUrl(endpoint);
+  const matches = listLocalRoutes(resolved).filter(
+    (route) => formatHostForUrl(route.host) === endpoint.hostname && route.port === port,
+  );
+  const first = matches[0];
+  // An engine can advertise several aliases on one endpoint.
+  if (
+    first === undefined ||
+    matches.some(
+      (route) =>
+        route.workload !== first.workload || route.kind !== first.kind || route.pid !== first.pid,
+    )
+  ) {
+    return undefined;
+  }
+  const key = { name: first.workload };
+  const records = dirPidRecords(workloadRuntimeRoot(resolved), first.workload, resolved);
+  const record = first.kind === "ModelHost" ? records.host : records.run;
+  const state =
+    first.kind === "ModelHost" ? readModelHostState(key, resolved) : readServerState(key, resolved);
+  if (
+    record?.pid !== first.pid ||
+    state?.pid !== first.pid ||
+    formatHostForUrl(state.host) !== endpoint.hostname ||
+    Number(state.port) !== port ||
+    !Number.isFinite(Date.parse(state.startedAt)) ||
+    !isRecordedPidAlive(record.recordPath, record.pid)
+  ) {
+    return undefined;
+  }
+  return {
+    workload: first.workload,
+    kind: first.kind,
+    pid: first.pid,
+    engine: first.engine,
+    startedAt: state.startedAt,
+  };
+}
+
+function checkLocalRouteReadiness(
+  route: LocalRoute,
+  readiness: ModelHostReadiness,
+  opts: { fetch?: typeof globalThis.fetch; timeoutMs?: number },
+): Promise<boolean> {
+  const fetch = selectLocalEngineReadiness(route, readiness.path);
+  if (fetch === null) return Promise.resolve(false);
+  return checkServingReadiness(route, readiness, fetch === undefined ? opts : { ...opts, fetch });
+}
+
 /**
  * Partition local routes by declared serving readiness (#220). Routes
  * without a readiness declaration are ready with no I/O; declared probes
@@ -537,7 +658,7 @@ export async function partitionServingRoutes(
   const probes = new Map<string, Promise<boolean>>();
   for (const route of routes) {
     if (route.readiness === undefined || probes.has(keyOf(route))) continue;
-    probes.set(keyOf(route), checkServingReadiness(route, route.readiness, opts));
+    probes.set(keyOf(route), checkLocalRouteReadiness(route, route.readiness, opts));
   }
   const keys = [...probes.keys()];
   const verdicts = await Promise.all(probes.values());
@@ -592,6 +713,23 @@ export function listWorkloadDirs(resolved: ResolvedEnv = resolveEnv()): string[]
   // readdir order is filesystem-defined (hash order on ext4, creation order
   // on tmpfs); sort so callers' messages and picks are deterministic.
   return out.sort();
+}
+
+/** Check the launch record even if serving-route metadata is unavailable. */
+export function listPrivateOwnerTransportWorkloads(
+  resolved: ResolvedEnv = resolveEnv(),
+  deps?: PidIdentityDeps,
+): string[] {
+  const candidates = listWorkloadDirs(resolved).flatMap((name) => {
+    const recordPath = modelhostStateFile(resolved, { name });
+    const pid = readPrivateOwnerTransportPid(recordPath);
+    return pid === null ? [] : [{ name, recordPath, pid }];
+  });
+  const verdicts = verifyPidFiles(candidates, deps);
+  return candidates.flatMap(({ name, recordPath }) => {
+    const verdict = verdicts.get(recordPath);
+    return verdict === "dead" || verdict === "reused" ? [] : [name];
+  });
 }
 
 export type MigrationResult =

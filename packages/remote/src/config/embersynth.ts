@@ -169,13 +169,33 @@ const DEFAULT_CAPABILITIES_BY_PROVIDER: Record<string, string[]> = {
 /**
  * Best bench record (highest gen_ts) for a given agent machine. Used
  * to steer embersynth's priority + optimization metadata toward the
- * fastest local node.
+ * fastest local node. A healthy row outranks a degraded one
+ * regardless of gen_ts (#518).
  */
 interface BenchSummary {
   genTps: number;
   /** Parsed context window from the bench record's ctx field. */
   contextWindow: number | null;
   rel: string;
+  /** Set only when the winning row's rel is a degraded rel (#518). */
+  degraded?: true;
+}
+
+/** Strict `>` so a tie keeps the earlier row, as the single-best scorer did. */
+function fasterOf(candidate: BenchSummary, current: BenchSummary | null): BenchSummary {
+  return current === null || candidate.genTps > current.genTps ? candidate : current;
+}
+
+/** Row → summary, or null when the row carries no usable gen_ts signal. */
+function benchSummaryForRow(r: BenchHistoryEntry): BenchSummary | null {
+  const gen = Number.parseFloat(r.gen_ts);
+  if (!Number.isFinite(gen) || gen <= 0) return null;
+  const ctxNum = Number.parseInt(r.ctx, 10);
+  return {
+    genTps: gen,
+    contextWindow: Number.isFinite(ctxNum) && ctxNum > 0 ? ctxNum : null,
+    rel: r.rel,
+  };
 }
 
 function summarizeBenchForMachine(
@@ -183,23 +203,24 @@ function summarizeBenchForMachine(
   machine: string,
   stages: ReadonlyMap<string, string>,
 ): BenchSummary | null {
-  let best: BenchSummary | null = null;
+  let bestHealthy: BenchSummary | null = null;
+  let bestDegraded: BenchSummary | null = null;
   for (const r of rows) {
     // #518: the bench scorer must never pick an experimental rel as a fusion
     // node's modelId, because that becomes an implicit pin under every
     // fusion-* profile, including the private-first task-kind fallback.
-    if (r.machine !== machine || stages.get(r.rel) === "experimental") continue;
-    const gen = Number.parseFloat(r.gen_ts);
-    if (!Number.isFinite(gen) || gen <= 0) continue;
-    if (best && gen <= best.genTps) continue;
-    const ctxNum = Number.parseInt(r.ctx, 10);
-    best = {
-      genTps: gen,
-      contextWindow: Number.isFinite(ctxNum) && ctxNum > 0 ? ctxNum : null,
-      rel: r.rel,
-    };
+    const stage = stages.get(r.rel);
+    if (r.machine !== machine || stage === "experimental") continue;
+    const summary = benchSummaryForRow(r);
+    if (!summary) continue;
+    // #518: a degraded rel is a demotion, not an exclusion. It never becomes a
+    // fusion node's modelId while a healthy bench row exists for the machine,
+    // which matches legacyQualificationTier in
+    // packages/core/src/routing/capabilities.ts.
+    if (stage === "degraded") bestDegraded = fasterOf(summary, bestDegraded);
+    else bestHealthy = fasterOf(summary, bestHealthy);
   }
-  return best;
+  return bestHealthy ?? (bestDegraded === null ? null : { ...bestDegraded, degraded: true });
 }
 
 /**
@@ -215,6 +236,16 @@ function priorityFromGenTps(genTps: number): number {
   return 8;
 }
 
+/**
+ * Priority for a fusion node whose modelId fell back to a degraded rel. It
+ * sits behind every healthy bench band (1-8) and the unbenched default 5, and
+ * ahead of the sirius cloud default 10, so the preferLowerPriority profiles
+ * (auto, fast, private-first) prefer any node serving a healthy model. Part of
+ * #518; the per-route demotion is legacyQualificationTier in
+ * packages/core/src/routing/capabilities.ts.
+ */
+const DEGRADED_NODE_PRIORITY = 9;
+
 function agentToEmbersynthNode(
   node: ClusterNode,
   token: string,
@@ -224,7 +255,12 @@ function agentToEmbersynthNode(
     node.endpoint === LOCAL_NODE_ENDPOINT
       ? "http://127.0.0.1:8080"
       : node.endpoint.replace(/\/$/, "");
-  const priority = benchSummary ? priorityFromGenTps(benchSummary.genTps) : 5;
+  const priority =
+    benchSummary === null
+      ? 5
+      : benchSummary.degraded === true
+        ? DEGRADED_NODE_PRIORITY
+        : priorityFromGenTps(benchSummary.genTps);
   const optimization = benchSummary?.contextWindow
     ? { contextWindow: benchSummary.contextWindow }
     : undefined;

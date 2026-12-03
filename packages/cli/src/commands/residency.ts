@@ -5,19 +5,26 @@
 // memory budget, node-local residency store, lifecycle rows, lease/drain state,
 // bound sessions, the advisory idle-eviction window and the read-only ranking
 // read-out (resident set and drain charges as the unified proxy's ranker sees
-// them); it never wakes a model and never mutates. plan is the read-only
+// them) plus, per oMLX host, the serving process's native/process-fallback/
+// unknown mode; it never wakes a model and never mutates. plan is the read-only
 // dry-run profile switch: it routes one residencyPlan.query and renders budget
 // source, victims, replacements, protected workloads or a refusal reason; a
 // refusal is a successful dry-run answer and exits 0, never starting, stopping,
-// loading or writing the store.
+// loading or writing the store. profiles is the read-only manifest read-out of
+// the declared --to targets: it lists each residency profile's members (with
+// their protected/disabled flags), the pinned workloads and any duplicate
+// workload names on the node, without ever opening the store.
 // apply-profile is the dry-run-by-default profile switch (wired: it records an
 // operation and stops/starts workloads when run with --execute --yes).
 // cancel-operation requests an abort of one of those in-flight switches by
-// operationId; it is process-local and destructive. force-unload is the other
-// deliberate mutation here: it drives a workload through
+// operationId; it is process-local and destructive. With --dry-run it instead
+// sends one read-only residencyCancelOperationPreview query and never aborts.
+// force-unload is the other deliberate mutation here: it drives a workload through
 // the lease fence, revoking active leases and auditing any revocation as an
 // operator override (an idle unload, with no leases held, writes no lease audit
-// row). evict-idle is the operator-initiated idle eviction (#519): dry by
+// row). With --dry-run, force-unload instead sends one read-only
+// residencyForceUnloadPreview query and never revokes, releases or stops.
+// evict-idle is the operator-initiated idle eviction (#519): dry by
 // default (one residencyEvictIdle query), and with --yes it stamps the durable
 // idle hold on each targeted LOCAL manifest before the fenced stop, keeping it
 // only on rows that come back evicted; release-idle clears that hold. Workloads
@@ -31,7 +38,11 @@ import type { NodeClient, noderunSchema } from "@llamactl/remote";
 
 import { workloadReconciler, workloadStore } from "@llamactl/remote";
 
-import { getGlobals, getNodeClientByName } from "../dispatcher.js";
+import {
+  getAuthenticatedAgentClientByName,
+  getGlobals,
+  getNodeClientByName,
+} from "../dispatcher.js";
 import { required } from "../required.js";
 import { formatResidencyKnobs } from "./noderun-helpers.js";
 import { withNodeQueryDeadline } from "./workload.js";
@@ -39,19 +50,24 @@ import { withNodeQueryDeadline } from "./workload.js";
 const USAGE = `Usage: llamactl residency <subcommand>
 
 Subcommands:
-  status --node <name> [--json]   Read-only residency status: NodeRun policy, memory budget, the serving process's residency store, its per-model lifecycle rows and exclusive-group violations, its per-workload lease/drain state, its bound sessions (refs, idle-timeout expiry), the advisory idle-eviction window, and the read-only ranking read-out (resident preference, resident set and drain charges). Never wakes a model or mutates state.
+  status --node <name> [--json [--include-generations]]   Read-only residency status: NodeRun policy, memory budget, the serving process's residency store, its per-model lifecycle rows and exclusive-group violations, its per-workload lease/drain state, its bound sessions (refs, idle-timeout expiry), the advisory idle-eviction window, and the read-only ranking read-out (resident preference, resident set and drain charges). Never wakes a model or mutates state. With --include-generations, the JSON includes verified generations from a managed owner.
   plan --node <name> --to <profile> [--from <profile>] [--json]   Read-only dry-run profile switch: budget source, victims, replacements, protected workloads or refusal. Never starts, stops, loads or writes the store.
-  apply-profile --node <name> --to <profile> [--from <profile>] [--json]   Dry-run by default: plan and report the profile switch without touching the store. Add --execute --yes to run the switch for real (stops and starts workloads, records an operation).
-  cancel-operation <operationId> --yes [--node <name>] [--json]   Request an abort of an in-flight profile switch started by apply-profile --execute --yes in the process serving <node> (an agent serve process); it stops before its next step boundary. Process-local: a switch run in-process by a local-endpoint CLI invocation cannot be cancelled from another CLI invocation. Requires --yes.
-  force-unload <workload> --reason <text> --yes [--node <name>] [--json]   Operator override of the stop fence: revoke active leases (audited as an operator override), then stop the workload. Destructive; requires --yes. Reports the released session ids when a session registry is installed.
+  profiles --node <name> [--json]   Read-only listing of declared residency profiles (the --to targets for plan/apply-profile), their members (protected/disabled), pinned workloads and duplicate names. Manifests only; never reads the store, wakes a model or mutates.
+  apply-profile --node <name> --to <profile> [--from <profile>] [--managed] [--json]   Dry-run by default. Use --managed on a managed owner. Add --execute --yes to run the switch and record an operation.
+  load <workload> --node <name> [--execute --yes] [--json]   Preview loading an enabled workload on its managed owner. Execution uses the owner admission and readiness gates.
+  unload <workload> --node <name> [--wait-seconds <1-60>] [--execute --yes] [--json]   Preview stopping an idle, unprotected workload on its managed owner. A wait drains active leases before stopping. Execution leaves the desired manifest enabled, so eligible workloads can load again.
+  cancel-operation <operationId> --yes [--node <name>] [--json] [--dry-run]   Request an abort of an in-flight profile switch started by apply-profile --execute --yes in the process serving <node> (an agent serve process); it stops before its next step boundary. Process-local: a switch run in-process by a local-endpoint CLI invocation cannot be cancelled from another CLI invocation. Requires --yes. Add --dry-run (in place of --yes) for a read-only preview via one residencyCancelOperationPreview query: what the cancel would answer (would-request-cancel / not-found / already-terminal / not-owned-by-this-process); it never delivers the abort.
+  force-unload <workload> --reason <text> --yes [--node <name>] [--json] [--dry-run]   Operator override of the stop fence: revoke active leases (audited as an operator override), then stop the workload. Destructive; requires --yes. Reports the released session ids when a session registry is installed. Add --dry-run (in place of --yes) for a read-only preview via one residencyForceUnloadPreview query: the lease ids it would revoke and the session ids it would release; it never revokes, releases or stops.
   evict-idle --node <name> [--yes] [--json]   Operator-initiated idle eviction: dry by default (one residencyEvictIdle query reports the window and which residents would be evicted). Add --yes to stamp the durable idle hold on each targeted local manifest and run the fenced stop, keeping the hold only on workloads that come back evicted. Workloads with no local manifest are reported skipped (NotHeld) and never targeted. Destructive with --yes.
   release-idle <workload> [--json]   Clear the durable idle hold from a local ModelRun or ModelHost manifest so the reconciler may start it again. Reports whether the hold was released, absent, or the manifest does not exist.
-  release-session <sessionId> --yes [--force] [--node <name>] [--json]   Operator release of one session binding by id: drops only the binding; the DF-05 leases of in-flight requests stay held, so LeasesActive still fences their stop. An idle binding drops; an in-flight binding refuses unless --force is given. Requires --yes.
+  release-session <sessionId> --yes [--force] [--node <name>] [--json] [--dry-run]   Operator release of one session binding by id: drops only the binding; the DF-05 leases of in-flight requests stay held, so LeasesActive still fences their stop. An idle binding drops; an in-flight binding refuses unless --force is given. Requires --yes. Add --dry-run (in place of --yes) for a read-only preview via one residencyReleaseSessionPreview query: what the release would answer (released / SessionInFlight / SessionNotFound / Unavailable / SessionsUnknown); it never drops the binding.
 
 Example:
   llamactl residency status --node <name> [--json]
+  llamactl residency status --node <name> --json --include-generations
   llamactl residency plan --node <name> --to <profile> [--json]
-  llamactl residency apply-profile --node <name> --to <profile> [--from <profile>] [--execute --yes]
+  llamactl residency profiles --node <name> [--json]
+  llamactl residency apply-profile --node <name> --to <profile> [--from <profile>] [--managed] [--execute --yes]
   llamactl residency cancel-operation <operationId> --yes
   llamactl residency force-unload <workload> --reason <text> --yes
   llamactl residency evict-idle --node <name> [--yes] [--json]
@@ -63,16 +79,36 @@ export type ResidencyStatusView = Awaited<ReturnType<NodeClient["residencyStatus
 
 export type ResidencyPlanView = Awaited<ReturnType<NodeClient["residencyPlan"]["query"]>>;
 
+export type ResidencyProfilesView = Awaited<ReturnType<NodeClient["residencyProfiles"]["query"]>>;
+
 export type ResidencyForceUnloadView = Awaited<
   ReturnType<NodeClient["residencyForceUnload"]["mutate"]>
 >;
 
-export type ResidencyApplyProfileView = Awaited<
-  ReturnType<NodeClient["residencyApplyProfile"]["mutate"]>
+export type ResidencyForceUnloadPreviewView = Awaited<
+  ReturnType<NodeClient["residencyForceUnloadPreview"]["query"]>
 >;
+
+type ResidencyApplyProfileRefusalView = {
+  reason: string;
+  detail: string;
+  retryAfterMs?: number;
+  workloads?: string[];
+};
+
+export type ResidencyApplyProfileView = Omit<
+  Awaited<ReturnType<NodeClient["residencyApplyProfile"]["mutate"]>>,
+  "refusal"
+> & {
+  refusal?: ResidencyApplyProfileRefusalView;
+};
 
 export type ResidencyCancelOperationView = Awaited<
   ReturnType<NodeClient["residencyCancelOperation"]["mutate"]>
+>;
+
+export type ResidencyCancelOperationPreviewView = Awaited<
+  ReturnType<NodeClient["residencyCancelOperationPreview"]["query"]>
 >;
 
 // #519 evict-idle view: tRPC strips `| undefined` from optional row fields, so
@@ -90,8 +126,14 @@ type EvictIdleRow = {
   detail?: string;
 };
 type EvictIdleResult =
-  | { ok: false; reason: string }
-  | { ok: true; dryRun: boolean; windowSeconds: number; rows: EvictIdleRow[] };
+  | { ok: false; reason: string; knobScopeWarnings?: string[] | undefined }
+  | {
+      ok: true;
+      dryRun: boolean;
+      windowSeconds: number;
+      rows: EvictIdleRow[];
+      knobScopeWarnings?: string[] | undefined;
+    };
 
 // #519 ranking view: an agent older than the cooldown/tier read-out omits
 // cooldownCharged/drainTier/degradedTier/loadCredited even though the
@@ -128,6 +170,10 @@ export type ResidencyReleaseSessionView = Awaited<
   ReturnType<NodeClient["residencyReleaseSession"]["mutate"]>
 >;
 
+export type ResidencyReleaseSessionPreviewView = Awaited<
+  ReturnType<NodeClient["residencyReleaseSessionPreview"]["query"]>
+>;
+
 export interface ResidencyDeps {
   getNodeClientByName?: typeof getNodeClientByName;
   workloadsDir?: string;
@@ -143,12 +189,42 @@ type ResidencyRenderInput = Omit<ResidencyStatusView, "policy" | "ranking"> & {
   ranking?: RankingSectionRender;
 };
 
+function pushWarningLines(lines: string[], warnings: readonly string[] | undefined): void {
+  if (warnings !== undefined && warnings.length > 0) {
+    for (const w of warnings) {
+      lines.push(`Warning:    ${w}`);
+    }
+  }
+}
+
+// #284 (DF-11): build the age suffix for a nonterminal operation row. Each
+// field is appended independently: "started" when createdAtMs is a finite
+// number and "last progress" when updatedAtMs is a finite number. When
+// neither is, it returns the empty string so older agents without
+// timestamps render the same line as before (Part of #284).
+function nonterminalProgressSuffix(
+  op: { createdAtMs?: number; updatedAtMs?: number },
+  nowMs: number,
+): string {
+  const parts: string[] = [];
+  if (typeof op.createdAtMs === "number" && Number.isFinite(op.createdAtMs)) {
+    parts.push(`started ${formatMs(Math.max(0, nowMs - op.createdAtMs))} ago`);
+  }
+  if (typeof op.updatedAtMs === "number" && Number.isFinite(op.updatedAtMs)) {
+    parts.push(`last progress ${formatMs(Math.max(0, nowMs - op.updatedAtMs))} ago`);
+  }
+  return parts.length > 0 ? `  ${parts.join("  ")}` : "";
+}
+
 export function renderResidencyStatus(s: ResidencyRenderInput, nowMs: number = Date.now()): string {
   const lines: string[] = [];
   lines.push(`Node:       ${s.node}`);
   lines.push(`NodeRun:    ${s.nodeRun.present ? "present" : "absent"}`);
   lines.push(`Policy:     ${s.policy.present ? JSON.stringify(s.policy.residency) : "none"}`);
   pushEffectivePolicyLine(lines, s.effectivePolicy);
+  pushWarningLines(lines, s.knobScopeWarnings);
+  pushWarningLines(lines, s.invalidNodeRunWarnings);
+  pushWarningLines(lines, s.inertKnobWarnings);
   lines.push(`Budget:     ${s.budget.memoryGiB.toFixed(1)} GiB (source: ${s.budget.source})`);
   if (!s.store.present) {
     lines.push(`Store:      not present at ${s.store.path} (scope: serving-process)`);
@@ -158,21 +234,43 @@ export function renderResidencyStatus(s: ResidencyRenderInput, nowMs: number = D
     lines.push(`Store:      ${s.store.path} (scope: serving-process)`);
     lines.push(`Nonterminal: ${String(s.store.nonterminalCount)}`);
     for (const op of s.store.nonterminal) {
+      const suffix = nonterminalProgressSuffix(op, nowMs);
       lines.push(
-        `  ${op.operationId}  ${op.model}  ${op.phase} -> ${op.targetState}  ${op.reservationGiB.toFixed(1)} GiB`,
+        `  ${op.operationId}  ${op.model}  ${op.phase} -> ${op.targetState}  ${op.reservationGiB.toFixed(1)} GiB${suffix}`,
       );
     }
   }
   pushLifecycleLines(lines, s.lifecycle);
+  pushOmlxNativeLines(lines, s.omlxNative);
   pushIdleEvictionLines(lines, s.idleEviction, nowMs);
   pushSwitchGateLines(lines, s.switchGates, nowMs);
   pushRankingLines(lines, s.ranking, nowMs);
+  pushManagedLines(lines, s.managed);
   pushLeaseLines(lines, s.leases);
   pushSessionLines(lines, s.sessions);
   lines.push(
     `Note:       store is the serving process's node-local store, not ${s.node}'s coordinator state`,
   );
   return lines.join("\n") + "\n";
+}
+
+function pushManagedLines(lines: string[], managed: ResidencyRenderInput["managed"]): void {
+  if (managed === undefined) return;
+  const { profile, budgetGiB, claims, execution } = managed;
+  const selected = profile.kind === "selected" ? profile.profile : profile.kind;
+  const budget = budgetGiB === null ? "unknown" : `${budgetGiB.toFixed(1)} GiB`;
+  lines.push(
+    `Managed:    ${managed.ownerNodeId} · ${selected} · ledger ${managed.ledger} · ${budget}`,
+  );
+  for (const claim of claims) {
+    const hold = claim.inferenceHold === undefined ? "" : `  inference hold ${claim.inferenceHold}`;
+    lines.push(`  ${claim.workload}  ${claim.state}  ${claim.allocationGiB.toFixed(1)} GiB${hold}`);
+  }
+  for (const group of execution ?? []) {
+    lines.push(
+      `  ${group.group}  ${String(group.executing)} active  ${String(group.queued)} queued${group.fenced ? "  fenced" : ""}`,
+    );
+  }
 }
 
 function pushLifecycleLines(lines: string[], lifecycle: ResidencyRenderInput["lifecycle"]): void {
@@ -197,6 +295,27 @@ function pushLifecycleLines(lines: string[], lifecycle: ResidencyRenderInput["li
   }
   for (const v of lifecycle.exclusiveViolations) {
     lines.push(`Exclusive:  violation in ${v.group}: ${v.members.join(", ")}`);
+  }
+}
+
+// #284: the serving process's per-oMLX-host capability read-out. A host on the
+// native contract needs no explanation; a process-fallback or unknown host
+// carries the reason and/or the HTTP status that decided its mode.
+function pushOmlxNativeLines(lines: string[], native: ResidencyRenderInput["omlxNative"]): void {
+  if (native === undefined || native.workloads.length === 0) {
+    return;
+  }
+  lines.push(
+    `Native:     ${String(native.workloads.length)} oMLX host(s) (scope: ${native.scope})`,
+  );
+  for (const w of native.workloads) {
+    const parts: string[] = [];
+    if (w.mode !== "native") {
+      if (w.reason !== null) parts.push(w.reason);
+      if (w.httpStatus !== null) parts.push(`HTTP ${String(w.httpStatus)}`);
+    }
+    const suffix = parts.length === 0 ? "" : ` (${parts.join(", ")})`;
+    lines.push(`  ${w.workload}  ${w.endpoint}  ${w.mode}${suffix}`);
   }
 }
 
@@ -443,32 +562,47 @@ function formatMs(ms: number): string {
   return `${String(hours)}h ${String(minutes % 60)}m`;
 }
 
-type StatusFlags = { json: boolean; node: string | undefined } | { exit: number };
+export function formatRefusalRetry(retryAfterMs: number | null | undefined): string | null {
+  if (typeof retryAfterMs !== "number" || !Number.isFinite(retryAfterMs) || retryAfterMs < 0) {
+    return null;
+  }
+  return formatMs(Math.ceil(retryAfterMs));
+}
+
+type StatusFlags =
+  | { json: boolean; node: string | undefined; includeGenerations: boolean }
+  | { exit: number };
 
 function parseStatusArgs(args: string[]): StatusFlags {
   let json = false;
+  let includeGenerations = false;
   let node: string | undefined;
   let i = 0;
   while (i < args.length) {
     const arg = required(args[i]);
-    if (arg === "--json") {
-      json = true;
-      i += 1;
-      continue;
-    }
-    if (arg === "-h" || arg === "--help") {
-      process.stdout.write(USAGE);
-      return { exit: 0 };
-    }
-    if (arg === "--node") {
-      const value = args[i + 1];
-      if (value === undefined) {
-        process.stderr.write("residency status: --node requires a value\n");
-        return { exit: 1 };
+    switch (arg) {
+      case "--json":
+        json = true;
+        i += 1;
+        continue;
+      case "--include-generations":
+        includeGenerations = true;
+        i += 1;
+        continue;
+      case "-h":
+      case "--help":
+        process.stdout.write(USAGE);
+        return { exit: 0 };
+      case "--node": {
+        const value = args[i + 1];
+        if (value === undefined) {
+          process.stderr.write("residency status: --node requires a value\n");
+          return { exit: 1 };
+        }
+        node = value;
+        i += 2;
+        continue;
       }
-      node = value;
-      i += 2;
-      continue;
     }
     if (arg.startsWith("--node=")) {
       node = arg.slice("--node=".length);
@@ -478,7 +612,11 @@ function parseStatusArgs(args: string[]): StatusFlags {
     process.stderr.write(`residency status: unknown argument ${arg}\n`);
     return { exit: 1 };
   }
-  return { json, node };
+  if (includeGenerations && !json) {
+    process.stderr.write("residency status: --include-generations requires --json\n");
+    return { exit: 1 };
+  }
+  return { json, node, includeGenerations };
 }
 
 async function runResidencyStatus(args: string[], deps: ResidencyDeps): Promise<number> {
@@ -495,7 +633,11 @@ async function runResidencyStatus(args: string[], deps: ResidencyDeps): Promise<
   }
   try {
     const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
-    const status = await withNodeQueryDeadline(node, () => client.residencyStatus.query({ node }));
+    const status = await withNodeQueryDeadline(node, () =>
+      client.residencyStatus.query(
+        parsed.includeGenerations ? { node, includeGenerations: true } : { node },
+      ),
+    );
     if (parsed.json) {
       process.stdout.write(`${JSON.stringify(status, null, 2)}\n`);
       return 0;
@@ -516,6 +658,95 @@ function joinPlanList(items: readonly string[]): string {
   return items.length === 0 ? "none" : items.join(", ");
 }
 
+function renderPlanInFlightLines(plan: ResidencyPlanView): string[] {
+  const id = plan.inFlightOperationId;
+  if (typeof id === "string" && id !== "") {
+    return [renderResidencyPlanLabel("InFlight:", id)];
+  }
+  return [];
+}
+
+function formatPlanStep(step: ResidencyPlanView["steps"][number], index: number): string {
+  let line = `  ${String(index + 1)}. ${step.kind}`;
+  if (Array.isArray(step.workloads) && step.workloads.length > 0) {
+    line += ` ${step.workloads.join(", ")}`;
+  }
+  if (typeof step.freedGiB === "number" && Number.isFinite(step.freedGiB)) {
+    line += ` (frees ${step.freedGiB.toFixed(1)} GiB)`;
+  }
+  if (typeof step.reservationGiB === "number" && Number.isFinite(step.reservationGiB)) {
+    line += ` (reserves ${step.reservationGiB.toFixed(1)} GiB)`;
+  }
+  if (typeof step.profile === "string" && step.profile !== "") {
+    line += ` -> ${step.profile}`;
+  }
+  return line;
+}
+
+function renderPlanStepLines(steps: ResidencyPlanView["steps"]): string[] {
+  if (!Array.isArray(steps) || steps.length === 0) {
+    return [];
+  }
+  return ["Steps:", ...steps.map((step, i) => formatPlanStep(step, i))];
+}
+
+function renderPlanReservationLines(plan: ResidencyPlanView): string[] {
+  // No store property at all (older agent omits it).
+  if (plan.store === undefined) {
+    return [];
+  }
+  // Store does not apply to this node — skip the block entirely.
+  if (plan.storeAppliesToNode === false) {
+    return [];
+  }
+  const store = plan.store;
+  // Unreadable store: the refusal detail already names the error.
+  if ("error" in store) {
+    return [];
+  }
+  // Store file absent.
+  if (!store.present) {
+    return [renderResidencyPlanLabel("Reservations:", "none (no residency store)")];
+  }
+  // Readable store with no pending operations.
+  if (store.nonterminalCount === 0 && store.nonterminal.length === 0) {
+    return [renderResidencyPlanLabel("Reservations:", "none")];
+  }
+  // Readable store with pending nonterminal operations.
+  const lines: string[] = [
+    renderResidencyPlanLabel("Reservations:", `${String(store.nonterminalCount)} pending`),
+  ];
+  for (const row of store.nonterminal) {
+    const reservationGiB = row.reservationGiB;
+    const gib =
+      typeof reservationGiB === "number" && Number.isFinite(reservationGiB)
+        ? `${reservationGiB.toFixed(1)} GiB`
+        : "unknown GiB";
+    lines.push(`  ${row.operationId}  ${row.model}  ${row.phase} -> ${row.targetState}  ${gib}`);
+  }
+  return lines;
+}
+
+function renderPlanDeadlineLines(plan: ResidencyPlanView): string[] {
+  // Only on ok, non-noop plans with a valid deadline.
+  if (
+    plan.ok &&
+    !plan.noop &&
+    typeof plan.deadlineMs === "number" &&
+    Number.isFinite(plan.deadlineMs)
+  ) {
+    return [renderResidencyPlanLabel("Deadline:", new Date(plan.deadlineMs).toISOString())];
+  }
+  return [];
+}
+
+// Part of #519: both advisory lists print as `Warning:` lines under `Budget:`,
+// knob-scope first so the mis-scoped knob reads before the knob it makes inert.
+function renderPlanWarningLines(plan: ResidencyPlanView): string[] {
+  const warnings = [...(plan.knobScopeWarnings ?? []), ...(plan.inertKnobWarnings ?? [])];
+  return warnings.map((w) => renderResidencyPlanLabel("Warning:", w));
+}
+
 export function renderResidencyPlan(
   req: { node: string; to: string; from: string | null },
   plan: ResidencyPlanView,
@@ -533,7 +764,10 @@ export function renderResidencyPlan(
         `${plan.budget.memoryGiB.toFixed(1)} GiB (source: ${plan.budget.source})`,
       ),
     );
+    lines.push(...renderPlanWarningLines(plan));
   }
+  lines.push(...renderPlanInFlightLines(plan));
+  lines.push(...renderPlanReservationLines(plan));
   if (plan.ok) {
     lines.push(renderResidencyPlanLabel("Result:", plan.noop ? "ok (noop)" : "ok"));
     lines.push(renderResidencyPlanLabel("Victims:", joinPlanList(plan.victims)));
@@ -544,6 +778,8 @@ export function renderResidencyPlan(
     lines.push(renderResidencyPlanLabel("Before:", `${plan.beforeGiB.toFixed(1)} GiB`));
     lines.push(renderResidencyPlanLabel("After:", `${plan.afterGiB.toFixed(1)} GiB`));
     lines.push(renderResidencyPlanLabel("Peak:", `${plan.peakGiB.toFixed(1)} GiB`));
+    lines.push(...renderPlanStepLines(plan.steps));
+    lines.push(...renderPlanDeadlineLines(plan));
     if (plan.storeAppliesToNode === false) {
       lines.push(
         renderResidencyPlanLabel(
@@ -556,6 +792,10 @@ export function renderResidencyPlan(
     lines.push(renderResidencyPlanLabel("Result:", `refused (${plan.reason})`));
     lines.push(renderResidencyPlanLabel("Detail:", plan.detail));
     lines.push(renderResidencyPlanLabel("Workloads:", joinPlanList(plan.workloads)));
+    const retry = formatRefusalRetry(plan.retryAfterMs);
+    if (retry !== null) {
+      lines.push(renderResidencyPlanLabel("Retry in:", retry));
+    }
   }
   return `${lines.join("\n")}\n`;
 }
@@ -612,6 +852,120 @@ function parsePlanArgs(args: string[]): PlanFlags {
   return flags;
 }
 
+type ResidencyProfileMemberView = ResidencyProfilesView["profiles"][number]["workloads"][number];
+
+function formatProfileMember(member: ResidencyProfileMemberView): string {
+  const flags: string[] = [member.kind];
+  if (member.protected) flags.push("protected");
+  if (member.disabled) flags.push("disabled");
+  return `${member.workload} [${flags.join(", ")}]`;
+}
+
+function formatPinnedMember(member: ResidencyProfilesView["pinned"][number]): string {
+  return `${member.workload} [${member.kind}]`;
+}
+
+export function renderResidencyProfiles(view: ResidencyProfilesView): string {
+  const lines: string[] = [];
+  lines.push(renderResidencyPlanLabel("Node:", view.node));
+  lines.push(renderResidencyPlanLabel("Opted in:", view.optedIn ? "yes" : "no"));
+  if (view.profiles.length === 0) {
+    lines.push(renderResidencyPlanLabel("Profiles:", "(none)"));
+    lines.push(
+      renderResidencyPlanLabel(
+        "Hint:",
+        "no on-node workload carries the llamactl.io/residency-profiles annotation, so plan/apply-profile --to has no declared targets",
+      ),
+    );
+  } else {
+    for (const profile of view.profiles) {
+      lines.push(
+        renderResidencyPlanLabel(
+          `Profile ${profile.profile}:`,
+          profile.workloads.map((member) => formatProfileMember(member)).join(", "),
+        ),
+      );
+    }
+  }
+  lines.push(
+    renderResidencyPlanLabel(
+      "Pinned:",
+      view.pinned.length === 0
+        ? "(none)"
+        : view.pinned.map((member) => formatPinnedMember(member)).join(", "),
+    ),
+  );
+  if (view.duplicateIds.length > 0) {
+    lines.push(`Warning:    duplicate workload names on node: ${view.duplicateIds.join(", ")}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+type ProfilesFlags = { json: boolean; node: string | undefined } | { exit: number };
+
+function parseProfilesArgs(args: string[]): ProfilesFlags {
+  let json = false;
+  let node: string | undefined;
+  let i = 0;
+  while (i < args.length) {
+    const arg = required(args[i]);
+    if (arg === "--json") {
+      json = true;
+      i += 1;
+      continue;
+    }
+    if (arg === "-h" || arg === "--help") {
+      process.stdout.write(USAGE);
+      return { exit: 0 };
+    }
+    if (arg === "--node") {
+      const value = args[i + 1];
+      if (value === undefined) {
+        process.stderr.write("residency profiles: --node requires a value\n");
+        return { exit: 1 };
+      }
+      node = value;
+      i += 2;
+      continue;
+    }
+    if (arg.startsWith("--node=")) {
+      node = arg.slice("--node=".length);
+      i += 1;
+      continue;
+    }
+    process.stderr.write(`residency profiles: unknown argument ${arg}\n`);
+    return { exit: 1 };
+  }
+  return { json, node };
+}
+
+async function runResidencyProfiles(args: string[], deps: ResidencyDeps): Promise<number> {
+  const parsed = parseProfilesArgs(args);
+  if ("exit" in parsed) return parsed.exit;
+  const node = parsed.node ?? getGlobals().nodeName ?? "";
+  if (node === "") {
+    process.stderr.write(`residency profiles: --node <name> is required\n${USAGE}`);
+    return 1;
+  }
+  if (node === "all") {
+    process.stderr.write("residency profiles: --node all is not supported; name one node\n");
+    return 1;
+  }
+  try {
+    const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
+    const view = await withNodeQueryDeadline(node, () => client.residencyProfiles.query({ node }));
+    if (parsed.json) {
+      process.stdout.write(`${JSON.stringify(view, null, 2)}\n`);
+      return 0;
+    }
+    process.stdout.write(renderResidencyProfiles(view));
+    return 0;
+  } catch (err) {
+    process.stderr.write(`residency profiles: ${(err as Error).message}\n`);
+    return 1;
+  }
+}
+
 async function runResidencyPlan(args: string[], deps: ResidencyDeps): Promise<number> {
   const parsed = parsePlanArgs(args);
   if ("exit" in parsed) return parsed.exit;
@@ -655,6 +1009,7 @@ type ApplyProfileMutableFlags = {
   from: string | undefined;
   execute: boolean;
   yes: boolean;
+  managed: boolean;
 };
 
 type ApplyProfileFlags = ApplyProfileMutableFlags | { exit: number };
@@ -671,6 +1026,10 @@ function applyProfileArg(args: string[], i: number, flags: ApplyProfileMutableFl
   }
   if (arg === "--yes") {
     flags.yes = true;
+    return { consumed: 1 };
+  }
+  if (arg === "--managed") {
+    flags.managed = true;
     return { consumed: 1 };
   }
   if (arg === "-h" || arg === "--help") {
@@ -705,6 +1064,7 @@ function parseApplyProfileArgs(args: string[]): ApplyProfileFlags {
     from: undefined,
     execute: false,
     yes: false,
+    managed: false,
   };
   let i = 0;
   while (i < args.length) {
@@ -731,6 +1091,11 @@ export function renderResidencyApplyProfile(
     ),
   );
   lines.push(renderResidencyPlanLabel("Outcome:", r.outcome));
+  // Part of #519: advisory only; the switch result is unchanged.
+  const warnings = [...(r.knobScopeWarnings ?? []), ...(r.inertKnobWarnings ?? [])];
+  for (const w of warnings) {
+    lines.push(renderResidencyPlanLabel("Warning:", w));
+  }
   if (r.operationId !== undefined && r.operationId !== null) {
     lines.push(renderResidencyPlanLabel("Operation:", r.operationId));
   }
@@ -749,15 +1114,19 @@ export function renderResidencyApplyProfile(
 type ResidencyApplyProfileInput = Parameters<NodeClient["residencyApplyProfile"]["mutate"]>[0];
 
 async function callResidencyApplyProfile(
-  client: NodeClient,
   node: string,
-  execute: boolean,
+  managed: boolean,
   input: ResidencyApplyProfileInput,
+  deps: ResidencyDeps,
 ): Promise<ResidencyApplyProfileView> {
-  if (execute) {
-    return await client.residencyApplyProfile.mutate(input);
-  }
-  return await withNodeQueryDeadline(node, () => client.residencyApplyProfile.mutate(input));
+  const client =
+    deps.getNodeClientByName?.(node) ??
+    (managed ? getAuthenticatedAgentClientByName(node, getGlobals()) : getNodeClientByName(node));
+  const apply = (): Promise<ResidencyApplyProfileView> =>
+    managed
+      ? client.residencyApplyManagedProfile.mutate({ ...input, version: 1 })
+      : client.residencyApplyProfile.mutate(input);
+  return input.dryRun === false ? await apply() : await withNodeQueryDeadline(node, apply);
 }
 
 function validateApplyProfileArgs(parsed: ApplyProfileMutableFlags): { node: string } | string {
@@ -772,6 +1141,24 @@ function validateApplyProfileArgs(parsed: ApplyProfileMutableFlags): { node: str
   return { node: resolved };
 }
 
+// #284 (DF-11): extract non-empty string ids that may be null or absent.
+function nonEmptyId(v: unknown): string | null {
+  return typeof v === "string" && v.length > 0 ? v : null;
+}
+
+// #284 (DF-11): build the operation-id suffix for apply-profile failure output.
+function applyProfileIdSuffix(result: ResidencyApplyProfileView, line: string): string {
+  const parts: string[] = [];
+  const opId = nonEmptyId(result.operationId);
+  if (opId !== null) parts.push(`; operation: ${opId}`);
+  const flightId =
+    nonEmptyId(result.inFlightOperationId) ??
+    ("busy" in result ? (result.busy as { operationId?: unknown } | undefined)?.operationId : null);
+  const nid = nonEmptyId(flightId);
+  if (nid !== null && !line.includes(nid)) parts.push(`; in flight: ${nid}`);
+  return parts.join("");
+}
+
 // A wet switch that failed on a session-bound victim carries the refusal in the
 // failed step's detail rather than a top-level refusal; surface that line. A
 // refusal, when present, always takes precedence over a failed step detail.
@@ -779,13 +1166,94 @@ function applyProfileFailureLine(result: ResidencyApplyProfileView): string {
   if (result.refusal === undefined) {
     for (const step of result.steps) {
       if (step.status === "failed" && step.detail !== undefined) {
-        return `residency apply-profile: ${result.outcome}: ${step.action} ${step.workload}: ${step.detail}\n`;
+        const line = `residency apply-profile: ${result.outcome}: ${step.action} ${step.workload}: ${step.detail}`;
+        return line + applyProfileIdSuffix(result, line) + "\n";
       }
     }
   }
   const reason = result.refusal?.reason ?? result.outcome;
   const detail = result.refusal?.detail ?? "";
-  return `residency apply-profile: ${reason}: ${detail}\n`;
+  const workloads = result.refusal?.workloads;
+  const workloadText =
+    workloads !== undefined && workloads.length > 0 ? `; workloads: ${workloads.join(", ")}` : "";
+  const retry = formatRefusalRetry(result.refusal?.retryAfterMs);
+  const retryText = retry === null ? "" : `; retry in ${retry}`;
+  const head =
+    detail === ""
+      ? "residency apply-profile: " + reason
+      : "residency apply-profile: " + reason + ": " + detail;
+  return (
+    head +
+    workloadText +
+    retryText +
+    applyProfileIdSuffix(result, head + workloadText + retryText) +
+    "\n"
+  );
+}
+
+// #284 (DF-11): the managed apply-profile transport refusal payload, shaped key-for-key
+// like the MCP tool's so `--json` consumers see one contract on both surfaces.
+type ManagedProfileTransportRefusal = Omit<ResidencyApplyProfileView, "outcome" | "refusal"> & {
+  outcome: ResidencyApplyProfileView["outcome"] | "unknown";
+  refusal: NonNullable<ResidencyApplyProfileView["refusal"]>;
+};
+
+function managedProfileTransportRefusal(
+  input: ResidencyApplyProfileInput,
+  node: string,
+  err: unknown,
+): ManagedProfileTransportRefusal {
+  const unsupported = isMissingProcedure(err);
+  const unknown = !unsupported && input.dryRun === false;
+  return {
+    ok: false,
+    outcome: unknown ? "unknown" : "refused",
+    dryRun: input.dryRun !== false,
+    node,
+    to: input.to,
+    from: input.from ?? null,
+    steps: [],
+    deferred: [],
+    refusal: unsupported
+      ? {
+          reason: "ManagedProfileUnavailable",
+          detail: "the agent does not support managed profile version 1",
+        }
+      : {
+          reason: unknown ? "ProfileOutcomeUnknown" : "ProfileTransportError",
+          detail: "the managed profile result could not be retrieved",
+        },
+  };
+}
+
+// #284 (DF-11): mirror MCP llamactl.residency.applyProfile managed transport refusals (Part of #284).
+// JSON consumers get the refusal payload on stdout; text consumers get the same reason and detail
+// on stderr, plus the transport cause for anything that is not an old agent's missing procedure.
+function reportManagedApplyProfileRefusal(
+  input: ResidencyApplyProfileInput,
+  node: string,
+  err: unknown,
+  json: boolean,
+): number {
+  const refusal = managedProfileTransportRefusal(input, node, err);
+  if (json) {
+    process.stdout.write(`${JSON.stringify(refusal, null, 2)}\n`);
+    return 1;
+  }
+  const cause = isMissingProcedure(err) ? "" : `: ${(err as Error).message}`;
+  process.stderr.write(
+    `residency apply-profile: ${refusal.refusal.reason}: ${refusal.refusal.detail}${cause}\n`,
+  );
+  return 1;
+}
+
+function buildApplyProfileInput(
+  node: string,
+  parsed: ApplyProfileMutableFlags,
+): ResidencyApplyProfileInput {
+  const from = parsed.from;
+  const base = { node, to: parsed.to, ...(from !== undefined ? { from } : {}) };
+  return parsed.execute ? { ...base, dryRun: false, confirm: true } : { ...base, dryRun: true };
 }
 
 async function runResidencyApplyProfile(args: string[], deps: ResidencyDeps): Promise<number> {
@@ -799,20 +1267,20 @@ async function runResidencyApplyProfile(args: string[], deps: ResidencyDeps): Pr
   }
   const node = target.node;
   const from = parsed.from;
-  const base = { node, to: parsed.to, ...(from !== undefined ? { from } : {}) };
-  const input: ResidencyApplyProfileInput = parsed.execute
-    ? { ...base, dryRun: false, confirm: true }
-    : { ...base, dryRun: true };
+  const input = buildApplyProfileInput(node, parsed);
 
   try {
-    const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
-    const result = await callResidencyApplyProfile(client, node, parsed.execute, input);
+    const result = await callResidencyApplyProfile(node, parsed.managed, input, deps);
     if (parsed.json) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       return result.ok ? 0 : 1;
     }
     if (!result.ok) {
       process.stderr.write(applyProfileFailureLine(result));
+      // Part of #519: advisory only; the refusal or failure result is unchanged.
+      for (const w of [...(result.knobScopeWarnings ?? []), ...(result.inertKnobWarnings ?? [])]) {
+        process.stderr.write(`residency apply-profile: warning: ${w}\n`);
+      }
       return 1;
     }
     process.stdout.write(
@@ -820,6 +1288,7 @@ async function runResidencyApplyProfile(args: string[], deps: ResidencyDeps): Pr
     );
     return 0;
   } catch (err) {
+    if (parsed.managed) return reportManagedApplyProfileRefusal(input, node, err, parsed.json);
     process.stderr.write(`residency apply-profile: ${(err as Error).message}\n`);
     return 1;
   }
@@ -828,6 +1297,7 @@ async function runResidencyApplyProfile(args: string[], deps: ResidencyDeps): Pr
 interface CancelOperationFlags {
   operationId: string | undefined;
   yes: boolean;
+  dryRun: boolean;
   json: boolean;
   node: string | undefined;
 }
@@ -840,6 +1310,10 @@ function applyCancelOperationArg(args: string[], i: number, flags: CancelOperati
   }
   if (arg === "--yes") {
     flags.yes = true;
+    return { consumed: 1 };
+  }
+  if (arg === "--dry-run") {
+    flags.dryRun = true;
     return { consumed: 1 };
   }
   if (arg === "-h" || arg === "--help") {
@@ -871,6 +1345,7 @@ function parseCancelOperationArgs(args: string[]): CancelOperationFlags | { exit
   const flags: CancelOperationFlags = {
     operationId: undefined,
     yes: false,
+    dryRun: false,
     json: false,
     node: undefined,
   };
@@ -887,10 +1362,42 @@ function cancelOperationUsageError(flags: CancelOperationFlags): string | null {
   if ((flags.operationId ?? "") === "") {
     return `an operation id is required: llamactl residency cancel-operation <operationId> --yes\n${USAGE}`;
   }
-  if (!flags.yes) {
+  if (!flags.yes && !flags.dryRun) {
     return "refusing without --yes (cancelling aborts an in-flight profile switch at its next step boundary)";
   }
   return null;
+}
+
+function renderCancelOperationPreview(
+  json: boolean,
+  operationId: string,
+  result: ResidencyCancelOperationPreviewView,
+): number {
+  if (json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.ok ? 0 : 1;
+  }
+  if (!result.ok) {
+    process.stderr.write(`residency cancel-operation: ${result.outcome}: ${result.detail}\n`);
+    return 1;
+  }
+  process.stdout.write(
+    `Cancel preview: ${operationId} ${result.outcome}: ${result.detail}\n` +
+      "Mode: dry-run (no abort delivered, nothing stopped)\n",
+  );
+  return 0;
+}
+
+async function runCancelOperationDryRun(
+  client: NodeClient,
+  node: string,
+  operationId: string,
+  json: boolean,
+): Promise<number> {
+  const result = await withNodeQueryDeadline(node, () =>
+    client.residencyCancelOperationPreview.query({ operationId }),
+  );
+  return renderCancelOperationPreview(json, operationId, result);
 }
 
 function renderCancelOperation(
@@ -937,6 +1444,9 @@ async function runResidencyCancelOperation(args: string[], deps: ResidencyDeps):
 
   try {
     const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
+    if (parsed.dryRun) {
+      return await runCancelOperationDryRun(client, node, operationId, parsed.json);
+    }
     const result = await client.residencyCancelOperation.mutate({
       operationId,
       confirm: true,
@@ -952,6 +1462,7 @@ interface ForceUnloadFlags {
   workload: string | undefined;
   reason: string | undefined;
   yes: boolean;
+  dryRun: boolean;
   json: boolean;
   node: string | undefined;
 }
@@ -967,6 +1478,10 @@ function applyForceUnloadArg(args: string[], i: number, flags: ForceUnloadFlags)
   }
   if (arg === "--yes") {
     flags.yes = true;
+    return { consumed: 1 };
+  }
+  if (arg === "--dry-run") {
+    flags.dryRun = true;
     return { consumed: 1 };
   }
   if (arg === "-h" || arg === "--help") {
@@ -1006,6 +1521,7 @@ function parseForceUnloadArgs(args: string[]): ForceUnloadFlags | { exit: number
     workload: undefined,
     reason: undefined,
     yes: false,
+    dryRun: false,
     json: false,
     node: undefined,
   };
@@ -1030,7 +1546,7 @@ function forceUnloadUsageError(flags: ForceUnloadFlags): string | null {
   if (reason.length > 200) {
     return "--reason must be at most 200 characters";
   }
-  if (!flags.yes) {
+  if (!flags.yes && !flags.dryRun) {
     return `refusing without --yes (a forced unload revokes active leases on ${workload})`;
   }
   return null;
@@ -1058,6 +1574,46 @@ function renderForceUnload(r: ResidencyForceUnloadView): string {
   return `${lines.join("\n")}\n`;
 }
 
+function previewIdList(ids: readonly string[]): string {
+  return ids.length === 0 ? "none" : ids.join(", ");
+}
+
+function renderForceUnloadPreview(
+  r: Extract<ResidencyForceUnloadPreviewView, { ok: true }>,
+): string {
+  const head =
+    `Forced unload preview: ${r.workload} (kind ${r.kind}, epoch ${String(r.currentEpoch)}, ` +
+    `would revoke ${String(r.wouldRevoke.length)} lease(s), source ${r.source}, reason ${r.reason})`;
+  return `${[
+    head,
+    `Would revoke: ${previewIdList(r.wouldRevoke)}`,
+    `Would release: ${previewIdList(r.wouldReleaseSessions)}`,
+    "Mode: dry-run (no leases revoked, no sessions released, nothing stopped)",
+  ].join("\n")}\n`;
+}
+
+async function runForceUnloadDryRun(
+  client: NodeClient,
+  node: string,
+  workload: string,
+  reason: string,
+  json: boolean,
+): Promise<number> {
+  const result = await withNodeQueryDeadline(node, () =>
+    client.residencyForceUnloadPreview.query({ workload, reason }),
+  );
+  if (json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.ok ? 0 : 1;
+  }
+  if (!result.ok) {
+    process.stderr.write(`residency force-unload: ${result.reason}: ${result.detail}\n`);
+    return 1;
+  }
+  process.stdout.write(renderForceUnloadPreview(result));
+  return 0;
+}
+
 async function runResidencyForceUnload(args: string[], deps: ResidencyDeps): Promise<number> {
   const parsed = parseForceUnloadArgs(args);
   if ("exit" in parsed) return parsed.exit;
@@ -1082,6 +1638,9 @@ async function runResidencyForceUnload(args: string[], deps: ResidencyDeps): Pro
 
   try {
     const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
+    if (parsed.dryRun) {
+      return await runForceUnloadDryRun(client, node, workload, reason, parsed.json);
+    }
     const result = await client.residencyForceUnload.mutate({ workload, reason, confirm: true });
     if (parsed.json) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
@@ -1166,12 +1725,15 @@ function notHeldRow(workload: string, dir: string): EvictIdleRow {
   };
 }
 
-function renderEvictIdleRow(row: EvictIdleRow): string {
+function renderEvictIdleRow(row: EvictIdleRow, nowMs: number): string {
   const cols = [row.workload];
   if (row.action === "skipped") {
     cols.push("skipped");
     if (row.reason !== undefined) cols.push(row.reason);
     if (row.detail !== undefined) cols.push(row.detail);
+    if (typeof row.dueAtMs === "number" && Number.isFinite(row.dueAtMs) && row.dueAtMs > nowMs) {
+      cols.push(`due in ${formatMs(row.dueAtMs - nowMs)}`);
+    }
   } else {
     cols.push(row.action);
     if (row.kind !== undefined) cols.push(row.kind);
@@ -1183,15 +1745,20 @@ function renderEvictIdle(
   dryRun: boolean,
   windowSeconds: number,
   rows: readonly EvictIdleRow[],
+  warnings: readonly string[] | undefined,
+  nowMs: number,
 ): string {
   const head = dryRun
     ? `Idle eviction (dry run): window ${String(windowSeconds)}s`
     : `Idle eviction: window ${String(windowSeconds)}s`;
   const lines = [head];
+  if (warnings !== undefined) {
+    for (const warning of warnings) lines.push(`Warning: ${warning}`);
+  }
   if (rows.length === 0) {
     lines.push("  no ready workloads");
   } else {
-    for (const row of rows) lines.push(renderEvictIdleRow(row));
+    for (const row of rows) lines.push(renderEvictIdleRow(row, nowMs));
   }
   return `${lines.join("\n")}\n`;
 }
@@ -1231,12 +1798,26 @@ function emitEvictView(
   dryRun: boolean,
   windowSeconds: number,
   rows: readonly EvictIdleRow[],
+  warnings: readonly string[] | undefined,
+  nowMs: number,
 ): void {
   if (json) {
-    process.stdout.write(`${JSON.stringify({ ok: true, dryRun, windowSeconds, rows }, null, 2)}\n`);
+    process.stdout.write(
+      `${JSON.stringify(
+        {
+          ok: true,
+          dryRun,
+          windowSeconds,
+          rows,
+          ...(warnings !== undefined && warnings.length > 0 ? { knobScopeWarnings: warnings } : {}),
+        },
+        null,
+        2,
+      )}\n`,
+    );
     return;
   }
-  process.stdout.write(renderEvictIdle(dryRun, windowSeconds, rows));
+  process.stdout.write(renderEvictIdle(dryRun, windowSeconds, rows, warnings, nowMs));
 }
 
 function stampEvictHolds(
@@ -1280,6 +1861,7 @@ async function runWetEvict(
   candidates: readonly EvictCandidate[],
   notHeld: readonly EvictIdleRow[],
   json: boolean,
+  nowMs: number,
 ): Promise<number> {
   const stamped = stampEvictHolds(candidates, stampIso, dir);
   let wet: EvictIdleResult;
@@ -1299,10 +1881,20 @@ async function runWetEvict(
   if (!wet.ok) {
     clearEvictHolds(stamped, dir);
     process.stderr.write(`residency evict-idle: ${wet.reason}\n`);
+    for (const warning of wet.knobScopeWarnings ?? []) {
+      process.stderr.write(`Warning: ${warning}\n`);
+    }
     return 1;
   }
   keepOnlyEvictedHolds(candidates, wet.rows, dir);
-  emitEvictView(json, false, wet.windowSeconds, [...wet.rows, ...notHeld]);
+  emitEvictView(
+    json,
+    false,
+    wet.windowSeconds,
+    [...wet.rows, ...notHeld],
+    wet.knobScopeWarnings,
+    nowMs,
+  );
   return wet.rows.some((row) => row.reason === "StopFailed") ? 1 : 0;
 }
 
@@ -1332,12 +1924,16 @@ async function runResidencyEvictIdle(args: string[], deps: ResidencyDeps): Promi
   }
   if (!dry.ok) {
     process.stderr.write(`residency evict-idle: ${dry.reason}\n`);
+    for (const warning of dry.knobScopeWarnings ?? []) {
+      process.stderr.write(`Warning: ${warning}\n`);
+    }
     return 1;
   }
 
+  const nowMs = now().getTime();
   const { display, notHeld, candidates } = classifyEvictRows(dry.rows, dir);
   if (!parsed.yes || candidates.length === 0) {
-    emitEvictView(parsed.json, true, dry.windowSeconds, display);
+    emitEvictView(parsed.json, true, dry.windowSeconds, display, dry.knobScopeWarnings, nowMs);
     return 0;
   }
   return await runWetEvict(
@@ -1348,6 +1944,7 @@ async function runResidencyEvictIdle(args: string[], deps: ResidencyDeps): Promi
     candidates,
     notHeld,
     parsed.json,
+    nowMs,
   );
 }
 
@@ -1420,6 +2017,7 @@ interface ReleaseSessionFlags {
   sessionId: string | undefined;
   force: boolean;
   yes: boolean;
+  dryRun: boolean;
   json: boolean;
   node: string | undefined;
 }
@@ -1433,6 +2031,10 @@ function applyReleaseSessionArg(args: string[], i: number, flags: ReleaseSession
   }
   if (arg === "--yes") {
     flags.yes = true;
+    return { consumed: 1 };
+  }
+  if (arg === "--dry-run") {
+    flags.dryRun = true;
     return { consumed: 1 };
   }
   if (arg === "--force") {
@@ -1468,6 +2070,7 @@ function parseReleaseSessionArgs(args: string[]): ReleaseSessionFlags | { exit: 
     sessionId: undefined,
     force: false,
     yes: false,
+    dryRun: false,
     json: false,
     node: undefined,
   };
@@ -1485,6 +2088,7 @@ function releaseSessionUsageError(flags: ReleaseSessionFlags): string | null {
   if (sessionId === "") {
     return `a session id is required: llamactl residency release-session <sessionId> --yes\n${USAGE}`;
   }
+  if (flags.dryRun) return null;
   if (!flags.yes) {
     return `refusing without --yes (releasing session ${sessionId} lets its workload be unloaded)`;
   }
@@ -1495,6 +2099,33 @@ function renderReleaseSession(r: Extract<ResidencyReleaseSessionView, { ok: true
   const inFlight = `${String(r.refs)} in-flight request(s)`;
   const forced = r.forced ? ", forced; their leases stay held" : "";
   return `Released session ${r.sessionId} (workload ${r.workload}, ${inFlight}${forced})\n`;
+}
+
+async function runReleaseSessionDryRun(
+  client: NodeClient,
+  node: string,
+  sessionId: string,
+  force: boolean,
+  json: boolean,
+): Promise<number> {
+  const preview = await withNodeQueryDeadline(node, () =>
+    client.residencyReleaseSessionPreview.query({ sessionId, force }),
+  );
+  if (json) {
+    process.stdout.write(`${JSON.stringify(preview, null, 2)}\n`);
+    return preview.ok ? 0 : 1;
+  }
+  if (!preview.ok) {
+    process.stderr.write(`residency release-session: ${preview.reason}: ${preview.detail}\n`);
+    return 1;
+  }
+  const inFlight = `${String(preview.refs)} in-flight request(s)`;
+  const forced = preview.forced ? ", forced; their leases stay held" : "";
+  process.stdout.write(
+    `Release preview: ${preview.sessionId} (workload ${preview.workload}, ${inFlight}${forced})\n` +
+      "Mode: dry-run (no session released, nothing stopped)\n",
+  );
+  return 0;
 }
 
 async function runResidencyReleaseSession(args: string[], deps: ResidencyDeps): Promise<number> {
@@ -1520,6 +2151,9 @@ async function runResidencyReleaseSession(args: string[], deps: ResidencyDeps): 
 
   try {
     const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
+    if (parsed.dryRun) {
+      return await runReleaseSessionDryRun(client, node, sessionId, parsed.force, parsed.json);
+    }
     const result = await client.residencyReleaseSession.mutate({
       sessionId,
       force: parsed.force,
@@ -1541,6 +2175,118 @@ async function runResidencyReleaseSession(args: string[], deps: ResidencyDeps): 
   }
 }
 
+type ResidencyControlAction = "load" | "unload";
+type ResidencyControlInput = Parameters<NodeClient["residencyControl"]["mutate"]>[0];
+
+function controlArgs(
+  action: ResidencyControlAction,
+  args: string[],
+): { json: boolean; input: ResidencyControlInput } | string {
+  const [workload, ...flags] = args;
+  if (workload === undefined || workload.startsWith("-")) return "a workload name is required";
+  let node = getGlobals().nodeName ?? "";
+  let execute = false;
+  let confirm = false;
+  let json = false;
+  let waitSeconds: number | undefined;
+  for (let index = 0; index < flags.length; index++) {
+    const flag = flags[index] ?? "";
+    switch (flag) {
+      case "--node":
+        node = flags[++index] ?? "";
+        if (node.startsWith("-")) return "--node requires a value";
+        break;
+      case "--execute":
+        execute = true;
+        break;
+      case "--yes":
+        confirm = true;
+        break;
+      case "--json":
+        json = true;
+        break;
+      case "--wait-seconds":
+        waitSeconds = Number(flags[++index]);
+        break;
+      default:
+        return `unknown argument ${flag}`;
+    }
+  }
+  if (node === "") return "--node <name> is required";
+  if (node === "all") return "name one managed node";
+  if (execute && !confirm) return "--execute requires --yes";
+  return controlWait(
+    { json, input: { workload, node, action, dryRun: !execute, confirm } },
+    waitSeconds,
+  );
+}
+
+function controlWait(
+  parsed: { json: boolean; input: ResidencyControlInput },
+  waitSeconds: number | undefined,
+): ReturnType<typeof controlArgs> {
+  if (waitSeconds === undefined) return parsed;
+  if (
+    parsed.input.action !== "unload" ||
+    !Number.isSafeInteger(waitSeconds) ||
+    waitSeconds < 1 ||
+    waitSeconds > 60
+  ) {
+    return "--wait-seconds requires unload and an integer from 1 to 60";
+  }
+  return { ...parsed, input: { ...parsed.input, drainTimeoutMs: waitSeconds * 1000 } };
+}
+
+function isMissingProcedure(error: unknown): boolean {
+  const data = typeof error === "object" && error !== null && "data" in error ? error.data : null;
+  return typeof data === "object" && data !== null && "code" in data && data.code === "NOT_FOUND";
+}
+
+function controlTransportReason(error: unknown): string {
+  return isMissingProcedure(error) ? "ManagedControlUnavailable" : "ControlTransportError";
+}
+
+async function runResidencyControl(
+  action: ResidencyControlAction,
+  args: string[],
+  deps: ResidencyDeps,
+): Promise<number> {
+  // #284 (DF-11): answer help before parsing invokes global config or dispatch.
+  if (args.some((arg) => arg === "-h" || arg === "--help")) {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+  const parsed = controlArgs(action, args);
+  if (typeof parsed === "string") {
+    process.stderr.write(`residency ${action}: ${parsed}\n`);
+    return 1;
+  }
+  const { json, input } = parsed;
+  try {
+    const client =
+      deps.getNodeClientByName?.(input.node) ??
+      getAuthenticatedAgentClientByName(input.node, getGlobals());
+    const result = input.dryRun
+      ? await withNodeQueryDeadline(input.node, () => client.residencyControl.mutate(input))
+      : await client.residencyControl.mutate(input);
+    if (json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    else if (result.ok) {
+      process.stdout.write(
+        `residency ${action} ${result.workload} on ${result.node}: ${result.outcome}\n`,
+      );
+    } else process.stderr.write(`residency ${action}: ${result.reason}\n`);
+    return result.ok ? 0 : 1;
+  } catch (error) {
+    const reason = controlTransportReason(error);
+    if (json) {
+      process.stdout.write(
+        `${JSON.stringify({ ok: false, action, node: input.node, workload: input.workload, reason }, null, 2)}\n`,
+      );
+    } else process.stderr.write(`residency ${action}: ${reason}\n`);
+    return 1;
+  }
+}
+
 export async function runResidency(args: string[], deps: ResidencyDeps = {}): Promise<number> {
   const [sub, ...rest] = args;
   if (sub === undefined) {
@@ -1557,8 +2303,14 @@ export async function runResidency(args: string[], deps: ResidencyDeps = {}): Pr
   if (sub === "plan") {
     return await runResidencyPlan(rest, deps);
   }
+  if (sub === "profiles") {
+    return await runResidencyProfiles(rest, deps);
+  }
   if (sub === "apply-profile") {
     return await runResidencyApplyProfile(rest, deps);
+  }
+  if (sub === "load" || sub === "unload") {
+    return await runResidencyControl(sub, rest, deps);
   }
   if (sub === "cancel-operation") {
     return await runResidencyCancelOperation(rest, deps);

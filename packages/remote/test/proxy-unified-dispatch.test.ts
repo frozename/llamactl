@@ -336,3 +336,52 @@ describe("router.ts chatComplete local dispatch", () => {
     expect(legacy.choices[0]?.message.content).toBe("fixture reply");
   });
 });
+
+test("unified ingress stops reading oversized JSON before dispatch", async () => {
+  const executor = markerExecutor("must not execute");
+  let executions = 0;
+  const proxy = createProxy({
+    env: { LLAMACTL_UNIFIED_PROXY: "1" },
+    resolved: () => resolved,
+    executor: {
+      ...executor,
+      execute: (envelope, context) => {
+        executions++;
+        return executor.execute(envelope, context);
+      },
+    },
+  });
+  const encoder = new TextEncoder();
+  const chunks = [
+    encoder.encode('{"prompt":"'),
+    encoder.encode("é".repeat(6 * 1024 * 1024)),
+    encoder.encode('"}'),
+  ];
+  let reads = 0;
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>(
+    {
+      pull(controller): void {
+        const chunk = chunks[reads++];
+        if (chunk === undefined) controller.close();
+        else controller.enqueue(chunk);
+      },
+      cancel(): void {
+        cancelled = true;
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  const request = new Request("http://localhost/v1/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body,
+    duplex: "half",
+  } as RequestInit);
+  const response = await proxy.handleRequest(request);
+
+  expect(response.status).toBe(413);
+  expect(reads).toBe(2);
+  expect(cancelled).toBe(true);
+  expect(executions).toBe(0);
+});

@@ -82,12 +82,64 @@ function jsonResponse(body: RegisterSuccessBody | RegisterFailureBody, status: n
   });
 }
 
+// #367: /register is unauthenticated — that is its purpose — and the whole
+// payload is {bootstrapToken, blob[, nodeName]}, a few KiB at most. Reading it
+// with req.json() let any anonymous caller make the agent buffer an unbounded
+// pre-auth body (Bun's default cap is ~128 MiB), so the stream is read under a
+// hard 64 KiB cap instead.
+export const REGISTER_MAX_BODY_BYTES = 64 * 1024;
+
+type RegisterBody = { text: string } | { tooLarge: true } | { failed: true };
+
+/** Mirrors readBoundedText in fleet-supervisor's peer-fetch, kept local rather
+ *  than pulled across the package boundary for one call site. */
+async function readRegisterBody(req: Request): Promise<RegisterBody> {
+  const declared = Number(req.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > REGISTER_MAX_BODY_BYTES) {
+    // Reject before buffering anything; cancelling stops the transfer.
+    await req.body?.cancel().catch(() => undefined);
+    return { tooLarge: true };
+  }
+  if (req.body === null) return { text: "" };
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let done = false;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        done = true;
+        break;
+      }
+      total += chunk.value.byteLength;
+      if (total > REGISTER_MAX_BODY_BYTES) return { tooLarge: true };
+      chunks.push(chunk.value);
+    }
+  } catch {
+    return { failed: true };
+  } finally {
+    // A stream that ran to completion must not be cancelled; anything else (over
+    // cap, error) must release it.
+    if (!done) await reader.cancel().catch(() => undefined);
+  }
+  return { text: new TextDecoder().decode(Buffer.concat(chunks)) };
+}
+
 type ParsedRegisterPayload = { payload: RegisterRequestBody } | { response: Response };
 
 async function parseRegisterPayload(req: Request): Promise<ParsedRegisterPayload> {
+  const body = await readRegisterBody(req);
+  if ("tooLarge" in body) {
+    return { response: jsonResponse({ ok: false, error: "request body too large" }, 413) };
+  }
+  if ("failed" in body) {
+    return { response: jsonResponse({ ok: false, error: "invalid JSON body" }, 400) };
+  }
   let parsedJson: unknown;
   try {
-    parsedJson = await req.json();
+    parsedJson = JSON.parse(body.text);
   } catch {
     return { response: jsonResponse({ ok: false, error: "invalid JSON body" }, 400) };
   }

@@ -30,7 +30,9 @@
  * - only a candidate with a lifecycle row tagged with the group is
  *   charged; a candidate with no lifecycle row is never charged;
  * - the latest-ready occupant sets the hold (max `updatedAtMs` per
- *   model within the group);
+ *   model within the group; a non-finite `updatedAtMs` is ignored);
+ * - the ready instant is clamped to now, so a future-dated ready row
+ *   holds only until now plus the window;
  * - an expired hold still reports its past instant (not clamped to now);
  * - when `minResidencySeconds` is 0, the hold is absent and the switch
  *   cooldown value stands alone;
@@ -69,6 +71,7 @@
  * - only `loading`/`warming` rows count; every other state keeps the default;
  * - elapsed time is measured from the row's last transition (`updatedAtMs`),
  *   so a freshly entered `warming` row is charged up to the full default;
+ * - a non-finite `updatedAtMs` is ignored, so the row keeps the default;
  * - overdue rows (elapsed >= default) keep the default;
  * - a future timestamp is capped at the default;
  * - an absent or errored store, or every ranking knob at 0, emits nothing;
@@ -227,18 +230,22 @@ function switchCooldownUntilMs(input: {
   cooldownMs: number;
   nodeName: string | undefined;
   lastSucceededAtMs: Readonly<Record<string, number>> | undefined;
+  nowMs: number;
 }): number | undefined {
   const nodeName = input.nodeName?.trim() ?? "";
   if (input.cooldownMs <= 0 || nodeName === "") return undefined;
   const recorded = input.lastSucceededAtMs?.[profileSwitchStoreKey(nodeName)];
   if (recorded === undefined || !Number.isFinite(recorded)) return undefined;
-  return recorded + input.cooldownMs;
+  // Clamped to nowMs like the evict gate: a future-dated record must not push
+  // the expiry past now plus the window. A past record keeps its own instant.
+  return Math.min(recorded, input.nowMs) + input.cooldownMs;
 }
 
 function switchCooldownSignal(input: {
   cooldownMs: number;
   nodeName: string | undefined;
   lastSucceededAtMs: Readonly<Record<string, number>> | undefined;
+  nowMs: number;
   nodeId: string;
   ready: ReadonlySet<string>;
 }): routingRanking.RankingSignals["cooldownUntil"] {
@@ -260,7 +267,7 @@ function latestReadyByGroup(
   const readyByGroup = new Map<string, Map<string, number>>();
   for (const row of lifecycle) {
     const group = row.state === "ready" ? exclusiveGroup(row.group) : undefined;
-    if (group === undefined) continue;
+    if (group === undefined || !Number.isFinite(row.updatedAtMs)) continue;
     const byModel = readyByGroup.get(group) ?? new Map<string, number>();
     byModel.set(row.model, Math.max(byModel.get(row.model) ?? row.updatedAtMs, row.updatedAtMs));
     readyByGroup.set(group, byModel);
@@ -284,6 +291,7 @@ function minResidencyHoldSignal(input: {
   nodeId: string;
   ready: ReadonlySet<string>;
   minMs: number;
+  nowMs: number;
 }): Map<string, number> | undefined {
   if (input.minMs <= 0) return undefined;
   const readyByGroup = latestReadyByGroup(input.lifecycle);
@@ -295,7 +303,12 @@ function minResidencyHoldSignal(input: {
     if (input.ready.has(deploymentId)) continue;
     const readyAtMs = latestOtherReadyAtMs(readyByGroup.get(group), row.model);
     if (readyAtMs === undefined) continue;
-    const until = maxDefined(holdUntil.get(deploymentId), readyAtMs + input.minMs);
+    // Clamped to nowMs like the switch cooldown: a future-dated ready row must
+    // not push the hold past now plus the window. A past instant keeps its own value.
+    const until = maxDefined(
+      holdUntil.get(deploymentId),
+      Math.min(readyAtMs, input.nowMs) + input.minMs,
+    );
     if (until !== undefined) holdUntil.set(deploymentId, until);
   }
   return holdUntil.size === 0 ? undefined : holdUntil;
@@ -342,6 +355,7 @@ function inFlightUpdatedAtByDeployment(
   const inFlight = new Map<string, number>();
   for (const row of lifecycle) {
     if (row.state !== "loading" && row.state !== "warming") continue;
+    if (!Number.isFinite(row.updatedAtMs)) continue;
     inFlight.set(residentDeploymentId(nodeId, row.model), row.updatedAtMs);
   }
   return inFlight;
@@ -396,17 +410,22 @@ function inFlightLoadSignal(input: {
  * absolute expiry instant for this node's last succeeded profile
  * switch; it charges only local ads outside the ready set — peers and
  * ready rows are never charged, and a missing recorded switch charges
- * nothing.
+ * nothing. The recorded switch is clamped to the `now` of the snapshot being
+ * built, so a future-dated record never reports an instant beyond now plus the
+ * window while a past record keeps its own absolute instant.
  *
  * The hold signal (minResidencySeconds nonzero, a clean store) reports
  * the absolute expiry instant for local candidates without a `ready`
  * lifecycle row whose exclusive residency group is held by another
  * member in `ready` — the latest-ready occupant (max `updatedAtMs` per
- * model) sets the hold; peers are never charged, an absent or errored
- * store charges nothing, and a candidate with no lifecycle row is never
- * charged. When both hold and switch cooldown exist, the later instant
- * is used; when `minResidencySeconds` is 0, the hold is absent and the
- * switch cooldown value stands alone.
+ * model, non-finite rows ignored) sets the hold; peers are never charged,
+ * an absent or errored store charges nothing, and a candidate with no
+ * lifecycle row is never charged. The ready instant is clamped to the
+ * `now` of the snapshot being built, so a future-dated ready row never
+ * reports an instant beyond now plus the window while a past instant keeps
+ * its own absolute value. When both hold and switch cooldown exist, the
+ * later instant is used; when `minResidencySeconds` is 0, the hold is
+ * absent and the switch cooldown value stands alone.
  *
  * The operational signal (Part of #518) reports the node-local lifecycle
  * state of a local candidate's workload: `draining`/`unloading` rows map
@@ -426,6 +445,12 @@ function inFlightLoadSignal(input: {
  * group is charged (a candidate with no lifecycle row is never charged),
  * peers are never charged, an absent or errored store charges nothing, and
  * a candidate is never dropped — ranking only orders.
+ *
+ * The in-flight load signal (Part of #518 (c)) maps `loading`/`warming`
+ * lifecycle rows to the ranker's `expectedLoadMs` — rows with a
+ * non-finite `updatedAtMs` are ignored (skipped from the map), so the
+ * live signal returns `undefined` for them (the ranker charges the full
+ * default), and the read-out omits them from `loadCredited`.
  */
 export function residencyRankingInputs(input: {
   residency: NodeRunResidency | null | undefined;
@@ -455,6 +480,7 @@ export function residencyRankingInputs(input: {
     cooldownMs: resolved.switchCooldownSeconds * 1000,
     nodeName: input.nodeName,
     lastSucceededAtMs: store?.lastSucceededAtMs,
+    nowMs: now(),
     nodeId: input.nodeId,
     ready,
   });
@@ -465,6 +491,7 @@ export function residencyRankingInputs(input: {
       nodeId: input.nodeId,
       ready,
       minMs: resolved.minResidencySeconds * 1000,
+      nowMs: now(),
     }),
     nodeId: input.nodeId,
   });
@@ -511,12 +538,14 @@ function readoutCooldownCharged(input: {
     cooldownMs: input.switchCooldownMs,
     nodeName: input.nodeName,
     lastSucceededAtMs: input.lastSucceededAtMs,
+    nowMs: input.nowMs,
   });
   const holdUntil = minResidencyHoldSignal({
     lifecycle: input.lifecycle,
     nodeId: READOUT_NODE_ID,
     ready: input.ready,
     minMs: input.minResidencyMs,
+    nowMs: input.nowMs,
   });
   const charges: { model: string; untilMs: number }[] = [];
   const seen = new Set<string>();
@@ -585,14 +614,15 @@ function readoutLoadCredited(input: {
  * `operationalStates`; `loadCredited` lists the sorted `{ model,
  * expectedReadyAtMs }` entries for `loading`/`warming` rows the live
  * `expectedLoadMs` signal still credits at `nowMs`, via
- * `inFlightUpdatedAtByDeployment` and `inFlightCreditMs`. When
- * `residentPreference` and `coldLoadPenaltyMs` are both 0 the ranker emits no
- * `resident`, `residencyKnown`, `drainMs` or `expectedLoadMs`, so `resident`,
- * `drainCharged` and `loadCredited` are empty while the cooldown and tier
- * fields still report. A local workload with no lifecycle row is never
- * listed, but the live ranker still charges it the switch cooldown (which
- * `switchGates` reports). This is a status read-out: it never ranks or
- * mutates anything.
+ * `inFlightUpdatedAtByDeployment` and `inFlightCreditMs` (non-finite
+ * `updatedAtMs` rows are skipped from the map, so they are omitted from
+ * `loadCredited`). When `residentPreference` and `coldLoadPenaltyMs` are
+ * both 0 the ranker emits no `resident`, `residencyKnown`, `drainMs` or
+ * `expectedLoadMs`, so `resident`, `drainCharged` and `loadCredited` are
+ * empty while the cooldown and tier fields still report. A local workload
+ * with no lifecycle row is never listed, but the live ranker still charges
+ * it the switch cooldown (which `switchGates` reports). This is a status
+ * read-out: it never ranks or mutates anything.
  */
 export function residencyRankingReadout(input: {
   residency: NodeRunResidency | null | undefined;
@@ -679,11 +709,13 @@ interface Snapshot {
 
 /**
  * Cached ranking-input source: policy() and signals() share one snapshot,
- * refreshed when `now() - loadedAt >= ttlMs`. The serving node name is
- * `env.LLAMACTL_NODE_NAME`; blank means no NodeRun is selected and
- * neither reader runs. The store is read only when the selected NodeRun's
- * spec.residency has a nonzero ranking knob. A throwing reader degrades
- * to a null policy and `{}` signals; values are never logged.
+ * refreshed when `now() - loadedAt >= ttlMs` and when `now()` is earlier than
+ * `loadedAt` (a backward clock step), so a stepped-back clock never freezes the
+ * NodeRun policy or the ranking signals past one ttl (Part of #519). The
+ * serving node name is `env.LLAMACTL_NODE_NAME`; blank means no NodeRun is
+ * selected and neither reader runs. The store is read only when the selected
+ * NodeRun's spec.residency has a nonzero ranking knob. A throwing reader
+ * degrades to a null policy and `{}` signals; values are never logged.
  */
 export function createResidencyRankingSource(input: {
   env: NodeJS.ProcessEnv;
@@ -729,7 +761,9 @@ export function createResidencyRankingSource(input: {
 
   function current(): Snapshot {
     const at = now();
-    if (snapshot !== null && at - snapshot.loadedAt < ttlMs) return snapshot;
+    if (snapshot !== null && at >= snapshot.loadedAt && at - snapshot.loadedAt < ttlMs) {
+      return snapshot;
+    }
     const inputs = readFresh();
     const fresh: Snapshot = {
       policy: inputs.policy === null ? null : toPartialResidencyPolicy(inputs.policy),

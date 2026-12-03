@@ -34,6 +34,7 @@ type CreatePerfHostReaders = (opts: {
   pid: number | null;
   platform: NodeJS.Platform;
   readFile: (path: string) => Promise<string>;
+  procPidRusage?: (pid: number, flavor: number, buffer: Uint8Array) => number | Promise<number>;
 }) => { readers: PerfSuiteReaders; reasons: { io?: string; peakRss?: string } };
 
 function hostReaders(): CreatePerfHostReaders {
@@ -111,10 +112,11 @@ describe("createPerfHostReaders", () => {
     expect(paths).toEqual(["/proc/4242/status"]);
   });
 
-  test("darwin returns no io/peakRss reader and names the platform", () => {
-    // Kills: returning Linux /proc readers on darwin, or omitting the
-    //        platform reason.
+  test("darwin reads SSD I/O and peak RSS through proc_pid_rusage", async () => {
+    // Kills: returning Linux /proc readers on darwin, omitting either rusage
+    //        reader, or keeping the stale peakRss platform-only reason.
     const paths: string[] = [];
+    const rusageCalls: number[] = [];
     const { readers, reasons } = hostReaders()({
       pid: 4242,
       platform: "darwin",
@@ -122,13 +124,20 @@ describe("createPerfHostReaders", () => {
         paths.push(path);
         return Promise.resolve("");
       },
+      procPidRusage: (pid, _flavor, buffer) => {
+        rusageCalls.push(pid);
+        const view = new DataView(buffer.buffer, buffer.byteOffset);
+        view.setBigUint64(144, 1n, true);
+        view.setBigUint64(152, 1n, true);
+        return 0;
+      },
     });
-    expect(readers.io).toBeUndefined();
-    expect(readers.peakRss).toBeUndefined();
-    expect(reasons.io).toMatch(/darwin/);
-    expect(reasons.io).toMatch(/\/proc\/<pid>\/io|Linux-only/i);
-    expect(reasons.peakRss).toMatch(/VmHWM/);
-    expect(reasons.peakRss).toMatch(/darwin/);
+    expect(readers.io).toBeDefined();
+    expect(await readers.io!()).toEqual({ readBytes: 1, writeBytes: 1 });
+    expect(rusageCalls).toEqual([4242]);
+    expect(typeof readers.peakRss).toBe("function");
+    expect(reasons.io).toBeUndefined();
+    expect(reasons.peakRss).toBeUndefined();
     expect(paths).toEqual([]);
   });
 
@@ -148,8 +157,8 @@ describe("createPerfHostReaders", () => {
     }
   });
 
-  test("a failed read yields null, not a throw and not 0", async () => {
-    // Kills: a mutant that lets the readFile rejection propagate or
+  test("a failed read rejects with the read error, never 0", async () => {
+    // Kills: a mutant that swallows the readFile rejection into null or
     //        coerces the failure to 0.
     const enoent = new Error("ENOENT: no such file or directory, open '/proc/4242/io'");
     const { readers } = hostReaders()({
@@ -159,14 +168,20 @@ describe("createPerfHostReaders", () => {
     });
     expect(typeof readers.io).toBe("function");
     expect(typeof readers.peakRss).toBe("function");
-    expect(await readers.io!()).toBeNull();
-    expect(await readers.peakRss!()).toBeNull();
+
+    const ioErr = await rejectionOf(Promise.resolve().then(() => readers.io!()));
+    expect(ioErr).toBeInstanceOf(Error);
+    expect((ioErr as Error).message).toBe(enoent.message);
+
+    const peakErr = await rejectionOf(Promise.resolve().then(() => readers.peakRss!()));
+    expect(peakErr).toBeInstanceOf(Error);
+    expect((peakErr as Error).message).toBe(enoent.message);
   });
 
-  test("end-to-end with runPerfSuite records real deltas on linux and darwin reasons otherwise", async () => {
-    // Kills: host readers that read the CLI's own /proc/self counters
-    //        instead of the engine pid's, record 0 for missing readers,
-    //        or drop readerReasons on non-linux platforms.
+  test("end-to-end with runPerfSuite records real linux and darwin SSD deltas", async () => {
+    // Kills: host readers that read the CLI's own counters instead of the
+    //        engine pid's, record 0 for missing readers, or leave the darwin
+    //        peakRss reader out of the suite.
     const clock = createManualClock();
     const fake = startEngine(engineOpts(clock));
     const client = evalIndex.createHttpPerfEngineClient(fake.url, { clock });
@@ -216,10 +231,24 @@ describe("createPerfHostReaders", () => {
     const darwinClient = evalIndex.createHttpPerfEngineClient(darwinFake.url, {
       clock: darwinClock,
     });
+    let darwinIoCalls = 0;
     const darwinHost = hostReaders()({
       pid: 4242,
       platform: "darwin",
       readFile: () => Promise.reject(new Error("darwin host readers must not read /proc")),
+      procPidRusage: (_pid, flavor, buffer) => {
+        const view = new DataView(buffer.buffer, buffer.byteOffset);
+        if (flavor === 4) {
+          view.setBigUint64(240, 3221225472n, true);
+          return 0;
+        }
+        if (flavor !== 2) return -1;
+        const first = darwinIoCalls === 0;
+        darwinIoCalls += 1;
+        view.setBigUint64(144, first ? 1000n : 5000n, true);
+        view.setBigUint64(152, first ? 10n : 30n, true);
+        return 0;
+      },
     });
     const darwinOpts: PerfSuiteOptions = {
       run_id: RUN_ID,
@@ -234,14 +263,9 @@ describe("createPerfHostReaders", () => {
     try {
       await evalIndex.runPerfSuite(darwinDb, darwinOpts);
       const rows = evalIndex.listPerfRuns(darwinDb, { run_id: RUN_ID });
-      for (const name of ["ssd_read_bytes", "ssd_write_bytes", "peak_rss_bytes"] as const) {
-        const metric = metricOf(rows, name);
-        expect(metric.status).toBe("unavailable");
-        if (metric.status === "unavailable") {
-          expect(metric.value).toBeNull();
-          expect(metric.reason).toMatch(/darwin/);
-        }
-      }
+      expect(metricOf(rows, "ssd_read_bytes")).toEqual({ status: "ok", value: 4000 });
+      expect(metricOf(rows, "ssd_write_bytes")).toEqual({ status: "ok", value: 20 });
+      expect(metricOf(rows, "peak_rss_bytes")).toEqual({ status: "ok", value: 3221225472 });
       expect(rows.filter((row) => row.metric.status === "ok" && row.metric.value === 0)).toEqual(
         [],
       );
@@ -320,22 +344,26 @@ describe("#521 createPerfHostReaders live pid getter", () => {
     expect((ioErr as Error).message).toBe("engine PID not known when the reader ran");
   });
 
-  test("darwin keeps the platform reasons for a live pid getter", () => {
-    // Kills: running the PID-unknown branch for a getter.
-    const { reasons } = hostReaders()(
+  test("darwin builds both rusage readers for a live pid getter", () => {
+    // Kills: running the PID-unknown branch for a getter, or treating a live
+    //        darwin pid as though only the io proc_pid_rusage reader existed.
+    const { readers, reasons } = hostReaders()(
       livePidOpts({
         pid: () => 5,
         platform: "darwin",
         readFile: () => Promise.resolve(""),
+        procPidRusage: (_pid, _flavor, buffer) => {
+          const view = new DataView(buffer.buffer, buffer.byteOffset);
+          view.setBigUint64(144, 1n, true);
+          view.setBigUint64(152, 1n, true);
+          return 0;
+        },
       }),
     );
 
-    expect(reasons.peakRss).toBe(
-      "VmHWM (/proc/<pid>/status) is Linux-only; no peak-RSS reader on darwin",
-    );
-    expect(reasons.io).toBe(
-      "per-process disk I/O counters (/proc/<pid>/io) are Linux-only; darwin needs proc_pid_rusage, which this build does not read",
-    );
+    expect(reasons.peakRss).toBeUndefined();
+    expect(typeof readers.peakRss).toBe("function");
+    expect(reasons.io).toBeUndefined();
   });
 
   test("guard: numeric null pid keeps the engine-PID-unknown reason", () => {

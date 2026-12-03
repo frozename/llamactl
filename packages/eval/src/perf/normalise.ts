@@ -46,7 +46,8 @@ export function normaliseAcceptance(payload: unknown): MetricValue {
   // documented in-repo. ASSUMPTION: the Kapitsa shape
   // (usage.kapitsa.draft_tokens / draft_tokens_accepted) is assumed to
   // mirror the Gufo shape — also undocumented. Unknown shapes count as
-  // unavailable.
+  // unavailable. ASSUMPTION: an engine-reported ratio above 1 is impossible
+  // and is recorded as unavailable, never clamped to 1.
   const sources: readonly (readonly [number | null, number | null])[] = [
     [finiteNumber(timings?.["draft_n"]), finiteNumber(timings?.["draft_n_accepted"])],
     [finiteNumber(usage?.["draft_tokens"]), finiteNumber(usage?.["draft_tokens_accepted"])],
@@ -57,6 +58,10 @@ export function normaliseAcceptance(payload: unknown): MetricValue {
     if (draft === null) continue;
     if (draft === 0) return unavailableMetric("no draft tokens proposed");
     if (accepted === null || draft < 0 || accepted < 0) continue;
+    if (accepted > draft)
+      return unavailableMetric(
+        `engine reported ${String(accepted)} accepted draft tokens of ${String(draft)} drafted; acceptance cannot exceed 1`,
+      );
     return okMetric(accepted / draft);
   }
   return unavailableMetric("engine reports no draft acceptance");
@@ -128,7 +133,12 @@ export function parseProcIo(text: string): IoByteCounts | null {
 }
 
 function parseByteCount(raw: string): number | null {
-  const value = Number(raw.trim());
+  const trimmed = raw.trim();
+  // A blank, signed, hex, or exponent spelling is unparseable and resolves
+  // null, never a guessed counter: an unmeasurable metric is never coerced
+  // to 0 (#521).
+  if (!/^\d+$/.test(trimmed)) return null;
+  const value = Number(trimmed);
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
@@ -143,6 +153,55 @@ export function parseVmHwm(statusText: string): number | null {
 export interface RusageIoInput {
   ri_diskio_bytesread: number;
   ri_diskio_byteswritten: number;
+}
+
+// `struct rusage_info_v2` (BSD sys/resource.h) is uuid[16] followed by the
+// 16 u64 counters carried by v0/v1, then the two diskio fields:
+// ri_diskio_bytesread at 144 and ri_diskio_byteswritten at 152, so the
+// whole struct is 16 + 16 * 8 + 2 * 8 = 160 bytes.
+export const RUSAGE_INFO_V2 = 2;
+export const RUSAGE_INFO_V2_SIZE = 160;
+export const RI_DISKIO_BYTESREAD_OFFSET = 144;
+export const RI_DISKIO_BYTESWRITTEN_OFFSET = 152;
+
+// `struct rusage_info_v4` (BSD sys/resource.h) is uuid[16] followed by 35 u64
+// counters, so the whole struct is 16 + 35 * 8 = 296 bytes. The peak-memory
+// counter ri_lifetime_max_phys_footprint is u64 index 28, at 16 + 28 * 8 = 240.
+export const RUSAGE_INFO_V4 = 4;
+export const RUSAGE_INFO_V4_SIZE = 296;
+export const RI_LIFETIME_MAX_PHYS_FOOTPRINT_OFFSET = 240;
+
+/**
+ * Decode the disk I/O counters out of a raw `rusage_info_v2` buffer filled by
+ * `proc_pid_rusage`. Returns null for a short buffer or a counter too large
+ * for an exact JavaScript number.
+ */
+export function decodeRusageInfoV2Io(buffer: Uint8Array): RusageIoInput | null {
+  if (buffer.byteLength < RUSAGE_INFO_V2_SIZE) return null;
+  const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  const readBytes = view.getBigUint64(RI_DISKIO_BYTESREAD_OFFSET, true);
+  const writeBytes = view.getBigUint64(RI_DISKIO_BYTESWRITTEN_OFFSET, true);
+  if (readBytes > BigInt(Number.MAX_SAFE_INTEGER) || writeBytes > BigInt(Number.MAX_SAFE_INTEGER)) {
+    return null;
+  }
+  return {
+    ri_diskio_bytesread: Number(readBytes),
+    ri_diskio_byteswritten: Number(writeBytes),
+  };
+}
+
+/**
+ * Decode `ri_lifetime_max_phys_footprint`, the process's lifetime peak physical
+ * footprint, out of a raw `rusage_info_v4` buffer filled by `proc_pid_rusage`.
+ * Returns null for a short buffer, for a counter the kernel left unset and for
+ * a value too large for an exact JavaScript number.
+ */
+export function decodeRusageInfoV4LifetimeMaxFootprint(buffer: Uint8Array): number | null {
+  if (buffer.byteLength < RUSAGE_INFO_V4_SIZE) return null;
+  const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  const value = view.getBigUint64(RI_LIFETIME_MAX_PHYS_FOOTPRINT_OFFSET, true);
+  if (value === 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  return Number(value);
 }
 
 export function rusageIo(r: RusageIoInput): IoByteCounts | null {

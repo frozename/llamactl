@@ -11,12 +11,13 @@ import type { ChildProcess } from "node:child_process";
 
 import { listPerfRuns } from "@llamactl/eval";
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { RESIDENCY_APPLY_PROFILE_FENCE_OWNER } from "../../remote/src/residency/apply-profile.js";
 import { openResidencyOperationStore } from "../../remote/src/residency/store.js";
+import { LAUNCH_IO_REASON } from "../src/commands/eval-perf-launch.js";
 import * as evalCmd from "../src/commands/eval.js";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "../src/safe-fs.js";
 import { captureProcessStreams, isPlainRecord } from "./helpers.js";
@@ -27,7 +28,13 @@ const LOOPBACK_URL = "http://127.0.0.1:18080";
 const GLM_REL = "GLM-5.3-Flash-AJ-GGUF/AJ-IQ2_XXS/GLM-5.3-Flash-AJ-IQ2_XXS-00001-of-00002.gguf";
 const GROUP = "z13-large-gpu";
 const NOW = 1_000_000_000;
-const ENV_KEYS = ["LLAMA_CPP_MODELS", "LLAMACTL_RESIDENCY_STORE"] as const;
+const ENV_KEYS = [
+  "LLAMA_CPP_MODELS",
+  "LLAMACTL_RESIDENCY_STORE",
+  "LLAMA_CPP_ROOT",
+  "DEV_STORAGE",
+  "LLAMACTL_TEST_PROFILE",
+] as const;
 
 const GTT_OK: GttObservation = {
   status: "ok",
@@ -44,6 +51,15 @@ interface EvalPerfProvenanceReaders {
   hostname(): string;
 }
 
+type ProcPidRusage = (pid: number, flavor: number, buffer: Uint8Array) => number | Promise<number>;
+
+const unexpectedRusageCalls: { pid: number; flavor: number }[] = [];
+
+function unexpectedRusage(pid: number, flavor: number, _buffer: Uint8Array): number {
+  unexpectedRusageCalls.push({ pid, flavor });
+  throw new Error("unexpected proc_pid_rusage call");
+}
+
 interface LaunchSeam {
   ensure(spec: ModelSpec): Promise<BootResult>;
   teardown(boot: BootResult): Promise<void>;
@@ -55,6 +71,7 @@ interface EvalPerfTestSeams {
   provenanceReaders?: EvalPerfProvenanceReaders;
   platform?: NodeJS.Platform;
   readFile?: (path: string) => Promise<string>;
+  procPidRusage?: ProcPidRusage;
   probeGtt?: () => Promise<GttObservation>;
   clock?: { now(): number };
   launch?: LaunchSeam;
@@ -83,6 +100,7 @@ interface HarnessOptions {
   modelsStatus?: number;
   pids?: (number | null)[];
   platform?: NodeJS.Platform;
+  procPidRusage?: ProcPidRusage;
   runPerfSuite?: (db: Database, opts: unknown) => Promise<unknown>;
 }
 
@@ -270,6 +288,7 @@ function installHarness(options: HarnessOptions = {}): LaunchHarness {
     platform: options.platform ?? "darwin",
     fetchImpl,
     readFile,
+    procPidRusage: options.procPidRusage ?? unexpectedRusage,
     probeGtt: () => Promise.resolve(GTT_OK),
     provenanceReaders: {
       sha256File: () => "ab".repeat(32),
@@ -373,6 +392,10 @@ afterEach(() => {
   }
   rmSync(tmpDir, { recursive: true, force: true });
   tmpDir = "";
+});
+
+afterAll(() => {
+  expect(unexpectedRusageCalls).toEqual([]);
 });
 
 describe("#521 eval perf --launch", () => {
@@ -707,6 +730,34 @@ describe("#521 eval perf --launch", () => {
     expect(harness.ensureSpecs.length).toBeGreaterThan(0);
   });
 
+  for (const variant of [
+    { label: "unset", value: undefined },
+    { label: "empty", value: "" },
+  ] as const) {
+    test(`(j4) a gguf under the resolveEnv default models root derives the group with LLAMA_CPP_MODELS ${variant.label} (kills: reading raw process.env LLAMA_CPP_MODELS)`, async () => {
+      seedReady("qwen-prod");
+      Reflect.deleteProperty(process.env, "LLAMA_CPP_ROOT");
+      Reflect.deleteProperty(process.env, "LLAMACTL_TEST_PROFILE");
+      if (variant.value === undefined) Reflect.deleteProperty(process.env, "LLAMA_CPP_MODELS");
+      else process.env["LLAMA_CPP_MODELS"] = variant.value;
+      const devStorage = join(tmpDir, "ds");
+      process.env["DEV_STORAGE"] = devStorage;
+      const glmPath = join(devStorage, "ai-models/llama.cpp/models", GLM_REL);
+      mkdirSync(dirname(glmPath), { recursive: true });
+      writeFileSync(glmPath, "fake glm gguf");
+      const harness = installHarness();
+
+      const { result, stderr } = await captureProcessStreams(() =>
+        runEval(perfArgv({ dbPath: dbPath(), launch: true, gguf: glmPath })),
+      );
+
+      expect(result).toBe(1);
+      expect(stderr).toContain(`eval perf: residency lifecycle refused ${GLM_REL}`);
+      expect(stderr).toContain("ExclusiveGroupOccupied");
+      expect(harness.ensureSpecs).toHaveLength(0);
+    });
+  }
+
   test("(k) launch provenance flags are explicit empty (kills: recording a false not-known flags reason for an engine eval perf launched)", async () => {
     const run = fakeRunPerfSuite();
     installHarness({ runPerfSuite: run.runPerfSuite });
@@ -737,14 +788,8 @@ describe("#521 eval perf --launch", () => {
   });
 });
 
-const LAUNCH_IO_REASON =
-  "--launch relaunches the engine between the cold and warm load, so no single engine process spans the suite; per-process SSD I/O (/proc/<pid>/io) is not measured";
 const LAUNCH_PEAK_RSS_NULL_REASON =
-  "peak-RSS (VmHWM) reader failed: engine PID not known when the reader ran";
-const DARWIN_PEAK_RSS_REASON =
-  "VmHWM (/proc/<pid>/status) is Linux-only; no peak-RSS reader on darwin";
-const DARWIN_IO_REASON =
-  "per-process disk I/O counters (/proc/<pid>/io) are Linux-only; darwin needs proc_pid_rusage, which this build does not read";
+  "peak-RSS reader failed: engine PID not known when the reader ran";
 
 function expectUnavailable(metric: MetricValue | undefined, reason: string): void {
   expect(metric).toEqual({ status: "unavailable", value: null, reason });
@@ -800,9 +845,19 @@ describe("#521 eval perf --launch peak RSS", () => {
     expectUnavailable(byName.get("peak_rss_bytes"), LAUNCH_PEAK_RSS_NULL_REASON);
   });
 
-  test("(B4) darwin keeps platform reasons for the launched engine", async () => {
-    // Kills: falling back to the pid-null path under --launch.
-    installHarness({ platform: "darwin", pids: [1111, 2222] });
+  test("(B4) launch reads darwin peak RSS from the relaunched engine and drops io", async () => {
+    // Kills: the launch pid getter not reaching the darwin peakRss reader, or
+    //        io being kept under --launch.
+    const procPidRusageCalls: { pid: number; flavor: number }[] = [];
+    const procPidRusage: ProcPidRusage = (pid, flavor, buffer) => {
+      procPidRusageCalls.push({ pid, flavor });
+      if (flavor === 4) {
+        const view = new DataView(buffer.buffer, buffer.byteOffset);
+        view.setBigUint64(240, 3221225472n, true);
+      }
+      return 0;
+    };
+    installHarness({ platform: "darwin", pids: [1111, 2222], procPidRusage });
 
     const { result, stdout } = await captureProcessStreams(() =>
       runEval(perfArgv({ dbPath: dbPath(), launch: true })),
@@ -811,8 +866,13 @@ describe("#521 eval perf --launch peak RSS", () => {
     expect(result).toBe(0);
     expect(stdout).toContain("run_id: r1");
     const byName = metricsByName(dbPath(), "r1");
-    expectUnavailable(byName.get("peak_rss_bytes"), DARWIN_PEAK_RSS_REASON);
-    expectUnavailable(byName.get("ssd_read_bytes"), DARWIN_IO_REASON);
-    expectUnavailable(byName.get("ssd_write_bytes"), DARWIN_IO_REASON);
+    expect(byName.get("peak_rss_bytes")).toEqual({ status: "ok", value: 3221225472 });
+    expectUnavailable(byName.get("ssd_read_bytes"), LAUNCH_IO_REASON);
+    expectUnavailable(byName.get("ssd_write_bytes"), LAUNCH_IO_REASON);
+    expect(procPidRusageCalls.length).toBeGreaterThan(0);
+    for (const call of procPidRusageCalls) {
+      expect(call).toEqual({ pid: 2222, flavor: 4 });
+    }
+    expect(unexpectedRusageCalls).toEqual([]);
   });
 });

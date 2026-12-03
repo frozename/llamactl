@@ -1,7 +1,14 @@
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 
-import { DEFAULT_UNITS, parseSystemctlShow } from "../update/services.js";
+import {
+  DEFAULT_UNITS,
+  expandSpecifiers,
+  parseEnvFile,
+  parseEnvironmentAssignments,
+  parseSystemctlShow,
+  readCgroupProcs,
+} from "../update/services.js";
 import {
   type BinarySource,
   buildPlistEnv,
@@ -27,6 +34,7 @@ Install the agent as a systemd user unit (scope=user) or system unit
 a local bun build --compile, or a caller-supplied path.
 
 Flags (all --key=value):
+  --kill-mode=process|mixed    default: process (keep engines alive across restart)
   --scope=user|system          default: user
   --binary=<path>              use an existing binary at this path
   --from-release=<tag>         fetch from GitHub Release vX.Y.Z
@@ -65,6 +73,7 @@ User-scope units stop at logout unless lingering is enabled:
 export interface InstallSystemdFlags {
   scope: "user" | "system";
   source: BinarySource;
+  killMode: "process" | "mixed";
   /** Undefined → resolved per-scope at run time ($HOME/.local/bin vs /usr/local/bin). */
   installPath: string | undefined;
   dir: string | undefined;
@@ -80,6 +89,7 @@ export interface InstallSystemdFlags {
 
 interface InstallSystemdFlagState {
   scope: "user" | "system";
+  killMode: "process" | "mixed";
   binaryPath: string | undefined;
   releaseTag: string | undefined;
   fromSource: boolean;
@@ -205,6 +215,12 @@ function applySystemdKeyValueFlag(
       }
       state.scope = v;
       return null;
+    case "--kill-mode":
+      if (v !== "process" && v !== "mixed") {
+        return { error: `agent install-systemd: --kill-mode must be process|mixed (got ${v})` };
+      }
+      state.killMode = v;
+      return null;
     case "--bind": {
       const newline = rejectNewline("--bind", v);
       if (newline) return newline;
@@ -287,6 +303,7 @@ function splitFlag(arg: string): [string, string | undefined] {
 export function parseInstallSystemdFlags(argv: string[]): InstallSystemdFlags | { error: string } {
   const state: InstallSystemdFlagState = {
     scope: "user",
+    killMode: "process",
     binaryPath: undefined,
     releaseTag: undefined,
     fromSource: false,
@@ -310,8 +327,30 @@ export function parseInstallSystemdFlags(argv: string[]): InstallSystemdFlags | 
   const source = resolveSystemdBinarySource(state);
   if ("error" in source) return source;
 
+  // #806 phase 4: --kill-mode=mixed is unsafe when the unit's cgroup
+  // holds other processes (engines in mixed scope or direct-spawn fallback).
+  if (state.killMode === "mixed") {
+    if (state.scope === "system") {
+      return {
+        error:
+          "agent install-systemd: --kill-mode=mixed is incompatible with --scope=system; " +
+          "a system unit has no user bus, so engines fall back to a direct spawn inside the " +
+          "agent cgroup, and the unit's stop would kill them",
+      };
+    }
+    if (state.envOverrides["LLAMACTL_ENGINE_SCOPE"] === "off") {
+      return {
+        error:
+          "agent install-systemd: --kill-mode=mixed is incompatible with " +
+          "LLAMACTL_ENGINE_SCOPE=off; engines fall back to a direct spawn inside the agent " +
+          "cgroup, and the unit's stop would kill them",
+      };
+    }
+  }
+
   return {
     scope: state.scope,
+    killMode: state.killMode,
     source,
     installPath: state.installPath,
     dir: state.dir,
@@ -406,6 +445,462 @@ function warnIfLoopbackBind(deps: InstallLaunchdDeps, bind: string | undefined):
   );
 }
 
+// #806 phase 4: when killMode is "mixed", refuse to install if the existing
+// unit's cgroup holds processes other than the agent itself. The guard runs
+// whenever the unit is loaded and has a ControlGroup, whatever its
+// ActiveState: after a KillMode=process stop or crash the unit can be
+// inactive, activating or auto-restarting with MainPID=0 while engines
+// still sit in its cgroup.
+//
+// #806: the guard runs twice, because a model engine can join the cgroup
+// while the binary is being resolved (a release fetch or a bun build
+// --compile takes seconds) and the restart that follows daemon-reload then
+// runs under the new KillMode=mixed. The second check happens right before
+// the unit file is written and fails closed: a unit that was loaded at the
+// first check but cannot be re-read has an unconfirmed guard, so it is
+// refused.
+type KillModeUnitState = { loaded: false } | { loaded: true; cgroup: string; mainPid: number };
+
+function readKillModeUnit(
+  deps: InstallLaunchdDeps,
+  parsed: InstallSystemdFlags,
+  targets: InstallSystemdTargets,
+): KillModeUnitState {
+  const res = deps.spawnSync(
+    "systemctl",
+    [
+      ...systemdCtlArgs(parsed.scope),
+      "show",
+      "-p",
+      "LoadState",
+      "-p",
+      "ActiveState",
+      "-p",
+      "MainPID",
+      "-p",
+      "ControlGroup",
+      targets.unitName,
+    ],
+    {
+      encoding: "utf8",
+    },
+  );
+  const props = parseSystemctlShow(res.stdout);
+  const cgroup = props["ControlGroup"];
+  if (res.status !== 0 || props["LoadState"] !== "loaded" || !cgroup) {
+    return { loaded: false };
+  }
+  return { loaded: true, cgroup, mainPid: Number.parseInt(props["MainPID"] ?? "", 10) };
+}
+
+// Wrap readFile in try/catch; the caller fails closed on null (cgroup.procs
+// unreadable).
+function cgroupReadFile(deps: InstallLaunchdDeps): (path: string) => string | null {
+  return (path) => {
+    try {
+      return deps.fs.readFileSync(path, "utf8");
+    } catch {
+      return null;
+    }
+  };
+}
+
+/** The mixed-mode rule: an unreadable cgroup, or any pid that is not MainPID. */
+function cgroupGuardProblem(
+  unitName: string,
+  cgroup: string,
+  mainPid: number,
+  readFile: (path: string) => string | null,
+): string | null {
+  const procs = readCgroupProcs(cgroup, readFile);
+  if (procs === null) {
+    return `refusing --kill-mode=mixed: cannot read ${unitName}'s cgroup.procs (${cgroup}); keep --kill-mode=process`;
+  }
+  const others = mainPid > 0 ? procs.filter((p) => p !== mainPid) : procs;
+  if (others.length > 0) {
+    return `refusing --kill-mode=mixed: ${unitName} has ${String(others.length)} other process(es) in its cgroup (pid ${others.join(", ")}): the restart would kill them; keep --kill-mode=process until no engine runs in the agent cgroup`;
+  }
+  return null;
+}
+
+/**
+ * First-pass cgroup guard. Reports whether the unit was loaded with a
+ * ControlGroup so the pre-write re-check knows a vanished unit is a
+ * failure rather than an absence.
+ */
+function checkKillModeCgroup(
+  deps: InstallLaunchdDeps,
+  parsed: InstallSystemdFlags,
+  targets: InstallSystemdTargets,
+): { problem: string | null; loaded: boolean } {
+  if (parsed.killMode !== "mixed") return { problem: null, loaded: false };
+  const unit = readKillModeUnit(deps, parsed, targets);
+  if (!unit.loaded) return { problem: null, loaded: false };
+  return {
+    problem: cgroupGuardProblem(targets.unitName, unit.cgroup, unit.mainPid, cgroupReadFile(deps)),
+    loaded: true,
+  };
+}
+
+/** Same rule from fresh unit state; a unit loaded at the first check must stay readable. */
+function checkKillModeCgroupRecheck(
+  deps: InstallLaunchdDeps,
+  parsed: InstallSystemdFlags,
+  targets: InstallSystemdTargets,
+  loadedAtFirstCheck: boolean,
+): string | null {
+  if (parsed.killMode !== "mixed") return null;
+  const unit = readKillModeUnit(deps, parsed, targets);
+  if (!unit.loaded) {
+    if (!loadedAtFirstCheck) return null;
+    return (
+      `refusing --kill-mode=mixed: could not re-read ${targets.unitName} from systemd ` +
+      "(it was loaded at the first check), so its cgroup guard cannot be confirmed; " +
+      "keep --kill-mode=process"
+    );
+  }
+  return cgroupGuardProblem(targets.unitName, unit.cgroup, unit.mainPid, cgroupReadFile(deps));
+}
+
+interface KillModeDropIn {
+  path: string;
+  text: string;
+}
+
+type KillModeDropInsResult =
+  | { ok: true; dropIns: KillModeDropIn[] }
+  | { ok: false; problem: string };
+
+// #806 phase 4: a reinstall rewrites only the main unit, so drop-ins keep applying.
+function readKillModeDropIns(
+  deps: InstallLaunchdDeps,
+  parsed: InstallSystemdFlags,
+  targets: InstallSystemdTargets,
+): KillModeDropInsResult {
+  const res = deps.spawnSync(
+    "systemctl",
+    [
+      ...systemdCtlArgs(parsed.scope),
+      "show",
+      "-p",
+      "LoadState",
+      "-p",
+      "DropInPaths",
+      targets.unitName,
+    ],
+    { encoding: "utf8" },
+  );
+  const props = parseSystemctlShow(res.stdout);
+  if (res.status !== 0 || props["LoadState"] !== "loaded") {
+    return { ok: true, dropIns: [] };
+  }
+  const paths = (props["DropInPaths"] ?? "").split(/\s+/).filter((path) => path !== "");
+  const dropIns: KillModeDropIn[] = [];
+  for (const path of paths) {
+    try {
+      dropIns.push({ path, text: deps.fs.readFileSync(path, "utf8") });
+    } catch {
+      return {
+        ok: false,
+        problem:
+          `refusing --kill-mode=mixed: cannot read drop-in ${path} listed by systemd; ` +
+          "keep --kill-mode=process",
+      };
+    }
+  }
+  return { ok: true, dropIns };
+}
+
+interface DropInServiceSettings {
+  environmentValues: string[];
+  environmentFileValues: string[];
+}
+
+function isIgnoredUnitLine(line: string): boolean {
+  return line === "" || line.startsWith("#") || line.startsWith(";");
+}
+
+/** systemd.syntax(7): whitespace immediately before or after the "=" is ignored. */
+function splitUnitAssignment(line: string): { key: string; value: string } | null {
+  const eq = line.indexOf("=");
+  if (eq < 0) return null;
+  return { key: line.slice(0, eq).trimEnd(), value: line.slice(eq + 1).trim() };
+}
+
+function addDropInServiceSetting(settings: DropInServiceSettings, line: string): void {
+  const assignment = splitUnitAssignment(line);
+  if (assignment === null) return;
+  if (assignment.key === "Environment") settings.environmentValues.push(assignment.value);
+  if (assignment.key === "EnvironmentFile") settings.environmentFileValues.push(assignment.value);
+}
+
+function endsWithContinuation(line: string): boolean {
+  let slashes = 0;
+  while (line.charAt(line.length - 1 - slashes) === "\\") slashes += 1;
+  return slashes % 2 === 1;
+}
+
+// systemd.syntax(7): a line ending in an odd number of backslashes continues on the next
+// physical line, and comment lines drop out even mid-continuation (#806).
+function dropInLogicalLines(text: string): string[] {
+  const lines: string[] = [];
+  let pending = "";
+  for (const raw of text.split("\n")) {
+    const physical = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    const trimmed = physical.trim();
+    if (trimmed !== "" && isIgnoredUnitLine(trimmed)) continue;
+    if (endsWithContinuation(physical)) {
+      pending += `${physical.slice(0, -1)} `;
+      continue;
+    }
+    lines.push(pending + physical);
+    pending = "";
+  }
+  if (pending !== "") lines.push(pending);
+  return lines;
+}
+
+function parseDropInServiceSettings(text: string): DropInServiceSettings {
+  const settings: DropInServiceSettings = { environmentValues: [], environmentFileValues: [] };
+  let inService = false;
+  for (const raw of dropInLogicalLines(text)) {
+    const line = raw.trim();
+    if (isIgnoredUnitLine(line)) continue;
+    if (/^\[[^\]]+\]$/.test(line)) {
+      inService = line === "[Service]";
+      continue;
+    }
+    if (inService) addDropInServiceSetting(settings, line);
+  }
+  return settings;
+}
+
+type EngineScopeSource =
+  | { kind: "env-flag" }
+  | { kind: "env-file"; path: string }
+  | { kind: "drop-in-environment"; path: string }
+  | { kind: "drop-in-environment-file"; file: string; dropInPath: string };
+
+interface EngineScopeSetting {
+  value: string;
+  source: EngineScopeSource;
+}
+
+type KillModeEnvironmentFile =
+  | { kind: "env-file"; path: string }
+  | { kind: "drop-in"; path: string; dropInPath: string };
+
+type SpecifierExpandedEnvironmentFiles =
+  | { ok: true; files: KillModeEnvironmentFile[] }
+  | { ok: false; raw: string; dropInPath: string };
+
+function dropInSpecifiers(deps: InstallLaunchdDeps): Record<string, string> {
+  const specifiers: Record<string, string> = { U: String(deps.getuid()), i: "", I: "" };
+  if (deps.env["HOME"] !== undefined) specifiers["h"] = deps.env["HOME"];
+  if (deps.env["USER"] !== undefined) specifiers["u"] = deps.env["USER"];
+  if (deps.env["XDG_RUNTIME_DIR"] !== undefined) specifiers["t"] = deps.env["XDG_RUNTIME_DIR"];
+  return specifiers;
+}
+
+function expandDropInEnvironmentFiles(
+  files: KillModeEnvironmentFile[],
+  specifiers: Record<string, string>,
+): SpecifierExpandedEnvironmentFiles {
+  const expanded: KillModeEnvironmentFile[] = [];
+  for (const entry of files) {
+    if (entry.kind === "env-file") {
+      expanded.push(entry);
+      continue;
+    }
+    const path = expandSpecifiers(entry.path, specifiers);
+    if (path === null) {
+      return { ok: false, raw: entry.path, dropInPath: entry.dropInPath };
+    }
+    expanded.push({ kind: "drop-in", path, dropInPath: entry.dropInPath });
+  }
+  return { ok: true, files: expanded };
+}
+
+function unresolvedEnvironmentFileRefusal(raw: string, dropInPath: string): string {
+  return (
+    `refusing --kill-mode=mixed: cannot resolve the systemd specifiers in EnvironmentFile ${raw} ` +
+    `from drop-in ${dropInPath}; keep --kill-mode=process`
+  );
+}
+
+function engineScopeRefusal(source: EngineScopeSource): string | null {
+  const suffix =
+    "engines fall back to a direct spawn inside the agent cgroup, and the unit's stop would kill them";
+  if (source.kind === "env-file") {
+    return (
+      `--kill-mode=mixed is incompatible with LLAMACTL_ENGINE_SCOPE=off (set by --env-file ${source.path}); ` +
+      suffix
+    );
+  }
+  if (source.kind === "drop-in-environment") {
+    return (
+      `--kill-mode=mixed is incompatible with LLAMACTL_ENGINE_SCOPE=off (set by drop-in ${source.path}); ` +
+      suffix
+    );
+  }
+  if (source.kind === "drop-in-environment-file") {
+    return (
+      `--kill-mode=mixed is incompatible with LLAMACTL_ENGINE_SCOPE=off ` +
+      `(set by EnvironmentFile ${source.file} from drop-in ${source.dropInPath}); ` +
+      suffix
+    );
+  }
+  return null;
+}
+
+const ENGINE_SCOPE_KEY = "LLAMACTL_ENGINE_SCOPE";
+
+interface ParsedKillModeDropIn {
+  path: string;
+  settings: DropInServiceSettings;
+}
+
+/** One drop-in Environment= value: empty resets the list, otherwise a later assignment wins. */
+function applyDropInEnvironmentValue(
+  scope: EngineScopeSetting | undefined,
+  value: string,
+  dropInPath: string,
+): EngineScopeSetting | undefined {
+  if (value === "") return undefined;
+  const assigned = parseEnvironmentAssignments(value)[ENGINE_SCOPE_KEY];
+  if (assigned === undefined) return scope;
+  return { value: assigned, source: { kind: "drop-in-environment", path: dropInPath } };
+}
+
+/** Environment= resolution: the --env flag, then each drop-in's Environment= in order. */
+function resolveEnvironmentScope(
+  parsed: InstallSystemdFlags,
+  dropIns: ParsedKillModeDropIn[],
+): EngineScopeSetting | undefined {
+  const flagScope = parsed.envOverrides[ENGINE_SCOPE_KEY];
+  let scope: EngineScopeSetting | undefined =
+    flagScope === undefined ? undefined : { value: flagScope, source: { kind: "env-flag" } };
+  for (const dropIn of dropIns) {
+    for (const value of dropIn.settings.environmentValues) {
+      scope = applyDropInEnvironmentValue(scope, value, dropIn.path);
+    }
+  }
+  return scope;
+}
+
+/** EnvironmentFile= list: --env-file entries, then drop-in entries (empty resets, '-' optional). */
+function resolveEnvironmentFiles(
+  parsed: InstallSystemdFlags,
+  dropIns: ParsedKillModeDropIn[],
+): KillModeEnvironmentFile[] {
+  let files: KillModeEnvironmentFile[] = parsed.envFiles.map((path) => ({
+    kind: "env-file",
+    path,
+  }));
+  for (const dropIn of dropIns) {
+    for (const value of dropIn.settings.environmentFileValues) {
+      if (value === "") {
+        files = [];
+        continue;
+      }
+      files.push({
+        kind: "drop-in",
+        path: value.startsWith("-") ? value.slice(1) : value,
+        dropInPath: dropIn.path,
+      });
+    }
+  }
+  return files;
+}
+
+function environmentFileScopeSource(entry: KillModeEnvironmentFile): EngineScopeSource {
+  return entry.kind === "env-file"
+    ? { kind: "env-file", path: entry.path }
+    : { kind: "drop-in-environment-file", file: entry.path, dropInPath: entry.dropInPath };
+}
+
+/** EnvironmentFile= applies after Environment=; unreadable files are skipped. */
+function applyEnvironmentFiles(
+  deps: InstallLaunchdDeps,
+  scope: EngineScopeSetting | undefined,
+  files: KillModeEnvironmentFile[],
+): EngineScopeSetting | undefined {
+  let resolved = scope;
+  for (const entry of files) {
+    let text: string;
+    try {
+      text = deps.fs.readFileSync(entry.path, "utf8");
+    } catch {
+      continue;
+    }
+    const value = parseEnvFile(text)[ENGINE_SCOPE_KEY];
+    if (value !== undefined) resolved = { value, source: environmentFileScopeSource(entry) };
+  }
+  return resolved;
+}
+
+// systemd applies EnvironmentFile= after Environment=, so either kind of
+// setting can turn engine scopes off even when no --env flag does. The parser
+// cannot read files; this runs before any install side effect.
+function checkKillModeEnvFiles(
+  deps: InstallLaunchdDeps,
+  parsed: InstallSystemdFlags,
+  dropIns: KillModeDropIn[],
+): string | null {
+  if (parsed.killMode !== "mixed") return null;
+  const parsedDropIns: ParsedKillModeDropIn[] = dropIns.map((dropIn) => ({
+    path: dropIn.path,
+    settings: parseDropInServiceSettings(dropIn.text),
+  }));
+  const files = expandDropInEnvironmentFiles(
+    resolveEnvironmentFiles(parsed, parsedDropIns),
+    dropInSpecifiers(deps),
+  );
+  if (!files.ok) return unresolvedEnvironmentFileRefusal(files.raw, files.dropInPath);
+  const scope = applyEnvironmentFiles(
+    deps,
+    resolveEnvironmentScope(parsed, parsedDropIns),
+    files.files,
+  );
+  if (scope?.value !== "off" || scope.source.kind === "env-flag") return null;
+  return engineScopeRefusal(scope.source);
+}
+
+interface InstallGuardResult {
+  /** 1 when the guard refused, null when it passed. */
+  exitCode: number | null;
+  /** Whether the first check saw the unit loaded with a ControlGroup. */
+  unitLoaded: boolean;
+}
+
+/** Pre-install guard for --kill-mode=mixed: env-file scope check, then the cgroup check. */
+function checkInstallGuard(
+  deps: InstallLaunchdDeps,
+  parsed: InstallSystemdFlags,
+  targets: InstallSystemdTargets,
+): InstallGuardResult {
+  const dropInsResult: KillModeDropInsResult =
+    parsed.killMode === "mixed" && !parsed.dryRun
+      ? readKillModeDropIns(deps, parsed, targets)
+      : { ok: true, dropIns: [] };
+  if (!dropInsResult.ok) {
+    deps.stderr(`agent install-systemd: ${dropInsResult.problem}\n`);
+    return { exitCode: 1, unitLoaded: false };
+  }
+  const envProblem = checkKillModeEnvFiles(deps, parsed, dropInsResult.dropIns);
+  if (envProblem !== null) {
+    deps.stderr(`agent install-systemd: ${envProblem}\n`);
+    return { exitCode: 1, unitLoaded: false };
+  }
+  if (parsed.dryRun) return { exitCode: null, unitLoaded: false };
+  const guard = checkKillModeCgroup(deps, parsed, targets);
+  if (guard.problem !== null) {
+    deps.stderr(`agent install-systemd: ${guard.problem}\n`);
+    return { exitCode: 1, unitLoaded: guard.loaded };
+  }
+  return { exitCode: null, unitLoaded: guard.loaded };
+}
+
 // -----------------------------------------------------------------------------
 // Unit assembly + plan printing
 // -----------------------------------------------------------------------------
@@ -425,6 +920,7 @@ function assembleSystemdUnit(
     args,
     env: buildPlistEnv(deps.env, parsed.envOverrides),
     envFiles: parsed.envFiles,
+    killMode: parsed.killMode,
   };
   if (parsed.logDir !== undefined) options.logDir = parsed.logDir;
   if (parsed.scope === "system") options.workingDir = targets.dirArg;
@@ -671,6 +1167,9 @@ export async function runAgentInstallSystemd(
     return 1;
   }
 
+  const guard = checkInstallGuard(deps, parsed, targets);
+  if (guard.exitCode !== null) return guard.exitCode;
+
   const installedPath = await resolveBinaryOrReport(deps, parsed, targets.installPath);
   if (installedPath === null) return 1;
 
@@ -689,6 +1188,14 @@ export async function runAgentInstallSystemd(
   if (parsed.dryRun) {
     printSystemdDryRunPlan(deps, parsed, unit, targets);
     return 0;
+  }
+
+  // Last point where a refusal is free: nothing has been written and no
+  // daemon-reload, enable or restart has run yet.
+  const recheckProblem = checkKillModeCgroupRecheck(deps, parsed, targets, guard.unitLoaded);
+  if (recheckProblem !== null) {
+    deps.stderr(`agent install-systemd: ${recheckProblem}\n`);
+    return 1;
   }
 
   const result = await executeSystemdInstall({ deps, parsed, targets, unit });

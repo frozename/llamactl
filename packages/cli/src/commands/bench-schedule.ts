@@ -82,8 +82,9 @@ to keep schedules firing. \`start\` and \`stop\` are not daemon controls:
 stop the loop with Ctrl-C or SIGTERM.
 
 SUBCOMMANDS:
-  list      Print every schedule (id, node, rel, mode, every, state,
-            last run, last error). --json emits the raw array.
+  list      Print every schedule (id, node, rel, mode, kind, declared
+            suite fields, every, state, last run, last error). --json
+            emits the raw array.
   add       Register a schedule. The target node comes from the global
             --node flag (--node <node> / -n <node>) and is required.
             --every takes a positive integer with an optional s, m, h or
@@ -414,11 +415,33 @@ const ROW_HEADERS: readonly string[] = [
   "NODE",
   "REL",
   "MODE",
+  "KIND",
+  "DECLARED",
   "EVERY",
   "STATE",
   "LAST_RUN",
   "LAST_ERROR",
 ];
+
+// A schedule with no kind predates the suite kind: it fires a bench preset.
+function scheduleKindCell(row: ScheduleRow): string {
+  return row.kind === "suite" ? `suite:${row.suite ?? ""}` : "preset";
+}
+
+// Only the fields the schedule declares are shown: an undeclared field falls
+// back to a runner default or records unavailable, so inventing one here
+// would misreport the run. The gateway cannot discover any of them.
+function declaredSuiteFieldsCell(row: ScheduleRow): string {
+  if (row.kind !== "suite") return "-";
+  const parts: string[] = [];
+  if (row.engine !== undefined) parts.push(`engine=${row.engine}`);
+  if (row.slots !== undefined) parts.push(`slots=${String(row.slots)}`);
+  if (row.quant !== undefined) parts.push(`quant=${row.quant}`);
+  if (row.ctx !== undefined) parts.push(`ctx=${String(row.ctx)}`);
+  if (row.flags !== undefined) parts.push(`flags=${String(row.flags.length)}`);
+  if (row.hfRevision !== undefined) parts.push(`hfRevision=${row.hfRevision}`);
+  return parts.length === 0 ? "-" : parts.join(",");
+}
 
 function rowCells(row: ScheduleRow): string[] {
   return [
@@ -426,6 +449,8 @@ function rowCells(row: ScheduleRow): string[] {
     row.node,
     row.rel,
     row.mode,
+    scheduleKindCell(row),
+    declaredSuiteFieldsCell(row),
     String(row.intervalSeconds),
     row.enabled ? "enabled" : "disabled",
     row.lastRunAt ?? "-",
@@ -542,6 +567,45 @@ function assignAddFlag(args: AddArgs, name: string, value: string): void {
   else args.every = value;
 }
 
+function addPositional(args: AddArgs, arg: string): string | null {
+  if (args.positional.length > 0) return `unexpected argument '${arg}'`;
+  args.positional.push(arg);
+  return null;
+}
+
+// A separated value that is itself an option means the flag's value is missing.
+function separatedValueError(arg: string, name: string, rest: string[]): string | null {
+  if (arg.includes("=") || !(rest[0]?.startsWith("-") ?? false)) return null;
+  return name === "--flags" ? FLAGS_ATTACH_REQUIRED : `Missing value for ${name}`;
+}
+
+function flagTokenError(
+  arg: string,
+  name: string,
+  rest: string[],
+  seen: Set<string>,
+): string | null {
+  if (!VALUED_ADD_FLAGS.has(name)) return `Unknown flag: ${arg}`;
+  if (seen.has(name)) return `${name} given more than once`;
+  seen.add(name);
+  return separatedValueError(arg, name, rest);
+}
+
+function consumeAddFlag(
+  args: AddArgs,
+  arg: string,
+  rest: string[],
+  seen: Set<string>,
+): string | null {
+  const name = flagName(arg);
+  const error = flagTokenError(arg, name, rest, seen);
+  if (error !== null) return error;
+  const value = flagInlineValue(arg, rest);
+  if (value === undefined) return `Missing value for ${name}`;
+  assignAddFlag(args, name, value);
+  return null;
+}
+
 function parseAddArgs(argv: string[]): AddParse {
   const args: AddArgs = {
     positional: [],
@@ -558,24 +622,14 @@ function parseAddArgs(argv: string[]): AddParse {
     hfRevision: undefined,
   };
   const rest = [...argv];
+  const seen = new Set<string>();
   let arg = rest.shift();
   while (arg !== undefined) {
     if (arg === "-h" || arg === "--help") return { kind: "help" };
-    if (!arg.startsWith("--")) {
-      args.positional.push(arg);
-      arg = rest.shift();
-      continue;
-    }
-    const name = flagName(arg);
-    if (!VALUED_ADD_FLAGS.has(name)) {
-      return { kind: "error", message: `Unknown flag: ${arg}` };
-    }
-    if (name === "--flags" && !arg.includes("=") && (rest[0]?.startsWith("-") ?? false)) {
-      return { kind: "error", message: FLAGS_ATTACH_REQUIRED };
-    }
-    const value = flagInlineValue(arg, rest);
-    if (value === undefined) return { kind: "error", message: `Missing value for ${name}` };
-    assignAddFlag(args, name, value);
+    const error = arg.startsWith("--")
+      ? consumeAddFlag(args, arg, rest, seen)
+      : addPositional(args, arg);
+    if (error !== null) return { kind: "error", message: error };
     arg = rest.shift();
   }
   return { kind: "ok", args };
@@ -648,7 +702,7 @@ function validateSlotsArg(
 
 const QUANT_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 
-const HF_COMMIT_RE = /^[0-9a-f]{40}$/;
+export const HF_COMMIT_RE = /^[0-9a-f]{40}$/;
 
 function assertDeclaredHfRevision(req: { scheduleId: string; hfRevision?: string }): void {
   if (req.hfRevision !== undefined && !HF_COMMIT_RE.test(req.hfRevision)) {
@@ -779,6 +833,14 @@ function optionalAddFields(
   };
 }
 
+function validateKind(raw: string | undefined): { kind?: "preset" | "suite"; error?: string } {
+  if (raw === undefined) return {};
+  if (raw !== "preset" && raw !== "suite") {
+    return { error: "--kind must be one of preset, suite" };
+  }
+  return { kind: raw };
+}
+
 function planAddArgs(args: AddArgs): AddPlan {
   const id = args.positional[0];
   if (!id) return { error: "id is required" };
@@ -792,7 +854,9 @@ function planAddArgs(args: AddArgs): AddPlan {
   if (mode !== "auto" && mode !== "text" && mode !== "vision") {
     return { error: "--mode must be one of auto, text, vision" };
   }
-  const kind = args.kind ? (args.kind as "preset" | "suite") : undefined;
+  const kindResult = validateKind(args.kind);
+  if (kindResult.error) return { error: kindResult.error };
+  const kind = kindResult.kind;
   const kindError = validateSuiteArgs(kind, args.suite, args.engine);
   if (kindError) return { error: kindError };
   const slotsResult = validateSlotsArg(kind, args.slots);

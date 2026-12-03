@@ -1,10 +1,10 @@
 import { Database } from "bun:sqlite";
 
-import { defaultProvenanceReaders } from "../perf/provenance.js";
-import { matrixLaunchRefusal } from "./launch-gate.js";
+import { defaultProvenanceReaders, HF_COMMIT_RE } from "../perf/provenance.js";
+import { matrixExclusiveGroup, matrixLaunchRefusal } from "./launch-gate.js";
 import { renderCsvReport, renderMarkdownReport } from "./report.js";
 import { runMatrix } from "./runner.js";
-import { listCellRows } from "./store.js";
+import { listCellRows, listMatrixProvenance } from "./store.js";
 import {
   EVAL_ENGINES,
   type EvalEngine,
@@ -204,6 +204,15 @@ function validateModelSpec(value: unknown): ModelSpec {
       "invalid ModelSpec: quarantined must be { reason: <non-empty string> } when present",
     );
   }
+  const hfRevision = spec["hf_revision"];
+  if (
+    hfRevision !== undefined &&
+    (typeof hfRevision !== "string" || !HF_COMMIT_RE.test(hfRevision))
+  ) {
+    throw new Error(
+      "invalid ModelSpec: hf_revision must be a 40-character lowercase hex commit hash",
+    );
+  }
   return spec as unknown as ModelSpec;
 }
 
@@ -280,7 +289,7 @@ function resolveWorkloads(
   return workloads;
 }
 
-async function writeReport(opts: {
+export async function writeReport(opts: {
   report: "md" | "csv" | "both";
   reportOut: string | undefined;
   db: Database;
@@ -293,7 +302,11 @@ async function writeReport(opts: {
   const cells = opts.reportAllRuns
     ? listCellRows(opts.db)
     : listCellRows(opts.db, { run_id: opts.runId });
-  const reportOpts = opts.reportAllRuns ? {} : { runId: opts.runId };
+  const provenance = listMatrixProvenance(
+    opts.db,
+    opts.reportAllRuns ? {} : { run_id: opts.runId },
+  );
+  const reportOpts = opts.reportAllRuns ? { provenance } : { runId: opts.runId, provenance };
   if (opts.report === "md") {
     await Bun.write(opts.reportOut, renderMarkdownReport(cells, reportOpts));
     return;
@@ -347,6 +360,7 @@ async function main(): Promise<void> {
     concurrency,
     provenanceReaders: defaultProvenanceReaders(),
     launchRefusal: matrixLaunchRefusal,
+    exclusiveGroupOf: matrixExclusiveGroup,
     ...(runId !== undefined ? { runId } : {}),
     ...(corpusOverrides !== undefined ? { corpusOverrides } : {}),
   });

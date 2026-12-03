@@ -22,7 +22,10 @@ export function hashToken(token: string): string {
 }
 
 export function extractBearer(req: Request): string | null {
-  const h = req.headers.get("authorization");
+  return bearerFromHeader(req.headers.get("authorization"));
+}
+
+export function bearerFromHeader(h: string | null): string | null {
   if (!h) return null;
   if (!h.startsWith("Bearer ")) return null;
   const rest = h.slice("Bearer ".length).trim();
@@ -82,6 +85,9 @@ export function namedBearerFor(
  * The legacy single agent.yaml tokenHash is the bearer named 'default'
  * in audit records; new named tokens cannot take the name, and a legacy
  * named entry called 'default' is labelled 'named:default' instead.
+ * The privileged routes (self-update, rollback, operator tunnel-relay
+ * hops) accept this bearer only, so every hop they admit is recorded
+ * under 'default' (#218).
  */
 export { PRIMARY_BEARER_NAME };
 

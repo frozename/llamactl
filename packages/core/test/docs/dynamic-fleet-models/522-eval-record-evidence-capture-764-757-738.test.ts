@@ -13,7 +13,11 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
   const evalSrc = readOrEmpty(join(REPO, "packages/cli/src/commands/eval.ts"));
   const benchScheduleSrc = readOrEmpty(join(REPO, "packages/cli/src/commands/bench-schedule.ts"));
   const readersSrc = readOrEmpty(join(REPO, "packages/eval/src/perf/readers.ts"));
+  const darwinRusageSrc = readOrEmpty(join(REPO, "packages/eval/src/perf/darwin-rusage.ts"));
   const metricsSrc = readOrEmpty(join(REPO, "packages/eval/src/perf/metrics.ts"));
+  const normaliseSrc = readOrEmpty(join(REPO, "packages/eval/src/perf/normalise.ts"));
+  const runnerSrc = readOrEmpty(join(REPO, "packages/eval/src/perf/runner.ts"));
+  const clientSrc = readOrEmpty(join(REPO, "packages/eval/src/perf/client.ts"));
   const provenanceSrc = readOrEmpty(join(REPO, "packages/eval/src/perf/provenance.ts"));
   const typesSrc = readOrEmpty(join(REPO, "packages/eval/src/matrix/types.ts"));
   const lifecycleSrc = readOrEmpty(join(REPO, "packages/eval/src/matrix/lifecycle.ts"));
@@ -268,10 +272,15 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
     }
     const hfBody = enclosingBody(provenanceSrc, "function collectHfRevision(");
     expect(hfBody).toContain("gguf path is not under an HF snapshots/<rev>/ directory");
+    const hfRevisionRefusal = "--hf-revision must be a 40-character lowercase hex commit hash";
+    expect(enclosingBody(evalPerfSrc, "function resolveRunInput("), hfRevisionRefusal).toContain(
+      hfRevisionRefusal,
+    );
     for (const needle of [
       "`--binary` gives the engine version, the engine commit and the `binary_sha256`.",
       "`--gguf` gives `gguf_sha256`.",
       "`--quant`, `--ctx` and `--flags` fill their fields.",
+      "`--hf-revision` must be a 40-character lowercase hex commit hash, the same check `bench schedule add` applies; any other value is refused before the engine is contacted.",
       'For example, "gguf path is not under an HF snapshots/<rev>/ directory" (`collectHfRevision`, `packages/eval/src/perf/provenance.ts`).',
       "`gguf_sha256` hashes only the file passed as `--gguf`.",
     ]) {
@@ -396,6 +405,11 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
       ["export function buildBootCommandForModelSpec(", lifecycleSrc, "run the server externally"],
       ["export async function ensureModelServing(", lifecycleSrc, "run the server externally"],
       ["function resolveRunInput(", evalPerfSrc, "--pid needs a loopback --url"],
+      [
+        "function resolveRunInput(",
+        evalPerfSrc,
+        "--hf-revision must be a 40-character lowercase hex commit hash",
+      ],
       ["export async function runEvalPerf(", evalPerfSrc, "is not serving '"],
     ];
     for (const [signature, src, needle] of credited) {
@@ -427,7 +441,11 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
       ["packages/cli/src/commands/eval-perf.ts", evalPerfSrc],
       ["packages/cli/src/commands/bench-schedule.ts", benchScheduleSrc],
       ["packages/eval/src/perf/readers.ts", readersSrc],
+      ["packages/eval/src/perf/darwin-rusage.ts", darwinRusageSrc],
       ["packages/eval/src/perf/metrics.ts", metricsSrc],
+      ["packages/eval/src/perf/normalise.ts", normaliseSrc],
+      ["packages/eval/src/perf/runner.ts", runnerSrc],
+      ["packages/eval/src/perf/client.ts", clientSrc],
       ["packages/eval/src/perf/provenance.ts", provenanceSrc],
       ["packages/eval/src/matrix/types.ts", typesSrc],
       ["packages/eval/src/matrix/lifecycle.ts", lifecycleSrc],
@@ -465,6 +483,18 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
             path: "packages/cli/src/commands/eval-perf.ts",
             declaration: "export async function runEvalPerf(",
             credits: ["is not serving '"],
+          },
+        ],
+      },
+      {
+        phrase:
+          "before any suite step runs and without opening the perf store (`runEvalPerf`, `packages/cli/src/commands/eval-perf.ts`).",
+        cited: [
+          {
+            symbol: "runEvalPerf",
+            path: "packages/cli/src/commands/eval-perf.ts",
+            declaration: "export async function runEvalPerf(",
+            credits: ["could not list the models served at "],
           },
         ],
       },
@@ -536,14 +566,38 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
       },
       {
         phrase:
-          "on macOS each is recorded `unavailable` with a named reason (`createPerfHostReaders`, `packages/eval/src/perf/readers.ts`, and `hostReaders`, `packages/cli/src/commands/eval-perf.ts`).",
+          "On macOS with `--pid`, `proc_pid_rusage` with flavor `RUSAGE_INFO_V2` fills `ri_diskio_bytesread` and `ri_diskio_byteswritten`, and their per-sample deltas are the SSD read and write bytes (`createPerfHostReaders`, `packages/eval/src/perf/readers.ts`, and `defaultProcPidRusage`, `packages/eval/src/perf/darwin-rusage.ts`).",
         cited: [
           {
             symbol: "createPerfHostReaders",
             path: "packages/eval/src/perf/readers.ts",
             declaration: "export function createPerfHostReaders(",
-            credits: ["is Linux-only"],
+            credits: ["RUSAGE_INFO_V2"],
           },
+          {
+            symbol: "defaultProcPidRusage",
+            path: "packages/eval/src/perf/darwin-rusage.ts",
+            declaration: "export function defaultProcPidRusage(",
+            credits: ['"/usr/lib/libSystem.B.dylib"'],
+          },
+        ],
+      },
+      {
+        phrase:
+          "On macOS with `--pid`, `proc_pid_rusage` with flavor `RUSAGE_INFO_V4` fills `ri_lifetime_max_phys_footprint`, and its value is the peak RSS (`createPerfHostReaders`, `packages/eval/src/perf/readers.ts`).",
+        cited: [
+          {
+            symbol: "createPerfHostReaders",
+            path: "packages/eval/src/perf/readers.ts",
+            declaration: "export function createPerfHostReaders(",
+            credits: ["RUSAGE_INFO_V4"],
+          },
+        ],
+      },
+      {
+        phrase:
+          "GTT is Linux-only; on macOS it is recorded `unavailable` with a named reason (`hostReaders`, `packages/cli/src/commands/eval-perf.ts`).",
+        cited: [
           {
             symbol: "hostReaders",
             path: "packages/cli/src/commands/eval-perf.ts",
@@ -571,6 +625,41 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
             symbol: "PERF_METRIC_NAMES",
             path: "packages/eval/src/perf/metrics.ts",
             declaration: "export const PERF_METRIC_NAMES = [",
+          },
+        ],
+      },
+      {
+        phrase:
+          "the perf client (`readEventStream`, `packages/eval/src/perf/client.ts`) stops reading the stream and throws",
+        cited: [
+          {
+            symbol: "readEventStream",
+            path: "packages/eval/src/perf/client.ts",
+            declaration: "async function readEventStream(",
+            credits: ["stream error: "],
+          },
+        ],
+      },
+      {
+        phrase: "read by `normaliseAcceptance` (`packages/eval/src/perf/normalise.ts`) from",
+        cited: [
+          {
+            symbol: "normaliseAcceptance",
+            path: "packages/eval/src/perf/normalise.ts",
+            declaration: "export function normaliseAcceptance(",
+            credits: ["no draft tokens proposed", "acceptance cannot exceed 1"],
+          },
+        ],
+      },
+      {
+        phrase:
+          "`decode_tps` needs at least 2 completion tokens from the decode stream (`runDecodePhase`, `packages/eval/src/perf/runner.ts`).",
+        cited: [
+          {
+            symbol: "runDecodePhase",
+            path: "packages/eval/src/perf/runner.ts",
+            declaration: "async function runDecodePhase(",
+            credits: ["decode_tps needs at least 2 completion tokens; the decode stream produced "],
           },
         ],
       },

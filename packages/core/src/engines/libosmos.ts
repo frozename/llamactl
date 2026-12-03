@@ -7,9 +7,31 @@
 // change acceptable for a benchmark arm); every rewrite is logged as
 // libosmos_greedy_rewrite. The endpoint host must be exactly 127.0.0.1:
 // osmos-api binds IPv4 via inet_pton, and llamactl's state validator and
-// bind gate accept no other IPv4 loopback.
+// bind gate accept no other IPv4 loopback. Asset flags (--picks, --dspark)
+// must name existing paths inside the models dir (or absolute paths), and a
+// flag token is never taken as a flag value. --budget takes a plain positive
+// decimal GiB value or "auto", with no hex, exponent, sign, leading zero or
+// surrounding whitespace, the same strictness as the integer flags. A declared
+// readiness may only add conditions to the built-in GET /health 200
+// {"status":"ok"} gate, never replace it with an earlier or weaker signal.
+// A split model's rel must name its -00001-of-N first shard. The hosted
+// model rel must stay lexically inside the models dir and is refused at
+// validateSpec, so apply and start refuse an escaping rel before the
+// manifest is saved or a prior host is reaped; existence is still checked
+// at launch. osmos.json is replaced atomically through a same-dir 0600 temp
+// file and a rename, so it is never written through a symlink or hard link
+// and a concurrent capacity reader never sees a torn config. A `.osmos` that
+// is already a symlink or non-directory at launch is refused before anything
+// is chmodded or written. A concurrent swap after that check is out of scope.
+// osmos-api serves the model through an `osmos-serve` it execs from the
+// directory of its own resolved binary, so that sibling must be an executable
+// regular file beside the real `osmos-api` before a host is accepted. osmos-api
+// itself must be an executable regular file too, with symlinks followed, and it
+// is checked before its osmos-serve sibling so that a start is refused before
+// the prior host is reaped.
 
-import { basename, isAbsolute, join, resolve, sep } from "node:path";
+import { randomBytes } from "node:crypto";
+import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 
 import type {
   EngineAdapter,
@@ -19,7 +41,19 @@ import type {
 } from "./types.js";
 
 import { resolveEnv } from "../env.js";
-import { chmodSync, existsSync, mkdirSync, statSync, writeFileSync } from "../safe-fs.js";
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "../safe-fs.js";
 import { ensureWorkloadRuntimeDir } from "../workloadRuntime.js";
 import { gracefulShutdown, pollUntilModelIds } from "./lifecycle.js";
 
@@ -36,8 +70,10 @@ const OS_FLAGS = new Set([
 const OS_FLAG_PREFIX = "--";
 const OS_ID_PREFIX = "osmos-";
 const INT_FLAG_RE = /^[1-9]\d*$/;
+const BUDGET_GIB_RE = /^(?:0|[1-9]\d*)(?:\.\d+)?$/;
 const INT_MAX = 10_000_000;
 const PACK_MAX_BYTES = 63;
+const SPLIT_SHARD_RE = /-(\d{5})-of-(\d{5})\.gguf$/;
 const OS_READINESS: ModelHostReadiness = {
   path: "/health",
   expectStatus: 200,
@@ -123,10 +159,17 @@ function applyOsFlag(
     parsed.noGuess = true;
     return { ok: true, consumed: false };
   }
-  const value = hasInline ? inline : next;
-  if (value === undefined) return { ok: false, message: `malformed flag: ${token}` };
-  assignOsValue(parsed, name, value);
-  return { ok: true, consumed: !hasInline };
+  if (hasInline) {
+    assignOsValue(parsed, name, inline);
+    return { ok: true, consumed: false };
+  }
+  // A following flag is never a value: "--picks --no-guess" must be refused,
+  // not silently paired, or the next setting is swallowed as a path.
+  if (next === undefined || next.startsWith(OS_FLAG_PREFIX)) {
+    return { ok: false, message: `malformed flag: ${token}` };
+  }
+  assignOsValue(parsed, name, next);
+  return { ok: true, consumed: true };
 }
 
 function parseArg(
@@ -181,9 +224,47 @@ function osIntError(flag: string, value: string): string | null {
 function budgetError(value: string | undefined): string | null {
   if (value === undefined || value === "auto") return null;
   const gib = Number(value);
-  return Number.isFinite(gib) && gib > 0
+  return BUDGET_GIB_RE.test(value) && Number.isFinite(gib) && gib > 0
     ? null
-    : '--budget value must be a positive number or "auto"';
+    : '--budget value must be a positive decimal number of GiB (e.g. 80 or 80.5) or "auto"';
+}
+
+function assetFlagError(flag: string, value: string | undefined): string | null {
+  if (value === undefined) return null;
+  if (value.trim() === "") return `${flag} must not be empty`;
+  if (isAbsolute(value)) return null;
+  const lexical = normalize(value);
+  if (lexical === "." || lexical === ".." || lexical.startsWith(`..${sep}`)) {
+    return `${flag} path escapes models dir: ${value}`;
+  }
+  return null;
+}
+
+// #557: osmos-api 934b51b9 tools/api/main.c reads the tokenizer and
+// general.architecture from the configured model file's own header (gguf_header).
+// include/osmos/model/gguf.h opens a split model through its first shard and
+// finds the siblings by name. So a later shard boots osmos-api into a startup
+// failure after the prior host was reaped.
+function splitShardError(rel: string): string | null {
+  const base = basename(rel);
+  const m = SPLIT_SHARD_RE.exec(base);
+  if (m === null) return null;
+  const index = Number(m[1]);
+  const count = Number(m[2]);
+  return index !== 1 || count < 1
+    ? `libosmos requires the first shard of a split model (-00001-of-NNNNN): ${rel}`
+    : null;
+}
+
+// Same lexical rule as assetFlagError, except absolute rels are refused too:
+// resolveModelFile refuses them at launch, so validation must agree.
+function modelRelError(rel: string): string | null {
+  if (isAbsolute(rel)) return `hostedModel rel escapes models dir: ${rel}`;
+  const lexical = normalize(rel);
+  if (lexical === "." || lexical === ".." || lexical.startsWith(`..${sep}`)) {
+    return `hostedModel rel escapes models dir: ${rel}`;
+  }
+  return null;
 }
 
 function validateOsValues(args: ParsedOsArgs): string | null {
@@ -199,6 +280,14 @@ function validateOsValues(args: ParsedOsArgs): string | null {
       if (error !== null) return error;
     }
   }
+  const assets: [string, string | undefined][] = [
+    ["--picks", args.picks],
+    ["--dspark", args.dspark],
+  ];
+  for (const [flag, value] of assets) {
+    const error = assetFlagError(flag, value);
+    if (error !== null) return error;
+  }
   return budgetError(args.budget);
 }
 
@@ -209,12 +298,106 @@ function parseAndValidate(extraArgs: readonly string[]): ParseOutcome {
   return error === null ? outcome : { ok: false, message: error };
 }
 
+// #557: osmos-api's /health {"status":"ok"} is the only endpoint that means
+// "weights loaded and serving". A declared readiness may add conditions to it
+// (extra expectJson keys), but a probe on /v1/models, on another status, or
+// without the status-ok condition answers too early and must be refused.
+function readinessError(readiness: ModelHostReadiness | undefined): string | null {
+  if (readiness === undefined) return null;
+  const status = readiness.expectStatus ?? 200;
+  const addsOnly =
+    readiness.path === "/health" && status === 200 && readiness.expectJson?.["status"] === "ok";
+  return addsOnly
+    ? null
+    : 'libosmos readiness may only add to the built-in GET /health 200 {"status":"ok"} gate, not replace it';
+}
+
+// #557: osmos-api 934b51b9 tools/api/main.c builds the serve path as
+// <dirname(readlink /proc/self/exe)>/osmos-serve and engine.c engine_start
+// execv's it, so a missing sibling is an _exit(127) that lands only after the
+// prior host was already reaped. --engine is adapter-owned, so the adapter has
+// to check the sibling itself, on the resolved (symlink-followed) binary path.
+function osmosServeRefusal(serve: string): string {
+  return `libosmos requires an executable osmos-serve beside the resolved osmos-api binary (osmos-api execs it; --engine is adapter-owned): ${serve}`;
+}
+
+// #557: an osmos-api that is a directory or a non-executable file would fail at
+// spawn, after the prior host was reaped, so the adapter refuses it on the same
+// resolved (symlink-followed) path that osmos-serve is looked up beside.
+function osmosApiRefusal(real: string): string {
+  return `libosmos requires osmos-api to be an executable regular file (spawned as the host binary): ${real}`;
+}
+
+function osmosApiError(binary: string): string | null {
+  let real: string;
+  try {
+    real = realpathSync(binary);
+  } catch {
+    // validateSpec already refused a binary that is not there at all, and a
+    // dangling link fails existsSync, so nothing left to report here.
+    return null;
+  }
+  try {
+    // statSync follows a symlinked osmos-api, so an executable regular file
+    // behind a link passes; a directory or a non-executable file is refused.
+    if (!statSync(real).isFile()) return osmosApiRefusal(real);
+    accessSync(real, constants.X_OK);
+  } catch {
+    return osmosApiRefusal(real);
+  }
+  return null;
+}
+
+function osmosServeError(binary: string): string | null {
+  let real: string;
+  try {
+    real = realpathSync(binary);
+  } catch {
+    // validateSpec already refused a binary that is not there at all.
+    return null;
+  }
+  const serve = join(dirname(real), "osmos-serve");
+  try {
+    // statSync follows a symlinked osmos-serve, so a regular file behind a link
+    // passes; a directory, a dangling link or an absent file is refused.
+    if (!statSync(serve).isFile()) return osmosServeRefusal(serve);
+    accessSync(serve, constants.X_OK);
+  } catch {
+    return osmosServeRefusal(serve);
+  }
+  return null;
+}
+
+// Both host-binary checks in order: osmos-api itself first, then the osmos-serve
+// sibling it execs, so a bad binary is refused before the prior host is reaped.
+function hostBinaryError(binary: string): string | null {
+  const apiErr = osmosApiError(binary);
+  if (apiErr !== null) return apiErr;
+  return osmosServeError(binary);
+}
+
+function validateArgsAndReadiness(
+  spec: ModelHostSpecForEngine,
+): { ok: true } | { ok: false; error: string } {
+  const parsed = parseAndValidate(spec.extraArgs);
+  if (!parsed.ok) return { ok: false, error: parsed.message };
+  const readinessErr = readinessError(spec.readiness);
+  if (readinessErr !== null) return { ok: false, error: readinessErr };
+  return { ok: true };
+}
+
 function resolveAssetPath(modelsDir: string, value: string, flag: string): string {
-  if (isAbsolute(value)) return value;
   const root = resolve(modelsDir);
-  const resolved = resolve(root, value);
-  if (!resolved.startsWith(`${root}${sep}`)) {
+  const absolute = isAbsolute(value);
+  const resolved = absolute ? normalize(value) : resolve(root, value);
+  if (!absolute && !resolved.startsWith(`${root}${sep}`)) {
     throw new Error(`${flag} path escapes models dir: ${value}`);
+  }
+  // A picks map or a DSpark drafter directory that is not there yet would
+  // otherwise boot osmos-api into a startup failure; a directory is legal
+  // because the shipped drafter assets are directories.
+  if (!existsSync(resolved)) {
+    throw new Error(`libosmos requires an existing ${flag} path: ${value}`);
   }
   return resolved;
 }
@@ -231,6 +414,8 @@ function resolveModelFile(modelsDir: string, rel: string): string {
   return fullPath;
 }
 
+// Only canonical decimals reach here: validateOsValues gated --budget, so
+// Number() cannot widen "0x50" or "1e2" into osmos.json.
 function budgetKey(args: ParsedOsArgs): [string, number] | null {
   if (args.budget === undefined || args.budget === "auto") return null;
   const gib = Number(args.budget);
@@ -265,6 +450,21 @@ function buildOsmosConfig(
   return cfg;
 }
 
+function ensureOsmosHome(home: string): void {
+  let st;
+  try {
+    st = lstatSync(home);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    st = lstatSync(home);
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`libosmos refuses a symlinked or non-directory runtime dir: ${home}`);
+  }
+  chmodSync(home, 0o700);
+}
+
 function writeOsmosJson(spec: ModelHostSpecForEngine, bootEnv: EngineBootEnv): void {
   const modelsDir = bootEnv.LLAMACTL_MODELS_DIR ?? bootEnv.LLAMA_CPP_MODELS;
   if (!modelsDir) {
@@ -275,40 +475,89 @@ function writeOsmosJson(spec: ModelHostSpecForEngine, bootEnv: EngineBootEnv): v
 
   const model = spec.hostedModels[0];
   if (model === undefined) throw new Error("hostedModels must have exactly one entry");
+  const shardError = splitShardError(model.rel);
+  if (shardError !== null) throw new Error(shardError);
   const fullPath = resolveModelFile(modelsDir, model.rel);
 
   const home = runtimeHome(bootEnv);
-  mkdirSync(home, { recursive: true, mode: 0o700 });
-  chmodSync(home, 0o700);
+  ensureOsmosHome(home);
 
   const cfg = buildOsmosConfig(parsed.args, modelsDir, model.rel, fullPath);
   const configPath = join(home, "osmos.json");
-  writeFileSync(configPath, `${JSON.stringify(cfg, null, 2)}\n`, { mode: 0o600 });
-  chmodSync(configPath, 0o600);
+  const body = `${JSON.stringify(cfg, null, 2)}\n`;
+  const tmp = join(
+    home,
+    `.osmos.json.tmp-${String(process.pid)}-${randomBytes(6).toString("hex")}`,
+  );
+  try {
+    writeFileSync(tmp, body, { mode: 0o600, flag: "wx" });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, configPath);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      /* ignore cleanup failure */
+    }
+    throw err;
+  }
 }
 
 /**
  * Rewrite the greedy-only sampling fields of an OpenAI-style request body
- * in place for osmos-api, which answers 400 on temperature != 0, top_p != 1,
- * any `stop` key, or n != 1. Returns the rewritten field names in the fixed
+ * in place for osmos-api, which answers 400 on a sampled temperature, top_p,
+ * stop or n (see below). Returns the rewritten field names in the fixed
  * order temperature, top_p, stop, n; absent keys are never added and
  * already-greedy values are left untouched.
+ *
+ * osmos-api 934b51b9 tools/api/request.c samples these fields:
+ * - `temperature`: rewritten to 0 only when the key is present, the value is
+ *   not null, and the value !== 0. A non-number (e.g. `"0"`, `true`) counts
+ *   as sampled and is rewritten.
+ * - `top_p`: rewritten to 1 only when the key is present, the value is not
+ *   null, and the value !== 1.
+ * - `stop`: deleted only when the key is present, the value is not null, and
+ *   it is not an empty array (`!(Array.isArray(v) && v.length === 0)`). A
+ *   string or a non-empty array is still deleted.
+ * - `n`: rewritten to 1 only when `typeof v === "number" &&
+ *   Number.isInteger(v) && v !== 1`. Null, strings, booleans and fractional
+ *   numbers are left untouched: osmos refuses only a JSON_INT other than "1".
+ *
+ * Null values, a null or empty stop list, and non-integer n are already
+ * accepted by osmos-api and are left untouched.
  */
 export function sanitizeLibosmosGreedyBody(body: Record<string, unknown>): string[] {
   const rewritten: string[] = [];
-  if (Object.prototype.hasOwnProperty.call(body, "temperature") && body["temperature"] !== 0) {
+  if (
+    Object.prototype.hasOwnProperty.call(body, "temperature") &&
+    body["temperature"] !== null &&
+    body["temperature"] !== 0
+  ) {
     body["temperature"] = 0;
     rewritten.push("temperature");
   }
-  if (Object.prototype.hasOwnProperty.call(body, "top_p") && body["top_p"] !== 1) {
+  if (
+    Object.prototype.hasOwnProperty.call(body, "top_p") &&
+    body["top_p"] !== null &&
+    body["top_p"] !== 1
+  ) {
     body["top_p"] = 1;
     rewritten.push("top_p");
   }
-  if (Object.prototype.hasOwnProperty.call(body, "stop")) {
+  if (
+    Object.prototype.hasOwnProperty.call(body, "stop") &&
+    body["stop"] !== null &&
+    !(Array.isArray(body["stop"]) && body["stop"].length === 0)
+  ) {
     delete body["stop"];
     rewritten.push("stop");
   }
-  if (Object.prototype.hasOwnProperty.call(body, "n") && body["n"] !== 1) {
+  if (
+    Object.prototype.hasOwnProperty.call(body, "n") &&
+    typeof body["n"] === "number" &&
+    Number.isInteger(body["n"]) &&
+    body["n"] !== 1
+  ) {
     body["n"] = 1;
     rewritten.push("n");
   }
@@ -356,8 +605,14 @@ export const libosmosEngine: EngineAdapter = {
     if (pack === "" || Buffer.byteLength(pack, "utf8") > PACK_MAX_BYTES) {
       return { ok: false, error: "libosmos model pack must be 1-63 bytes" };
     }
-    const parsed = parseAndValidate(spec.extraArgs);
-    if (!parsed.ok) return { ok: false, error: parsed.message };
+    const relError = modelRelError(model.rel);
+    if (relError !== null) return { ok: false, error: relError };
+    const shardError = splitShardError(model.rel);
+    if (shardError !== null) return { ok: false, error: shardError };
+    const args = validateArgsAndReadiness(spec);
+    if (!args.ok) return args;
+    const binaryError = hostBinaryError(spec.binary);
+    if (binaryError !== null) return { ok: false, error: binaryError };
     return { ok: true };
   },
 

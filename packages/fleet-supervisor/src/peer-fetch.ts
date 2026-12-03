@@ -18,6 +18,11 @@ export interface PeerFetchOptions {
 const DEFAULT_PEER_FETCH_TIMEOUT_MS = 8_000;
 const loggedTokenWarnings = new Set<string>();
 
+// #367: the supervisor's direct pull must not buffer an unbounded peer body, so
+// every 200 response is read under a hard byte cap. Mirrors the agent poller's
+// PEER_SNAPSHOT_MAX_BODY_BYTES (#977).
+export const PEER_FETCH_MAX_BODY_BYTES = 2 * 1024 * 1024;
+
 function resolvedPeerToken(peer: AggregatorPeer): string | undefined {
   if (peer.token) return peer.token;
   if (!peer.tokenRef) return undefined;
@@ -67,6 +72,49 @@ async function requestViaTunnel(peer: AggregatorPeer, timeoutMs: number): Promis
   };
 }
 
+/**
+ * #367: decode a peer response body under a hard byte cap. `label` prefixes the
+ * error messages (e.g. "peer p1 snapshot"). A missing body decodes to "". Shared
+ * by the supervisor's direct pull and the agent's peer-snapshot poller.
+ */
+export async function readBoundedText(
+  res: Response,
+  maxBytes: number,
+  label: string,
+): Promise<string> {
+  const declared = Number(res.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    // Reject before buffering anything; cancelling stops the transfer.
+    await res.body?.cancel().catch(() => undefined);
+    throw new Error(`${label} declares ${String(declared)} bytes, cap is ${String(maxBytes)}`);
+  }
+  if (res.body === null) return "";
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let done = false;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        done = true;
+        break;
+      }
+      total += chunk.value.byteLength;
+      if (total > maxBytes) {
+        throw new Error(`${label} exceeded ${String(maxBytes)} bytes`);
+      }
+      chunks.push(chunk.value);
+    }
+  } finally {
+    // A stream that ran to completion must not be cancelled; anything else (over
+    // cap, error, abort) must release the connection for the next tick.
+    if (!done) await reader.cancel().catch(() => undefined);
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks));
+}
+
 async function requestDirect(peer: AggregatorPeer, timeoutMs: number): Promise<PeerFetchResult> {
   // Enforce fail-closed pinning BEFORE building headers so the bearer
   // is structurally unable to leave the process over an unpinned TLS
@@ -96,9 +144,15 @@ async function requestDirect(peer: AggregatorPeer, timeoutMs: number): Promise<P
   };
   try {
     const res = await fetch(target.toString(), init);
+    if (res.status !== 200) {
+      // Reading an error body would buffer it, and discarding without cancelling
+      // leaves Bun transferring it after this tick.
+      await res.body?.cancel().catch(() => undefined);
+      return { statusCode: res.status, body: "" };
+    }
     return {
-      statusCode: res.status,
-      body: await res.text(),
+      statusCode: 200,
+      body: await readBoundedText(res, PEER_FETCH_MAX_BODY_BYTES, `peer ${peer.id} snapshot`),
     };
   } catch (err) {
     if (controller.signal.aborted) {

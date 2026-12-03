@@ -5,8 +5,63 @@ import { isProcessAlive, psColumn, type SignalIdentity, verifyPidFile } from "..
 const POLL_MS = 100;
 // A SIGKILLed process can take seconds to release model memory and its port, and must be reaped before kill(pid, 0) fails.
 const KILL_WAIT_MS = 5_000;
+// #367: an engine readiness or /v1/models probe body is decoded under this cap.
+export const ENGINE_PROBE_MAX_BODY_BYTES = 1024 * 1024;
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function readProbeBodyText(
+  response: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error(
+      `engine probe body declares ${String(declared)} bytes, cap is ${String(maxBytes)}`,
+    );
+  }
+  if (response.body === null) return "";
+  if (signal?.aborted === true) {
+    await response.body.cancel().catch(() => undefined);
+    throw new Error("engine probe body read aborted");
+  }
+
+  const reader = response.body.getReader();
+  const abortRead = (): void => {
+    void reader.cancel().catch(() => undefined);
+  };
+  signal?.addEventListener("abort", abortRead, { once: true });
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let done = false;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        done = true;
+        break;
+      }
+      total += chunk.value.byteLength;
+      if (total > maxBytes) {
+        throw new Error(`engine probe body exceeded ${String(maxBytes)} bytes`);
+      }
+      chunks.push(chunk.value);
+    }
+  } finally {
+    signal?.removeEventListener("abort", abortRead);
+    if (!done) await reader.cancel().catch(() => undefined);
+  }
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
 }
 
 export function formatHostForUrl(host: string): string {
@@ -33,6 +88,11 @@ function processGroupId(pid: number): number | null {
  */
 function shutdownSignalTarget(pid: number): number {
   return pid > 1 && processGroupId(pid) === pid ? -pid : pid;
+}
+
+function signalGenerationMatches(pid: number, identity: SignalIdentity | undefined): boolean {
+  const exact = identity?.deps?.verifyGeneration;
+  return exact === undefined || exact(pid) === "alive";
 }
 
 // Resolving a teardown while the pid is still alive would report a shutdown
@@ -66,6 +126,7 @@ export async function gracefulShutdown(
   // pgid is unreadable, but the group id (== the original pid) stays valid for
   // the SIGKILL sweep of any worker that ignored SIGTERM.
   const target = shutdownSignalTarget(pid);
+  if (!signalGenerationMatches(pid, identity)) return;
   try {
     process.kill(target, "SIGTERM");
   } catch {
@@ -81,6 +142,7 @@ export async function gracefulShutdown(
     await sleep(Math.min(POLL_MS, Math.max(0, remaining)));
   }
 
+  if (!signalGenerationMatches(pid, identity)) return;
   try {
     process.kill(target, "SIGKILL");
   } catch {
@@ -101,9 +163,12 @@ async function fetchModelIds(
     },
   );
   if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
     return [];
   }
-  const body = (await response.json()) as { data?: { id?: string }[] };
+  const body = JSON.parse(await readProbeBodyText(response, ENGINE_PROBE_MAX_BODY_BYTES)) as {
+    data?: { id?: string }[];
+  };
   return (body.data ?? []).map((model) => model.id ?? "").filter(Boolean);
 }
 
@@ -127,9 +192,11 @@ export async function checkServingReadiness(
       { signal },
     );
     if (response.status !== (readiness.expectStatus ?? 200)) {
+      await response.body?.cancel().catch(() => undefined);
       return false;
     }
     if (readiness.expectJson === undefined) {
+      await response.body?.cancel().catch(() => undefined);
       return true;
     }
     const aborted = new Promise<null>((resolve) => {
@@ -143,7 +210,12 @@ export async function checkServingReadiness(
           { once: true },
         );
     });
-    const body: unknown = await Promise.race([response.json(), aborted]);
+    const body: unknown = await Promise.race([
+      readProbeBodyText(response, ENGINE_PROBE_MAX_BODY_BYTES, signal).then((text): unknown =>
+        JSON.parse(text),
+      ),
+      aborted,
+    ]);
     if (typeof body !== "object" || body === null || Array.isArray(body)) {
       return false;
     }

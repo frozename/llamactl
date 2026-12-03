@@ -9,7 +9,7 @@ import {
   subscribeRemote,
 } from "../dispatcher.js";
 import { required } from "../required.js";
-import { benchLaunchRefusal } from "./bench.js";
+import { benchLaunchRefusal, qualificationSuffix } from "./bench.js";
 
 const USAGE = `Usage: llamactl candidate <subcommand>
 
@@ -17,7 +17,10 @@ Subcommands:
   test <hf-repo> [gguf-file] [profile] [--json]
       Full candidate pipeline: pick a file, add to the custom catalog
       as a candidate row if new, pull, benchmark (preset + vision when
-      applicable), then print a class-filtered bench compare.
+      applicable), then print a class-filtered bench compare. A compare row
+      whose rel's routing stage (catalog stage with qualification pin/applied
+      overrides, #518) is experimental ends with 'qualification=experimental';
+      a degraded one ends with 'qualification=degraded', as in bench compare.
 `;
 
 function forwardStream(e: pull.PullEvent | bench.BenchEvent): void {
@@ -36,21 +39,28 @@ function forwardStream(e: pull.PullEvent | bench.BenchEvent): void {
   }
 }
 
-function printCompareTable(rows: readonly bench.BenchCompareRow[]): void {
-  if (rows.length === 0) return;
+/**
+ * Part of #518: the compare table surfaces the same routing-quality signal as
+ * `bench compare` — only experimental and degraded rels are flagged, and only
+ * on the tuned line. This is a display signal; the `--json` path is unchanged
+ * because the compare rows already carry `qualificationStage`.
+ */
+export function formatCandidateCompareTable(rows: readonly bench.BenchCompareRow[]): string {
   const pad = (s: string, w: number): string => (s.length >= w ? s : s + " ".repeat(w - s.length));
-  const tuned = rows.filter((r) => r.tuned);
-  for (const row of tuned) {
+  const lines: string[] = [];
+  for (const row of rows) {
+    if (!row.tuned) continue;
     const t = required(row.tuned);
-    process.stdout.write(
-      `${pad(row.label, 24)} class=${pad(row.class, 11)} gen=${pad(t.gen_tps, 10)} prompt=${pad(t.prompt_tps, 10)} tuned=${pad(t.profile, 12)} mode=${pad(row.mode, 6)} ctx=${pad(row.ctx, 6)} model=${row.rel}\n`,
+    lines.push(
+      `${pad(row.label, 24)} class=${pad(row.class, 11)} gen=${pad(t.gen_tps, 10)} prompt=${pad(t.prompt_tps, 10)} tuned=${pad(t.profile, 12)} mode=${pad(row.mode, 6)} ctx=${pad(row.ctx, 6)} model=${row.rel}${qualificationSuffix(row)}\n`,
     );
     if (row.vision) {
-      process.stdout.write(
+      lines.push(
         `${pad("", 24)} vision=         load_ms=${pad(row.vision.load_ms, 7)} encode_ms=${pad(row.vision.image_encode_ms, 5)} prompt_tps=${pad(row.vision.prompt_tps, 9)} gen_tps=${pad(row.vision.gen_tps, 9)} updated=${row.vision.updated_at}\n`,
       );
     }
   }
+  return lines.join("");
 }
 
 interface CandidateTestArgs {
@@ -102,8 +112,13 @@ async function runCandidateTestRemote(
   }
 }
 
-function printCandidateSummary(result: candidateTest.CandidateTestResult): void {
-  process.stdout.write(
+/**
+ * Part of #518: the human-readable `candidate test` summary as a pure string,
+ * so the summary print path (including the compare table and its
+ * qualification suffix) is testable without capturing stdout.
+ */
+export function formatCandidateSummary(result: candidateTest.CandidateTestResult): string {
+  const parts: string[] = [
     [
       `rel=${result.rel}`,
       `machine=${result.machine} mode=${result.mode} ctx=${result.ctx} build=${result.build}`,
@@ -111,28 +126,31 @@ function printCandidateSummary(result: candidateTest.CandidateTestResult): void 
       `pull_code=${String(result.pull.code)} wasMissing=${String(result.pull.wasMissing)}${result.pull.mmproj ? ` mmproj=${result.pull.mmproj}` : ""}`,
       "",
     ].join("\n"),
-  );
+  ];
 
   if (result.preset.ran && result.preset.result) {
     const p = result.preset.result;
-    process.stdout.write(
-      `preset: profile=${p.bestProfile} gen_tps=${p.gen_ts} prompt_tps=${p.prompt_ts}\n`,
-    );
+    parts.push(`preset: profile=${p.bestProfile} gen_tps=${p.gen_ts} prompt_tps=${p.prompt_ts}\n`);
   } else {
-    process.stdout.write(`preset skipped: ${result.preset.reason ?? "no reason"}\n`);
+    parts.push(`preset skipped: ${result.preset.reason ?? "no reason"}\n`);
   }
 
   if (result.vision.ran && result.vision.result) {
     const v = result.vision.result;
-    process.stdout.write(
+    parts.push(
       `vision: load_ms=${v.load_ms} encode_ms=${v.image_encode_ms} prompt_tps=${v.prompt_tps} gen_tps=${v.gen_tps}\n`,
     );
   } else {
-    process.stdout.write(`vision skipped: ${result.vision.reason ?? "no reason"}\n`);
+    parts.push(`vision skipped: ${result.vision.reason ?? "no reason"}\n`);
   }
 
-  process.stdout.write("\ncompare:\n");
-  printCompareTable(result.compare);
+  parts.push("\ncompare:\n");
+  parts.push(formatCandidateCompareTable(result.compare));
+  return parts.join("");
+}
+
+function printCandidateSummary(result: candidateTest.CandidateTestResult): void {
+  process.stdout.write(formatCandidateSummary(result));
 }
 
 async function runTest(args: string[]): Promise<number> {

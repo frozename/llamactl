@@ -1,4 +1,4 @@
-import { routingCapabilities } from "@llamactl/core";
+import { routingCapabilities, routingCatalog } from "@llamactl/core";
 import { resolveEnv } from "@llamactl/core/env";
 import { readWorkloadEpoch } from "@llamactl/core/kvstore";
 import { listLocalRoutes, type LocalRoute } from "@llamactl/core/workloadRuntime";
@@ -17,6 +17,9 @@ export interface FleetSnapshotRouteOptions {
   revisionOf?: (name: string) => string | null;
   /** #306: clock for the fallback's `ts`. Defaults to new Date(). */
   now?: () => Date;
+  /** The owner can explicitly publish a v2 empty inventory after verifying complete absence. */
+  declaredProvenance?: { ownerNodeId: string; read: () => unknown };
+  unmanagedPeerInventory?: () => routingCatalog.UnmanagedPeerInventory | undefined;
 }
 
 /** #306: one workload of the minimal snapshot served when the journal has no entry. */
@@ -26,10 +29,12 @@ export interface LocalRoutesSnapshotWorkload {
   endpoint: string;
   reachable: true;
   revision: string | null;
-  /** Part of #518: present only when a route is experimental, carrying
-   *  `llamactl.io/qualification: experimental` so a peer can exclude it.
-   *  include=local-routes callers also get this label on journal workloads
-   *  whose workload name matches an experimental local route. */
+  /** Part of #518: present only when a route of this workload is experimental
+   *  or degraded, carrying `llamactl.io/qualification: experimental` (exclude)
+   *  or `llamactl.io/qualification: degraded` (demote) so a peer rates the
+   *  route the same way this node does. experimental wins when a workload has
+   *  both. include=local-routes callers also get this label on journal
+   *  workloads whose workload name matches such a local route. */
   labels?: Record<string, string>;
 }
 
@@ -44,14 +49,31 @@ export function readFleetSnapshot(
   opts: FleetSnapshotRouteOptions = {},
 ): ReturnType<typeof readLatestFleetSnapshotFromJournal> {
   const journalPath = opts.journalPath ?? defaultFleetJournalPath();
-  return readLatestFleetSnapshotFromJournal(journalPath);
+  const snapshot = readLatestFleetSnapshotFromJournal(journalPath);
+  // A journal is not an authoritative declaration publisher.
+  if (snapshot !== null) {
+    Reflect.deleteProperty(snapshot, "declaredProvenance");
+    Reflect.deleteProperty(snapshot, "declaredInventory");
+    Reflect.deleteProperty(snapshot, "unmanagedPeerInventory");
+  }
+  return snapshot;
 }
 
 function urlHost(host: string): string {
   return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
 }
 
-/** Group routes by workload, keeping route order and dropping duplicate model ids. */
+/** #518: the qualification stages a workload advertises to peers. Experimental
+ *  is an exclusion, degraded a demotion; any other stage advertises nothing. */
+type AdvertisedStage = "experimental" | "degraded";
+
+/** #518: a `llamactl.io/qualification` label carrying `stage`. */
+function qualificationLabel(stage: AdvertisedStage): Record<string, string> {
+  return { [routingCapabilities.QUALIFICATION_LABEL]: stage };
+}
+
+/** Group routes by workload, keeping route order and dropping duplicate model
+ *  ids, and advertise each workload's qualification stage (#518). */
 export function buildLocalRoutesSnapshot(
   routes: readonly LocalRoute[],
   revisionOf: (name: string) => string | null,
@@ -70,8 +92,12 @@ export function buildLocalRoutesSnapshot(
       };
       byWorkload.set(route.workload, entry);
     }
+    // #518: experimental outranks degraded, so a later degraded route never
+    // overwrites an experimental label on the same workload.
     if (routingCapabilities.isExperimentalRoute(route)) {
-      entry.labels = { [routingCapabilities.QUALIFICATION_LABEL]: "experimental" };
+      entry.labels = qualificationLabel("experimental");
+    } else if (route.qualificationStage === "degraded" && entry.labels === undefined) {
+      entry.labels = qualificationLabel("degraded");
     }
     if (!entry.models.includes(route.model)) {
       entry.models.push(route.model);
@@ -95,7 +121,10 @@ function wantsLocalRoutes(req: Request): boolean {
   }
 }
 
-function localRoutesFallback(opts: FleetSnapshotRouteOptions): LocalRoutesSnapshot | null {
+function localRoutesFallback(
+  opts: FleetSnapshotRouteOptions,
+  acceptRoute?: (route: LocalRoute) => boolean,
+): LocalRoutesSnapshot | null {
   try {
     const resolved = resolveEnv();
     const routes = opts.localRoutes ? opts.localRoutes() : listLocalRoutes(resolved);
@@ -108,30 +137,36 @@ function localRoutesFallback(opts: FleetSnapshotRouteOptions): LocalRoutesSnapsh
           return null;
         }
       });
-    return buildLocalRoutesSnapshot(routes, revisionOf, opts.now ? opts.now() : new Date());
+    return buildLocalRoutesSnapshot(
+      acceptRoute === undefined ? routes : routes.filter(acceptRoute),
+      revisionOf,
+      opts.now ? opts.now() : new Date(),
+    );
   } catch {
     return null;
   }
 }
 
-/** #518: a journal workload plus the optional experimental label the
+/** #518: a journal workload plus the optional qualification label the
  *  include=local-routes overlay may add — fleet-supervisor's
  *  WorkloadSnapshot itself stays untouched. */
 export type LabeledWorkloadSnapshot = WorkloadSnapshot & { labels?: Record<string, string> };
 
-/** #518: a journal entry whose workloads may carry the experimental label. */
+/** #518: a journal entry whose workloads may carry a qualification label. */
 export type LabeledFleetSnapshotEntry = Omit<FleetSnapshotEntry, "workloads"> & {
   workloads: LabeledWorkloadSnapshot[];
 };
 
 /**
- * #518: overlay `llamactl.io/qualification: experimental` onto journal
- * workloads whose workload name matches an experimental local route, so a
- * peer poller asking include=local-routes sees the same exclusion signal
- * the local-routes fallback advertises. Returns `entry` unchanged — the
- * same object — when there is nothing to label, when the route source
- * fails, or when no route is experimental; journal snapshots otherwise win
- * byte-identical. Never mutates `entry`.
+ * #518: overlay the qualification label the local routes advertise —
+ * `llamactl.io/qualification: experimental` or `degraded` — onto journal
+ * workloads whose workload name matches such a local route, so a peer poller
+ * asking include=local-routes sees the same exclusion and demotion signals the
+ * local-routes fallback advertises. experimental wins for a workload that has
+ * both kinds of route, whatever the route order. Returns `entry` unchanged —
+ * the same object — when there is nothing to label, when the route source
+ * fails, or when no route is experimental or degraded; journal snapshots
+ * otherwise win byte-identical. Never mutates `entry`.
  */
 export function labelJournalExperimentalWorkloads(
   entry: FleetSnapshotEntry,
@@ -146,32 +181,33 @@ export function labelJournalExperimentalWorkloads(
   } catch {
     return entry;
   }
-  const experimental = new Set(
-    routes
-      .filter((route) => routingCapabilities.isExperimentalRoute(route))
-      .map((route) => route.workload),
-  );
-  if (experimental.size === 0) {
+  const stages = new Map<string, AdvertisedStage>();
+  for (const route of routes) {
+    // Experimental outranks degraded, so a later degraded route never
+    // overwrites an experimental label on the same workload.
+    if (routingCapabilities.isExperimentalRoute(route)) {
+      stages.set(route.workload, "experimental");
+    } else if (route.qualificationStage === "degraded" && !stages.has(route.workload)) {
+      stages.set(route.workload, "degraded");
+    }
+  }
+  if (stages.size === 0) {
     return entry;
   }
   return {
     ...entry,
-    workloads: entry.workloads.map((workload) =>
-      experimental.has(workload.name)
-        ? {
-            ...workload,
-            labels: { [routingCapabilities.QUALIFICATION_LABEL]: "experimental" },
-          }
-        : workload,
-    ),
+    workloads: entry.workloads.map((workload) => {
+      const stage = stages.get(workload.name);
+      return stage === undefined ? workload : { ...workload, labels: qualificationLabel(stage) };
+    }),
   };
 }
 
 /**
  * #306: journal snapshot when present; else the local-routes fallback if
- * asked for. #518: include=local-routes callers also get the experimental
- * label overlaid onto journal workloads matching an experimental local
- * route; without the flag the journal entry is served unchanged.
+ * asked for. #518: include=local-routes callers also get the qualification
+ * label overlaid onto journal workloads matching an experimental or degraded
+ * local route; without the flag the journal entry is served unchanged.
  */
 export function readFleetSnapshotOrLocalRoutes(
   opts: FleetSnapshotRouteOptions,
@@ -187,11 +223,92 @@ export function readFleetSnapshotOrLocalRoutes(
   return localRoutesFallback(opts);
 }
 
+type PublishedDeclaration =
+  | { declaredProvenance: routingCatalog.PeerDeclarationProvenanceV1 }
+  | { declaredInventory: routingCatalog.PeerEmptyDeclarationInventory };
+
+function readPublishedDeclaration(
+  req: Request,
+  source: FleetSnapshotRouteOptions["declaredProvenance"],
+): PublishedDeclaration | undefined {
+  const wantsProvenance =
+    req.headers.get(routingCatalog.PEER_DECLARATION_PROVENANCE_HEADER) === "1";
+  const wantsInventory = req.headers.get(routingCatalog.PEER_DECLARATION_INVENTORY_HEADER) === "2";
+  if (source === undefined || (!wantsProvenance && !wantsInventory)) return undefined;
+  try {
+    const value = source.read();
+    if (wantsProvenance) {
+      const proof = routingCatalog.readPeerDeclarationProvenance(value, source.ownerNodeId);
+      if (proof !== undefined) return { declaredProvenance: proof };
+    }
+    if (wantsInventory) {
+      const inventory = routingCatalog.readEmptyPeerDeclarationInventory(value, source.ownerNodeId);
+      if (inventory !== undefined) return { declaredInventory: inventory };
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function readyDeclarationWorkloads(
+  snapshot: FleetSnapshotEntry | LabeledFleetSnapshotEntry,
+  proof: routingCatalog.PeerDeclarationProvenanceV1,
+  opts: FleetSnapshotRouteOptions,
+): (LabeledFleetSnapshotEntry["workloads"][number] | LocalRoutesSnapshotWorkload)[] {
+  const ready = new Map(
+    proof.entries.filter((entry) => entry.state === "ready").map((entry) => [entry.id, entry]),
+  );
+  if (ready.size === 0) return snapshot.workloads;
+  const witnessed = localRoutesFallback(opts, ({ kind, model, workload }) => {
+    const entry = ready.get(model);
+    return entry?.workload === workload && entry.kind === kind;
+  })?.workloads;
+  if (witnessed === undefined) return snapshot.workloads;
+  const byName = new Map(witnessed.map((workload) => [workload.name, new Set(workload.models)]));
+  // Preserve journal aliases on other workloads so the poller can still reject collisions.
+  const retained = snapshot.workloads.flatMap((workload) => {
+    const aliases = byName.get(workload.name);
+    if (aliases === undefined || workload.kind === "ModelHost") return [workload];
+    const models = workload.models.filter((model) => !aliases.has(model));
+    return models.length === 0 ? [] : [{ ...workload, models }];
+  });
+  return [...retained, ...witnessed];
+}
+
 export function handleFleetSnapshotRoute(
   req: Request,
   opts: FleetSnapshotRouteOptions = {},
 ): Response {
-  const snapshot = readFleetSnapshotOrLocalRoutes(opts, wantsLocalRoutes(req));
-  if (snapshot === null) return new Response(null, { status: 204 });
-  return Response.json(snapshot, { status: 200 });
+  const includeLocal = wantsLocalRoutes(req);
+  const snapshot = readFleetSnapshotOrLocalRoutes(opts, includeLocal);
+  const declaration = includeLocal
+    ? readPublishedDeclaration(req, opts.declaredProvenance)
+    : undefined;
+  const unmanagedPeerInventory =
+    includeLocal &&
+    declaration === undefined &&
+    req.headers.get(routingCatalog.UNMANAGED_PEER_INVENTORY_HEADER) === "1"
+      ? opts.unmanagedPeerInventory?.()
+      : undefined;
+  const evidence = declaration ?? (unmanagedPeerInventory && { unmanagedPeerInventory });
+  if (snapshot === null && evidence === undefined) {
+    return new Response(null, { status: 204 });
+  }
+  const body = snapshot ?? {
+    kind: "local-routes",
+    ts: (opts.now?.() ?? new Date()).toISOString(),
+    workloads: [],
+  };
+  if (evidence === undefined) return Response.json(body);
+  const workloads =
+    snapshot?.kind === "fleet-snapshot" &&
+    declaration !== undefined &&
+    "declaredProvenance" in declaration
+      ? readyDeclarationWorkloads(snapshot, declaration.declaredProvenance, opts)
+      : body.workloads;
+  return Response.json(
+    { ...body, workloads, ...evidence },
+    { headers: { "cache-control": "no-store" } },
+  );
 }

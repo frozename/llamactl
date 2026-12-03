@@ -26,7 +26,14 @@
 # estimate for this quant.
 #
 # See 05-runtime-engine-matrix.md section 2.2.
-# TODO(#557 catalog follow-up): no catalog row has this rel (only AJ-IQ2_XXS), so this arm inherits no catalog qualification yet.
+#
+# Catalog row glm53-flash-ud-iq2xxs (packages/core/src/catalog.ts) carries
+# this rel, so the arm inherits that row's experimental stage and its
+# z13-large-gpu residency group (#557).
+#
+# The G-H1-T03 template header (llamacpp-glm53-g-h1-t03-z13.yaml) records that
+# the W2/W2b/W4 windows loaded this quant on b12206, which answers the
+# unverified-load note above.
 apiVersion: llamactl/v1
 kind: ModelHost
 metadata:

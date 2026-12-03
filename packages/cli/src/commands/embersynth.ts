@@ -33,7 +33,11 @@ init — generate a fresh \`embersynth.yaml\` from the current kubeconfig
 sync — regenerate only the \`nodes:\` block. Preserves the user's
   hand-edited \`profiles:\` and \`syntheticModels:\`. Use after
   registering a new llamactl agent or sirius provider so embersynth's
-  node registry catches up.
+  node registry catches up. In \`sync\` and \`init\` output, each generated
+  node whose model fell back to a degraded rel (#518) adds a
+  \`qualification=degraded: node <id> serves <modelId> at priority
+  <priority>\` line after the summary; the YAML and the exit code are
+  unchanged.
 
 connect — register a running embersynth as a gateway node. Its
   synthetic models (from the YAML's \`syntheticModels\`) appear as
@@ -48,6 +52,9 @@ promote-private — confirm that a model rel is routable under the
   current cluster carries the \`private\` tag. Prints the resolved
   routing — read-only, does not mutate. Refuses an experimental rel:
   experimental models are served only on an exact model pin.
+  A degraded rel is not refused: the output ends with a
+  qualification=degraded line, because embersynth ranks a node whose
+  model is a degraded rel behind nodes serving a healthy one.
 
 OPTIONS:
   --path <file>   Override the default path
@@ -86,6 +93,19 @@ function parseCommonOpts(argv: string[]): { opts: CommonOpts; rest: string[] } |
   return { opts: { path }, rest };
 }
 
+// Part of #518: the line is a consumer signal only; it mirrors the MCP
+// `degradedNodes` result (#1242) and DEGRADED_NODE_PRIORITY in
+// packages/remote/src/config/embersynth.ts.
+function degradedNodeLines(nodes: readonly embersynthMod.EmbersynthNode[]): string {
+  const stages = embersynthMod.embersynthQualificationStages(process.env);
+  return nodes
+    .filter((n) => stages.get(n.modelId) === "degraded")
+    .map((n) => {
+      return `  qualification=degraded: node ${n.id} serves ${n.modelId} at priority ${String(n.priority)}\n`;
+    })
+    .join("");
+}
+
 // eslint-disable-next-line @typescript-eslint/require-await -- Async signature mirrors the command or client interface.
 async function runInit(argv: string[]): Promise<number> {
   const parsed = parseCommonOpts(argv);
@@ -106,7 +126,8 @@ async function runInit(argv: string[]): Promise<number> {
       `  nodes: ${String(cfg.nodes.length)}\n` +
       `  profiles: ${String(cfg.profiles.length)}\n` +
       `  synthetic models: ${synthList.join(", ") || "(none)"}\n` +
-      `  start embersynth with \`--config ${path}\`.\n`,
+      `  start embersynth with \`--config ${path}\`.\n` +
+      degradedNodeLines(cfg.nodes),
   );
   return 0;
 }
@@ -124,7 +145,8 @@ async function runSync(argv: string[]): Promise<number> {
   process.stdout.write(
     `synced ${path}\n` +
       `  nodes: ${String(next.nodes.length)}\n` +
-      `  profiles: ${String(next.profiles.length)} (preserved)\n`,
+      `  profiles: ${String(next.profiles.length)} (preserved)\n` +
+      degradedNodeLines(next.nodes),
   );
   return 0;
 }
@@ -220,7 +242,8 @@ async function runPromotePrivate(argv: string[]): Promise<number> {
 
   // #518: experimental models are served only on an exact model pin, so they
   // are never routable under fusion-private-first.
-  if (embersynthMod.embersynthQualificationStages(process.env).get(rel) === "experimental") {
+  const stage = embersynthMod.embersynthQualificationStages(process.env).get(rel);
+  if (stage === "experimental") {
     process.stderr.write(
       `embersynth promote-private: model '${rel}' is experimental (#518): experimental models are served only on an exact model pin and never under fusion-private-first\n`,
     );
@@ -270,13 +293,20 @@ async function runPromotePrivate(argv: string[]): Promise<number> {
     return 1;
   }
 
+  // Part of #518: the line is a consumer signal only; it mirrors
+  // DEGRADED_NODE_PRIORITY in packages/remote/src/config/embersynth.ts.
+  const degradedNotice =
+    stage === "degraded"
+      ? `  qualification=degraded: still served, but embersynth ranks a node whose model is a degraded rel behind nodes serving a healthy one\n`
+      : "";
   process.stdout.write(
     `model '${rel}' is routable under fusion-private-first.\n` +
       `  private-first profile: ${profile.label} (${preferred.join(",")})\n` +
       `  eligible private-tagged nodes (${String(privateAgents.length)}):\n` +
       privateAgents.map((n) => `    - ${n.id} → ${n.endpoint}`).join("\n") +
       `\n  request the model via: POST /v1/chat/completions { "model": "fusion-private-first", ... }\n` +
-      `  embersynth routes to a private-tagged node first; falls back to others only when no private node is healthy.\n`,
+      `  embersynth routes to a private-tagged node first; falls back to others only when no private node is healthy.\n` +
+      degradedNotice,
   );
   return 0;
 }

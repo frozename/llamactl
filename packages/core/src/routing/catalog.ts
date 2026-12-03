@@ -14,7 +14,7 @@ import { QUALIFICATION_STAGES } from "../schemas.js";
 import {
   type CapabilityRejection,
   isExperimentalRoute,
-  LEGACY_PROXY_CAPABILITIES,
+  proxyCapabilitiesForEngine,
   RouteCapabilitiesSchema,
 } from "./capabilities.js";
 
@@ -162,6 +162,12 @@ export interface RouteCandidate {
    * createProxy now selects through selectCatalogCandidates with
    * `pinned = !defaultTargetModelIds(resolved).has(model)` and builds its
    * routes with stageByModel, so legacyWinner is informational only.
+   *
+   * `legacyWinner` marks the first legacy candidate for the alias at build
+   * time and is informational only: an admitted healthy advertisement can
+   * lead it, and insertCandidate keeps each alias list in healthy, degraded,
+   * experimental order, so callers read effectiveCandidate or
+   * selectCatalogCandidates instead.
    */
   legacyWinner: boolean;
 }
@@ -281,7 +287,7 @@ function adForGroup(group: DeploymentGroup): RouteAdvertisementV1 {
     transport: group.isPeer ? "worker-rpc" : "local-http",
     endpoint: credentialFreeEndpoint(group.endpoint),
     providerKind: group.engine,
-    capabilities: LEGACY_PROXY_CAPABILITIES,
+    capabilities: proxyCapabilitiesForEngine(group.engine), // #557
     modelRevision: group.modelRevision,
     deploymentEpoch: group.deploymentEpoch,
     adapterRevision: UNKNOWN_REVISION,
@@ -292,13 +298,26 @@ function adForGroup(group: DeploymentGroup): RouteAdvertisementV1 {
   });
 }
 
+/**
+ * Legacy collision tier of a deployment group (#518): experimental 2,
+ * degraded 1, healthy 0 — the same tiers as legacyQualificationTier in
+ * routing/capabilities.ts. A group is experimental when any of its routes
+ * is, so a deployment that carries both marks stays last.
+ */
+function legacyGroupTier(group: DeploymentGroup): 0 | 1 | 2 {
+  if (group.experimental) return 2;
+  return group.stage === "degraded" ? 1 : 0;
+}
+
 // Legacy collision ordering from openaiProxy.buildRouteMap: ModelRun before
 // ModelHost, then workload-name order; the first route per alias wins.
-// #518 adds a leading non-experimental-before-experimental tier, kept in
-// parity with orderedProxyRoutes in openaiProxy.ts — an experimental
-// deployment never wins an alias.
+// #518 adds a leading healthy-before-degraded-before-experimental tier, kept
+// in parity with orderedProxyRoutes in openaiProxy.ts — neither a degraded
+// nor an experimental deployment wins an alias over a healthy one, and an
+// experimental deployment never wins over a degraded one.
 function compareDeployments(a: DeploymentGroup, b: DeploymentGroup): number {
-  if (a.experimental !== b.experimental) return a.experimental ? 1 : -1;
+  const tierDelta = legacyGroupTier(a) - legacyGroupTier(b);
+  if (tierDelta !== 0) return tierDelta;
   if (a.kind !== b.kind) return a.kind === "ModelRun" ? -1 : 1;
   return a.workload.localeCompare(b.workload);
 }
@@ -326,14 +345,18 @@ function admissionConflict(
   alias: string,
   existing: readonly RouteCandidate[],
 ): AliasConflict | null {
-  // #518: a stable advertisement is judged only against stable peers, mirroring
-  // admitPeerRoute in workloadRuntime.ts, so the advertised (unified) path
-  // matches legacy peer admission and never intrudes on an experimental route.
-  // An experimental advertisement is still judged against all candidates so it
-  // can neither shadow nor intrude on a stable alias or replica group.
+  // #518 parity with #896 (admitPeerRoute and seedPeerHolders in
+  // workloadRuntime.ts): a healthy advertisement is admitted for an id held
+  // only by degraded or experimental peer or advertised candidates, while
+  // local routes stay authoritative even when degraded. A degraded
+  // advertisement never shadows or joins a healthy or degraded holder, and an
+  // experimental advertisement is judged against all candidates so it can
+  // neither shadow nor intrude on an alias or replica group.
   const peers = isExperimentalAdvertisement(ad)
     ? existing
-    : existing.filter((c) => !isExperimentalAdvertisement(c.advertisement));
+    : isDegradedAdvertisement(ad)
+      ? existing.filter((c) => !isExperimentalAdvertisement(c.advertisement))
+      : existing.filter(blocksHealthyAdvertisement);
   const first = peers.at(0);
   if (first === undefined) return null;
   if (ad.replicaGroup !== undefined) {
@@ -363,16 +386,43 @@ export function isExperimentalAdvertisement(ad: RouteAdvertisementV1): boolean {
   return ad.qualification?.stage === "experimental";
 }
 
-/** Insert a non-experimental advertisement before the first experimental
- *  candidate of each alias list (#518); experimental ones append. */
+/** True when an advertisement declares its qualification stage degraded (#518). */
+export function isDegradedAdvertisement(ad: RouteAdvertisementV1): boolean {
+  return ad.qualification?.stage === "degraded";
+}
+
+/**
+ * Advertised-path collision tier of an advertisement (#518): experimental 2,
+ * degraded 1, healthy 0 — the twin of legacyGroupTier above and
+ * legacyQualificationTier in routing/capabilities.ts.
+ */
+function advertisementTier(ad: RouteAdvertisementV1): 0 | 1 | 2 {
+  if (isExperimentalAdvertisement(ad)) return 2;
+  return isDegradedAdvertisement(ad) ? 1 : 0;
+}
+
+/** True for a node's own legacy route, which stays authoritative whatever its
+ *  stage (#518, parity with the local authority in seedPeerHolders). */
+function isLocalLegacyCandidate(c: RouteCandidate): boolean {
+  return c.source === "legacy" && c.advertisement.transport === "local-http";
+}
+
+/** Candidates a healthy advertisement is judged against: healthy ones plus
+ *  local legacy routes, a degraded local route included (#518). */
+function blocksHealthyAdvertisement(c: RouteCandidate): boolean {
+  const tier = advertisementTier(c.advertisement);
+  return tier === 0 || (tier === 1 && isLocalLegacyCandidate(c));
+}
+
+/** Insert an advertisement so each alias list stays in healthy, degraded,
+ *  experimental order (#518) — the same tier order as compareDeployments: a
+ *  healthy candidate goes before the first degraded or experimental one, a
+ *  degraded one before the first experimental, experimental ones append. */
 function insertCandidate(list: RouteCandidate[], candidate: RouteCandidate): void {
-  if (isExperimentalAdvertisement(candidate.advertisement)) {
-    list.push(candidate);
-    return;
-  }
-  const firstExperimental = list.findIndex((c) => isExperimentalAdvertisement(c.advertisement));
-  if (firstExperimental === -1) list.push(candidate);
-  else list.splice(firstExperimental, 0, candidate);
+  const tier = advertisementTier(candidate.advertisement);
+  const firstLater = list.findIndex((c) => advertisementTier(c.advertisement) > tier);
+  if (firstLater === -1) list.push(candidate);
+  else list.splice(firstLater, 0, candidate);
 }
 
 export function addCatalogAdvertisement(
@@ -582,3 +632,91 @@ export const DeclaredModelEntryV1Schema = z
     }
   });
 export type DeclaredModelEntryV1 = z.infer<typeof DeclaredModelEntryV1Schema>;
+
+export const PEER_DECLARATION_PROVENANCE_HEADER = "x-llamactl-declaration-provenance";
+export const PEER_DECLARATION_INVENTORY_HEADER = "x-llamactl-declaration-inventory";
+export const UNMANAGED_PEER_INVENTORY_HEADER = "x-llamactl-unmanaged-peer-inventory";
+
+const peerNodeId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
+const UnmanagedPeerInventorySchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  nodeId: peerNodeId,
+  routeAliases: z.array(z.string().min(1).max(512)).max(1024),
+});
+
+export type UnmanagedPeerInventory = z.infer<typeof UnmanagedPeerInventorySchema>;
+
+export function readUnmanagedPeerInventory(
+  value: unknown,
+  nodeId: string,
+): UnmanagedPeerInventory | undefined {
+  const parsed = UnmanagedPeerInventorySchema.safeParse(value);
+  return parsed.success && parsed.data.nodeId === nodeId ? parsed.data : undefined;
+}
+
+const PeerEmptyDeclarationInventorySchema = z.strictObject({
+  schemaVersion: z.literal(2),
+  ownerNodeId: peerNodeId,
+  complete: z.literal(true),
+  entries: z.tuple([]),
+});
+
+export type PeerEmptyDeclarationInventory = z.infer<typeof PeerEmptyDeclarationInventorySchema>;
+
+export function readEmptyPeerDeclarationInventory(
+  value: unknown,
+  ownerNodeId: string,
+): PeerEmptyDeclarationInventory | undefined {
+  const parsed = PeerEmptyDeclarationInventorySchema.safeParse(value);
+  return parsed.success && parsed.data.ownerNodeId === ownerNodeId ? parsed.data : undefined;
+}
+
+const publishedDigest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
+const peerModelId = z
+  .string()
+  .min(1)
+  .max(512)
+  .regex(/^[A-Za-z0-9_-][A-Za-z0-9._:/-]*$/)
+  .refine(
+    (id) =>
+      !id.includes(":/") &&
+      id.split("/").every((part) => part !== "" && part !== "." && part !== ".."),
+  );
+
+const PeerDeclarationEntryV1Schema = z
+  .strictObject({
+    id: peerModelId,
+    workload: z.string().regex(/^[a-z0-9][-a-z0-9]{0,62}$/),
+    kind: z.enum(["ModelRun", "ModelHost"]),
+    ownerNodeId: peerNodeId,
+    state: DeclaredModelStateSchema,
+    artifactRevision: publishedDigest,
+    policyRevision: publishedDigest,
+    deploymentEpoch: z
+      .string()
+      .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/)
+      .optional(),
+  })
+  .refine((entry) => entry.state !== "ready" || entry.deploymentEpoch !== undefined);
+
+const PeerDeclarationProvenanceV1Schema = z.strictObject({
+  schemaVersion: z.literal(1),
+  entries: z.array(PeerDeclarationEntryV1Schema).min(1),
+});
+
+/** Evidence only. This companion neither publishes a route nor authorizes a load. */
+export type PeerDeclarationProvenanceV1 = z.infer<typeof PeerDeclarationProvenanceV1Schema>;
+
+export function readPeerDeclarationProvenance(
+  value: unknown,
+  ownerNodeId: string,
+): PeerDeclarationProvenanceV1 | undefined {
+  const parsed = PeerDeclarationProvenanceV1Schema.safeParse(value);
+  if (!parsed.success) return undefined;
+  const seen = new Set<string>();
+  for (const entry of parsed.data.entries) {
+    if (entry.ownerNodeId !== ownerNodeId || seen.has(entry.id)) return undefined;
+    seen.add(entry.id);
+  }
+  return parsed.data;
+}

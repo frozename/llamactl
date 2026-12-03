@@ -1,9 +1,6 @@
 import type { BootResult, ModelSpec, PerfSuiteLoadHooks } from "@llamactl/eval";
 
-import { catalog } from "@llamactl/core";
-import { ensureModelServing, teardownIfOwned } from "@llamactl/eval";
-import { defaultResidencyStorePath, exclusiveGroupLaunchRefusal } from "@llamactl/remote";
-import { isAbsolute, relative, resolve } from "node:path";
+import { ensureModelServing, launchGateRefusal, teardownIfOwned } from "@llamactl/eval";
 
 import { existsSync } from "../safe-fs.js";
 
@@ -41,6 +38,48 @@ function isLoopback(hostname: string): boolean {
   return hostname === "localhost" || /^127\.\d+\.\d+\.\d+$/.test(hostname);
 }
 
+// These llama-server flags set the model source or the plain-HTTP listener.
+// buildLlamaCppBootCommand (packages/eval/src/matrix/lifecycle.ts) passes
+// `-m <--gguf> --host --port` before extra_args and llama.cpp keeps the last
+// value, so a repeat in --flags would launch an artifact that the #517
+// residency gate and the gguf provenance never saw, or move or TLS-wrap the
+// listener (or /health, via --api-prefix) so the plain-HTTP boot probe never
+// answers. llama.cpp normalises '_' to '-' in '--' tokens. Part of #521.
+export const LAUNCH_OWNED_FLAGS: readonly string[] = [
+  "-m",
+  "--model",
+  "-mu",
+  "--model-url",
+  "-hf",
+  "-hfr",
+  "--hf-repo",
+  "-dr",
+  "--docker-repo",
+  "--host",
+  "--port",
+  "--api-prefix",
+  "--ssl-key-file",
+  "--ssl-cert-file",
+];
+
+function ownedFlagName(token: string): string {
+  if (!token.startsWith("--")) return token;
+  const eq = token.indexOf("=");
+  const flag = eq === -1 ? token : token.slice(0, eq);
+  return flag.replaceAll("_", "-");
+}
+
+// The scan is token-wise, so a value spelled like an owned flag (`--alias
+// --port`) is refused too. Exact names only: --model-draft, -md, -ngl and
+// --ssl-ciphers stay legal.
+export function launchOwnedFlag(flags: readonly string[]): string | null {
+  for (const token of flags) {
+    const name = ownedFlagName(token);
+    if (LAUNCH_OWNED_FLAGS.includes(name)) return name;
+  }
+  return null;
+}
+
 export function validateLaunch(
   values: Record<string, string>,
   input: ValidateLaunchInput,
@@ -65,6 +104,11 @@ export function validateLaunch(
   }
 
   const parsed = new URL(input.url);
+  if (parsed.protocol !== "http:") {
+    return {
+      error: `--launch needs an http:// --url (got ${parsed.protocol}); the eval matrix lifecycle starts and probes llama-server over plain HTTP`,
+    };
+  }
   if (parsed.port === "") {
     return { error: "--launch needs an explicit port in --url" };
   }
@@ -84,6 +128,19 @@ export function validateLaunch(
     return {
       error:
         "--pid cannot be combined with --launch; the launched engine's PID is not known before the suite starts",
+    };
+  }
+  if (values["--ctx"] !== undefined) {
+    return {
+      error:
+        "--ctx cannot be combined with --launch; the launched engine's context size comes from --ctx-size/-c in --flags",
+    };
+  }
+
+  const owned = launchOwnedFlag(input.flags ?? []);
+  if (owned !== null) {
+    return {
+      error: `--flags cannot carry ${owned} with --launch; the launched llama-server takes its model from --gguf and its plain-HTTP listen address from --url`,
     };
   }
 
@@ -106,30 +163,11 @@ export function validateLaunch(
   };
 }
 
+// #517: the launch gate is the eval matrix pre-spawn gate: the artifact's
+// catalog residency group from --gguf under the resolved LLAMA_CPP_MODELS, with
+// --model only as the fallback when --gguf does not resolve to a catalog rel.
 export function launchRefusal(model: string, gguf: string): string | null {
-  const modelsDir = process.env["LLAMA_CPP_MODELS"];
-  let matchedRel: string | null = null;
-  let row: ReturnType<typeof catalog.findByRel> = null;
-
-  if (modelsDir !== undefined) {
-    const rel = relative(resolve(modelsDir), resolve(gguf));
-    if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) {
-      const found = catalog.findByRel(rel);
-      if (found !== null) {
-        matchedRel = rel;
-        row = found;
-      }
-    }
-  }
-  row ??= catalog.findByRel(model);
-
-  // #517: the launch gate uses the artifact's catalog residency group, with
-  // --model only as the fallback when --gguf does not resolve to a catalog rel.
-  return exclusiveGroupLaunchRefusal({
-    id: matchedRel ?? model,
-    group: row?.residencyGroup,
-    storePath: defaultResidencyStorePath(),
-  });
+  return launchGateRefusal(model, gguf);
 }
 
 export function createLaunchLoadHooks(
@@ -150,6 +188,12 @@ export function createLaunchLoadHooks(
 
   const ensure = async (): Promise<void> => {
     try {
+      // #517: the relaunch follows the cold teardown and a sandbox launch records no
+      // residency_states row, so a peer admitted during the cold measurement must
+      // refuse the relaunch.
+      const refusal = launchRefusal(spec.name, spec.gguf_path);
+      if (refusal !== null) throw new Error(refusal);
+
       const next = await deps.ensure(spec);
       boot = next;
       if (!next.owned) {

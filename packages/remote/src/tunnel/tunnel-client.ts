@@ -134,6 +134,28 @@ function errorCode(err: Error, fallback: string): string {
   return "code" in err ? String(err.code) : fallback;
 }
 
+/** Ship a single stream-done frame (success or error) over the socket.
+ *  Silently swallows send failures so terminal callbacks are best-effort. */
+function sendStreamDone(
+  ws: ClientWebSocket | null,
+  id: string,
+  ok: boolean,
+  error?: { code: string; message: string },
+): void {
+  try {
+    ws?.send(
+      encodeTunnelMessage({
+        type: "stream-done",
+        id,
+        ok,
+        ...(error ? { error } : {}),
+      }),
+    );
+  } catch {
+    /* ignore */
+  }
+}
+
 interface TunnelClientContext {
   opts: TunnelClientOptions;
   WS: ClientWebSocketConstructor;
@@ -346,79 +368,75 @@ function doHandleSubscription(ctx: TunnelClientContext, req: TunnelReq): void {
   }
   let index = 0;
   let sub: TunnelSubscriptionHandle;
+  // An object, not a let: the terminal callbacks flip it, which control-flow
+  // narrowing cannot see across the subscribe() call.
+  const terminal = { done: false };
+  let handle: { cancel: () => void } | undefined;
   try {
     sub = handler(req);
   } catch (err) {
-    try {
-      ctx.ws?.send(
-        encodeTunnelMessage({
-          type: "stream-done",
-          id: req.id,
-          ok: false,
-          error: {
-            code: "subscription-handler-threw",
-            message: errorMessage(err),
-          },
-        }),
-      );
-    } catch {
-      /* ignore */
-    }
+    sendStreamDone(ctx.ws, req.id, false, {
+      code: "subscription-handler-threw",
+      message: errorMessage(err),
+    });
     return;
   }
   const token = {};
   ctx.inFlight.add(token);
-  const handle = sub.subscribe({
-    onEvent: (data) => {
-      try {
-        ctx.ws?.send(
-          encodeTunnelMessage({
-            type: "stream-event",
-            id: req.id,
-            index: index++,
-            data,
-          }),
-        );
-      } catch {
-        /* ignore */
-      }
-    },
-    onError: (err) => {
-      ctx.activeSubscriptions.delete(req.id);
-      try {
-        ctx.ws?.send(
-          encodeTunnelMessage({
-            type: "stream-done",
-            id: req.id,
-            ok: false,
-            error: {
-              code: errorCode(err, "subscription-error"),
-              message: err.message,
-            },
-          }),
-        );
-      } catch {
-        /* ignore */
-      }
-      settleInFlight(ctx, token);
-    },
-    onComplete: () => {
-      ctx.activeSubscriptions.delete(req.id);
-      try {
-        ctx.ws?.send(
-          encodeTunnelMessage({
-            type: "stream-done",
-            id: req.id,
-            ok: true,
-          }),
-        );
-      } catch {
-        /* ignore */
-      }
-      settleInFlight(ctx, token);
-    },
-  });
-  ctx.activeSubscriptions.set(req.id, handle);
+  try {
+    handle = sub.subscribe({
+      onEvent: (data) => {
+        try {
+          ctx.ws?.send(
+            encodeTunnelMessage({
+              type: "stream-event",
+              id: req.id,
+              index: index++,
+              data,
+            }),
+          );
+        } catch {
+          /* ignore */
+        }
+      },
+      onError: (err) => {
+        if (terminal.done) return;
+        terminal.done = true;
+        if (ctx.activeSubscriptions.get(req.id) === handle) {
+          ctx.activeSubscriptions.delete(req.id);
+        }
+        sendStreamDone(ctx.ws, req.id, false, {
+          code: errorCode(err, "subscription-error"),
+          message: err.message,
+        });
+        settleInFlight(ctx, token);
+      },
+      onComplete: () => {
+        if (terminal.done) return;
+        terminal.done = true;
+        if (ctx.activeSubscriptions.get(req.id) === handle) {
+          ctx.activeSubscriptions.delete(req.id);
+        }
+        sendStreamDone(ctx.ws, req.id, true);
+        settleInFlight(ctx, token);
+      },
+    });
+  } catch (err) {
+    if (terminal.done) return;
+    terminal.done = true;
+    sendStreamDone(ctx.ws, req.id, false, {
+      code: "subscription-handler-threw",
+      message: errorMessage(err),
+    });
+    settleInFlight(ctx, token);
+    return;
+  }
+  // #367: a synchronous terminal callback must not leave its handle
+  // registered, and a throwing subscribe must still ship stream-done
+  // and release its in-flight slot.
+  if (!terminal.done) {
+    ctx.activeSubscriptions.set(req.id, handle);
+  }
 }
 
 /**

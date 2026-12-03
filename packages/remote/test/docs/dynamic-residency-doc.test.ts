@@ -249,6 +249,8 @@ describe("docs/dynamic-residency.md (#285)", () => {
   test("case 7: NodeRun knobs table matches ResidencyPolicySchema", () => {
     const KNOB_STATUS = {
       safetyMarginRatio: "enforced",
+      maxQuietSwapMiB: "enforced",
+      maxQuietDarwinSwapMiB: "enforced",
       minResidencySeconds: "enforced",
       switchCooldownSeconds: "enforced",
       idleEvictSeconds: "operator-only",
@@ -571,7 +573,10 @@ describe("docs/dynamic-residency.md (#285)", () => {
     );
     expect(proxySrc).toContain("acquireProxySession(sessionRegistry, trimmedSessionId");
     const serveSrc = readOrEmpty(join(REPO, "packages/remote/src/server/serve.ts"));
-    expect(serveSrc).toContain("if (opts.residencyLeases !== true) return null;");
+    expect(serveSrc).toContain("if (!residencyLeasesEnabled(opts)) return null;");
+    expect(serveSrc).toContain(
+      "opts.residencyLeases === true || Boolean(opts.executionAdmission?.length)",
+    );
     expect(serveSrc).toContain("if (opts.residencySessionIdleMs !== undefined) {");
     expect(readOrEmpty(join(REPO, "packages/remote/src/residency/stop-fence.ts"))).toContain(
       '"SessionsActive"',
@@ -670,7 +675,7 @@ describe("docs/dynamic-residency.md (#285)", () => {
       "`DrainInProgress`",
       "`SessionsActive`",
       "`SessionsUnknown`",
-      "`LLAMACTL_RESIDENCY_LEASES`",
+      "With no lease registry, it stops as before.",
       "`LLAMACTL_RESIDENCY_SESSION_IDLE_MS`",
       "while a session is bound to its running instance",
       "crashed",
@@ -707,6 +712,7 @@ describe("docs/dynamic-residency.md (#285)", () => {
       "`failed`",
       "claimed pass",
       "a stale profile-switch row",
+      "`dispatchUnverified`",
       "When the store holds no nonterminal operation row, boot recovery also sweeps lifecycle rows interrupted outside a switch (for example a direct start whose agent died in `loading`) once they have made no progress for 30 minutes and their workload is proven down by `directWorkloadProvenDown`; a younger row, a workload not proven down, or any nonterminal operation row leaves them untouched.",
       "When no `profile-switch:` row is nonterminal, boot recovery first finishes a crashed eviction's `evict:` operation rows: an `evict:<victim>` row whose `targetState` reads `evicted-by:<replacement>` and that has made no progress for 30 minutes is finished `unknown` with detail `recovered: interrupted-unverified (was <phase>)` under a claim of the apply-profile fence, and the outside-a-switch sweep then runs in the same boot.",
       "Meanwhile clear a stuck interrupted row by hand with an operator stop or `llamactl residency force-unload <workload> --reason <text> --yes --node <name>`, which an `evict:` row does not block.",
@@ -730,9 +736,9 @@ describe("docs/dynamic-residency.md (#285)", () => {
       "function failInterruptedLifecycleRows(",
       "function sweepOrphanedLifecycleRows(",
       "nonterminal.length === 0",
-      "const result = shouldClaim(preview)\n      ? scanWithStore(openStore, opts, nowMs, minStaleAgeMs, lifecycle)\n      : deferred(preview);",
+      "const result = shouldClaim(preview)\n    ? scanWithStore(openStore, opts, nowMs, minStaleAgeMs, lifecycle)\n    : deferred(preview);",
       "preview = previewProfileSwitchRecovery(nonterminal, { nowMs: nowMs(), minStaleAgeMs });\n        return shouldClaim(preview);",
-      "[residency] lifecycle boot recovery ${lifecycleCountsJson(lifecycle.counts)}",
+      "[residency] lifecycle boot recovery ${lifecycleCountsJson(counts)}",
       "[residency] lifecycle boot recovery failed: ",
       'to: "failed"',
       "isProvenDown?: (model: string) => boolean",
@@ -817,7 +823,8 @@ describe("docs/dynamic-residency.md (#285)", () => {
       "A node with no store file runs the start or stop unrecorded and never creates the store.",
       "Otherwise the wrapper claims the shared apply-profile fence and walks the `residency_states` row through the same `withResidencyLifecycle` hops as a profile switch (`packages/remote/src/residency/lifecycle-steps.ts`).",
       "A label naming an undeclared group records no group.",
-      "A same-group `ready` peer is reconciled to downloaded only when it is proven down: a known ModelHost that reads Stopped with its identity resolved, a known ModelRun with no recorded pid file or whose recorded pid is provably gone (`dead` or `reused`), or a keep-alive target whose supervisor is absent or provably gone and whose own server key (the target name) is proven down.",
+      "A same-group `ready` peer is reconciled to downloaded only after its runtime records show confirmed absence or a verified dead or reused PID.",
+      "A ModelHost starting record, an unreadable or conflicting PID or state record, and an unverified keep-alive supervisor retain the group.",
       "Any other occupying same-group row refuses the start with `ExclusiveGroupOccupied`, as `residency lifecycle refused <name> <from> -> <to>: ExclusiveGroupOccupied: <detail>`, before the engine runs.",
       "A nonterminal profile switch refuses a start with `residency lifecycle refused <name>: profile switch in flight on this node; retry after it settles`.",
       "A grouped start whose store cannot be opened or claimed refuses with `store unavailable (<message>)`.",
@@ -843,7 +850,7 @@ describe("docs/dynamic-residency.md (#285)", () => {
       [
         "async function unrecordedOrFail<",
         [
-          'if (action === "start" && lifecycleGroup !== undefined) {',
+          'if (action === "start" && (env.managed || lifecycleGroup !== undefined)) {',
           "detail: `residency lifecycle refused ${workload}: store unavailable (${message})`,",
           "`[residency] lifecycle ${workload} ${action} not recorded: store unavailable (${message})\\n`,",
           "return { ran: true, result: await env.dep(workload) };",
@@ -943,7 +950,7 @@ describe("docs/dynamic-residency.md (#285)", () => {
       enclosingBody(routerSrc, "function directWorkloadProvenDown("),
       "proven down predicate",
       [
-        'return status.state === "Stopped" && status.identityUnknown !== true;',
+        "return isModelHostProvenDown({ name: model });",
         "return serverMod.isServerProvenDown({ name: model });",
       ],
     );
@@ -961,17 +968,30 @@ describe("docs/dynamic-residency.md (#285)", () => {
     expect(flat(modelRunOpts), "ModelRun agent stderr log").toContain(
       "log: (line): void => { process.stderr.write(line); },",
     );
-    // each ModelRun call site, pinned on its own
-    expectPins(routerSrc, "ModelRun call site", [
-      "const outcome = await runDirectResidencyStart<serverMod.StartServerResult>(\n        input.workload,\n        () => serverMod.startServer(serverStartOptions(input, sig, emit)),\n        directModelRunStartOpts(input.workload, input.target),\n      );",
-      "const outcome = await runDirectResidencyStop<{",
-      "              directModelRunOpts(input.workload),\n            );\n            return outcome.ran ? outcome.result.stop",
-      '...(stop.stopped ? {} : { error: "stop did not confirm process removal" }),',
-      // deleting a ModelRun reaches serverStop
-      ": await stopWorkloadForDelete(manifest, stops);",
-      // the switch's applyManifest runs in the switch scope
-      "return await runInResidencySwitchScope(\n            async () =>\n              await workloadApplyMod.applyManifest({",
+    const serverStart = enclosingBody(routerSrc, "serverStart: t.procedure");
+    expect(serverStart).toContain("runModelRunStart(input, sig, emit, managed)");
+    expectPins(enclosingBody(routerSrc, "async function runModelRunStart("), "ModelRun start", [
+      "runDirectResidencyStart(",
+      "serverMod.startServer(opts)",
+      "serverStartOptions(input, signal,",
+      "directModelRunStartOpts(input.workload, input.target, input.labels),",
     ]);
+    const serverStop = enclosingBody(routerSrc, "serverStop: t.procedure");
+    expectPins(flat(serverStop), "ModelRun stop call site", [
+      "const outcome = await runDirectResidencyStop<{",
+      "directModelRunOpts(input.workload),",
+      "return outcome.ran ? outcome.result.stop",
+      '...(stop.stopped ? {} : { error: "stop did not confirm process removal" }),',
+    ]);
+    expectPins(routerSrc, "ModelRun orchestration call sites", [
+      ": await stopWorkloadForDelete(manifest, stops);",
+      "applyProfileWorkload(",
+    ]);
+    expectPins(
+      flat(enclosingBody(routerSrc, "async function applyProfileWorkload(")),
+      "profile scope",
+      ["return await runInResidencySwitchScope(", "await workloadApplyMod.applyManifest("],
+    );
     expect(
       enclosingBody(routerSrc, "async function stopWorkloadForDelete("),
       "delete run",
@@ -1016,7 +1036,7 @@ describe("docs/dynamic-residency.md (#285)", () => {
         "async function applyModelHostManifest(",
         [
           "if (!manifest.spec.enabled) { return await disableModelHost(manifest, client, resolved); }",
-          "const started = await startModelHostProcess(client, manifest);",
+          "const started = await startModelHostProcess(client, manifest, opts.managedBudget !== undefined);",
         ],
       ],
       [
@@ -1072,7 +1092,7 @@ describe("docs/dynamic-residency.md (#285)", () => {
       "a session with refs above 0 is `in flight` and has no expiry, while a session at refs 0 shows the rest of its idle-timeout window.",
       "Only live sessions are listed (expired ones are pruned first), most recently active first.",
       "The `residencyStatus` procedure, and the MCP tool that returns its result, carry the same data as a `sessions` section built by `buildResidencySessionSnapshot` in `packages/remote/src/residency/procedures.ts`: `status`, `scope` `serving-process`, `idleTimeoutMs`, and per session `sessionId`, `workload`, `refs`, `idleMs` and `expiresInMs` (`null` while in flight).",
-      "The registry is installed only when `LLAMACTL_RESIDENCY_LEASES` is on AND `LLAMACTL_RESIDENCY_SESSION_IDLE_MS` is set (see Session affinity);",
+      "The session registry is installed when the agent enables leases and `LLAMACTL_RESIDENCY_SESSION_IDLE_MS` is set (see Session affinity);",
       "Unlike `idleEviction`, the section is not limited to the serving node: whatever `--node` names, it shows the serving process's registry.",
     ]);
 
@@ -1210,8 +1230,8 @@ describe("docs/dynamic-residency.md (#285)", () => {
   // removing the generation guard in release, keeping the entry instead of
   // deleting it on an idle or forced release, or flipping the force check;
   // changing the success or forced line text, contacting the node before
-  // the --yes check, or allowing --node all; adding an MCP tool without
-  // updating the doc sentence.
+  // the --yes check, or allowing --node all; dropping the MCP releaseSession
+  // tool or its doc sentence.
   test("case 23: operator per-session release-session (#755)", () => {
     const aff = flat(sectionBody(sectionRe("session affinity")) ?? "");
     const para = flat(
@@ -1240,7 +1260,7 @@ describe("docs/dynamic-residency.md (#285)", () => {
       'The other refusals are `Unavailable` when no session registry is installed ("no session registry installed; nothing to release") or the registry has no per-session release, `SessionNotFound` for an unknown or idled-out id, and `SessionsUnknown` when the registry throws.',
       "Without `--yes` the CLI refuses before contacting the node, and `--node all` is refused.",
       "Success prints `Released session <id> (workload <workload>, <n> in-flight request(s))`, with `, forced; their leases stay held` appended inside the parentheses after a forced release; a refusal prints `residency release-session: <reason>: <detail>` and exits 1.",
-      "No MCP tool exposes the release.",
+      "The MCP `llamactl.residency.releaseSession` tool (`packages/mcp/src/tools/residency.ts`) sends the same mutation inside the MCP server's own process: it takes `sessionId`, optional `force` and `confirm`, refuses without `confirm: true` before calling the router, returns a refusal as `isError` with the payload, audits each confirmed call, and is not in the Ops Chat dispatch.",
     ]);
 
     // (2) The refusal reasons the doc must name, read from the
@@ -1337,8 +1357,9 @@ describe("docs/dynamic-residency.md (#285)", () => {
       "if (!flags.yes) {",
     );
 
-    // (7) No MCP tool exposes the release.
-    expect(mcpSrc).not.toContain("residencyReleaseSession");
+    // (7) The MCP tool projects the same mutation.
+    expect(mcpSrc).toContain('"llamactl.residency.releaseSession"');
+    expect(mcpSrc).toContain("caller.residencyReleaseSession(");
     expect(mcpSrc).toContain("llamactl.residency.forceUnload");
   });
 });

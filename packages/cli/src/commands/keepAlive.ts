@@ -8,6 +8,7 @@ import {
   runDirectResidencyStop,
 } from "@llamactl/remote";
 import { spawn } from "node:child_process";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import {
   getGlobals,
@@ -134,10 +135,16 @@ function reportStartResult(pid: number | null, target: string, json: boolean): n
  * second supervisor would compete with a process we cannot rule out as
  * ours. Only provably-gone records (dead/reused) fall through.
  */
-function duplicateStartRefusal(): { msg: string; pid: number } | null {
+function duplicateStartRefusal(): { msg: string; pid: number | null } | null {
   const existing = keepAlive.readKeepAliveRecord();
-  if (existing.pid === null || existing.verdict === null) return null;
+  if (existing.verdict === null) return null;
   if (existing.verdict === "dead" || existing.verdict === "reused") return null;
+  if (existing.pid === null) {
+    return {
+      msg: "keep-alive PID record is unreadable — refusing to start a duplicate",
+      pid: null,
+    };
+  }
   const msg =
     existing.verdict === "alive"
       ? `keep-alive already running (pid=${String(existing.pid)})`
@@ -146,23 +153,51 @@ function duplicateStartRefusal(): { msg: string; pid: number } | null {
 }
 
 /**
- * Read-only exclusive-group gate for a resolved catalog rel (#517). Reads the rel's
- * `residencyGroup` and delegates to `exclusiveGroupLaunchRefusal` with the local store, using the
- * rel as the refusal id. Returns null when the launch may proceed. `runStart` calls it before the
+ * Canonicalize a target spelling under `LLAMA_CPP_MODELS` before it reaches the
+ * catalog lookup (#517). The root is `resolveEnv`'s on purpose: it is the root core
+ * `startServer` launches under (`server.ts` joins the rel against `resolveEnv`'s
+ * `LLAMA_CPP_MODELS`), so a `./`, doubled-slash, interior-`..` or models-root-parent
+ * spelling that resolves back inside it names the same file the engine would open.
+ * This is deliberately not the same rule as `evalSandboxLaunchRel` in
+ * `packages/cli/src/commands/eval.ts`, which reads the raw env value. A spelling that
+ * escapes the root (or normalizes to nothing) is returned unchanged, and no realpath
+ * is consulted.
+ */
+function keepAliveGateRel(rel: string): string {
+  const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
+  if (!root) return rel;
+  const canon = relative(resolve(root), resolve(join(root, rel)));
+  if (canon === "" || canon === ".." || canon.startsWith(`..${sep}`) || isAbsolute(canon)) {
+    return rel;
+  }
+  return canon;
+}
+
+/**
+ * Read-only exclusive-group gate for a resolved catalog rel (#517). The rel is canonicalized
+ * under `LLAMA_CPP_MODELS` first, so a raw-spelling catalog row still matches through the
+ * fallback lookup on the given spelling, while a spelling escaping the root stays unmapped.
+ * Delegates to `exclusiveGroupLaunchRefusal` with the local store, using the matched spelling
+ * as the refusal id. Returns null when the launch may proceed. `runStart` calls it before the
  * detached spawn with the target resolved by `resolveTarget`; the worker passes it as `beforeStart`,
  * which receives the rel the loop already resolved. `ignoreModel` names the caller's own workload
- * (the keep-alive target) so its recorded row never refuses its own restart. A node with no store
- * file launches as before.
+ * (the keep-alive target, raw) so its recorded row never refuses its own restart. A node with no
+ * store file launches as before.
  */
 function keepAliveLaunchRefusal(rel: string, ignoreModel?: string): string | null {
-  const entry = catalog.findByRel(rel);
-  if (!entry) return null;
-  return exclusiveGroupLaunchRefusal({
-    id: rel,
-    group: entry.residencyGroup,
-    storePath: defaultResidencyStorePath(),
-    ...(ignoreModel !== undefined ? { ignoreModel } : {}),
-  });
+  const gateRel = keepAliveGateRel(rel);
+  const candidates = gateRel === rel ? [rel] : [gateRel, rel];
+  for (const candidate of candidates) {
+    const entry = catalog.findByRel(candidate);
+    if (!entry) continue;
+    return exclusiveGroupLaunchRefusal({
+      id: candidate,
+      group: entry.residencyGroup,
+      storePath: defaultResidencyStorePath(),
+      ...(ignoreModel !== undefined ? { ignoreModel } : {}),
+    });
+  }
+  return null;
 }
 
 // The lifecycle opts the worker's recorded start/stop run under (#517): the
@@ -183,17 +218,24 @@ function keepAliveLifecycleOpts(group: string | undefined): DirectLifecycleOpts 
 /**
  * The worker's engine start with its `residency_states` row recorded (#517). The
  * row is keyed by the workload name — the `<target>` as given — and grouped by
- * the catalog row of the rel being started, so a failed start leaves it `failed`
- * with that group. A walk that refuses before the dep returns its detail as the
- * start error, so the worker takes its unchanged start-failed path.
+ * the catalog row of the rel being started. The canonical spelling is looked up
+ * first and the first spelling with a catalog row decides the group, even when
+ * that row has no residencyGroup, matching keepAliveLaunchRefusal, router.ts
+ * directStartGroupRels and coordinator.ts catalogResidencyGroupOf (#517). A
+ * failed start leaves it `failed` with that group. A walk that refuses before
+ * the dep returns its detail as the start error, so the worker takes its
+ * unchanged start-failed path.
  */
 async function keepAliveRecordedStart(
   o: server.StartServerOptions,
 ): Promise<server.StartServerResult> {
+  const gateRel = keepAliveGateRel(o.target);
+  const gateRow = gateRel !== o.target ? catalog.findByRel(gateRel) : undefined;
+  const group = gateRow ? gateRow.residencyGroup : catalog.findByRel(o.target)?.residencyGroup;
   const outcome = await runDirectResidencyStart(
     o.key.name,
     () => server.startServer(o),
-    keepAliveLifecycleOpts(catalog.findByRel(o.target)?.residencyGroup),
+    keepAliveLifecycleOpts(group),
   );
   if (outcome.ran) {
     return outcome.result;
@@ -315,6 +357,12 @@ function applyStopNameFlag(
   return null;
 }
 
+// The keepAliveStop procedure caps graceSeconds at MAX_GRACE_SECONDS; reject
+// anything outside 1..MAX here so the user gets a clear error before any
+// dispatch instead of a raw schema dump and a supervisor left running.
+const MAX_GRACE_SECONDS = 60;
+const GRACE_RANGE_ERROR = `keep-alive stop: --grace must be between 1 and ${String(MAX_GRACE_SECONDS)}`;
+
 function applyStopArg(args: string[], i: number, flags: StopFlags): StopArgStep {
   const arg = required(args[i]);
   if (arg === "--json") {
@@ -323,7 +371,13 @@ function applyStopArg(args: string[], i: number, flags: StopFlags): StopArgStep 
   }
   if (arg.startsWith("--grace=")) {
     const n = Number.parseInt(arg.slice("--grace=".length), 10);
-    if (Number.isFinite(n) && n > 0) flags.graceSeconds = n;
+    if (Number.isFinite(n) && n > 0) {
+      if (n > MAX_GRACE_SECONDS) {
+        process.stderr.write(`${GRACE_RANGE_ERROR}\n`);
+        return { exit: 1 };
+      }
+      flags.graceSeconds = n;
+    }
     return { next: i + 1 };
   }
   const nameStep = applyStopNameFlag(arg, args, i, flags);
@@ -339,13 +393,22 @@ function applyStopArg(args: string[], i: number, flags: StopFlags): StopArgStep 
   return { next: i + 1 };
 }
 
+// Mirrors dispatchFailureLabel in the server command: local dispatch carries no
+// --node flag, so name the in-process node 'local' and drop 'remote' from its
+// failures, which never left this process.
+function dispatchFailureLabel(): string {
+  const nodeName = getGlobals().nodeName;
+  if (isLocalDispatch()) return `call to '${nodeName ?? "local"}'`;
+  return `remote call to '${nodeName ?? ""}'`;
+}
+
 async function executeStop(
   workload: string,
   graceSeconds: number,
 ): Promise<Awaited<ReturnType<typeof keepAlive.stopKeepAlive>> | null> {
-  if (isLocalDispatch()) {
-    return await keepAlive.stopKeepAlive({ key: { name: workload }, graceSeconds });
-  }
+  // #520: dispatch goes through the keepAliveStop procedure on remote and
+  // local runs alike; for a local node that is the in-process router caller, so
+  // the node stop fence sees the stop exactly like `llamactl server stop`.
   try {
     return await getNodeClient().keepAliveStop.mutate({
       workload,
@@ -353,7 +416,7 @@ async function executeStop(
     });
   } catch (err) {
     process.stderr.write(
-      `keep-alive stop: remote call to '${getGlobals().nodeName ?? ""}' failed: ${(err as Error).message}\n`,
+      `keep-alive stop: ${dispatchFailureLabel()} failed: ${(err as Error).message}\n`,
     );
     return null;
   }
@@ -391,11 +454,17 @@ async function runStop(args: string[]): Promise<number> {
 
   if (flags.json) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    return result.refused !== undefined ? 1 : 0;
+    return result.refused !== undefined || !result.stopped ? 1 : 0;
   }
   if (result.refused !== undefined) {
     process.stderr.write(
       keepAliveStopRefusalLine(resolveEffectiveNodeName(), workload, result.refused),
+    );
+    return 1;
+  }
+  if (!result.stopped) {
+    process.stderr.write(
+      `keep-alive stop: node ${resolveEffectiveNodeName()} could not confirm that ${workload} stopped\n`,
     );
     return 1;
   }

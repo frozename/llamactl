@@ -16,10 +16,19 @@ import {
 } from "@llamactl/core/config/schema";
 import { createTRPCClient } from "@trpc/client";
 import { initTRPC, TRPCError } from "@trpc/server";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 
 import { buildPinnedLinks, type PinnedFetchFactory } from "../client/links.js";
 import { type AppRouter, router as baseRouter } from "../router.js";
+import {
+  frameBytes,
+  resolveStreamLimits,
+  type StreamLimits,
+  streamLimitsFor,
+  type StreamLimitsPolicy,
+  TUNNEL_STREAM_OVERFLOW,
+} from "../tunnel/messages.js";
 
 type LocalCaller = Record<string, (input: unknown) => unknown>;
 type SubscriptionHandle = { unsubscribe: () => void };
@@ -199,11 +208,19 @@ export function resolveDispatchTarget(
   }
   const ctx = cfg.contexts.find((c) => c.name === cfg.currentContext);
   if (!ctx) return fail("no_current_context", nodeName);
+  const cluster = cfg.clusters.find((c) => c.name === ctx.cluster);
+  // Eviction happens on every successful resolve, before any of the
+  // failures below, so a stale client cannot outlive the node it points
+  // at even when the requested node itself no longer resolves.
+  pruneDispatchClientCache(
+    new Set(
+      (cluster?.nodes ?? []).filter((n) => n.endpoint !== LOCAL_NODE_ENDPOINT).map((n) => n.name),
+    ),
+  );
   // The caller's selected node takes precedence over kubeconfig's
   // default — so switching the UI doesn't also change what `llamactl`
   // defaults to from the CLI.
   const name = nodeName ?? ctx.defaultNode;
-  const cluster = cfg.clusters.find((c) => c.name === ctx.cluster);
   const node = cluster?.nodes.find((n) => n.name === name);
   if (!node) return fail("unknown_node", name);
   if (node.endpoint === LOCAL_NODE_ENDPOINT) return { kind: "local" };
@@ -232,22 +249,42 @@ export function resolveDispatchTarget(
 }
 
 /**
- * Pinned remote-client cache, keyed by the (endpoint + fingerprint +
- * token) tuple. A fresh node registration, token rotation, or cert
- * change produces a new key and a cache miss; existing keys reuse
- * the already-built `createTRPCClient` instance, avoiding the
- * linkBuilder + eventsource-ponyfill wiring cost on every query.
+ * Pinned remote-client cache: one client per node name. Any change to
+ * that node's endpoint, cert fingerprint, TLS server name or token
+ * (compared by full-token digest) replaces the entry. The console
+ * process therefore no longer keeps every rotated client, with its
+ * full bearer token and CA closure, for its whole lifetime, and never
+ * reuses a client that carries a revoked token whose prefix happens to
+ * match (Part of #367).
+ *
+ * Alternating identities under one node name rebuild the client.
+ *
+ * Every resolve keeps only the current context's remote nodes, so a
+ * client for a node that left the kubeconfig, became local or moved to
+ * another cluster is dropped. Retained clients are therefore bounded by
+ * the live kubeconfig (Part of #367).
  */
-const clientCache = new Map<string, RemoteClient>();
+const clientCache = new Map<string, { key: string; client: RemoteClient }>();
+
+/**
+ * Drop every cached client whose node is not in `live`. Dropped clients
+ * are not closed: in-flight calls and subscriptions keep their own
+ * references, exactly as on the identity-replacement path.
+ */
+function pruneDispatchClientCache(live: ReadonlySet<string>): void {
+  for (const name of [...clientCache.keys()]) {
+    if (!live.has(name)) clientCache.delete(name);
+  }
+}
 
 function cacheKey(target: DispatchTarget): string {
   if (!target.node || !target.token) return "";
   const fp = target.node.certificateFingerprint ?? "";
-  // Use only the token's first 8 chars in the key — the full token is
-  // already the cache invalidation signal; 8 chars is enough to
-  // disambiguate independent rotations without keeping the secret in
-  // an in-memory map key any longer than necessary.
-  return `${target.node.endpoint}|${fp}|${target.node.tlsServerName ?? ""}|${target.token.slice(0, 8)}`;
+  // The key holds a digest of the full token, so any rotation
+  // (including the common `ll_agt_` prefix) changes it and no
+  // plaintext secret goes into the key.
+  const tokenDigest = createHash("sha256").update(target.token).digest("hex");
+  return `${target.node.endpoint}|${fp}|${target.node.tlsServerName ?? ""}|${tokenDigest}`;
 }
 
 export function getDispatchClient(
@@ -258,8 +295,8 @@ export function getDispatchClient(
     throw new Error("remote target missing node or token");
   }
   const key = cacheKey(target);
-  const cached = clientCache.get(key);
-  if (cached) return cached;
+  const cached = clientCache.get(target.node.name);
+  if (cached?.key === key) return cached.client;
   const node: ClusterNode = {
     name: target.node.name,
     endpoint: target.node.endpoint,
@@ -270,7 +307,9 @@ export function getDispatchClient(
   const client = createTRPCClient({
     links: buildPinnedLinks(node, target.token, fetchFactory),
   }) as unknown as RemoteClient;
-  clientCache.set(key, client);
+  // Replacing the entry drops the superseded client without closing it:
+  // in-flight calls and subscriptions keep their own references.
+  clientCache.set(target.node.name, { key, client });
   return client;
 }
 
@@ -280,6 +319,14 @@ export function getDispatchClient(
  */
 export function __resetDispatchClientCacheForTests(): void {
   clientCache.clear();
+}
+
+/**
+ * Test-only helper — number of retained pinned clients, i.e. the count
+ * of distinct node names seen.
+ */
+export function __dispatchClientCacheSizeForTests(): number {
+  return clientCache.size;
 }
 
 function formatUnknownError(err: unknown): string {
@@ -340,30 +387,83 @@ async function* runLocalSubscription(
  * Remote half of `wrapSubscription`: bridge the tRPC client's
  * callback subscription into an async generator, honoring client
  * disconnects.
+ *
+ * The stream is bounded: one event is capped at `limits.maxFrameBytes`
+ * and the backlog of serialized events at `limits.maxQueuedBytes`. Past
+ * either cap the generator yields what is already queued, throws a
+ * `stream-overflow` error naming the cap, and unsubscribes the remote
+ * stream — never dropping silently (Part of #367).
+ *
+ * A client signal that is already aborted ends the stream before the
+ * remote subscription is opened, because an abort listener never fires
+ * on an already-aborted signal (Part of #367).
  */
 async function* runRemoteSubscription(
   client: RemoteClient,
   path: string,
   input: unknown,
   clientSignal: AbortSignal | undefined,
+  limits: StreamLimits,
 ): AsyncGenerator<unknown, void> {
-  const queue: unknown[] = [];
-  const state = { done: false };
+  if (clientSignal?.aborted) return;
+  const queue: { value: unknown; bytes: number }[] = [];
+  const state = { done: false, overflowed: false };
   let err: unknown = null;
+  let queuedBytes = 0;
   let wake: (() => void) | null = null;
+  // Initialised to undefined so the assignment below is a reassignment:
+  // a `let sub` with no initializer would have to be `const`, and a
+  // callback that fires before `subscribe()` returns would then read it
+  // in its temporal dead zone.
+  let sub: { unsubscribe(): void } | undefined = undefined;
   const drain = (): void => {
     const w = wake;
     wake = null;
     w?.();
   };
+  const cancelQuietly = (): void => {
+    try {
+      sub?.unsubscribe();
+    } catch {
+      // best effort
+    }
+  };
+  // Never drop silently: the consumer still gets what was queued, then
+  // the typed terminal, and the remote stops producing.
+  const overflow = (message: string): void => {
+    state.overflowed = true;
+    err = Object.assign(new Error(message), { code: TUNNEL_STREAM_OVERFLOW });
+    state.done = true;
+    cancelQuietly();
+    drain();
+  };
 
-  const sub = remoteProcedure(client, path).subscribe(input, {
+  sub = remoteProcedure(client, path).subscribe(input, {
     onData: (ev: unknown) => {
-      queue.push(ev);
+      if (state.done) return;
+      // `JSON.stringify` is typed `string` but answers `undefined` for an
+      // `undefined` event; count it as empty instead of throwing here.
+      const serialized: unknown = JSON.stringify(ev);
+      const bytes = frameBytes(typeof serialized === "string" ? serialized : "");
+      if (bytes > limits.maxFrameBytes) {
+        overflow(
+          `a ${String(bytes)}-byte event exceeds the ${String(limits.maxFrameBytes)}-byte frame cap`,
+        );
+        return;
+      }
+      // An in-frame event arriving into an empty queue is always admitted.
+      if (queue.length > 0 && queuedBytes + bytes > limits.maxQueuedBytes) {
+        overflow(
+          `a slow consumer let ${String(queuedBytes + bytes)} bytes queue past the ${String(limits.maxQueuedBytes)}-byte cap`,
+        );
+        return;
+      }
+      queue.push({ value: ev, bytes });
+      queuedBytes += bytes;
       drain();
     },
     onError: (e: unknown) => {
-      err = e;
+      if (!state.overflowed) err = e;
       state.done = true;
       drain();
     },
@@ -372,13 +472,11 @@ async function* runRemoteSubscription(
       drain();
     },
   });
+  // Covers an overflow delivered synchronously, before `sub` was assigned.
+  if (state.overflowed) cancelQuietly();
 
   const onClientAbort = (): void => {
-    try {
-      sub.unsubscribe();
-    } catch {
-      // best effort
-    }
+    cancelQuietly();
     state.done = true;
     drain();
   };
@@ -387,8 +485,11 @@ async function* runRemoteSubscription(
   try {
     for (;;) {
       if (queue.length > 0) {
-        const next = queue.shift();
-        yield next;
+        const entry = queue.shift();
+        if (entry) {
+          queuedBytes -= entry.bytes;
+          yield entry.value;
+        }
         continue;
       }
       if (state.done) break;
@@ -400,11 +501,7 @@ async function* runRemoteSubscription(
     if (err) throw new Error(formatUnknownError(err));
   } finally {
     clientSignal?.removeEventListener("abort", onClientAbort);
-    try {
-      sub.unsubscribe();
-    } catch {
-      // best effort
-    }
+    cancelQuietly();
   }
 }
 
@@ -413,6 +510,7 @@ interface DispatchDeps {
   nodeFromCtx: (ctx: { node?: string | null }) => string | null;
   onUnresolvable: OnUnresolvable;
   localCallerFactory: (signal?: AbortSignal) => LocalCaller;
+  streamLimits: StreamLimitsPolicy;
 }
 
 function resolveTargetForCall(
@@ -479,7 +577,13 @@ function wrapSubscription(path: string, deps: DispatchDeps): AnyProcedure {
       return;
     }
     const client = getDispatchClient(target, deps.fetchFactory);
-    yield* runRemoteSubscription(client, path, opts.input, opts.signal);
+    yield* runRemoteSubscription(
+      client,
+      path,
+      opts.input,
+      opts.signal,
+      resolveStreamLimits(deps.streamLimits, path),
+    );
   }) as AnyProcedure;
 }
 
@@ -528,6 +632,13 @@ export interface BuildDispatchRouterOptions {
   nodeFromCtx: (ctx: { node?: string | null }) => string | null;
   onUnresolvable: OnUnresolvable;
   localCallerFactory?: (signal?: AbortSignal) => Record<string, (input: unknown) => unknown>;
+  /**
+   * Per-stream caps for forwarded remote subscriptions: one event at most
+   * `maxFrameBytes`, and a backlog at most `maxQueuedBytes` of serialized
+   * events. Defaults to `streamLimitsFor`, the same caps as the tunnel
+   * (Part of #367).
+   */
+  streamLimits?: StreamLimitsPolicy;
 }
 
 /**
@@ -563,6 +674,7 @@ export function buildDispatchRouter(opts: BuildDispatchRouterOptions): DispatchR
     nodeFromCtx: opts.nodeFromCtx,
     onUnresolvable: opts.onUnresolvable,
     localCallerFactory: opts.localCallerFactory ?? defaultLocalCallerFactory,
+    streamLimits: opts.streamLimits ?? streamLimitsFor,
   };
   const procs: CreateRouterOptions = {};
   const source = (

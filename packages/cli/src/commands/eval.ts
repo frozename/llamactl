@@ -24,7 +24,7 @@ import {
 } from "@llamactl/eval";
 import { defaultResidencyStorePath, exclusiveGroupLaunchRefusal } from "@llamactl/remote";
 import { Database } from "bun:sqlite";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { getGlobals } from "../dispatcher.js";
 import { required } from "../required.js";
@@ -274,6 +274,35 @@ function evalSandboxLaunchGroup(model: string, remoteUrl: string | null): string
   return remoteUrl ? undefined : catalog.findByRel(model)?.residencyGroup;
 }
 
+// #517: the gate keys on the rel the sandbox actually launches, so a spelling
+// that resolves back under the models root is matched against the catalog row
+// it names. A spelling that escapes the root keeps the pre-fix raw lookup.
+function evalSandboxLaunchRel(model: string): string {
+  const models = envValue("LLAMA_CPP_MODELS");
+  if (!models) return model;
+  const rel = relative(resolve(models), resolve(join(models, model)));
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+    ? rel
+    : model;
+}
+
+// #517: the gate candidates, in the same order as router.ts
+// directStartGroupRels/benchLaunchRefusal (#1151, #1164), the CLI keepAliveGateRel
+// (#1125), benchLaunchGateRel (#1116) and admit measure (#1142): the canonical rel
+// first so the builtin row wins, the raw spelling second so a custom row keyed on it
+// still matches, and the first candidate that has a row decides even when its
+// residencyGroup is undefined. Lexical only, no realpath — a spelling that escapes
+// the root stays raw, which evalSandboxLaunchRel already guarantees.
+function evalSandboxLaunchCatalogRel(model: string): string {
+  const canon = evalSandboxLaunchRel(model);
+  const candidates = canon === model ? [model] : [canon, model];
+  for (const candidate of candidates) {
+    if (catalog.findByRel(candidate) !== null) return candidate;
+  }
+  return canon;
+}
+
+// eslint-disable-next-line sonarjs/cognitive-complexity -- #517: the per-relaunch gate re-check belongs beside the spawn loop, not in a helper
 async function runEvalRun(args: string[]): Promise<number> {
   const model = args[0];
   if (!model) {
@@ -293,11 +322,14 @@ async function runEvalRun(args: string[]): Promise<number> {
     return 0;
   }
 
-  const refusal = exclusiveGroupLaunchRefusal({
-    id: model,
-    group: evalSandboxLaunchGroup(model, parsed.remoteUrl),
-    storePath: defaultResidencyStorePath(),
-  });
+  const gateRel = evalSandboxLaunchCatalogRel(model);
+  const launchRefusal = (): string | null =>
+    exclusiveGroupLaunchRefusal({
+      id: gateRel,
+      group: evalSandboxLaunchGroup(gateRel, parsed.remoteUrl),
+      storePath: defaultResidencyStorePath(),
+    });
+  const refusal = launchRefusal();
   if (refusal !== null) {
     process.stderr.write(`eval run: ${refusal}\n`);
     return 1;
@@ -325,6 +357,13 @@ async function runEvalRun(args: string[]): Promise<number> {
   const ubs: (256 | 512)[] = parsed.all ? [256, 512] : [parsed.ub];
   try {
     for (const currentUb of ubs) {
+      // #517: a sandbox eval records no residency_states row, so a group peer
+      // admitted during the -ub 256 pass must be re-checked before the -ub 512 spawn.
+      const ubRefusal = launchRefusal();
+      if (ubRefusal !== null) {
+        process.stderr.write(`eval run: ${ubRefusal}\n`);
+        return 1;
+      }
       await runSingleUb({
         model,
         node,

@@ -447,6 +447,33 @@ describe("buildResidencyStatus switchGates (#519)", () => {
       workloads: [],
     });
   });
+
+  test("G10: a future-dated recorded switch clamps cooldownUntilMs to nowMs plus the window", () => {
+    // Kills: an unclamped future recorded switch yielding cooldownUntilMs
+    // above nowMs plus the cooldown window.
+    const built = buildStatus({
+      nodeRun: nodeRunManifest({ switchCooldownSeconds: 600 }),
+      store: {
+        path: "/p",
+        present: true,
+        nonterminal: [],
+        lastSucceededAtMs: { "profile-switch:n": NOW_MS + 30_000 },
+        lifecycle: [],
+      },
+      nowMs: NOW_MS,
+    });
+    expect(switchGatesOf(built)).toEqual({
+      status: "available",
+      scope: "serving-process",
+      advisory: true,
+      switchCooldownSeconds: 600,
+      minResidencySeconds: 0,
+      lastSwitchAtMs: NOW_MS + 30_000,
+      cooldownUntilMs: NOW_MS + 600_000,
+      cooldownActive: true,
+      workloads: [],
+    });
+  });
 });
 
 describe("residencyStatus switchGates router wiring (#519)", () => {

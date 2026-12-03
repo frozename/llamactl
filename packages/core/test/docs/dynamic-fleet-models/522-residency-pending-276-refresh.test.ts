@@ -62,7 +62,7 @@ describe("#522 residency pending #276 refresh", () => {
       "stale-revision rejection, and summing reservations",
     );
 
-    const beginOperation = flat(enclosingBody(store, "function beginOperationTx("));
+    const beginOperation = flat(enclosingBody(store, "function checkBeginOperation("));
     expect(beginOperation, "stale operation revision refusal").toContain(
       'reason: "stale-revision"',
     );
@@ -79,7 +79,7 @@ describe("#522 residency pending #276 refresh", () => {
     );
     expect(transition, "transition is not budget-gated").not.toContain("nodeBudgetGiB");
 
-    const fencedSwitch = flat(enclosingBody(applyProfile, "async function runFencedSwitch("));
+    const fencedSwitch = flat(enclosingBody(applyProfile, "async function runWet("));
     expect(fencedSwitch, "profile switch passes a resolved budget").toContain(
       "...(nodeBudgetGiB === undefined ? {} : { nodeBudgetGiB }),",
     );
@@ -138,9 +138,13 @@ describe("#522 residency pending #276 refresh", () => {
       "rpcServerMod.startRpcServer({",
     );
     expect(rpcStart, "rpcServerStart is unfenced").not.toContain("runDirectResidencyStart");
-    expect(flat(procedureBody(router, "serverStart")), "serverStart fenced").toContain(
-      "runDirectResidencyStart<",
+    expect(flat(procedureBody(router, "serverStart")), "serverStart delegates").toContain(
+      "runModelRunStart(input, sig, emit, managed)",
     );
+    expect(
+      flat(enclosingBody(router, "async function runModelRunStart(")),
+      "serverStart fenced",
+    ).toContain("runDirectResidencyStart(");
     expect(flat(procedureBody(router, "modelHostStart")), "modelHostStart fenced").toContain(
       "runDirectResidencyStart<",
     );
@@ -189,14 +193,22 @@ describe("#522 residency pending #276 refresh", () => {
       "gate ignores only the named row",
     ).toContain("row.model !== opts.ignoreModel");
 
+    const sharedGate = flat(enclosingBody(launchGate, "export function launchGateRefusal("));
+    expect(sharedGate, "shared gate delegates to the exclusive-group gate").toContain(
+      "return exclusiveGroupLaunchRefusal({",
+    );
+    expect(sharedGate, "shared gate resolves the models root").toContain(
+      "env.resolveEnv().LLAMA_CPP_MODELS",
+    );
+    expect(sharedGate, "shared gate counts self rows").not.toContain("ignoreModel");
     const matrixGate = flat(enclosingBody(launchGate, "export function matrixLaunchRefusal("));
     expect(matrixGate, "matrix delegates to the shared gate").toContain(
-      "return exclusiveGroupLaunchRefusal({",
+      "return launchGateRefusal(model.name, model.gguf_path);",
     );
     expect(matrixGate, "matrix gate counts self rows").not.toContain("ignoreModel");
     const perfGate = flat(enclosingBody(evalPerfLaunch, "export function launchRefusal("));
     expect(perfGate, "perf launch delegates to the shared gate").toContain(
-      "return exclusiveGroupLaunchRefusal({",
+      "return launchGateRefusal(model, gguf);",
     );
     expect(perfGate, "perf launch gate counts self rows").not.toContain("ignoreModel");
 
@@ -221,11 +233,11 @@ describe("#522 residency pending #276 refresh", () => {
     expect(
       flat(enclosingBody(matrixRunner, "async function runModelCells(")),
       "model cells",
-    ).toContain("recordBootError(model, opts.workloads, runId, opts.db)");
+    ).toContain("recordBootError(model, opts.workloads, runId, opts.db, reason)");
     expect(
       flat(enclosingBody(matrixRunner, "async function runWorkloadCell(")),
       "judge workload cell",
-    ).toContain("recordBootError(model, [workload], runId, opts.db)");
+    ).toContain("recordBootError(model, [workload], runId, opts.db, reason)");
     expect(flat(enclosingBody(matrixCli, "async function main(")), "matrix CLI wiring").toContain(
       "launchRefusal: matrixLaunchRefusal,",
     );

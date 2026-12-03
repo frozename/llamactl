@@ -823,6 +823,41 @@ describe("buildResidencyPlan", () => {
     expect(plan.workloads).toEqual(["chat-a"]);
     expect(plan.retryAfterMs).toBe(300_000);
   });
+
+  test("P27: a future-dated explicit lastSwitchAtMs clamps retryAfterMs to the cooldown", async () => {
+    // kills: an unclamped future switch timestamp yielding retryAfterMs above the cooldown.
+    const { buildResidencyPlan } = await loadPlanMod();
+    const plan = buildResidencyPlan(
+      planInput({
+        residency: { switchCooldownSeconds: 60 },
+        lastSwitchAtMs: NOW_MS + 30_000,
+      }),
+    );
+    expect(plan.ok).toBe(false);
+    expect(plan.reason).toBe("Cooldown");
+    expect(plan.retryAfterMs).toBe(60_000);
+    expect(plan.detail).toBe("switch cooldown active (60000ms remaining)");
+  });
+
+  test("P28: a future-dated store-recorded switch clamps retryAfterMs to the cooldown", async () => {
+    // kills: an unclamped future store-recorded switch yielding retryAfterMs above the cooldown.
+    const { buildResidencyPlan } = await loadPlanMod();
+    const plan = buildResidencyPlan(
+      planInput({
+        residency: { switchCooldownSeconds: 60 },
+        store: {
+          path: STORE_PATH,
+          present: true,
+          nonterminal: [],
+          lastSucceededAtMs: { "profile-switch:gpu1": NOW_MS + 30_000 },
+        },
+      }),
+    );
+    expect(plan.ok).toBe(false);
+    expect(plan.reason).toBe("Cooldown");
+    expect(plan.retryAfterMs).toBe(60_000);
+    expect(plan.detail).toBe("switch cooldown active (60000ms remaining)");
+  });
 });
 
 describe("observedFromModelRun / observedFromModelHostStatus", () => {

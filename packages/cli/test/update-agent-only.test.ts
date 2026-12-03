@@ -2,7 +2,10 @@
 // handed to a central one update only the agent — the local controller unit
 // is never stopped, started or awaited, and --apply refuses while one is
 // still active locally.
+import { resolveRuntimeDir } from "@llamactl/core/env";
 import { describe, expect, test } from "bun:test";
+
+import type { UpdateDeps } from "../src/commands/update/deps.js";
 
 import { parseUpdateFlags } from "../src/commands/update/flags.js";
 import { runUpdate } from "../src/commands/update/index.js";
@@ -31,8 +34,9 @@ interface Report {
 async function run(
   w: World,
   args: string[],
+  overrides: Partial<UpdateDeps> = {},
 ): Promise<{ code: number; report: Report | null; log: string }> {
-  const { deps, out } = fakeDeps(w);
+  const { deps, out } = fakeDeps(w, overrides);
   const code = await runUpdate([...args, "--json"], deps);
   return {
     code,
@@ -115,6 +119,35 @@ describe("--check on an agent-only worker", () => {
 });
 
 describe("--apply --agent-only", () => {
+  test("reports and refuses an update that would strand a resident private oMLX route", async () => {
+    const w = agentOnlyWorld();
+    w.hosts[0]!.requiresOwnerTransport = true;
+
+    const check = await run(w, ["--check", "--agent-only"]);
+    expect(check.report?.refusals.join("\n")).toContain("private owner transport (seat)");
+
+    const apply = await run(w, ["--apply", "--agent-only"]);
+    expect(apply.code).toBe(1);
+    expect(apply.report?.refusals.join("\n")).toContain("managed relaunch");
+    expect(w.events).toEqual([]);
+  });
+
+  test("rechecks private routes at restart and rolls back without restarting the agent", async () => {
+    const w = agentOnlyWorld({
+      onInstall: (world) => {
+        if (world.head === sha(4)) world.hosts[0]!.requiresOwnerTransport = true;
+      },
+    });
+
+    const { code, report } = await run(w, ["--apply", "--agent-only"]);
+    expect(code).toBe(1);
+    expect(report?.refusals).toEqual([]);
+    expect(report?.steps.at(-1)).toMatchObject({ step: "restart-agent", ok: false });
+    expect(report?.error).toContain("rolled back to feat/strata-engine@1111111");
+    expect(w.events).toContain("switch feat/strata-engine");
+    expect(w.events).not.toContain(`restart ${AGENT_UNIT}`);
+  });
+
   test("switches, installs and restarts only the agent", async () => {
     const w = agentOnlyWorld();
     const { code, report } = await run(w, ["--apply", "--agent-only"]);
@@ -220,6 +253,61 @@ describe("--apply --agent-only", () => {
     expect(applied.code).toBe(0);
     expect(w2.events).toContain(`stop ${CONTROLLER_UNIT}`);
     expect(w2.events).toContain(`start ${CONTROLLER_UNIT}`);
+  });
+});
+
+describe("private owner transport on either update path", () => {
+  test("reads the agent runtime independently from the local controller runtime", async () => {
+    const w = makeWorld();
+    const ownerEnv = "/srv/owner.env";
+    w.units.get(AGENT_UNIT)!.environmentFile = ownerEnv;
+    w.files.set(ownerEnv, "DEV_STORAGE=/srv/owner\n");
+    const listPrivateOwnerHosts: UpdateDeps["listPrivateOwnerHosts"] = (env) =>
+      resolveRuntimeDir(env) === "/srv/owner/ai-models/local-ai" ? ["seat"] : [];
+
+    const { code, report } = await run(w, ["--apply"], { listPrivateOwnerHosts });
+    expect(code).toBe(1);
+    expect(report?.refusals.join("\n")).toContain("private owner transport (seat)");
+    expect(w.events).toEqual([]);
+  });
+
+  test("an updater shell runtime override cannot hide the service's resident workload", async () => {
+    const w = agentOnlyWorld();
+    const ownerEnv = "/srv/owner.env";
+    w.units.get(AGENT_UNIT)!.environmentFile = ownerEnv;
+    w.files.set(ownerEnv, "DEV_STORAGE=/srv/owner\n");
+    const listPrivateOwnerHosts: UpdateDeps["listPrivateOwnerHosts"] = (env) =>
+      resolveRuntimeDir(env) === "/srv/owner/ai-models/local-ai" ? ["seat"] : [];
+    const { code, report } = await run(w, ["--apply", "--agent-only"], {
+      env: { HOME: "/home/u", LOCAL_AI_RUNTIME_DIR: "/srv/unrelated-shell-state" },
+      listPrivateOwnerHosts,
+    });
+
+    expect(code).toBe(1);
+    expect(report?.refusals.join("\n")).toContain("private owner transport (seat)");
+    expect(w.events).toEqual([]);
+  });
+
+  test("restores the starting checkout when an explicit rollback hits the late guard", async () => {
+    const w = agentOnlyWorld({
+      head: sha(4),
+      branch: "main",
+      onInstall: (world) => {
+        if (world.head === sha(1)) world.hosts[0]!.requiresOwnerTransport = true;
+      },
+    });
+    w.branches.set("main", sha(4));
+
+    const { code, report } = await run(w, ["--rollback", "feat/strata-engine", "--agent-only"]);
+    expect(code).toBe(1);
+    expect(report?.steps.at(-1)).toMatchObject({
+      step: "restart-agent",
+      ok: false,
+      refusal: "private-owner-transport",
+    });
+    expect(w.head).toBe(sha(4));
+    expect(w.branch).toBe("main");
+    expect(w.events).not.toContain(`restart ${AGENT_UNIT}`);
   });
 });
 

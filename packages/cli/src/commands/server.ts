@@ -1,4 +1,9 @@
-import { env as envMod, server, serverLogs as serverLogsMod } from "@llamactl/core";
+import {
+  env as envMod,
+  server,
+  serverLogs as serverLogsMod,
+  workloadRuntime,
+} from "@llamactl/core";
 import { type workloadSchema, workloadStore } from "@llamactl/remote";
 
 import {
@@ -21,6 +26,15 @@ Subcommands:
       seconds (default 60), and record the PID. Everything after \`--\`
       is forwarded to llama-server as-is. A healthy, unchanged engine is
       adopted instead of restarted; \`--restart\` forces a fresh launch.
+      When <target> is a rel whose routing stage (catalog stage with
+      qualification pin/applied overrides, #518) is experimental or
+      degraded, a successful start prints a \`qualification=<stage>\` line
+      after the \`llama-server up\` line and \`--json\` carries
+      \`qualificationStage\`. This is a signal only: it never changes the
+      start input, the saved manifest, routing or the exit code. The stage
+      is read from this machine's catalog and overrides file even with
+      \`--node\` naming another node, and a preset alias target is never
+      flagged.
 
   stop [--name <workload>] [--grace=<s>] [--json]
       SIGTERM is sent only if the tracked PID verifies as the recorded
@@ -38,7 +52,11 @@ Subcommands:
 
   status [--name <workload>] [--json]
       Report whether llama-server is reachable at the configured
-      endpoint and what PID (if any) is tracked.
+      endpoint and what PID (if any) is tracked. When the running rel's
+      routing stage (catalog stage with qualification pin/applied overrides,
+      #518) is experimental or degraded, a \`qualification=<stage>\` line
+      follows \`rel=\` and --json carries \`qualificationStage\`. This is a
+      signal only.
 
   logs [--name <workload>] [--follow|-f] [--lines=<N>]
       Print the last N lines (default 50) of the server.log file. With
@@ -207,13 +225,18 @@ function parseStartFlags(args: string[]): StartFlags | { error: string } | { hel
   };
 }
 
+// The rel-vs-alias rule the manifest records; the start output reuses it so
+// only rels can carry a qualification flag (#518).
+function startTargetKind(target: string): "rel" | "alias" {
+  return target.includes("/") || target.endsWith(".gguf") ? "rel" : "alias";
+}
+
 function buildStartManifest(
   workload: string,
   node: string,
   parsed: StartFlags,
 ): workloadSchema.ModelRun {
-  const workloadKind: "rel" | "alias" =
-    parsed.target.includes("/") || parsed.target.endsWith(".gguf") ? "rel" : "alias";
+  const workloadKind = startTargetKind(parsed.target);
   // The stored manifest's labels/annotations carry the residency-group the
   // in-process procedures read; the rewrite must keep them.
   let stored: workloadSchema.ModelRun | null;
@@ -289,18 +312,32 @@ async function fetchStartResult(
   }
 }
 
+/** Part of #518, consumer signal only. */
+function stageFlag(
+  stages: ReadonlyMap<string, string>,
+  rel: string | null,
+): { qualificationStage?: "experimental" | "degraded" } {
+  if (rel === null) return {};
+  const stage = stages.get(rel);
+  return stage === "experimental" || stage === "degraded" ? { qualificationStage: stage } : {};
+}
+
 function renderStartResult(
   result: Awaited<ReturnType<typeof server.startServer>>,
   json: boolean,
+  flag: { qualificationStage?: "experimental" | "degraded" },
 ): void {
   if (json) {
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ ...result, ...flag }, null, 2)}\n`);
   } else if (!result.ok) {
     process.stderr.write(`${result.error ?? "server failed to start"}\n`);
   } else {
     process.stdout.write(
       `llama-server up pid=${String(result.pid)} endpoint=${result.endpoint}${result.tunedProfile ? ` tuned=${result.tunedProfile}` : ""}${result.adopted ? " (adopted)" : ""}${result.retried ? " (retried)" : ""}\n`,
     );
+    if (flag.qualificationStage !== undefined) {
+      process.stdout.write(`qualification=${flag.qualificationStage}\n`);
+    }
   }
 }
 
@@ -332,7 +369,12 @@ async function runStart(args: string[]): Promise<number> {
   const result = await fetchStartResult(workload, parsed);
   if (!result) return 1;
 
-  renderStartResult(result, parsed.json);
+  const flag =
+    result.ok && startTargetKind(parsed.target) === "rel"
+      ? stageFlag(workloadRuntime.catalogQualificationStages(envMod.resolveEnv()), parsed.target)
+      : {};
+
+  renderStartResult(result, parsed.json, flag);
   return result.ok ? 0 : 1;
 }
 
@@ -498,14 +540,22 @@ async function fetchServerStatus(
   }
 }
 
-function renderStatusText(status: Awaited<ReturnType<typeof server.serverStatus>>): void {
+function renderStatusText(
+  status: Awaited<ReturnType<typeof server.serverStatus>>,
+  flag: { qualificationStage?: "experimental" | "degraded" },
+): void {
   const lines: string[] = [`state=${status.state}`, `endpoint=${status.endpoint}`];
   if (status.advertisedEndpoint && status.advertisedEndpoint !== status.endpoint) {
     lines.push(`advertised=${status.advertisedEndpoint}`);
   }
   lines.push(`pid=${String(status.pid ?? "none")}`);
   lines.push(`http=${String(status.health.httpCode ?? "unreachable")}`);
-  if (status.rel) lines.push(`rel=${status.rel}`);
+  if (status.rel) {
+    lines.push(`rel=${status.rel}`);
+    if (flag.qualificationStage !== undefined) {
+      lines.push(`qualification=${flag.qualificationStage}`);
+    }
+  }
   if (status.foreign) {
     lines.push(
       `foreign=port held by pid ${String(status.listenerPid ?? "unknown")} — not the recorded server (llamactl owns no route)`,
@@ -532,11 +582,15 @@ async function runStatus(args: string[]): Promise<number> {
   }
   const status = await fetchServerStatus(workload);
   if (!status) return 1;
+  const flag = stageFlag(
+    workloadRuntime.catalogQualificationStages(envMod.resolveEnv()),
+    status.rel,
+  );
   if (draft.json) {
-    process.stdout.write(`${JSON.stringify(status, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ ...status, ...flag }, null, 2)}\n`);
     return status.state === "up" ? 0 : 1;
   }
-  renderStatusText(status);
+  renderStatusText(status, flag);
   return status.state === "up" ? 0 : 1;
 }
 

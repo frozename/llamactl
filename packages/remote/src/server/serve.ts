@@ -1,4 +1,10 @@
-import type { AgentWorkerRpc, AgentWorkerRpcRelay } from "@llamactl/core/config/agent-config";
+import type {
+  AgentConfig,
+  AgentWorkerRpc,
+  AgentWorkerRpcRelay,
+  ExecutionAdmissionConfig,
+  ManagedColdModelRuns,
+} from "@llamactl/core/config/agent-config";
 
 import { inferenceRpc, nodeFacts, openaiProxy } from "@llamactl/core";
 import {
@@ -9,11 +15,17 @@ import {
 } from "@llamactl/core/engines/scope";
 import { resolveEnv } from "@llamactl/core/env";
 import {
+  type ColdEngineForwarder,
+  getLocalEngineForwarder,
+  installLocalEngineForwarder,
+} from "@llamactl/core/residency/engine-forwarder";
+import {
   createResidencyLeases,
   getResidencyLeaseRegistry,
   type ResidencyLeases,
   setResidencyLeaseRegistry,
 } from "@llamactl/core/residency/leases";
+import { hasManagedRuntimeMarker } from "@llamactl/core/residency/managed-runtime";
 import {
   createSessionRefcounts,
   currentSessionRefcounts,
@@ -24,6 +36,9 @@ import { listLocalRoutes, migrateLegacySingletonRuntime } from "@llamactl/core/w
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
 import { join } from "node:path";
 
+import type { ResidencyApplyProfileResult } from "../residency/apply-profile.js";
+import type { InferenceHolds } from "../residency/inference-holds.js";
+import type { ManagedLaunchAdmission } from "../residency/managed-launch-admission.js";
 import type { RequestAdmission } from "../residency/request-admission.js";
 import type { ModelRun } from "../workload/schema.js";
 
@@ -34,20 +49,60 @@ import {
   publishWorkerRpcHost,
   type WorkerRpcHostOptions,
 } from "../inference/procedures.js";
-import { dispatchProxyRequest, publishUnifiedPeerSnapshots } from "../proxy/create-proxy.js";
+import {
+  createSharedUnifiedProxy,
+  dispatchProxyRequest,
+  publishUnifiedPeerSnapshots,
+  type UnifiedProxy,
+  unifiedProxyEnabled,
+  type UnifiedProxyOptions,
+} from "../proxy/create-proxy.js";
+import { captureInference, scheduleCaptureExpiry } from "../request-capture/record.js";
+import { CAPTURE_PATH, captureResponse, REQUEST_ID } from "../request-capture/store.js";
 import { runProfileSwitchBootRecovery } from "../residency/boot-recovery.js";
 import {
   declaredManifestSignature,
   type DeclaredWorkloadPhase,
   listDeclaredModels,
 } from "../residency/catalog.js";
-import { createResidencyLeaseAuditSink, defaultResidencyStorePath } from "../residency/store.js";
+import {
+  createOwnerActivity,
+  type IdleProfileWindow,
+  type OwnerActivity,
+  type OwnerAdmissionPause,
+} from "../residency/owner-activity.js";
+import {
+  createOwnerAdmission,
+  type OwnerAdmission,
+  type SelectOwnerTransport,
+} from "../residency/owner-admission.js";
+import {
+  type ApplyReservedProfile,
+  createReservedProfileApply,
+} from "../residency/owner-reserved-profile.js";
+import {
+  PEER_CHAT_ROUTE,
+  PEER_COLD_ROUTE,
+  type PeerColdCredential,
+} from "../residency/peer-cold.js";
+import {
+  MANAGED_PROFILE_APPLY_PROCEDURE,
+  MANAGED_PROFILE_APPLY_TIMEOUT_MS,
+  MANAGED_PROFILE_RESERVATION_MAX_MS,
+  MANAGED_PROFILE_RESERVED_APPLY_PROCEDURE,
+} from "../residency/profile-protocol.js";
+import {
+  createResidencyLeaseAuditSink,
+  defaultResidencyStorePath,
+  openResidencyOperationStore,
+} from "../residency/store.js";
 import {
   type AgentRouterContext,
   router as appRouter,
   directWorkloadProvenDown,
+  runIdleProfileMutation,
 } from "../router.js";
-import { handleFleetSnapshotRoute } from "../routes/fleet.js";
+import { type FleetSnapshotRouteOptions, handleFleetSnapshotRoute } from "../routes/fleet.js";
 import { existsSync, readFileSync } from "../safe-fs.js";
 import { type SearchIngestStop, startSearchIngest } from "../search/ingest/lifecycle.js";
 import {
@@ -72,6 +127,7 @@ import {
   createServiceTokenVerifier,
   extractBearer,
   type NamedBearerToken,
+  PRIMARY_BEARER_NAME,
   relayPrincipalOf,
   SERVICE_TOKEN_HEADER,
   SERVICE_TOKEN_MAX_LENGTH,
@@ -79,6 +135,7 @@ import {
   unauthorizedResponse,
 } from "./auth.js";
 import { admitChatCompletions } from "./chat-admission.js";
+import { type ManagedColdOwnerFactory, prepareColdOwnerMount } from "./cold-owner-mount.js";
 import { handleInstallScript, type InstallScriptHandlerOptions } from "./install-script.js";
 import { publishAgentMdns, type PublishedAgent } from "./mdns.js";
 import {
@@ -86,20 +143,27 @@ import {
   agentBearerRequestsTotal,
   agentInfo,
   llamaServerUp,
+  metricsGeneration,
   registry as metricsRegistry,
+  observeAdmissionWait,
   openaiPathBucket,
   openaiRequestDurationSeconds,
   openaiRequestsTotal,
   openaiUpstreamErrorsTotal,
   setAgentRuntimeIdentity,
   setModelHostMetricsNode,
+  setOwnerAdmissionMetricsReader,
+  setRuntimeProcessMemoryReader,
   statusClass,
 } from "./metrics.js";
-import { startPeerSnapshotPoller } from "./peer-snapshot-poller.js";
+import { preparePeerColdHandler } from "./peer-cold-mount.js";
+import { type PeerSnapshotPoller, startPeerSnapshotPoller } from "./peer-snapshot-poller.js";
+import { defaultProcessMemoryReader, type ProcessMemoryReader } from "./process-memory.js";
 import { handleRagChatCompletions } from "./rag-chat-endpoint.js";
 import { handleRegister, type RegisterHandlerOptions } from "./register.js";
 import { loadCert } from "./tls.js";
 import { handleTunnelRelay } from "./tunnel-relay.js";
+import { prepareUnmanagedPeerInventory } from "./unmanaged-peer-inventory.js";
 
 export interface StartAgentOptions {
   bindHost?: string; // default '127.0.0.1'
@@ -110,7 +174,8 @@ export interface StartAgentOptions {
    * Named operator bearer tokens (#218), read on every request, so an
    * added or revoked token applies without a restart. Each authenticates
    * the authed API routes exactly as `tokenHash` does; the tunnel relay,
-   * self-update and rollback stay primary-only.
+   * self-update and rollback stay primary-only, so their admitted hops are
+   * audited under the primary's name 'default'.
    */
   bearerTokens?: () => readonly NamedBearerToken[] | undefined;
   /**
@@ -123,6 +188,19 @@ export interface StartAgentOptions {
    * the hook replaces that line.
    */
   onAuthenticated?: (record: { tokenName: string; method: string; pathname: string }) => void;
+  /**
+   * The persisted per-token last-use store (#218), wired by `agent serve`
+   * beside agent.yaml. Every bearer the gate admits is handed to `record`
+   * under its audit label (never the token or its hash), and the
+   * last-used gauge is seeded from `snapshot` at start so a restart does
+   * not report every token as never used. Either half may throw: the
+   * agent notes it on stderr and carries on — last use never fails a
+   * request and never blocks boot.
+   */
+  bearerLastUsed?: {
+    record: (label: string) => void;
+    snapshot: () => Readonly<Record<string, string>>;
+  };
   noAuth?: boolean;
   tls?: { certPath: string; keyPath: string }; // omit for plain HTTP (test-only)
   /**
@@ -162,6 +240,10 @@ export interface StartAgentOptions {
    * bump the dir mtime.
    */
   declaredModels?: boolean;
+  declaredModelScope?: NonNullable<AgentConfig["declaredModelScope"]>;
+  /** Authoritative owner evidence for negotiated peer GETs. Missing data publishes no proof. */
+  peerDeclarationProvenance?: () => unknown;
+  unmanagedPeerInventory?: boolean;
   /**
    * Override paths for the /register handler. Production leaves this
    * unset so the handler uses ~/.llamactl/bootstrap-tokens and
@@ -288,8 +370,13 @@ export interface StartAgentOptions {
    * ModelRun engines each run in their own transient scope; `stop()` and
    * startup rollback restore the seam's previous value. On other platforms
    * the handle is null and every launch stays a direct spawn.
+   *
+   * `"require"` (#806 require mode) publishes a launcher that refuses every
+   * direct-spawn fallback: a scope that cannot be established fails the launch
+   * instead of booting an unscoped engine. Linux-only like the opt-in — on
+   * other platforms the handle is null and every launch stays a direct spawn.
    */
-  engineScope?: boolean;
+  engineScope?: boolean | "require";
   /**
    * Opt-in request-admission gate (#281 DF-08), absent by default. When set,
    * `startAgentServer` holds an admission slot for the whole response lifetime
@@ -307,6 +394,24 @@ export interface StartAgentOptions {
    * principal; physical per-node accounting comes later.
    */
   chatCompletionsAdmission?: RequestAdmission;
+  /** Trusted host adapter for the two explicit agent start procedures. */
+  managedLaunchAdmission?: ManagedLaunchAdmission;
+  /** Explicit owner factory for authenticated local cold completion requests. */
+  managedColdOwnerFactory?: ManagedColdOwnerFactory;
+  managedColdModelRuns?: ManagedColdModelRuns;
+  managedPeerColdCredentials?: readonly PeerColdCredential[];
+  managedPeerColdGateway?: Required<Pick<UnifiedProxyOptions, "peers" | "peerCold">> & {
+    inventoryCurrent?: () => boolean;
+  };
+  executionAdmission?: ExecutionAdmissionConfig;
+  managedInferenceHolds?: InferenceHolds;
+  selectManagedEngineTransport?: SelectOwnerTransport | undefined;
+  selectManagedEngineReadiness?: Parameters<typeof installLocalEngineForwarder>[1];
+  /** Trusted programmatic owner wiring. The host must verify that no ingress bypasses these admissions. */
+  managedOwnerActivity?: {
+    verifyExclusiveIngress: () => unknown;
+    enableReservedProfileApply?: boolean;
+  };
   /**
    * Per-role runtime memory budget. Sets the identity (role + optional
    * memory budget) so the Prometheus gauges emit per-role series. When
@@ -315,6 +420,8 @@ export interface StartAgentOptions {
    */
   runtimeRole?: string;
   runtimeMemoryBudgetBytes?: number;
+  /** Tests inject a deterministic reader; production uses the platform probe. */
+  processMemoryReader?: ProcessMemoryReader;
 }
 
 export interface RunningAgent {
@@ -323,6 +430,8 @@ export interface RunningAgent {
   fingerprint: string | null;
   stop: () => Promise<void>;
   handleRequest?: (req: Request, address?: ClientAddress | null) => Promise<Response>;
+  tryQuiesceOwnerAdmissions?: () => OwnerAdmissionPause | undefined;
+  tryApplyIdleProfile?: (window: IdleProfileWindow) => Promise<ResidencyApplyProfileResult>;
   /** Present only when StartAgentOptions.tunnelCentral was set. */
   tunnelServer?: TunnelServer;
   /** Present only when StartAgentOptions.tunnelDial was set. */
@@ -465,9 +574,15 @@ function makeNoAuthGate(noAuth: boolean, bindHost: string): NoAuthGate {
 /**
  * Records an admitted request under the name of the bearer that
  * authenticated it (#218): the per-token counter, the last-used gauge,
- * then the audit sink — `onAuthenticated` when given, else the default
- * stderr line. The sink is wrapped so a throwing hook never fails the
- * request; on error a note without any token is written instead.
+ * the persisted last-use store, then the audit sink — `onAuthenticated`
+ * when given, else the default stderr line. The sink is wrapped so a
+ * throwing hook never fails the request; on error a note without any
+ * token is written instead.
+ *
+ * The privileged routes (self-update, rollback, operator tunnel-relay
+ * hops) verify the primary bearer inside their own handlers, so they
+ * reach this through `primaryBearerAuditor` and are recorded under
+ * 'default'; named tokens stay refused there.
  */
 function recordBearerUse(
   req: Request,
@@ -477,6 +592,11 @@ function recordBearerUse(
 ): void {
   agentBearerRequestsTotal.inc({ token: name });
   agentBearerLastUsedSeconds.set({ token: name }, Date.now() / 1000);
+  try {
+    opts.bearerLastUsed?.record(name);
+  } catch {
+    process.stderr.write(`[agent] bearer last-use record failed for token=${name}\n`);
+  }
   try {
     if (opts.onAuthenticated) {
       opts.onAuthenticated({ tokenName: name, method: req.method, pathname });
@@ -515,11 +635,18 @@ function authGateReject(
   return null;
 }
 
+type ServingAgentOptions = StartAgentOptions & {
+  trustedColdOwner?: ColdEngineForwarder | undefined;
+  peerCold?: ReturnType<typeof preparePeerColdHandler>;
+  peerColdGateway?: UnifiedProxy | undefined;
+  readUnmanagedPeerInventory?: ReturnType<typeof prepareUnmanagedPeerInventory>;
+};
+
 async function handleOpenAIRoute(
   req: Request,
   url: URL,
   address: ClientAddress | null,
-  opts: StartAgentOptions,
+  opts: ServingAgentOptions,
   gate: NoAuthGate,
   server: AgentFetchServer,
   record = true,
@@ -541,7 +668,11 @@ async function handleOpenAIRoute(
       return Response.json(openaiProxy.projectModelsResponseBody(full, includeDeclared));
     }
     server.timeout?.(req, proxiedRouteIdleSeconds());
-    const res = await dispatchProxyRequest(req);
+    const forward = (): Promise<Response> =>
+      opts.peerColdGateway !== undefined && unifiedProxyEnabled()
+        ? opts.peerColdGateway.handleRequest(req, opts.trustedColdOwner)
+        : dispatchProxyRequest(req, opts.trustedColdOwner);
+    const res = record ? await captureInference(req, url.pathname, forward) : await forward();
     status = res.status;
     if (status === 502) openaiUpstreamErrorsTotal.inc();
     return res;
@@ -571,6 +702,17 @@ function proxiedRouteIdleSeconds(): number {
 }
 
 type AgentFetchHandler = (req: Request, server: AgentFetchServer) => Response | Promise<Response>;
+
+/**
+ * The audit closure the privileged routes hand their bearer check (#218).
+ * Those routes verify the primary bearer only, so the admitted hop is
+ * recorded under `PRIMARY_BEARER_NAME`.
+ */
+function primaryBearerAuditor(req: Request, url: URL, opts: StartAgentOptions): () => void {
+  return (): void => {
+    recordBearerUse(req, url.pathname, PRIMARY_BEARER_NAME, opts);
+  };
+}
 
 /**
  * Infrastructure routes that precede the API surface: health checks,
@@ -614,6 +756,7 @@ function handleInfraRoutes(
       opts.tokenHash,
       opts.tunnelJournalPath,
       opts.tunnelCentral?.workerRpcRelay?.()?.tokenHashes ?? [],
+      primaryBearerAuditor(req, url, opts),
     );
   }
   // Bootstrap registration — unauthenticated by design (nodes have
@@ -640,15 +783,23 @@ function handleInfraRoutes(
   // raw binary body + X-Sha256 header, atomic-replaces the running
   // binary, and exits so launchd respawns into the new build.
   // Used by `llamactl agent update --node <n>` from the control
-  // plane; never exposed unauthenticated.
+  // plane; never exposed unauthenticated. An admitted primary bearer is
+  // audited (#218) before the build-stamp refusal.
   if (url.pathname === "/agent/update") {
-    return handleAgentUpdate(req, { tokenHash: opts.tokenHash });
+    return handleAgentUpdate(req, {
+      tokenHash: opts.tokenHash,
+      onAuthenticated: primaryBearerAuditor(req, url, opts),
+    });
   }
   // Companion to /agent/update — restores `<execPath>.previous`
   // over the running binary + exits 0 so launchd respawns the
-  // prior version. Symmetric: calling it twice flips back.
+  // prior version. Symmetric: calling it twice flips back. Like update, an
+  // admitted primary bearer is audited before any refusal.
   if (url.pathname === "/agent/rollback") {
-    return handleAgentRollback(req, { tokenHash: opts.tokenHash });
+    return handleAgentRollback(req, {
+      tokenHash: opts.tokenHash,
+      onAuthenticated: primaryBearerAuditor(req, url, opts),
+    });
   }
   return null;
 }
@@ -675,6 +826,30 @@ function forwardingServiceToken(server: TunnelServer, req: Request): TunnelServe
   };
 }
 
+function inspectCapturedRequest(req: Request, pathname: string, opts: StartAgentOptions): Response {
+  if (bearerNameFor(extractBearer(req), opts.tokenHash, opts.bearerTokens?.() ?? []) === null) {
+    return unauthorizedResponse();
+  }
+  if (req.method !== "GET") return new Response(null, { status: 405 });
+  if (pathname === CAPTURE_PATH) return captureResponse();
+  const id = pathname.slice(CAPTURE_PATH.length + 1);
+  return REQUEST_ID.test(id) ? captureResponse(id) : new Response(null, { status: 404 });
+}
+
+function fleetSnapshotOptions(opts: ServingAgentOptions): FleetSnapshotRouteOptions {
+  const snapshot: FleetSnapshotRouteOptions = {};
+  if (opts.fleetJournalPath !== undefined) snapshot.journalPath = opts.fleetJournalPath;
+  if (opts.readUnmanagedPeerInventory !== undefined)
+    snapshot.unmanagedPeerInventory = opts.readUnmanagedPeerInventory;
+  if (opts.noAuth !== true && opts.peerDeclarationProvenance !== undefined) {
+    snapshot.declaredProvenance = {
+      ownerNodeId: opts.nodeName ?? process.env["LLAMACTL_NODE_NAME"] ?? "agent",
+      read: opts.peerDeclarationProvenance,
+    };
+  }
+  return snapshot;
+}
+
 /**
  * Bearer-auth'd API routes: metrics, RAG-aware chat completions, the
  * fleet snapshot, and the OpenAI-compatible /v1 gateway. Order is
@@ -685,10 +860,13 @@ function handleAuthedApiRoutes(
   req: Request,
   url: URL,
   clientAddress: ClientAddress | null,
-  opts: StartAgentOptions,
+  opts: ServingAgentOptions,
   gate: NoAuthGate,
   server: AgentFetchServer,
 ): Response | Promise<Response> | null {
+  if (url.pathname === CAPTURE_PATH || url.pathname.startsWith(CAPTURE_PATH + "/")) {
+    return inspectCapturedRequest(req, url.pathname, opts);
+  }
   // Prometheus scrape endpoint. Bearer-auth'd like everything else;
   // scrapers can set the standard Authorization header.
   if (url.pathname === "/metrics") {
@@ -706,9 +884,7 @@ function handleAuthedApiRoutes(
   if (req.method === "GET" && url.pathname === "/v1/fleet/snapshot") {
     const denied = authGateReject(req, url.pathname, clientAddress, opts, gate);
     if (denied) return denied;
-    return handleFleetSnapshotRoute(req, {
-      ...(opts.fleetJournalPath !== undefined ? { journalPath: opts.fleetJournalPath } : {}),
-    });
+    return handleFleetSnapshotRoute(req, fleetSnapshotOptions(opts));
   }
   // #281 DF-08: the Anthropic Messages, OpenAI Responses and generic
   // completions ingresses share the chat-completions admission instance.
@@ -747,14 +923,13 @@ function isAdmittedProxyIngress(
   );
 }
 
-// #281 (DF-08): the chat-completions branch is split out so the admission
-// gate is opt-in with no closure or wrapper on the flag-off path — the
-// existing RAG/proxy call stays exactly as it was when no admission is set.
+// Capture the original chat before admission and RAG rewrite so results
+// describe what the client sent, including requests refused during admission.
 function handleChatCompletionsRoute(
   req: Request,
   url: URL,
   clientAddress: ClientAddress | null,
-  opts: StartAgentOptions,
+  opts: ServingAgentOptions,
   gate: NoAuthGate,
   server: AgentFetchServer,
 ): Response | Promise<Response> {
@@ -762,19 +937,14 @@ function handleChatCompletionsRoute(
   if (denied) return denied;
   server.timeout?.(req, proxiedRouteIdleSeconds());
   const admission = opts.chatCompletionsAdmission;
-  if (admission === undefined) {
-    return handleRagChatCompletions(req, {
+  const forward = (request: Request): Promise<Response> =>
+    handleRagChatCompletions(request, {
       appRouter,
       fallback: (forwarded) =>
         handleOpenAIRoute(forwarded, url, clientAddress, opts, gate, server, false),
     });
-  }
-  return admitChatCompletions(req, admission, (admitted) =>
-    handleRagChatCompletions(admitted, {
-      appRouter,
-      fallback: (forwarded) =>
-        handleOpenAIRoute(forwarded, url, clientAddress, opts, gate, server, false),
-    }),
+  return captureInference(req, url.pathname, () =>
+    admission === undefined ? forward(req) : admitChatCompletions(req, admission, forward),
   );
 }
 
@@ -789,7 +959,7 @@ function handleAdmittedProxyRoute(
   req: Request,
   url: URL,
   clientAddress: ClientAddress | null,
-  opts: StartAgentOptions,
+  opts: ServingAgentOptions,
   gate: NoAuthGate,
   server: AgentFetchServer,
   admission: RequestAdmission,
@@ -797,8 +967,10 @@ function handleAdmittedProxyRoute(
   const denied = authGateReject(req, url.pathname, clientAddress, opts, gate);
   if (denied) return denied;
   server.timeout?.(req, proxiedRouteIdleSeconds());
-  return admitChatCompletions(req, admission, (admitted) =>
-    handleOpenAIRoute(admitted, url, clientAddress, opts, gate, server, false),
+  return captureInference(req, url.pathname, () =>
+    admitChatCompletions(req, admission, (admitted) =>
+      handleOpenAIRoute(admitted, url, clientAddress, opts, gate, server, false),
+    ),
   ).catch((err: unknown) => {
     console.warn("admitted proxy route forward failed", { path: url.pathname, error: err });
     return new Response(JSON.stringify({ error: { type: "api_error" } }), {
@@ -821,7 +993,11 @@ function handleMetricsRoute(
     (text) =>
       new Response(text, {
         status: 200,
-        headers: { "content-type": metricsRegistry.contentType },
+        headers: {
+          "cache-control": "no-store",
+          "content-type": metricsRegistry.contentType,
+          "x-llamactl-metrics-generation": metricsGeneration,
+        },
       }),
   );
 }
@@ -859,6 +1035,7 @@ type InferenceClaims = inferenceRpc.InferenceServiceClaimsV1;
 function requestContext(
   opts: StartAgentOptions,
   claims: InferenceClaims | null,
+  applyReservedProfile?: ApplyReservedProfile,
 ): AgentRouterContext & InferenceRpcContext {
   // Assigned field by field so a renamed context field fails to compile.
   const context: AgentRouterContext & InferenceRpcContext = {};
@@ -869,22 +1046,70 @@ function requestContext(
   if (opts.chatCompletionsAdmission !== undefined) {
     context.chatAdmission = opts.chatCompletionsAdmission;
   }
+  if (opts.managedLaunchAdmission !== undefined) {
+    context.managedLaunchAdmission = opts.managedLaunchAdmission;
+  }
   if (claims !== null) context.inferenceClaims = claims;
+  if (applyReservedProfile !== undefined) context.applyReservedProfile = applyReservedProfile;
   return context;
 }
 
+function handlePeerColdRequest(
+  req: Request,
+  pathname: string,
+  serving: ServingAgentOptions["peerCold"],
+  server: AgentFetchServer,
+): Promise<Response> | Response | undefined {
+  if (serving === undefined) return undefined;
+  if (pathname.startsWith(PEER_COLD_ROUTE + "/") || pathname.startsWith(PEER_CHAT_ROUTE + "/")) {
+    server.timeout?.(req, 360);
+    return serving.handle(req);
+  }
+  return serving.isCredential(req) ? unauthorizedResponse() : undefined;
+}
+
+function setManagedProfileApplyTimeout(
+  req: Request,
+  pathname: string,
+  endpoint: string,
+  server: AgentFetchServer,
+): void {
+  if (req.method === "POST" && pathname === `${endpoint}/${MANAGED_PROFILE_APPLY_PROCEDURE}`) {
+    // Let the bounded owner client surface its deadline before the socket's idle timer.
+    server.timeout?.(req, MANAGED_PROFILE_APPLY_TIMEOUT_MS / 1000 + 10);
+  }
+}
+
+function directReservedProfileApply(
+  req: Request,
+  url: URL,
+  endpoint: string,
+  apply: ApplyReservedProfile | undefined,
+): ApplyReservedProfile | undefined {
+  if (
+    req.method === "POST" &&
+    url.pathname === `${endpoint}/${MANAGED_PROFILE_RESERVED_APPLY_PROCEDURE}` &&
+    url.search === ""
+  )
+    return apply;
+}
+
 function createAgentFetchHandler(args: {
-  opts: StartAgentOptions;
+  opts: ServingAgentOptions;
   endpoint: string;
   tunnelServer: TunnelServer | null;
   gate: NoAuthGate;
   workerRpc: WorkerRpcServing | null;
+  applyReservedProfile?: ApplyReservedProfile | undefined;
 }): AgentFetchHandler {
   const { opts, endpoint, tunnelServer, gate, workerRpc } = args;
+  scheduleCaptureExpiry();
   return (req, server) => {
     const url = new URL(req.url);
     const clientAddress = typeof server.requestIP === "function" ? server.requestIP(req) : null;
     opts.onRequest?.(url);
+    const peerCold = handlePeerColdRequest(req, url.pathname, opts.peerCold, server);
+    if (peerCold !== undefined) return peerCold;
     const infra = handleInfraRoutes(req, url, server, opts, tunnelServer);
     if (infra) return infra;
     const api = handleAuthedApiRoutes(req, url, clientAddress, opts, gate, server);
@@ -903,11 +1128,20 @@ function createAgentFetchHandler(args: {
       const denied = authGateReject(req, url.pathname, clientAddress, opts, gate);
       if (denied) return denied;
     }
+    setManagedProfileApplyTimeout(req, url.pathname, endpoint, server);
+    const reservedProfile = directReservedProfileApply(
+      req,
+      url,
+      endpoint,
+      args.applyReservedProfile,
+    );
+    if (reservedProfile !== undefined)
+      server.timeout?.(req, MANAGED_PROFILE_RESERVATION_MAX_MS / 1000 + 10);
     return fetchRequestHandler({
       req,
       endpoint,
       router: appRouter,
-      createContext: () => requestContext(opts, claims),
+      createContext: () => requestContext(opts, claims, reservedProfile),
     });
   };
 }
@@ -1144,7 +1378,7 @@ function warnNoAuthEnabled(allowPlainHttp: boolean): void {
   );
 }
 
-function maybeStartPeerSnapshotPoller(opts: StartAgentOptions): (() => void) | null {
+function maybeStartPeerSnapshotPoller(opts: StartAgentOptions): PeerSnapshotPoller | null {
   if (!opts.peerSnapshotPoll) return null;
   return startPeerSnapshotPoller({
     ...(opts.peerSnapshotPollIntervalMs ? { intervalMs: opts.peerSnapshotPollIntervalMs } : {}),
@@ -1160,6 +1394,10 @@ function maybeStartPeerSnapshotPoller(opts: StartAgentOptions): (() => void) | n
 
 function maybeRegisterDeclaredModels(opts: StartAgentOptions): (() => void) | null {
   if (!opts.declaredModels) return null;
+  const scopedWorkloads =
+    opts.declaredModelScope === "managed-cold-workloads"
+      ? new Set(opts.managedColdModelRuns?.map(({ workload }) => workload))
+      : undefined;
   // Project with LOCAL_NODE_ID, not the agent's nodeName: agent-local
   // manifests carry spec.node 'local' (router.ts:144, reconciler.ts:480),
   // while nodeName defaults to LLAMACTL_NODE_NAME or 'agent'. No `dir`:
@@ -1181,7 +1419,7 @@ function maybeRegisterDeclaredModels(opts: StartAgentOptions): (() => void) | nu
   openaiProxy.setDeclaredModelSource(
     () => {
       const routes = listLocalRoutes(resolveEnv());
-      return listDeclaredModels({
+      const declarations = listDeclaredModels({
         nodeName: LOCAL_NODE_ID,
         liveModelIds: new Set(routes.map((route) => route.model)),
         liveRoutes: routes.map((route) => ({
@@ -1192,6 +1430,12 @@ function maybeRegisterDeclaredModels(opts: StartAgentOptions): (() => void) | nu
         warmingModelIds: openaiProxy.servingWarmingModelIds(),
         withdrawnWorkloads: openaiProxy.servingWithdrawnWorkloads(),
       });
+      // A declaration outside the scope can still make a scoped alias ambiguous.
+      return scopedWorkloads === undefined
+        ? declarations
+        : declarations.filter(
+            ({ kind, workload }) => kind === "ModelRun" && scopedWorkloads.has(workload),
+          );
     },
     { signature: () => declaredManifestSignature({ workloadPhase }) },
   );
@@ -1280,6 +1524,7 @@ async function stopAgentServerResources(
   engineScope: ReturnType<typeof maybePublishEngineScope> | null,
   unregisterDeclaredModels: (() => void) | null,
   stopIngest: SearchIngestStop,
+  admissionsIdle?: () => Promise<void>,
 ): Promise<void> {
   // Worker-RPC attempts drain first, while their transports are up.
   await workerRpc?.drain();
@@ -1321,6 +1566,9 @@ async function stopAgentServerResources(
     // keep its pre-#610 timing. Bonjour's stop is bounded inside it: a
     // hung one must not keep the tunnel serving or hold stop() open.
     if (servedRequests !== null || mdns) await finalFlushWindow(servedRequests, mdns);
+    // A canceled cold request or a timed-out idle switch can return while a
+    // managed actuator is still settling against this owner.
+    if (admissionsIdle !== undefined) await admissionsIdle();
     // After the worker-RPC drain, server.stop() and the final flush of
     // served requests, so in-flight bodies (which may hold leases) settle
     // against the published registry before the seam reverts (#278 DF-05).
@@ -1371,10 +1619,16 @@ function defaultActiveShare(bindings: readonly ServiceCredentialBinding[]): numb
   return owners.size > 1 ? DEFAULT_SHARED_MAX_ACTIVE_PER_OWNER : undefined;
 }
 
+export function residencyLeasesEnabled(
+  opts: Pick<StartAgentOptions, "residencyLeases" | "executionAdmission">,
+): boolean {
+  return opts.residencyLeases === true || Boolean(opts.executionAdmission?.length);
+}
+
 /**
- * Prepares the one opt-in residency lease registry (DF-05, #278). Returns
- * null unless `opts.residencyLeases` is true, so the default path only does a
- * null check, opens nothing and never reads or writes the process-wide seam.
+ * Prepares the residency lease registry (DF-05, #278) for explicit leases
+ * or owner execution groups. The default path leaves the process-wide seam
+ * and the on-disk audit alone.
  * Otherwise it captures the seam's previous value, wires the registry's
  * onAudit sink to the node-local residency store (the forced-unload audit
  * survives a restart; the sink opens lazily on the first write and its close
@@ -1388,10 +1642,13 @@ function defaultActiveShare(bindings: readonly ServiceCredentialBinding[]): numb
 function maybePublishResidencyLeases(
   opts: StartAgentOptions,
 ): { registry: ResidencyLeases; publish: () => void; restore: () => void } | null {
-  if (opts.residencyLeases !== true) return null;
+  if (!residencyLeasesEnabled(opts)) return null;
   const previous = getResidencyLeaseRegistry();
   const previousSession = currentSessionRefcounts();
-  const auditSink = createResidencyLeaseAuditSink({ path: defaultResidencyStorePath() });
+  const auditSink = createResidencyLeaseAuditSink({
+    path: defaultResidencyStorePath(),
+    requireExisting: hasManagedRuntimeMarker(resolveEnv().LOCAL_AI_RUNTIME_DIR),
+  });
   const registry = createResidencyLeases({ onAudit: auditSink.onAudit });
   let sessionRefcounts: SessionRefcounts | null = null;
   if (opts.residencySessionIdleMs !== undefined) {
@@ -1417,17 +1674,19 @@ function maybePublishResidencyLeases(
 
 /**
  * Prepares the opt-in engine-scope launcher (#806 phase 3). Returns null
- * unless `opts.engineScope` is true AND the platform is linux, so macOS
- * agents, tests and in-process applies never install a launcher and every
- * launch stays a byte-identical direct spawn. Like the residency seam,
- * `publish` installs the launcher only once the listener is up and `restore`
- * puts the previous value back on stop/rollback.
+ * unless `opts.engineScope` is true or `"require"` AND the platform is linux,
+ * so macOS agents, tests and in-process applies never install a launcher and
+ * every launch stays a byte-identical direct spawn. `"require"` builds a
+ * launcher that refuses the direct-spawn fallbacks (#806 require mode). Like
+ * the residency seam, `publish` installs the launcher only once the listener
+ * is up and `restore` puts the previous value back on stop/rollback.
  */
 export function maybePublishEngineScope(
   opts: Pick<StartAgentOptions, "engineScope">,
   platform: NodeJS.Platform = process.platform,
 ): { publish: () => void; restore: () => void } | null {
-  if (opts.engineScope !== true || platform !== "linux") return null;
+  if (opts.engineScope !== true && opts.engineScope !== "require") return null;
+  if (platform !== "linux") return null;
   // Captured at creation AND re-captured at publish: a rollback that runs
   // before publish must restore the pre-handle value, not a hard null that
   // would wipe a launcher another in-process agent already installed.
@@ -1435,10 +1694,63 @@ export function maybePublishEngineScope(
   return {
     publish: (): void => {
       previous = getEngineScopeLauncher();
-      setEngineScopeLauncher(createEngineScopeLauncher());
+      setEngineScopeLauncher(
+        createEngineScopeLauncher({ required: opts.engineScope === "require" }),
+      );
     },
     restore: (): void => {
       setEngineScopeLauncher(previous);
+    },
+  };
+}
+
+function prepareExecutionHooks(opts: StartAgentOptions): {
+  hooks: ReturnType<typeof maybePublishEngineScope>;
+  owner?: OwnerAdmission;
+  activity?: OwnerActivity;
+} {
+  const scope = maybePublishEngineScope(opts);
+  if (!opts.executionAdmission?.length && opts.managedInferenceHolds === undefined) {
+    return { hooks: scope };
+  }
+  const activity = opts.managedOwnerActivity === undefined ? undefined : createOwnerActivity();
+  const allowsProfileServing =
+    activity === undefined ? undefined : opts.managedLaunchAdmission?.allowsProfileServing;
+  const allowsManagedServing = opts.managedLaunchAdmission?.allowsManagedServing;
+  const owner = createOwnerAdmission(opts.executionAdmission ?? [], {
+    observeWait: (group, sample): void => {
+      observeAdmissionWait("execution", group, sample);
+    },
+    ...(allowsManagedServing === undefined ? {} : { allowsManagedServing }),
+    ...(activity === undefined ? {} : { activity }),
+    ...(allowsProfileServing === undefined ? {} : { allowsProfileServing }),
+    ...(opts.selectManagedEngineTransport === undefined
+      ? {}
+      : { selectEngineTransport: opts.selectManagedEngineTransport }),
+    noAuth: opts.noAuth === true && isLoopbackAddress(opts.bindHost ?? "127.0.0.1"),
+    ...(opts.managedInferenceHolds === undefined
+      ? {}
+      : { inferenceHolds: opts.managedInferenceHolds }),
+  });
+  let uninstall: (() => void) | undefined;
+  return {
+    owner,
+    ...(activity === undefined ? {} : { activity }),
+    hooks: {
+      publish: (): void => {
+        scope?.publish();
+        uninstall = installLocalEngineForwarder(owner.forward, opts.selectManagedEngineReadiness);
+        setOwnerAdmissionMetricsReader(owner.snapshot);
+      },
+      restore: (): void => {
+        if (uninstall !== undefined) {
+          owner.stop();
+          uninstall();
+          uninstall = undefined;
+          setOwnerAdmissionMetricsReader(null);
+        }
+        scope?.restore();
+      },
     },
   };
 }
@@ -1454,6 +1766,7 @@ export function maybePublishEngineScope(
 function maybePublishWorkerRpc(
   opts: StartAgentOptions,
   leases: ResidencyLeases | null,
+  ownerAdmission?: OwnerAdmission,
 ): WorkerRpcServing | null {
   const config = opts.workerRpc;
   if (config === undefined) return null;
@@ -1462,6 +1775,7 @@ function maybePublishWorkerRpc(
     workerId: config.workerId,
     ...(config.backends !== undefined ? { backends: config.backends } : {}),
     ...(leases !== null ? { residencyLeases: leases } : {}),
+    ...(ownerAdmission !== undefined ? { ownerAdmission } : {}),
     ...(opts.chatCompletionsAdmission !== undefined
       ? { admission: opts.chatCompletionsAdmission }
       : {}),
@@ -1478,8 +1792,11 @@ function maybePublishWorkerRpc(
     },
   });
   const restore = publishWorkerRpcHost(host);
+  const peerColdHashes = new Set(opts.managedPeerColdCredentials?.map((entry) => entry.tokenHash));
   const bindings = (): readonly ServiceCredentialBinding[] =>
-    config.settings()?.serviceCredentials ?? [];
+    (config.settings()?.serviceCredentials ?? []).filter(
+      (entry) => !peerColdHashes.has(entry.tokenHash),
+    );
   return {
     bindings,
     claimsFor: (token) => claimsForServiceCredential(token, bindings()),
@@ -1545,6 +1862,51 @@ async function finalFlushWindow(
   }
 }
 
+function verifyDeclaredModelScope(opts: StartAgentOptions): void {
+  if (
+    opts.declaredModels === true &&
+    opts.declaredModelScope === "managed-cold-workloads" &&
+    (opts.managedLaunchAdmission?.runOwnedLifecycle === undefined ||
+      opts.residencyLeases !== true ||
+      opts.managedColdModelRuns === undefined)
+  ) {
+    throw new Error("ManagedColdDeclarationScopeRequired");
+  }
+}
+
+function verifyManagedEngineTransportAdmission(opts: StartAgentOptions): void {
+  if (
+    opts.selectManagedEngineReadiness !== undefined &&
+    opts.selectManagedEngineTransport === undefined
+  ) {
+    throw new Error("ManagedEngineTransportAdmissionRequired");
+  }
+  if (
+    opts.selectManagedEngineTransport !== undefined &&
+    (opts.noAuth === true || !opts.executionAdmission?.length)
+  ) {
+    throw new Error("ManagedEngineTransportAdmissionRequired");
+  }
+}
+
+/**
+ * Seeds the per-token last-used gauge from the persisted store (#218) so a
+ * restarted agent reports when a token was last seen rather than nothing.
+ * A label whose time does not parse is skipped, and a store that cannot be
+ * read leaves the gauges empty: last use never blocks boot.
+ */
+function seedBearerLastUsedGauges(opts: StartAgentOptions): void {
+  try {
+    for (const [label, at] of Object.entries(opts.bearerLastUsed?.snapshot() ?? {})) {
+      const ms = Date.parse(at);
+      if (!Number.isFinite(ms)) continue;
+      agentBearerLastUsedSeconds.set({ token: label }, ms / 1000);
+    }
+  } catch {
+    process.stderr.write("[agent] bearer last-use seed failed; gauges start empty\n");
+  }
+}
+
 /**
  * Starts a Bun HTTP(S) server that exposes the llamactl tRPC router
  * behind bearer-token auth. The fetchRequestHandler is the same surface
@@ -1552,6 +1914,21 @@ async function finalFlushWindow(
  * three mounts.
  */
 export function startAgentServer(opts: StartAgentOptions): RunningAgent {
+  verifyManagedEngineTransportAdmission(opts);
+  verifyDeclaredModelScope(opts);
+  if (opts.managedOwnerActivity !== undefined && opts.workerRpc !== undefined)
+    throw new Error("ManagedOwnerActivityIngressUnsupported");
+  if (
+    hasManagedRuntimeMarker(resolveEnv().LOCAL_AI_RUNTIME_DIR) &&
+    (opts.managedLaunchAdmission?.runOwnedLifecycle === undefined ||
+      opts.residencyLeases !== true ||
+      opts.noAuth === true)
+  ) {
+    throw new Error("ManagedOwnerRequired");
+  }
+  if (opts.executionAdmission?.length && opts.chatCompletionsAdmission !== undefined) {
+    throw new Error("executionAdmission requires the agent-wide chat admission cap to be disabled");
+  }
   const bindHost = opts.bindHost ?? "127.0.0.1";
   const port = opts.port ?? 0;
   const endpoint = opts.endpoint ?? "/trpc";
@@ -1573,6 +1950,7 @@ export function startAgentServer(opts: StartAgentOptions): RunningAgent {
   // The post-bind resources are rolled back by the inner catch first.
   const early: EarlyStartup = { stopSearchIngest: null, stopPeerSnapshotPoller: null };
   try {
+    seedBearerLastUsedGauges(opts);
     runStartupMigration();
     // #279 DF-06 boot recovery. Runs synchronously here, before
     // startAgentServerAfterHandlers, so it completes before startAgentServer
@@ -1586,11 +1964,23 @@ export function startAgentServer(opts: StartAgentOptions): RunningAgent {
     // owner identity, so the #284 residencyApplyProfile mutation (#703), which
     // runs executeProfileSwitch, is never left Busy by it. This is recovery,
     // not activation: there is no opt-in flag.
-    runProfileSwitchBootRecovery({
+    const recovery = runProfileSwitchBootRecovery({
       path: defaultResidencyStorePath(),
       incarnation: `agent-boot:${String(process.pid)}:${crypto.randomUUID()}`,
       isProvenDown: directWorkloadProvenDown,
+      ...(opts.managedLaunchAdmission?.runOwnedLifecycle === undefined
+        ? {}
+        : {
+            openStore: (path: string): ReturnType<typeof openResidencyOperationStore> =>
+              openResidencyOperationStore({ path, requireExisting: true }),
+          }),
     });
+    if (
+      opts.managedLaunchAdmission?.runOwnedLifecycle !== undefined &&
+      (recovery.status === "failed" || recovery.status === "absent" || recovery.recordFailures > 0)
+    ) {
+      throw new Error("ManagedTransitionRecoveryFailed");
+    }
     if (noAuth) {
       warnNoAuthEnabled(allowPlainHttp);
     }
@@ -1646,6 +2036,155 @@ function applyAgentRuntimeIdentity(opts: StartAgentOptions): void {
       ? { memoryBudgetBytes: opts.runtimeMemoryBudgetBytes }
       : {}),
   });
+  setRuntimeProcessMemoryReader(opts.processMemoryReader ?? defaultProcessMemoryReader());
+}
+
+function prepareServingColdOwner(
+  opts: StartAgentOptions,
+  warm: OwnerAdmission | undefined,
+): ReturnType<typeof prepareColdOwnerMount> {
+  if (opts.managedColdOwnerFactory === undefined) return undefined;
+  return prepareColdOwnerMount({
+    factory: opts.managedColdOwnerFactory,
+    managed: opts.managedLaunchAdmission,
+    warm,
+    executionAdmission: opts.executionAdmission,
+    managedRuntime: hasManagedRuntimeMarker(resolveEnv().LOCAL_AI_RUNTIME_DIR),
+    tls: opts.tls !== undefined,
+    noAuth: opts.noAuth === true,
+    declaredModels: opts.declaredModels === true,
+    residencyLeases: opts.residencyLeases === true,
+    observeWait: (sample): void => {
+      observeAdmissionWait("activation", "", sample);
+    },
+  });
+}
+
+function ownerAdmissionPause(
+  opts: StartAgentOptions,
+  nodeName: string,
+  execution: ReturnType<typeof prepareExecutionHooks>,
+  cold: ReturnType<typeof prepareServingColdOwner>,
+  leases: ResidencyLeases | undefined,
+): {
+  methods: Pick<RunningAgent, "tryQuiesceOwnerAdmissions" | "tryApplyIdleProfile">;
+  whenIdle: (() => Promise<void>) | undefined;
+  applyReservedProfile?: ApplyReservedProfile;
+} {
+  const { owner, activity } = execution;
+  const managed = opts.managedLaunchAdmission;
+  const proof = opts.managedOwnerActivity;
+  const holds = opts.managedInferenceHolds;
+  if (
+    owner === undefined ||
+    activity === undefined ||
+    cold === undefined ||
+    leases === undefined ||
+    proof === undefined ||
+    managed?.ownerNodeId !== nodeName ||
+    managed.allowsProfileServing === undefined ||
+    managed.ownsNode?.(nodeName) !== true
+  )
+    return { methods: {}, whenIdle: cold?.whenIdle };
+
+  const verifyIngress = (): boolean =>
+    getLocalEngineForwarder() === owner.forward &&
+    getResidencyLeaseRegistry() === leases &&
+    proof.verifyExclusiveIngress() === true &&
+    owner.isQuiescent() &&
+    cold.isQuiescent() &&
+    holds?.allClear?.() === true;
+  // A holder may start its own durable transition after acquiring the pause.
+  const proveInitialIdle = (): boolean => {
+    const status = managed.readStatus?.();
+    return (
+      leases.isQuiescent?.() === true &&
+      status?.ledger === "available" &&
+      status.ownerNodeId === nodeName &&
+      (status.profile.kind === "selected" || status.profile.kind === "unselected") &&
+      status.claims.every((claim) => claim.state === "resident")
+    );
+  };
+  const tryPause = (): OwnerAdmissionPause | undefined =>
+    activity.tryPause(verifyIngress, proveInitialIdle);
+  const pending = new Set<Promise<unknown>>();
+  const track = <T>(task: Promise<T>): Promise<T> => {
+    pending.add(task);
+    const settled = (): void => {
+      pending.delete(task);
+    };
+    void task.then(settled, settled);
+    return task;
+  };
+  const trackSettlement = (task: Promise<void>): void => {
+    void track(task);
+  };
+  const apply = (window: IdleProfileWindow): Promise<ResidencyApplyProfileResult> =>
+    track(runIdleProfileMutation(nodeName, window, managed, tryPause, trackSettlement));
+  const enabled =
+    proof.enableReservedProfileApply === true && opts.tls !== undefined && opts.noAuth !== true;
+  const reserve = enabled
+    ? createReservedProfileApply(nodeName, apply, activity.shutdown)
+    : undefined;
+  return {
+    methods: {
+      tryQuiesceOwnerAdmissions: tryPause,
+      tryApplyIdleProfile: apply,
+    },
+    ...(reserve === undefined
+      ? {}
+      : {
+          applyReservedProfile: (input, signal): Promise<ResidencyApplyProfileResult> =>
+            track(reserve(input, signal)),
+        }),
+    async whenIdle(): Promise<void> {
+      await cold.whenIdle();
+      while (pending.size > 0) await Promise.allSettled(pending);
+    },
+  };
+}
+
+function createPeerColdGateway(
+  gateway: NonNullable<StartAgentOptions["managedPeerColdGateway"]>,
+  nodeName: string,
+  refreshPeerSnapshots: PeerSnapshotPoller["refresh"] | undefined,
+): UnifiedProxy {
+  const { inventoryCurrent, peerCold } = gateway;
+  const peers = gateway.peers.filter((peer) => peer.id !== nodeName);
+  return createSharedUnifiedProxy({
+    env: { ...process.env, LLAMACTL_UNIFIED_PROXY: "1" },
+    ...(refreshPeerSnapshots === undefined ? {} : { refreshPeerSnapshots }),
+    ...(inventoryCurrent === undefined
+      ? { peers, peerCold }
+      : {
+          peerCold: {
+            ...peerCold,
+            inventory: { peers, current: inventoryCurrent, localNodeId: nodeName },
+          },
+        }),
+  });
+}
+
+function coldServingOptions(
+  opts: StartAgentOptions,
+  nodeName: string,
+  cold: ReturnType<typeof prepareServingColdOwner>,
+  refreshPeerSnapshots: PeerSnapshotPoller["refresh"] | undefined,
+): ServingAgentOptions {
+  const gateway = opts.managedPeerColdGateway;
+  if (gateway !== undefined && (opts.noAuth === true || opts.tls === undefined)) {
+    throw new Error("ManagedPeerColdGatewayAuthenticationRequired");
+  }
+  return {
+    ...opts,
+    trustedColdOwner: cold?.forward,
+    readUnmanagedPeerInventory: prepareUnmanagedPeerInventory(opts),
+    peerCold: preparePeerColdHandler(opts, nodeName, cold),
+    peerColdGateway:
+      gateway === undefined
+        ? undefined
+        : createPeerColdGateway(gateway, nodeName, refreshPeerSnapshots),
+  };
 }
 
 function startAgentServerAfterHandlers(
@@ -1688,8 +2227,10 @@ function startAgentServerAfterHandlers(
   const gate = makeNoAuthGate(noAuth, bindHost);
 
   const leases = maybePublishResidencyLeases(opts);
-  const engineScope = maybePublishEngineScope(opts);
-  const workerRpc = maybePublishWorkerRpc(opts, leases?.registry ?? null);
+  const execution = prepareExecutionHooks(opts);
+  const cold = prepareServingColdOwner(opts, execution.owner);
+  const workerRpc = maybePublishWorkerRpc(opts, leases?.registry ?? null, execution.owner);
+  const idleProfile = ownerAdmissionPause(opts, nodeName, execution, cold, leases?.registry);
 
   const started: {
     server?: { stop(closeActive?: boolean): unknown };
@@ -1701,23 +2242,23 @@ function startAgentServerAfterHandlers(
     applyAgentRuntimeIdentity(opts);
 
     const baseFetchHandler = createAgentFetchHandler({
-      opts,
+      opts: coldServingOptions(opts, nodeName, cold, stopPeerSnapshotPoller?.refresh),
       endpoint,
       tunnelServer,
       gate,
       workerRpc,
+      applyReservedProfile: idleProfile.applyReservedProfile,
     });
     const servedRequests =
       opts.declaredModels === true ? trackServedRequests(baseFetchHandler) : null;
     const fetchHandler = servedRequests?.handler ?? baseFetchHandler;
 
-    const wsConfig = tunnelServer ? tunnelServer.websocket : null;
     const { server, fingerprint } = startBunServer({
       tls: opts.tls,
       allowPlainHttp,
       port,
       bindHost,
-      wsConfig,
+      wsConfig: tunnelServer?.websocket ?? null,
       fetchHandler,
       ...(opts.idleTimeoutSeconds !== undefined
         ? { idleTimeoutSeconds: opts.idleTimeoutSeconds }
@@ -1734,11 +2275,10 @@ function startAgentServerAfterHandlers(
     // the Worker RPC host is published now unpublishes it, restores the seam
     // and stops the bound server (#278 DF-05).
     leases?.publish();
-    engineScope?.publish();
+    execution.hooks?.publish();
     const unregisterDeclaredModels = maybeRegisterDeclaredModels(opts);
     started.unregisterDeclaredModels = unregisterDeclaredModels;
 
-    const scheme = opts.tls && !allowPlainHttp ? "https" : "http";
     const listenPort = server.port ?? port;
 
     const mdns = maybePublishAgentMdns(opts, listenPort, fingerprint);
@@ -1749,9 +2289,10 @@ function startAgentServerAfterHandlers(
     });
 
     return {
-      url: `${scheme}://${bindHost}:${String(listenPort)}`,
+      url: `${opts.tls && !allowPlainHttp ? "https" : "http"}://${bindHost}:${String(listenPort)}`,
       port: listenPort,
       fingerprint,
+      ...idleProfile.methods,
       handleRequest: async (
         req: Request,
         address: ClientAddress | null = null,
@@ -1763,6 +2304,8 @@ function startAgentServerAfterHandlers(
         });
       },
       stop: async (): Promise<void> => {
+        execution.activity?.stop();
+        cold?.stop();
         await stopAgentServerResources(
           workerRpc,
           onUncaughtException,
@@ -1773,20 +2316,22 @@ function startAgentServerAfterHandlers(
           servedRequests,
           mdns,
           leases,
-          engineScope,
+          execution.hooks,
           unregisterDeclaredModels,
           stopOwnIngest,
+          idleProfile.whenIdle,
         );
       },
       ...(tunnelServer ? { tunnelServer } : {}),
       ...(tunnelClient ? { tunnelClient } : {}),
     };
   } catch (err) {
+    cold?.stop();
     // Synchronous, best-effort rollback: each step is individually try/catch'd
     // so one failure cannot mask the original error or skip the others. The
     // rethrow reaches startAgentServer's early-step rollback, which stops
     // this agent's own search ingest through its handle (#634).
-    rollbackStartupResources(started, workerRpc, leases, engineScope);
+    rollbackStartupResources(started, workerRpc, leases, execution.hooks);
     throw err;
   }
 }

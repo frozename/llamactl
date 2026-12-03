@@ -69,7 +69,8 @@ export const CuratedMeta = z.object({
   contextMax: z.number().int().positive().optional(),
   params: CatalogParams.optional(),
   memory: CatalogMemory.optional(),
-  residencyGroup: z.string().min(1).optional(),
+  // Trim before deciding exclusive-group membership (#517).
+  residencyGroup: z.string().trim().min(1).optional(),
   license: z.string().min(1).optional(),
 });
 

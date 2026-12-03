@@ -62,7 +62,18 @@ function isLiveFakeRpcServer(pid: number): boolean {
 }
 
 function pickPort(): number {
-  return 19050 + Math.floor(Math.random() * 99);
+  const listener = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      data(socket) {
+        socket.end();
+      },
+    },
+  });
+  const port = listener.port;
+  listener.stop(true);
+  return port;
 }
 
 beforeEach(() => {

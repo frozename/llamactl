@@ -174,6 +174,147 @@ export const AgentBearerTokensSchema = z
   });
 export type AgentBearerTokens = z.infer<typeof AgentBearerTokensSchema>;
 
+const executionPort = z.number().int().min(1).max(65535);
+
+export const ExecutionAdmissionSchema = z
+  .array(
+    z.strictObject({
+      name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/),
+      foregroundPorts: z.array(executionPort).min(1),
+      backgroundPorts: z.array(executionPort).min(1),
+      foregroundConcurrency: z.number().int().min(1).max(64),
+      maxQueued: z.number().int().min(1).max(256),
+      maxQueuedBytes: z.number().int().min(1).max(134_217_728),
+      maxPerPrincipal: z.number().int().min(2).max(320),
+      maxQueueWaitMs: z.number().int().min(1).max(120_000),
+      starvationBoundMs: z.number().int().min(0).max(120_000),
+      maxCompletionTokens: z.number().int().positive().max(16_777_216).optional(),
+      maxContextTokens: z.number().int().positive().max(16_777_216).optional(),
+      cancelDetachedLlamaCppStreams: z.boolean().optional(),
+    }),
+  )
+  .max(16)
+  .refine(
+    (groups) => {
+      const ports = groups.flatMap((group) => [...group.foregroundPorts, ...group.backgroundPorts]);
+      return (
+        new Set(groups.map((group) => group.name)).size === groups.length &&
+        new Set(ports).size === ports.length
+      );
+    },
+    { message: "execution admission group names and engine ports must be unique" },
+  );
+
+export type ExecutionAdmissionConfig = z.infer<typeof ExecutionAdmissionSchema>;
+
+export const ManagedColdModelRunsSchema = z
+  .array(
+    z.strictObject({
+      workload: z.string().regex(/^[a-z0-9][-a-z0-9]{0,62}$/),
+      sha256: z.string().regex(SHA256_HEX),
+      maxArtifactBytes: z.number().int().positive(),
+      chatInputTokens: z
+        .strictObject({
+          binarySha256: z.string().regex(SHA256_HEX),
+          maxBinaryBytes: z.number().int().positive(),
+          ingress: z.enum(["local", "peer"]).optional(),
+          functionTools: z.literal(true).optional(),
+        })
+        .optional(),
+    }),
+  )
+  .refine((entries) => new Set(entries.map(({ workload }) => workload)).size === entries.length, {
+    message: "managed cold workloads must be unique",
+  });
+export type ManagedColdModelRuns = z.infer<typeof ManagedColdModelRunsSchema>;
+
+const peerColdModelId = z
+  .string()
+  .min(1)
+  .max(512)
+  .refine((id) => id.trim() === id && !id.includes("*"), { message: "expected an exact model ID" });
+
+const peerColdCredentialModels = z
+  .array(peerColdModelId)
+  .min(1)
+  .refine((models) => new Set(models).size === models.length, {
+    message: "peer cold model IDs must be unique within a binding",
+  });
+
+const managedPeerColdCredentials = z
+  .array(
+    z
+      .strictObject({
+        name: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+        tokenHash: z.string().regex(SHA256_HEX),
+        models: peerColdCredentialModels,
+        chatModels: peerColdCredentialModels.optional(),
+        toolChatModels: peerColdCredentialModels.optional(),
+      })
+      .refine(
+        ({ models, chatModels, toolChatModels }) =>
+          chatModels?.some((model) => !models.includes(model)) !== true &&
+          toolChatModels?.some((model) => chatModels?.includes(model) !== true) !== true,
+        {
+          message:
+            "peer cold tool aliases must be in the chat scope and chat aliases in the model scope",
+        },
+      ),
+  )
+  .refine((entries) => new Set(entries.map(({ name }) => name)).size === entries.length, {
+    message: "peer cold credential names must be unique",
+  })
+  .refine((entries) => new Set(entries.map(({ tokenHash }) => tokenHash)).size === entries.length, {
+    message: "peer cold credential hashes must be unique",
+  });
+
+const PeerColdGatewayCredentialRefSchema = z
+  .string()
+  .regex(/^(?:env:[a-zA-Z_]\w*|file:\/[^\r\n]+|keychain:[^/\r\n]+\/[^\r\n]+)$/);
+
+export const PeerColdGatewayConfigSchema = z
+  .strictObject({
+    version: z.literal(1),
+    models: z.array(z.string().regex(/^[^\s*?]+$/)).min(1),
+    peers: z
+      .array(
+        z.strictObject({
+          node: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/),
+          credentialRef: PeerColdGatewayCredentialRefSchema,
+        }),
+      )
+      .min(1),
+    countedChat: z
+      .array(
+        z.strictObject({
+          ownerNodeId: z.string(),
+          model: peerColdModelId,
+          functionTools: z.literal(true).optional(),
+        }),
+      )
+      .min(1)
+      .optional(),
+  })
+  .refine(
+    ({ models, peers }) =>
+      new Set(models).size === models.length &&
+      new Set(peers.map(({ node }) => node)).size === peers.length &&
+      new Set(peers.map(({ credentialRef }) => credentialRef)).size === peers.length,
+    { message: "peer cold gateway model IDs, nodes and credential refs must each be unique" },
+  )
+  .refine(
+    ({ models, peers, countedChat }) =>
+      countedChat === undefined ||
+      (new Set(countedChat.map(({ model }) => model)).size === countedChat.length &&
+        countedChat.every(
+          ({ ownerNodeId, model }) =>
+            models.includes(model) && peers.some(({ node }) => node === ownerNodeId),
+        )),
+    { message: "counted chat requires one declared owner per exact configured model ID" },
+  );
+
+export type PeerColdGatewayConfig = z.infer<typeof PeerColdGatewayConfigSchema>;
+
 export const AgentConfigSchema = z.object({
   apiVersion: z.literal("llamactl/v1"),
   kind: z.literal("AgentConfig"),
@@ -185,12 +326,30 @@ export const AgentConfigSchema = z.object({
   tokenHash: z.string().regex(SHA256_HEX),
   fingerprint: z.string().regex(/^sha256:[0-9a-f]{64}$/),
   /**
+   * #211: the host remote clients dial, as last recorded. `agent status`
+   * checks cert SAN coverage of it when no --host is passed. `agent init`
+   * records its --host (default 127.0.0.1). `rotate-token` and
+   * `rotate-cert` record it only when an explicit, non-empty --host is
+   * passed; without --host they keep the previously recorded value, even
+   * though the bootstrap URL they emit uses the default host, and an empty
+   * --host is refused. Absent on agent.yaml written before #211. An invalid
+   * value (not a string, or empty) is dropped as undefined on load; it never
+   * fails the load, and the load never rewrites the file.
+   */
+  advertisedHost: z.string().min(1).optional().catch(undefined),
+  /**
    * The optional worker-RPC block, opaque here so a malformed one never
    * stops the agent, its token rotation or its status: only its reader
    * validates it, and an invalid block is not advertised. Re-saves write
    * it back as it was read.
    */
   workerRpc: z.unknown().optional(),
+  managedPeerColdGateway: z.unknown().optional(),
+  unmanagedPeerInventory: z.boolean().optional().catch(undefined),
+  executionAdmission: ExecutionAdmissionSchema.optional(),
+  declaredModelScope: z.literal("managed-cold-workloads").optional(),
+  managedColdModelRuns: ManagedColdModelRunsSchema.optional(),
+  managedPeerColdCredentials: managedPeerColdCredentials.optional(),
   /** Central's relay-only credentials; opaque here for the same reason. */
   workerRpcRelay: z.unknown().optional(),
   /**
@@ -204,8 +363,16 @@ export const AgentConfigSchema = z.object({
 
 export type AgentConfig = z.infer<typeof AgentConfigSchema>;
 
+// An invalid edit to the startup-only peer block must not revoke live operator or Worker RPC tokens.
+const LiveCredentialConfigSchema = AgentConfigSchema.omit({ managedPeerColdCredentials: true });
+
 /** The blocks only their readers validate; a re-save keeps their source text. */
-const OPAQUE_BLOCKS = ["workerRpc", "workerRpcRelay", "bearerTokens"] as const;
+const OPAQUE_BLOCKS = [
+  "workerRpc",
+  "workerRpcRelay",
+  "bearerTokens",
+  "managedPeerColdGateway",
+] as const;
 
 interface BlockSource {
   /** The block's value as read, to tell an unchanged block from an edited one. */
@@ -337,22 +504,16 @@ function exclusiveWriteAttempt(tmp: string, contents: string, path: string): Err
 }
 
 /**
- * Writes via a 0600 tmp in the same dir + a rename, so the credential
- * hash is never readable under the umask mid-write and a concurrent
- * reader sees either the old or the new file, never a partial one.
- * The tmp is created exclusively ('wx'): a truncating open on a path an
+ * Writes `contents` at `path` through an exclusive 0600 tmp in the same dir
+ * + a rename, so the file is never readable under the umask mid-write and a
+ * concurrent reader sees either the old or the new version, never a partial
+ * one. The tmp is created exclusively ('wx'): a truncating open on a path an
  * attacker pre-planted as a symlink would write through it to the link's
  * target, so on EEXIST we retry under a fresh suffix and never touch,
  * and never unlink, an entry this call did not create.
  */
-export function saveAgentConfig(
-  config: AgentConfig,
-  path: string = defaultAgentConfigPath(),
-): void {
-  AgentConfigSchema.parse(config);
+function exclusiveWrite(path: string, contents: string): void {
   const dir = dirname(path);
-  mkdirSync(dir, { recursive: true });
-  const contents = serialize(config, path);
   const prefix = `.${path.slice(dir.length + 1)}.tmp-${String(process.pid)}-`;
   let lastCollision: Error | null = null;
   for (let attempt = 0; attempt < TMP_WRITE_ATTEMPTS; attempt++) {
@@ -364,6 +525,16 @@ export function saveAgentConfig(
     `could not create a temp file next to ${path}: ${String(TMP_WRITE_ATTEMPTS)} attempts all collided with an existing entry`,
     { cause: lastCollision },
   );
+}
+
+/** Writes agent.yaml through {@link exclusiveWrite}, creating its parent dir. */
+export function saveAgentConfig(
+  config: AgentConfig,
+  path: string = defaultAgentConfigPath(),
+): void {
+  AgentConfigSchema.parse(config);
+  mkdirSync(dirname(path), { recursive: true });
+  exclusiveWrite(path, serialize(config, path));
 }
 
 function warnIgnored(path: string, block: string, reason: string): void {
@@ -407,12 +578,23 @@ function agentYamlBlockReader<T>(
     if (next === stamp) return value;
     stamp = next;
     try {
-      value = select(AgentConfigSchema.parse(parseYaml(readFileSync(path, "utf8"))));
+      value = select(LiveCredentialConfigSchema.parse(parseYaml(readFileSync(path, "utf8"))));
     } catch {
       value = undefined;
     }
     return value;
   };
+}
+
+export function peerColdGatewayConfigReader(
+  path: string,
+  nodeName: string,
+): () => PeerColdGatewayConfig | undefined {
+  return agentYamlBlockReader(path, (config) => {
+    if (config.nodeName !== nodeName) return undefined;
+    const parsed = PeerColdGatewayConfigSchema.safeParse(config.managedPeerColdGateway);
+    return parsed.success ? parsed.data : undefined;
+  });
 }
 
 /**
@@ -543,6 +725,167 @@ export function bearerTokensReader(
     if (entries === undefined) return undefined;
     const t = now();
     return entries.filter((e) => e.expiresAt === undefined || Date.parse(e.expiresAt) > t);
+  };
+}
+
+/**
+ * The file beside agent.yaml holding when each bearer audit label was last
+ * seen (#218). It carries labels and times only — never a token or a hash —
+ * so it is 0600 for the same reason agent.yaml is: it tells an attacker
+ * which tokens are live.
+ */
+export const BEARER_LAST_USED_FILE = "bearer-last-used.json";
+
+export function bearerLastUsedPath(agentDir: string): string {
+  return join(agentDir, BEARER_LAST_USED_FILE);
+}
+
+/** Audit label -> ISO-8601 time of the last request that bearer admitted. */
+export type BearerLastUsed = Record<string, string>;
+
+/** Whether `label` is a name the last-used store may key on. */
+function isBearerLastUsedLabel(label: string): boolean {
+  return (
+    label === PRIMARY_BEARER_NAME ||
+    label === LEGACY_DEFAULT_BEARER_LABEL ||
+    BEARER_TOKEN_NAME.test(label)
+  );
+}
+
+/**
+ * The persisted last-used map, or {} for a file that is missing, unreadable,
+ * not JSON or not an object: last use is a convenience, so a damaged store
+ * is ignored rather than failing `agent token list` or the agent's boot.
+ * Labels outside {@link namedBearerAuditLabel}'s range and values that are
+ * not a parseable time are dropped, so a hand-edited file cannot inject a
+ * metric label.
+ */
+export function readBearerLastUsed(path: string): BearerLastUsed {
+  let raw: string;
+  try {
+    raw = readFileSync(path, "utf8");
+  } catch {
+    return {};
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {};
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+  const out: BearerLastUsed = {};
+  for (const [label, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!isBearerLastUsedLabel(label)) continue;
+    if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) continue;
+    out[label] = value;
+  }
+  return out;
+}
+
+/** Whether the two maps hold exactly the same label -> time pairs. */
+function sameBearerLastUsed(a: BearerLastUsed, b: BearerLastUsed): boolean {
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  for (const label of keys) if (a[label] !== b[label]) return false;
+  return true;
+}
+
+/**
+ * Rewrites the last-used store as `update(current)`, for `agent token
+ * rename`/`revoke` to carry a label and prune dead ones (#218). A result
+ * equal to what is on disk writes nothing, so a store that was never created
+ * stays uncreated. A write uses the same exclusive tmp + rename as the
+ * recorder (0600, never through a pre-planted symlink) and a failure throws:
+ * the caller has already changed agent.yaml, so it reports one line naming
+ * the path and still exits 0.
+ *
+ * The race is narrow: the recorder keeps a use in memory until its next
+ * flush, so a use of the old name recorded inside that throttle window just
+ * before a rename or revoke can be rewritten once and is collected by the
+ * next revoke or rename.
+ */
+export function updateBearerLastUsed(
+  path: string,
+  update: (current: BearerLastUsed) => BearerLastUsed,
+): void {
+  const current = readBearerLastUsed(path);
+  const next = update(current);
+  if (sameBearerLastUsed(current, next)) return;
+  exclusiveWrite(path, `${JSON.stringify(next)}\n`);
+}
+
+export interface BearerLastUsedRecorder {
+  record(label: string): void;
+  snapshot(): BearerLastUsed;
+}
+
+/**
+ * The last-used store the running agent writes (#218): every admitted
+ * bearer label is kept in memory and persisted at 0600 beside agent.yaml,
+ * so a restart does not forget when a token was last seen. A label is
+ * written on its first use and then at most once per `flushIntervalMs`, so
+ * a busy agent rewrites the file on a minute cadence per token, not per
+ * request.
+ *
+ * Persistence is best-effort: a failed write is one stderr line naming the
+ * path (never a token, a hash or the map) and is retried no sooner than
+ * `flushIntervalMs` later, so a read-only or unwritable dir cannot flood
+ * the log or throw into a request. It reuses {@link exclusiveWrite} so a tmp
+ * an attacker pre-planted as a symlink is never written through.
+ *
+ * A flush merges into what is on disk rather than replacing it, and writes
+ * only the labels recorded since the last successful flush: `agent token
+ * rename` and `revoke` rewrite the store while the agent runs, so flushing
+ * the whole memory map would resurrect a label the CLI just dropped.
+ */
+export function bearerLastUsedRecorder(
+  path: string,
+  opts: { now?: () => number; flushIntervalMs?: number } = {},
+): BearerLastUsedRecorder {
+  const now = opts.now ?? Date.now;
+  const flushIntervalMs = opts.flushIntervalMs ?? 60_000;
+  const memory: BearerLastUsed = readBearerLastUsed(path);
+  const pending = new Set<string>();
+  const persisted: BearerLastUsed = { ...memory };
+  let lastFailure = Number.NEGATIVE_INFINITY;
+
+  const flush = (): void => {
+    const merged: BearerLastUsed = { ...readBearerLastUsed(path) };
+    for (const label of pending) {
+      const at = memory[label];
+      if (at !== undefined) merged[label] = at;
+    }
+    exclusiveWrite(path, `${JSON.stringify(merged)}\n`);
+    for (const label of pending) {
+      const at = memory[label];
+      if (at !== undefined) persisted[label] = at;
+    }
+    pending.clear();
+  };
+
+  return {
+    record(label: string): void {
+      if (!isBearerLastUsedLabel(label)) return;
+      const t = now();
+      memory[label] = new Date(t).toISOString();
+      pending.add(label);
+      const written = persisted[label];
+      const stale = written === undefined || t - Date.parse(written) >= flushIntervalMs;
+      if (!stale || t - lastFailure < flushIntervalMs) return;
+      try {
+        flush();
+      } catch (err) {
+        lastFailure = t;
+        const reason =
+          (err as NodeJS.ErrnoException).code ??
+          ((err as Error).message === "" ? "unknown error" : (err as Error).message);
+        process.stderr.write(`[agent] could not persist bearer last use to ${path}: ${reason}\n`);
+      }
+    },
+    snapshot(): BearerLastUsed {
+      return { ...memory };
+    },
   };
 }
 

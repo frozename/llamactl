@@ -94,6 +94,43 @@ describe("startPeerSnapshotPoller", () => {
     ]);
   });
 
+  test("coalesces a requested refresh after an earlier tick and fences publication on stop", async () => {
+    const first = Promise.withResolvers<PeerSnapshot>();
+    const second = Promise.withResolvers<PeerSnapshot>();
+    const started = Promise.withResolvers<undefined>();
+    const publishes: Map<string, PeerSnapshot>[] = [];
+    let reads = 0;
+    const stop = startPeerSnapshotPoller({
+      intervalMs: 1_000_000,
+      listPeersFn: () => [peer("owner")],
+      fetchFn: () => {
+        reads += 1;
+        if (reads === 1) return first.promise;
+        started.resolve(undefined);
+        return second.promise;
+      },
+      publish: (snapshots) => {
+        publishes.push(snapshots);
+      },
+    });
+    const result = stop.refresh();
+    try {
+      expect(stop.refresh()).toBe(result);
+      expect(reads).toBe(1);
+      first.resolve({ workloads: [], pressure: "NORMAL", fetchedAt: 1 });
+      await started.promise;
+      expect(reads).toBe(2);
+      expect(publishes).toHaveLength(1);
+      stop();
+      second.resolve({ workloads: [], pressure: "NORMAL", fetchedAt: 2 });
+      expect(await result).toBe(false);
+      expect(publishes).toHaveLength(1);
+      expect(await stop.refresh()).toBe(false);
+    } finally {
+      stop();
+    }
+  });
+
   test("omits peers whose fetch returns null (unreachable / no snapshot)", async () => {
     const cap = capture();
     const stop = startPeerSnapshotPoller({
@@ -432,19 +469,19 @@ describe("startPeerSnapshotPoller", () => {
   test("slow peer fetch does not block healthy peer publishes across ticks", async () => {
     const publishes: Map<string, PeerSnapshot>[] = [];
     let n = 0;
-    const stalledJson = (): Promise<unknown> =>
-      new Promise(() => {
-        void 0;
-      });
 
     globalThis.fetch = ((input: Request | string | URL) => {
       const target = requestUrl(input);
       if (target.includes("127.0.0.2")) {
-        const response = new Response("{}", {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-        Object.defineProperty(response, "json", { value: stalledJson });
+        const response = new Response(
+          new ReadableStream<Uint8Array>({
+            pull: (): Promise<void> => new Promise<void>(() => undefined),
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        );
         return Promise.resolve(response);
       }
 
@@ -503,16 +540,16 @@ describe("startPeerSnapshotPoller", () => {
   });
 
   test("direct peer fetch times out stalled response bodies instead of wedging the tick", async () => {
-    const stalledJson = (): Promise<unknown> =>
-      new Promise(() => {
-        void 0;
-      });
     globalThis.fetch = ((_input: Request | string | URL) => {
-      const response = new Response("{}", {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-      Object.defineProperty(response, "json", { value: stalledJson });
+      const response = new Response(
+        new ReadableStream<Uint8Array>({
+          pull: (): Promise<void> => new Promise<void>(() => undefined),
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      );
       return Promise.resolve(response);
     }) as typeof fetch;
 

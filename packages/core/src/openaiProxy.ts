@@ -1,4 +1,5 @@
 import type { ModelInfo, ModelListResponse } from "@novaproto/contracts";
+import type { ReadableStreamDefaultReader } from "node:stream/web";
 
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -18,6 +19,7 @@ import { translateOpenAIStreamToAnthropic } from "./anthropic/translateStream.js
 import { boundaryNaiveBytePrefixSha, canonicalRequestSha } from "./cache-identity/canonical.js";
 import { listCatalog } from "./catalog.js";
 import { listPeers, type PeerNode } from "./config/peers.js";
+import { LOCAL_NODE_NAME } from "./config/schema.js";
 import { ctxForModel } from "./ctx.js";
 import { sanitizeLibosmosGreedyBody } from "./engines/libosmos.js";
 import { checkServingReadiness } from "./engines/lifecycle.js";
@@ -49,11 +51,20 @@ import {
   probeColdPinQueue,
 } from "./residency/cold-pin-admission.js";
 import {
+  type ColdEngineDispatch,
+  type ColdEngineForwarder,
+  getLocalEngineForwarder,
+  type LocalEngineRequest,
+  selectLocalEngineReadiness,
+  withLocalEngineBody,
+} from "./residency/engine-forwarder.js";
+import {
   bindLeaseToBody,
   getResidencyLeaseRegistry,
   type Lease,
   type ResidencyLeases,
 } from "./residency/leases.js";
+import { hasManagedRuntimeMarker } from "./residency/managed-runtime.js";
 import { currentSessionRefcounts, type SessionRefcounts } from "./residency/sessions.js";
 import {
   isDeterministic,
@@ -70,7 +81,14 @@ import {
 } from "./responses/index.js";
 import {
   type CapabilityRejection,
+  checkRouteCapabilities,
+  deriveRequestFeatures,
+  type InferenceOperation,
+  type IngressProtocol,
+  isDegradedRoute,
   isExperimentalRoute,
+  legacyQualificationTier,
+  proxyCapabilitiesForEngine,
   type QualificationStage,
 } from "./routing/capabilities.js";
 import {
@@ -99,6 +117,7 @@ const servingModelWinners = new WeakMap<
   Map<string, workloadRuntime.LocalRoute>
 >();
 
+// Bounds the bytes buffered while reading a JSON body, enforced on the declared content-length and on the running byte count (#367).
 const MAX_JSON_BODY_BYTES = 10 * 1024 * 1024;
 // #520: exported because the unified proxy reads the same header when it picks an executor.
 export const SESSION_HEADER = "x-llamactl-session";
@@ -166,6 +185,8 @@ export interface DeclaredModelInfo {
   reason?: string;
   /** #518: routing stage experimental, pins applied; report-only. */
   experimental?: true;
+  /** #518: routing stage degraded (pins applied), never alongside experimental; report-only. */
+  degraded?: true;
 }
 
 export type OpenAIModelListResponse = ModelListResponse & {
@@ -259,8 +280,9 @@ function listRoutesForProxy(resolved: ResolvedEnv): workloadRuntime.ClusterRoute
 }
 
 /**
- * Proxy route order (#518): non-experimental before experimental, then
- * ModelRun before ModelHost, then workload name — kept in parity with
+ * Proxy route order (#518): healthy, then degraded, then experimental — a
+ * degraded route sorts behind a healthy one and ahead of an experimental one —
+ * then ModelRun before ModelHost, then workload name, kept in parity with
  * compareDeployments in routing/catalog.ts. An experimental route whose
  * model is a default-target id is dropped entirely, so requests for that
  * id fall through to the node's default endpoint instead of being captured
@@ -272,9 +294,8 @@ function orderedProxyRoutes(resolved: ResolvedEnv): workloadRuntime.ClusterRoute
     (route) => !(isExperimentalRoute(route) && defaultTargets.has(route.model)),
   );
   routes.sort((a, b) => {
-    const aExperimental = isExperimentalRoute(a);
-    const bExperimental = isExperimentalRoute(b);
-    if (aExperimental !== bExperimental) return aExperimental ? 1 : -1;
+    const tierDelta = legacyQualificationTier(a) - legacyQualificationTier(b);
+    if (tierDelta !== 0) return tierDelta;
     if (a.kind !== b.kind) return a.kind === "ModelRun" ? -1 : 1;
     return a.workload.localeCompare(b.workload);
   });
@@ -331,13 +352,12 @@ const isLocalClusterRoute = (
 ): route is workloadRuntime.LocalRoute => !isPeerClusterRoute(route);
 
 function buildListOpenAIModels(resolved: ResolvedEnv): OpenAIModelListResponse {
-  const data: (ModelInfo & { experimental?: true })[] = [];
+  const data: (ModelInfo & { experimental?: true; degraded?: true })[] = [];
   const winners = new Map<string, { kind: string; workload: string }>();
   const localWinners = new Map<string, workloadRuntime.LocalRoute>();
   for (const route of orderedProxyRoutes(resolved)) {
-    if (winners.has(route.model)) {
-      const prior = winners.get(route.model);
-      if (!prior) continue;
+    const prior = winners.get(route.model);
+    if (prior) {
       console.warn(
         `[openaiProxy] route-map collision on model='${route.model}': keeping ${prior.kind}:${prior.workload}, ignoring ${route.kind}:${route.workload}`,
       );
@@ -345,14 +365,15 @@ function buildListOpenAIModels(resolved: ResolvedEnv): OpenAIModelListResponse {
     }
     winners.set(route.model, { kind: route.kind, workload: route.workload });
     if (isLocalClusterRoute(route)) localWinners.set(route.model, route);
-    const entry: ModelInfo & { experimental?: true } = {
+    const entry: ModelInfo & { experimental?: true; degraded?: true } = {
       id: route.model,
       object: "model",
       created: createdAtForRoute(route, resolved),
       owned_by: route.kind === "ModelHost" ? "llamactl-host" : "llamactl-agent",
       capabilities: ["chat"],
+      ...(isExperimentalRoute(route) ? { experimental: true as const } : {}),
+      ...(isDegradedRoute(route) ? { degraded: true as const } : {}),
     };
-    if (isExperimentalRoute(route)) entry.experimental = true;
     data.push(entry);
   }
   const response: OpenAIModelListResponse = {
@@ -469,6 +490,7 @@ function declaredModelInfos(
       routable: false,
       ...(entry.reason !== undefined ? { reason: entry.reason } : {}),
       ...(stageOf(entry.id) === "experimental" ? { experimental: true as const } : {}),
+      ...(stageOf(entry.id) === "degraded" ? { degraded: true as const } : {}),
     });
   }
   return declared;
@@ -626,7 +648,9 @@ type RouteEntry = {
   port: number;
   workload: string;
   kind: "ModelRun" | "ModelHost";
+  pid?: number;
   engine: workloadRuntime.LocalRoute["engine"];
+  requiresOwnerTransport?: true;
   model: string;
   /** Catalog-qualified experimental (#518); kept for downstream consumers
    *  of the route entry, never routed by implicitly. */
@@ -698,6 +722,7 @@ interface ResponseCacheRequestState {
  */
 export interface ProxyOpenAIOptions {
   preferredWorkload?: string;
+  trustedColdOwner?: ColdEngineForwarder;
 }
 
 type ProxyContext = {
@@ -709,6 +734,8 @@ type ProxyContext = {
   init: RequestInit;
   bodyText?: string;
   preferredWorkload?: string;
+  trustedColdOwner?: ColdEngineForwarder;
+  coldRoute?: Pick<ColdEngineDispatch, "declaration" | "path">;
   isAnthropic?: boolean;
   anthropicModel?: string;
   anthropicRequest?: AnthropicMessagesRequest;
@@ -740,12 +767,16 @@ let routeMapCache: { sig: string; map: RouteMap } | null = null;
 let routeMapBuildCount = 0;
 // #280 DF-07: serving-readiness verdict cache for chat routing. Keyed
 // `${workload}\0${host}\0${port}\0${pid}\0${path}` so a restart (new pid)
-// re-probes; the stored promise gives in-flight dedupe. TTL
-// SERVING_ROUTE_READINESS_TTL_MS unless the test seam overrides it.
+// re-probes; the stored promise gives in-flight dedupe. Expired verdicts are
+// swept on each miss, so entries keyed by restart (new pid or port) do not
+// accumulate (#367). TTL SERVING_ROUTE_READINESS_TTL_MS unless the test seam
+// overrides it.
 const servingVerdictCache = new Map<string, { expiresAt: number; verdict: Promise<boolean> }>();
 // #280 DF-07: ids whose last routing outcome was warming, mapped to the
 // clock instant their record expires. Read fresh by serve-registered sources
-// via servingWarmingModelIds to project a 'loading' declared state.
+// via servingWarmingModelIds to project a 'loading' declared state. Expired
+// records are swept on each new warming record, so ids that left the route map
+// (alias rename, removed workload, peer churn) do not accumulate (#367).
 const servingWarmingRecords = new Map<string, number>();
 // #280 DF-07: per-workload refcount of active route withdrawals. A workload
 // under eviction has its local routes pulled from the serving gate for the
@@ -800,7 +831,11 @@ export function servingWarmingModelIds(): ReadonlySet<string> {
 }
 
 function recordServingWarming(model: string): void {
-  servingWarmingRecords.set(model, servingReadinessNow() + servingReadinessTtlMs());
+  const now = servingReadinessNow();
+  for (const [recordedModel, expiresAt] of servingWarmingRecords) {
+    if (expiresAt <= now) servingWarmingRecords.delete(recordedModel);
+  }
+  servingWarmingRecords.set(model, now + servingReadinessTtlMs());
 }
 
 function clearServingWarming(model: string): void {
@@ -853,13 +888,20 @@ function servingReadinessVerdict(
   readiness: ModelHostReadiness,
   probeKey: string,
 ): Promise<boolean> {
+  const selected =
+    entry.isPeer === true ? undefined : selectLocalEngineReadiness(entry, readiness.path);
+  if (selected === null) return Promise.resolve(false);
+  const fetchImpl = selected ?? servingReadinessSeam?.fetch;
   const now = servingReadinessNow();
   const cached = servingVerdictCache.get(probeKey);
   if (cached !== undefined && cached.expiresAt > now) return cached.verdict;
   const verdict = checkServingReadiness({ host: entry.host, port: entry.port }, readiness, {
-    ...(servingReadinessSeam?.fetch !== undefined ? { fetch: servingReadinessSeam.fetch } : {}),
+    ...(fetchImpl === undefined ? {} : { fetch: fetchImpl }),
     timeoutMs: servingReadinessTimeoutMs(),
   }).catch(() => false);
+  for (const [key, cachedEntry] of servingVerdictCache) {
+    if (cachedEntry.expiresAt <= now) servingVerdictCache.delete(key);
+  }
   servingVerdictCache.set(probeKey, { expiresAt: now + servingReadinessTtlMs(), verdict });
   return verdict;
 }
@@ -974,15 +1016,13 @@ function applyPreferredWorkload(
  * forwarded to without its verdict.
  */
 async function servingRouteForModel(
-  model: string,
+  candidates: readonly RouteCandidate[],
   pathname: string,
   search: string,
-  resolved: ResolvedEnv,
   preferredWorkload?: string,
   sessionAffinity?: (workload: string) => boolean,
 ): Promise<ServingRouteOutcome> {
-  const candidates = getRouteMap(resolved).candidates.get(model);
-  if (candidates === undefined || candidates.length === 0) return null;
+  if (candidates.length === 0) return null;
   // Only local routes are ever withdrawn: a peer route lives on another node's
   // engine and is never the subject of this node's stop fence.
   const filtered = candidates.filter(
@@ -1044,14 +1084,13 @@ let declaredModelSource: (() => readonly unknown[]) | null = null;
 // (serve.ts passes a manifest stat signature). Folded into the stale-binding
 // projection key below; never consulted by the route-miss or listing paths.
 let declaredModelSourceSignature: (() => string) | null = null;
-// #280 DF-07: stale-binding projection for the routed hot path — the
-// declared entries carrying a stale reason, keyed on the route-map runtime
-// signature, the source's own signature and the withdrawn set. A routed
+// #280 DF-07: declared bindings for the routed hot path, keyed on the
+// route-map runtime signature, source signature and withdrawn set. A routed
 // request consults this instead of evaluating the declared source, so the
 // happy path spawns no `ps` and parses no manifest while nothing changes.
-let staleDeclaredCache: {
+let declaredBindingCache: {
   key: string;
-  stale: ReadonlyMap<string, DeclaredModelEntryV1>;
+  byId: ReadonlyMap<string, DeclaredModelEntryV1>;
 } | null = null;
 // #281 DF-08: opt-in cold-pin queue probe config and a monotonic id so every
 // probe carries a unique requestId/principal. Null (the default) keeps the
@@ -1080,7 +1119,7 @@ export function setDeclaredModelSource(
 ): void {
   declaredModelSource = source;
   declaredModelSourceSignature = source === null ? null : (options.signature ?? null);
-  staleDeclaredCache = null;
+  declaredBindingCache = null;
   routeMapCache = null;
   modelsResponseCache = null;
 }
@@ -1136,6 +1175,8 @@ function routeEntryFor(route: workloadRuntime.ClusterRoute): RouteEntry {
     engine: route.engine,
     model: route.model,
     ...(isExperimentalRoute(route) ? { experimental: true as const } : {}),
+    ...("pid" in route ? { pid: route.pid } : {}),
+    ...(route.requiresOwnerTransport === true ? { requiresOwnerTransport: true } : {}),
     ...peerFields,
   };
 }
@@ -1196,7 +1237,7 @@ export function __resetOpenAIProxyRouteMapCacheForTests(): void {
   clusterRoutingOverrideForTests = null;
   declaredModelSource = null;
   declaredModelSourceSignature = null;
-  staleDeclaredCache = null;
+  declaredBindingCache = null;
   coldPinQueueProbe = null;
   coldPinProbeSeq = 0;
   servingVerdictCache.clear();
@@ -1253,6 +1294,14 @@ export function __getOpenAIProxyResponseCacheEvictTotalForTests(resolved: Resolv
   return responseCacheRuntimeFor(resolved).storage.response_cache_evict_total;
 }
 
+export function __getOpenAIProxyServingVerdictCacheSizeForTests(): number {
+  return servingVerdictCache.size;
+}
+
+export function __getOpenAIProxyServingWarmingRecordCountForTests(): number {
+  return servingWarmingRecords.size;
+}
+
 export function __getOpenAIProxySlotAllocatorInUseForTests(
   resolved: ResolvedEnv,
   workload: string,
@@ -1284,11 +1333,47 @@ function responsesTranslationErrorResponse(error: unknown): Response {
   );
 }
 
-function isOversizedJsonBody(req: Request): boolean {
+function declaresOversizedJsonBody(req: Request, maxBytes: number): boolean {
   const contentLength = req.headers.get("content-length");
-  if (!contentLength) return false;
+  if (contentLength === null) return false;
   const parsedContentLength = Number.parseInt(contentLength, 10);
-  return Number.isFinite(parsedContentLength) && parsedContentLength > MAX_JSON_BODY_BYTES;
+  return Number.isFinite(parsedContentLength) && parsedContentLength > maxBytes;
+}
+
+/**
+ * Reads a JSON body without buffering past `maxBytes`: an over-cap declared
+ * content-length is refused unread, and a streamed body is refused the moment
+ * its running byte count passes the cap. A reader error propagates so each
+ * caller keeps its own error mapping.
+ */
+export async function readBoundedJsonBodyText(
+  req: Request,
+  maxBytes = MAX_JSON_BODY_BYTES,
+): Promise<{ kind: "ok"; text: string } | { kind: "too-large" }> {
+  if (declaresOversizedJsonBody(req, maxBytes)) return { kind: "too-large" };
+  if (req.body === null) return { kind: "ok", text: "" };
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) break;
+    total += next.value.byteLength;
+    if (total > maxBytes) {
+      void reader.cancel().catch(() => undefined);
+      return { kind: "too-large" };
+    }
+    chunks.push(next.value);
+  }
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { kind: "ok", text: new TextDecoder().decode(bytes) };
 }
 
 async function anthropicMessagesContext(
@@ -1296,12 +1381,12 @@ async function anthropicMessagesContext(
   resolved: ResolvedEnv,
   headers: Headers,
 ): Promise<ProxyContext | Response> {
-  if (isOversizedJsonBody(req)) {
-    return new Response("Payload Too Large", { status: 413 });
-  }
   try {
-    const bodyText = await req.text();
-    const incoming = JSON.parse(bodyText) as AnthropicMessagesRequest;
+    const read = await readBoundedJsonBodyText(req);
+    if (read.kind === "too-large") {
+      return new Response("Payload Too Large", { status: 413 });
+    }
+    const incoming = JSON.parse(read.text) as AnthropicMessagesRequest;
     const translated = translateAnthropicRequest(incoming);
     const translatedBodyText = JSON.stringify(translated);
     const translatedUrl = new URL(req.url);
@@ -1337,12 +1422,12 @@ async function responsesApiContext(
   resolved: ResolvedEnv,
   headers: Headers,
 ): Promise<ProxyContext | Response> {
-  if (isOversizedJsonBody(req)) {
-    return new Response("Payload Too Large", { status: 413 });
-  }
   try {
-    const bodyText = await req.text();
-    const incoming = JSON.parse(bodyText) as ResponsesApiRequest;
+    const read = await readBoundedJsonBodyText(req);
+    if (read.kind === "too-large") {
+      return new Response("Payload Too Large", { status: 413 });
+    }
+    const incoming = JSON.parse(read.text) as ResponsesApiRequest;
     const translated = translateResponsesRequest(incoming);
     const translatedBodyText = JSON.stringify(translated);
     const translatedUrl = new URL(req.url);
@@ -1372,11 +1457,7 @@ async function responsesApiContext(
   }
 }
 
-async function parseIncoming(
-  req: Request,
-  resolved: ResolvedEnv,
-): Promise<ProxyContext | Response> {
-  const url = new URL(req.url);
+function proxyForwardHeaders(req: Request): Headers {
   const headers = new Headers();
   for (const [key, value] of req.headers.entries()) {
     const lower = key.toLowerCase();
@@ -1390,6 +1471,15 @@ async function parseIncoming(
     }
     headers.set(key, value);
   }
+  return headers;
+}
+
+async function parseIncoming(
+  req: Request,
+  resolved: ResolvedEnv,
+): Promise<ProxyContext | Response> {
+  const url = new URL(req.url);
+  const headers = proxyForwardHeaders(req);
   if (url.pathname === "/v1/messages") {
     return await anthropicMessagesContext(req, resolved, headers);
   }
@@ -2547,6 +2637,123 @@ async function shouldCacheSseResponse(
   return isCompleteSseBody(bodyBytes, responseCache);
 }
 
+/** A body read under the entry cap, or the chunks so far plus the live reader. */
+type BoundedBodyRead =
+  | { kind: "complete"; bytes: Uint8Array<ArrayBuffer> }
+  | { kind: "over"; reader: ReadableStreamDefaultReader<Uint8Array>; prefix: Uint8Array[] };
+
+// The backing buffer is narrowed to ArrayBuffer so the bytes stay a valid BodyInit.
+function concatChunks(chunks: readonly Uint8Array[], total: number): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+/**
+ * #367: read a body up to `maxBytes` without buffering past the cap. Over the
+ * cap the caller gets the chunks read so far plus the still-locked reader, so
+ * the rest can keep flowing to the client. A reader error propagates unchanged,
+ * the way an `arrayBuffer()` rejection did, so caller-side lease cleanup runs.
+ */
+async function readResponseBodyWithin(
+  body: ReadableStream<Uint8Array>,
+  maxBytes: number,
+): Promise<BoundedBodyRead> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) return { kind: "complete", bytes: concatChunks(chunks, total) };
+    chunks.push(next.value);
+    total += next.value.byteLength;
+    if (total > maxBytes) return { kind: "over", reader, prefix: chunks };
+  }
+}
+
+/**
+ * #367: hand the client the prefix that was already read, then the rest of the
+ * upstream. `cancel` reaches abortUpstreamOnBodyCancel's cancel, which aborts
+ * the fetch, so a client cancel still tears down the upstream.
+ */
+function streamBodyRemainder(
+  prefix: readonly Uint8Array[],
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller): void {
+      for (const chunk of prefix) controller.enqueue(chunk);
+    },
+    async pull(controller): Promise<void> {
+      try {
+        const next = await reader.read();
+        if (next.done) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(next.value);
+      } catch (error) {
+        controller.error(error);
+      }
+    },
+    cancel(reason: unknown): void {
+      void reader.cancel(reason).catch(() => undefined);
+    },
+  });
+}
+
+/**
+ * #367: the replay body of a cache miss, or a passthrough Response when the
+ * body must not be buffered at all. A miss whose decision depends only on the
+ * upstream status and headers (non-200, non-deterministic, non-cacheable type,
+ * or an entry cap already smaller than the request) is returned unread, and a
+ * body that grows past the cap stops being read at the cap: neither is buffered
+ * to EOF any more, and neither is cached. The oMLX synthesized-SSE path already
+ * holds the canonical body in memory, so it keeps the full read.
+ */
+async function readResponseCacheMissBody(
+  upstream: Response,
+  responseCache: ResponseCacheRequestState,
+  canonicalBody: Uint8Array | undefined,
+): Promise<Uint8Array<ArrayBuffer> | Response> {
+  if (canonicalBody !== undefined) return new Uint8Array(await upstream.arrayBuffer());
+
+  const contentType = upstream.headers.get("content-type") ?? "";
+  const cacheableType =
+    isJsonContentType(contentType) || contentType.toLowerCase().startsWith("text/event-stream");
+  if (
+    upstream.status !== 200 ||
+    !responseCache.deterministic ||
+    !cacheableType ||
+    upstream.body === null
+  ) {
+    return upstream;
+  }
+
+  const maxBody = responseCacheMaxEntryBytes() - responseCache.requestBodyBytes;
+  if (maxBody < 0) return upstream;
+
+  const read = await readResponseBodyWithin(upstream.body, maxBody);
+  if (read.kind === "complete") return read.bytes;
+
+  console.warn(
+    JSON.stringify({
+      event: "response_cache_skip_oversized",
+      sha: responseCache.sha,
+      model: responseCache.model,
+    }),
+  );
+  return new Response(streamBodyRemainder(read.prefix, read.reader), {
+    status: upstream.status,
+    statusText: upstream.statusText,
+    headers: upstream.headers,
+  });
+}
+
 async function maybePersistResponseCache(
   context: ProxyContext,
   upstream: Response,
@@ -2556,7 +2763,13 @@ async function maybePersistResponseCache(
   if (context.responseCacheHit) return upstream;
 
   const contentType = upstream.headers.get("content-type") ?? "";
-  const replayBody = new Uint8Array(await upstream.arrayBuffer());
+  const replayBodyOrPassthrough = await readResponseCacheMissBody(
+    upstream,
+    responseCache,
+    context.responseCacheCanonicalBody,
+  );
+  if (replayBodyOrPassthrough instanceof Response) return replayBodyOrPassthrough;
+  const replayBody = replayBodyOrPassthrough;
   const persistedBody = context.responseCacheCanonicalBody ?? replayBody;
   const persistedContentType = context.responseCacheCanonicalBody
     ? "application/json"
@@ -2649,11 +2862,9 @@ function declaredUnavailableRejectionFor(model: string, resolved: ResolvedEnv): 
 /**
  * #280 DF-07: validated declared-model entries from the registered
  * source. A throwing source or schema-invalid rows degrade to "no
- * declarations" — a malformed declared catalog must never fail a
- * request. Sorted by id then workload; on duplicate ids the first
- * claim wins.
+ * declarations" so a malformed declared catalog cannot fail a request.
  */
-function declaredModelEntries(): DeclaredModelEntryV1[] {
+export function validatedDeclaredModelEntries(): DeclaredModelEntryV1[] {
   if (declaredModelSource === null) return [];
   let raw: readonly unknown[];
   try {
@@ -2666,6 +2877,11 @@ function declaredModelEntries(): DeclaredModelEntryV1[] {
     const parsed = DeclaredModelEntryV1Schema.safeParse(item);
     if (parsed.success) entries.push(parsed.data);
   }
+  return entries;
+}
+
+function declaredModelEntries(): DeclaredModelEntryV1[] {
+  const entries = validatedDeclaredModelEntries();
   entries.sort((a, b) => {
     if (a.id !== b.id) return a.id < b.id ? -1 : 1;
     return a.workload.localeCompare(b.workload);
@@ -2797,15 +3013,9 @@ function declaredNotLoadedRejectionFor(
   return declaredNotLoadedResponse(model, entry, bodyText);
 }
 
-const NO_STALE_DECLARED_ENTRIES: ReadonlyMap<string, DeclaredModelEntryV1> = new Map();
-
-// Key for the stale-binding projection. The runtime signature is the one
-// getRouteMap keys on (the live routes the source projects against); the
-// source signature tracks manifest edits; the withdrawn set flips a claim to
-// 'draining', which suppresses its stale reason. Warming is not folded in:
-// it only moves a claim between ready/loading/cold, all of which keep the
-// stale reason. A throwing signature makes the projection uncacheable.
-function staleDeclaredCacheKey(resolved: ResolvedEnv): string | null {
+// Warming may change without a route-map update. Both ready and loading
+// entries keep the same owner; the serving probe still controls admission.
+function declaredBindingCacheKey(resolved: ResolvedEnv): string | null {
   try {
     return [
       workloadRuntimeCacheSignature(resolved),
@@ -2817,41 +3027,77 @@ function staleDeclaredCacheKey(resolved: ResolvedEnv): string | null {
   }
 }
 
-function staleDeclaredEntries(resolved: ResolvedEnv): ReadonlyMap<string, DeclaredModelEntryV1> {
-  if (declaredModelSource === null) return NO_STALE_DECLARED_ENTRIES;
-  const key = staleDeclaredCacheKey(resolved);
-  if (key !== null && staleDeclaredCache?.key === key) return staleDeclaredCache.stale;
-  const stale = new Map<string, DeclaredModelEntryV1>();
-  for (const entry of declaredModelEntries()) {
-    if (isDeclaredStaleReason(entry.reason)) stale.set(entry.id, entry);
-  }
-  if (key !== null) staleDeclaredCache = { key, stale };
-  return stale;
-}
-
-/**
- * #280 DF-07: 503 for a routed pin whose declared entry is stale (the owner
- * or the artifact revision moved under a live route). Reads the cached
- * stale-binding projection, so a routed request evaluates the declared
- * source at most once per runtime/manifest signature.
- */
-function staleDeclaredEntryRejectionFor(
+export function declaredModelBinding(
   model: string,
   resolved: ResolvedEnv,
+): DeclaredModelEntryV1 | undefined {
+  if (declaredModelSource === null) return undefined;
+  const key = declaredBindingCacheKey(resolved);
+  if (key !== null && declaredBindingCache?.key === key)
+    return declaredBindingCache.byId.get(model);
+  const byId = new Map(declaredModelEntries().map((entry) => [entry.id, entry]));
+  if (key !== null) declaredBindingCache = { key, byId };
+  return byId.get(model);
+}
+
+/** Historic peer evidence fences fallback only after selection finds no serving route. */
+export function retainedPeerDeclaration(
+  model: string,
+  snapshots: ReadonlyMap<string, workloadRuntime.PeerSnapshot> = productionPeerSnapshots,
+  nodeId: string = LOCAL_NODE_NAME,
+): DeclaredModelEntryV1 | undefined {
+  for (const [ownerNodeId, { declaredDenials }] of snapshots) {
+    if (ownerNodeId === nodeId || ownerNodeId === LOCAL_NODE_NAME || declaredDenials === undefined)
+      continue;
+    const known = declaredDenials.aliases.has(model);
+    if (known || declaredDenials.saturated) {
+      return {
+        id: model,
+        workload: "peer-declaration-history",
+        kind: "ModelRun",
+        ownerNodeId,
+        state: known ? "cold" : "unavailable",
+        autoLoadEligible: false,
+        reason: known ? "peer-owner-unverified" : "peer-owner-history-overflow",
+      };
+    }
+  }
+  return undefined;
+}
+
+export function requiresManagedDefaultOwner(
+  model: string,
+  resolved: ResolvedEnv,
+  binding: DeclaredModelEntryV1 | undefined,
+): boolean {
+  return (
+    binding !== undefined &&
+    defaultTargetModelIds(resolved).has(model) &&
+    hasManagedRuntimeMarker(resolved.LOCAL_AI_RUNTIME_DIR)
+  );
+}
+
+export function declaredRouteRejection(
+  entry: DeclaredModelEntryV1 | undefined,
+  hasOwnerRoute: boolean,
   bodyText: string | undefined,
 ): Response | null {
-  const entry = staleDeclaredEntries(resolved).get(model);
   if (entry === undefined) return null;
-  return declaredNotLoadedResponse(model, entry, bodyText);
-}
-
-/** #280 DF-07: shared cached stale-binding refusal for ingress paths that bypass applyBodyModelRoute (unified createProxy). */
-export function staleDeclaredModelRejection(
-  model: string,
-  resolved: ResolvedEnv,
-  bodyText?: string,
-): Response | null {
-  return staleDeclaredEntryRejectionFor(model, resolved, bodyText);
+  if (entry.state === "cold" && hasOwnerRoute && !isDeclaredStaleReason(entry.reason)) return null;
+  if (entry.state !== "ready" && entry.state !== "loading") {
+    return declaredNotLoadedResponse(entry.id, entry, bodyText);
+  }
+  if (hasOwnerRoute) return null;
+  return declaredNotLoadedResponse(
+    entry.id,
+    {
+      ...entry,
+      state: "cold",
+      autoLoadEligible: false,
+      reason: "stale-owner-epoch",
+    },
+    bodyText,
+  );
 }
 
 /**
@@ -2898,16 +3144,6 @@ function withdrawnAtDefaultEndpoint(
   return entries.some(
     (entry) =>
       entry.isPeer !== true && `http://${entry.host}:${String(entry.port)}` === defaultEndpoint,
-  );
-}
-
-function withdrawnDefaultTargetFallsThrough(
-  model: string,
-  entries: readonly RouteEntry[],
-  resolved: ResolvedEnv,
-): boolean {
-  return (
-    defaultTargetModelIds(resolved).has(model) && !withdrawnAtDefaultEndpoint(entries, resolved)
   );
 }
 
@@ -2986,13 +3222,11 @@ function servingWithdrawnRejectionFor(
  */
 async function resolveJsonBodyRoute(context: ProxyContext): Promise<ProxyContext | Response> {
   if (context.bodyText === undefined) {
-    if (isOversizedJsonBody(context.req)) {
+    const read = await readBoundedJsonBodyText(context.req);
+    if (read.kind === "too-large") {
       return new Response("Payload Too Large", { status: 413 });
     }
-    const bodyText = await context.req.text();
-    if (bodyText.length > MAX_JSON_BODY_BYTES) {
-      return new Response("Payload Too Large", { status: 413 });
-    }
+    const bodyText = read.text;
     context = {
       ...context,
       bodyText,
@@ -3010,55 +3244,141 @@ async function resolveJsonBodyRoute(context: ProxyContext): Promise<ProxyContext
   return context;
 }
 
+async function selectBodyModelRoute(
+  context: ProxyContext,
+  model: string,
+  bodyText: string | undefined,
+  binding: DeclaredModelEntryV1 | undefined,
+  managedDefaultOwner: boolean,
+): Promise<ServingRouteOutcome | Response> {
+  const exact =
+    managedDefaultOwner || !defaultTargetModelIds(context.resolved).has(model)
+      ? binding
+      : undefined;
+  const candidates = getRouteMap(context.resolved).candidates.get(model) ?? [];
+  if (candidates.length === 0 && !managedDefaultOwner) return null;
+  const owned =
+    exact === undefined
+      ? candidates
+      : candidates.filter(
+          ({ entry }) =>
+            entry.isPeer !== true && entry.workload === exact.workload && entry.kind === exact.kind,
+        );
+  const rejection = declaredRouteRejection(exact, owned.length > 0, bodyText);
+  if (rejection !== null) return rejection;
+  const outcome = await servingRouteForModel(
+    owned,
+    context.pathname,
+    context.search,
+    context.preferredWorkload,
+    context.sessionAffinity,
+  );
+  if (
+    outcome !== null &&
+    "routed" in outcome &&
+    binding !== undefined &&
+    isDeclaredStaleReason(binding.reason)
+  ) {
+    return declaredNotLoadedResponse(model, binding, bodyText);
+  }
+  return outcome;
+}
+
 async function applyBodyModelRoute(
   context: ProxyContext,
   model: string,
   bodyText: string | undefined,
 ): Promise<ProxyContext | Response> {
-  const outcome = await servingRouteForModel(
+  const binding = declaredModelBinding(model, context.resolved);
+  const managedDefaultOwner = requiresManagedDefaultOwner(model, context.resolved, binding);
+  const outcome = await selectBodyModelRoute(
+    context,
     model,
-    context.pathname,
-    context.search,
-    context.resolved,
-    context.preferredWorkload,
-    context.sessionAffinity,
+    bodyText,
+    binding,
+    managedDefaultOwner,
   );
+  if (outcome instanceof Response) return outcome;
   if (outcome !== null && "routed" in outcome) {
-    // #280 DF-07: even when a model has a live route, check if the declared
-    // entry is stale (owner epoch or artifact revision moved). A stale
-    // declared entry is refused with 503 instead of forwarded to the engine.
-    const staleRejection = staleDeclaredEntryRejectionFor(model, context.resolved, bodyText);
-    if (staleRejection) return staleRejection;
     context.target = outcome.routed.target;
     context.route = outcome.routed;
     clearServingWarming(model);
     return context;
   }
-  if (outcome !== null && "withdrawn" in outcome) {
-    // A default-target id falls through to the default endpoint only when no
-    // withdrawn route is the engine behind it; a withdrawn default llama-server
-    // ModelRun (it binds LLAMA_CPP_HOST:LLAMA_CPP_PORT) is refused draining.
-    if (withdrawnDefaultTargetFallsThrough(model, outcome.withdrawnEntries, context.resolved)) {
-      clearServingWarming(model);
-      return context;
-    }
+  const peerDenial = retainedPeerDeclaration(model);
+  if (peerDenial !== undefined) return declaredNotLoadedResponse(model, peerDenial, bodyText);
+  if (outcome === null) return routeMissResponse(context, model);
+  // A withdrawn default ModelRun may itself be the engine behind the fallback.
+  if (legacyDefaultFallback(context, model, outcome, managedDefaultOwner)) {
+    clearServingWarming(model);
+    return context;
+  }
+  if ("withdrawn" in outcome) {
     return servingWithdrawnRejectionFor(model, outcome.withdrawn, bodyText);
   }
-  if (outcome !== null && "warming" in outcome) {
-    if (defaultTargetModelIds(context.resolved).has(model)) {
-      clearServingWarming(model);
-      return context;
-    }
-    recordServingWarming(model);
-    return servingNotReadyRejectionFor(model, outcome.warming, bodyText);
+  recordServingWarming(model);
+  return servingNotReadyRejectionFor(model, outcome.warming, bodyText);
+}
+
+function legacyDefaultFallback(
+  context: ProxyContext,
+  model: string,
+  outcome: Exclude<ServingRouteOutcome, null | { routed: unknown }>,
+  managedDefaultOwner: boolean,
+): boolean {
+  return (
+    !managedDefaultOwner &&
+    defaultTargetModelIds(context.resolved).has(model) &&
+    (!("withdrawn" in outcome) ||
+      !withdrawnAtDefaultEndpoint(outcome.withdrawnEntries, context.resolved))
+  );
+}
+
+function localCountedChatRequest(context: ProxyContext): boolean {
+  const { pathname, req } = context;
+  return (
+    pathname === "/v1/chat/completions" &&
+    req.method === "POST" &&
+    context.search === "" &&
+    context.isAnthropic !== true &&
+    context.isResponsesApi !== true &&
+    !req.headers.has(SESSION_HEADER) &&
+    !requestBodyContainsOmlxRequestHandle(context.bodyText)
+  );
+}
+
+function coldOwnerRoute(
+  context: ProxyContext,
+  declaration: DeclaredModelEntryV1,
+): (ProxyContext & { coldRoute: NonNullable<ProxyContext["coldRoute"]> }) | Response {
+  const { pathname, req } = context;
+  const eligible =
+    declaration.state === "loading" ||
+    (declaration.state === "cold" && declaration.autoLoadEligible);
+  if (
+    !eligible ||
+    isDeclaredStaleReason(declaration.reason) ||
+    req.method !== "POST" ||
+    context.search !== "" ||
+    context.isAnthropic === true ||
+    context.isResponsesApi === true ||
+    req.headers.has(SESSION_HEADER) ||
+    requestBodyContainsOmlxRequestHandle(context.bodyText) ||
+    (pathname !== "/v1/chat/completions" && pathname !== "/v1/completions")
+  ) {
+    return declaredNotLoadedResponse(declaration.id, declaration, context.bodyText);
   }
-  return routeMissResponse(context, model);
+  return { ...context, coldRoute: { path: pathname, declaration } };
 }
 
 /** Rejection chain for a body model that matched no route (#306 + #280). */
 function routeMissResponse(context: ProxyContext, model: string): ProxyContext | Response {
   const unavailableRejection = declaredUnavailableRejectionFor(model, context.resolved);
   if (unavailableRejection) return unavailableRejection;
+  if (context.trustedColdOwner !== undefined) {
+    const declaration = declaredModelEntries().find((entry) => entry.id === model);
+    if (declaration !== undefined) return coldOwnerRoute(context, declaration);
+  }
   const notLoadedRejection = declaredNotLoadedRejectionFor(
     model,
     context.resolved,
@@ -3066,7 +3386,10 @@ function routeMissResponse(context: ProxyContext, model: string): ProxyContext |
   );
   if (notLoadedRejection) return notLoadedRejection;
   const routeMap = getRouteMap(context.resolved).winner;
-  if (routeMap.size > 0 && !defaultTargetModelIds(context.resolved).has(model)) {
+  if (
+    hasManagedRuntimeMarker(context.resolved.LOCAL_AI_RUNTIME_DIR) ||
+    (routeMap.size > 0 && !defaultTargetModelIds(context.resolved).has(model))
+  ) {
     return modelNotRoutedResponse(model, [...routeMap.keys()].sort());
   }
   return context;
@@ -3193,6 +3516,125 @@ export function upstreamTimeoutMs(): number {
   return parsed;
 }
 
+function requestBodyForAdmission(body: RequestInit["body"]): string | null {
+  if (typeof body === "string") return body;
+  return body === null || body === undefined ? "" : null;
+}
+
+function routeStillOwned(route: RoutedEntry, resolved: ResolvedEnv): boolean {
+  if (servingWithdrawnWorkloads().has(route.workload)) return false;
+  return workloadRuntime
+    .listWorkloadRoutes(resolved, route.workload)
+    .some(
+      (current) =>
+        current.pid === route.pid &&
+        current.engine === route.engine &&
+        current.kind === route.kind &&
+        current.host === route.host &&
+        current.port === route.port &&
+        current.model === route.model,
+    );
+}
+
+export function bindLocalEngineWorkload(
+  target: string,
+  resolved: ResolvedEnv,
+): Pick<LocalEngineRequest, "workload" | "stillOwnsTarget" | "pretokenizedCompletion"> {
+  const identity = workloadRuntime.identifyLocalEngineAtTarget(target, resolved);
+  if (identity === undefined) return { stillOwnsTarget: () => false };
+  return {
+    workload: identity.workload,
+    ...(identity.engine === "llamacpp" ? { pretokenizedCompletion: true } : {}),
+    stillOwnsTarget: (): boolean => {
+      if (isRouteWithdrawn(identity.workload)) return false;
+      const current = workloadRuntime.identifyLocalEngineAtTarget(target, resolved);
+      return (
+        current?.workload === identity.workload &&
+        current.kind === identity.kind &&
+        current.engine === identity.engine &&
+        current.pid === identity.pid &&
+        current.startedAt === identity.startedAt
+      );
+    },
+  };
+}
+
+function bindManagedDefaultEngine(
+  context: ProxyContext,
+): Pick<LocalEngineRequest, "workload" | "stillOwnsTarget" | "pretokenizedCompletion"> {
+  const model = requestedModelFromBody(context.bodyText ?? "");
+  const hasDeclaration = (): boolean => declaredModelEntries().some((entry) => entry.id === model);
+  if (model !== undefined && hasDeclaration()) {
+    // A declaration names an owner. It cannot authorize the implicit
+    // default engine when routing did not find a verified serving target.
+    return { stillOwnsTarget: () => false };
+  }
+  const binding = bindLocalEngineWorkload(context.target, context.resolved);
+  if (model === undefined) return binding;
+  return {
+    ...binding,
+    stillOwnsTarget: () => !hasDeclaration() && binding.stillOwnsTarget?.() === true,
+  };
+}
+
+function forwardColdOwner(
+  context: ProxyContext,
+  route: NonNullable<ProxyContext["coldRoute"]>,
+  owner: ColdEngineForwarder,
+  options?: Partial<Pick<ColdEngineDispatch, "deadlineMs" | "stillOwnsTarget">>,
+): Promise<Response> {
+  const init = context.init;
+  return owner({
+    ...route,
+    body: requestBodyForAdmission(init.body),
+    clientSignal: context.req.signal,
+    deadlineMs: Math.min(options?.deadlineMs ?? Infinity, Date.now() + upstreamTimeoutMs()),
+    ...omitUndefined({ stillOwnsTarget: options?.stillOwnsTarget }),
+    principal: { bearer: context.req.headers.get("authorization") },
+    send: (target, signal, body, transport = fetch) => {
+      const upstream: RequestInit & { timeout: boolean } = {
+        ...withLocalEngineBody(init, body),
+        signal,
+        redirect: "error",
+        timeout: false,
+      };
+      return transport(target, upstream);
+    },
+  });
+}
+
+function forwardAdmittedEngine(
+  context: ProxyContext,
+  init: RequestInit,
+): Promise<Response> | undefined {
+  if (context.req.method !== "POST" || context.route?.isPeer === true) return undefined;
+  const admit = getLocalEngineForwarder();
+  if (admit === undefined) return undefined;
+  const { signal } = context.init;
+  const route = context.route;
+  return admit({
+    target: context.target,
+    clientSignal: context.req.signal,
+    deadlineMs: Date.now() + upstreamTimeoutMs(),
+    body: requestBodyForAdmission(init.body),
+    principal: { bearer: context.req.headers.get("authorization") },
+    ...(route === undefined
+      ? bindManagedDefaultEngine(context)
+      : {
+          workload: route.workload,
+          ...(route.engine === "llamacpp" ? { pretokenizedCompletion: true as const } : {}),
+          stillOwnsTarget: () => routeStillOwned(route, context.resolved),
+        }),
+    ...(signal === null || signal === undefined ? {} : { engineSignal: signal }),
+    send: (engineSignal, body, transport = fetch) =>
+      transport(context.target, {
+        ...withLocalEngineBody(init, body),
+        signal: engineSignal,
+        redirect: "error",
+      }),
+  });
+}
+
 async function forward(context: ProxyContext): Promise<Response> {
   if (context.route?.isPeer && requestBodyContainsOmlxRequestHandle(context.bodyText)) {
     return Response.json({ error: "cross-node slot ops not supported" }, { status: 400 });
@@ -3218,6 +3660,8 @@ async function forward(context: ProxyContext): Promise<Response> {
   }
   const peerTls = peerTlsForRoute(context.route);
   if (peerTls) (init as RequestInit & { tls?: { ca: string; serverName?: string } }).tls = peerTls;
+  const admitted = forwardAdmittedEngine(context, init);
+  if (admitted !== undefined) return await admitted;
   // Propagate the client's AbortSignal to the upstream fetch so that a client
   // disconnect promptly cancels upstream inference and releases warm-hit lease
   // + registry reservation via the finally in proxyOpenAI. Compose with any
@@ -3714,6 +4158,134 @@ function sanitizeLibosmosGreedyFromBody(routed: ProxyContext): void {
   );
 }
 
+/**
+ * #557: the ingress protocol a request arrived on, mirroring the unified
+ * path's classification (translation happens later, so the native body and
+ * the protocol stay the client's own).
+ */
+function proxyIngressProtocol(context: ProxyContext): IngressProtocol {
+  if (context.isAnthropic === true) return "anthropic-messages";
+  if (context.isResponsesApi === true) return "openai-responses";
+  return "openai-chat";
+}
+
+/**
+ * #557: the inference operation the request asked for, read off the client's
+ * original pathname (the anthropic/responses contexts rewrite `pathname` to
+ * /v1/chat/completions, so it cannot be used here).
+ */
+function proxyInferenceOperation(reqUrl: string): InferenceOperation {
+  const pathname = new URL(reqUrl).pathname;
+  if (pathname.includes("/embeddings")) return "embed";
+  if (pathname.endsWith("/tokenize")) return "count-tokens";
+  return "generate";
+}
+
+function parseJsonRecordOrNull(bodyText: string | undefined): unknown {
+  if (bodyText === undefined) return null;
+  try {
+    return JSON.parse(bodyText) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+/** The client's untranslated body, the only shape the feature derivation reads. */
+function nativeRequestBody(context: ProxyContext): Record<string, unknown> {
+  const native: unknown =
+    context.isAnthropic === true
+      ? context.anthropicRequest
+      : context.isResponsesApi === true
+        ? context.responsesRequest
+        : parseJsonRecordOrNull(context.bodyText);
+  return isRecord(native) ? native : {};
+}
+
+const LIBOSMOS_CHAT_PATH = "/v1/chat/completions";
+
+/**
+ * #557: osmos-api decodes `tool_choice: auto` only (tools/api/request.c:77
+ * 'tool_choice: auto only'), so a body that carries any other `tool_choice`
+ * yields a refusal message. Reads the translated chat body that is about to be
+ * forwarded, which is also what the greedy rewrite rewrites; an absent or null
+ * `tool_choice` yields undefined.
+ */
+function nonAutoToolChoiceMessage(
+  workload: string,
+  bodyText: string | undefined,
+): string | undefined {
+  const body: unknown = parseJsonRecordOrNull(bodyText);
+  if (!isRecord(body) || !Object.prototype.hasOwnProperty.call(body, "tool_choice")) {
+    return undefined;
+  }
+  const value = body["tool_choice"];
+  if (value === null || value === "auto") return undefined;
+  return `libosmos route ${workload} does not support tool_choice ${JSON.stringify(value)}: osmos-api accepts only tool_choice auto`;
+}
+
+/**
+ * #557: the legacy (non-unified) path enforces the same
+ * LIBOSMOS_PROXY_CAPABILITIES surface the unified gate filters on, because a
+ * residency-exclusive libosmos arm has no other arm to fall through to: an
+ * unsupported request would reach osmos-api, which would silently ignore
+ * structured-output constraints (osmos-api never reads response_format, grammar
+ * or json_schema) instead of reporting what the route cannot do. The refusal
+ * also rejects any forwarded endpoint other than /v1/chat/completions, the only
+ * POST endpoint osmos-api serves. Because the unified executor
+ * (legacy-local-executor) delegates local arms to proxyOpenAI, the endpoint
+ * refusal also applies to an admitted libosmos arm on the unified path; route
+ * capabilities do not model endpoints, so it is a refusal rather than a
+ * fall-through. It also refuses a non-auto `tool_choice`, which osmos-api would
+ * answer with a 400.
+ */
+function libosmosCapabilityRefusal(context: ProxyContext): Response | undefined {
+  const { route } = context;
+  if (route?.engine !== "libosmos") return undefined;
+  const nativeBody = nativeRequestBody(context);
+  const rejection = checkRouteCapabilities(
+    deriveRequestFeatures({
+      operation: proxyInferenceOperation(context.req.url),
+      ingressProtocol: proxyIngressProtocol(context),
+      stream: nativeBody["stream"] === true,
+      hasSession: false,
+      nativeBody,
+    }),
+    proxyCapabilitiesForEngine("libosmos"),
+  );
+  if (rejection === null) {
+    if (context.pathname !== LIBOSMOS_CHAT_PATH) {
+      const message = `libosmos route ${route.workload} does not serve ${context.pathname}: osmos-api serves only POST /v1/chat/completions`;
+      return Response.json(
+        context.isAnthropic === true
+          ? { type: "error", error: { type: "invalid_request_error", message } }
+          : { error: { type: "invalid_request_error", code: "unsupported-endpoint", message } },
+        { status: 400 },
+      );
+    }
+    const toolChoice = nonAutoToolChoiceMessage(route.workload, context.bodyText);
+    if (toolChoice === undefined) return undefined;
+    return Response.json(
+      context.isAnthropic === true
+        ? { type: "error", error: { type: "invalid_request_error", message: toolChoice } }
+        : {
+            error: {
+              type: "invalid_request_error",
+              code: "unsupported-tool-choice",
+              message: toolChoice,
+            },
+          },
+      { status: 400 },
+    );
+  }
+  const message = `libosmos route ${route.workload} does not support the request: ${rejection.reason}`;
+  return Response.json(
+    context.isAnthropic === true
+      ? { type: "error", error: { type: "invalid_request_error", message } }
+      : { error: { type: "invalid_request_error", code: rejection.reason, message } },
+    { status: 400 },
+  );
+}
+
 function warnKvStageFailure(stage: "lookup" | "persist", error: unknown): void {
   console.warn(
     `[openaiProxy] kv ${stage} failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -3963,7 +4535,182 @@ function acquireProxySession(
   return { ok: true, release, cancel };
 }
 
+function sanitizeForwardBody(context: ProxyContext): void {
+  stripVendorFieldsFromBody(context);
+  sanitizeLibosmosGreedyFromBody(context);
+}
+
+function exactLocalModelRun(expected: DeclaredModelEntryV1): DeclaredModelEntryV1 | undefined {
+  const [declaration, duplicate] = validatedDeclaredModelEntries().filter(
+    (entry) => entry.id === expected.id,
+  );
+  return duplicate === undefined &&
+    declaration?.ownerNodeId === LOCAL_NODE_NAME &&
+    declaration.ownerNodeId === expected.ownerNodeId &&
+    declaration.workload === expected.workload &&
+    declaration.kind === expected.kind &&
+    declaration.kind === "ModelRun"
+    ? declaration
+    : undefined;
+}
+
+function exactOwnerContext(req: Request, resolved: ResolvedEnv, bodyText: string): ProxyContext {
+  const url = new URL(req.url);
+  return {
+    req,
+    resolved,
+    target: `${llamaEndpoint(resolved)}${url.pathname}${url.search}`,
+    pathname: url.pathname,
+    search: url.search,
+    bodyText,
+    init: { method: req.method, headers: proxyForwardHeaders(req), body: bodyText },
+  };
+}
+
+function excessiveOwnerBody(req: Request, bodyText: string): boolean {
+  return (
+    declaresOversizedJsonBody(req, MAX_JSON_BODY_BYTES) ||
+    Buffer.byteLength(bodyText) > MAX_JSON_BODY_BYTES
+  );
+}
+
+/** Unified ingress has already selected an exact id without a catalog route. */
+export function forwardExactLocalColdCompletion(
+  req: Request,
+  resolved: ResolvedEnv,
+  expected: DeclaredModelEntryV1,
+  bodyText: string,
+  owner: ColdEngineForwarder,
+): Promise<Response> {
+  const model = expected.id;
+  const declaration = exactLocalModelRun(expected);
+  if (
+    new URL(req.url).pathname !== "/v1/completions" ||
+    requestedModelFromBody(bodyText) !== model ||
+    declaration === undefined ||
+    defaultTargetModelIds(resolved).has(model) ||
+    (getRouteMap(resolved).candidates.get(model)?.length ?? 0) > 0
+  ) {
+    return Promise.resolve(declaredNotLoadedResponse(model, expected, bodyText));
+  }
+  if (excessiveOwnerBody(req, bodyText)) {
+    return Promise.resolve(new Response("Payload Too Large", { status: 413 }));
+  }
+  const unavailable = declaredUnavailableRejectionFor(model, resolved);
+  if (unavailable !== null) return Promise.resolve(unavailable);
+  const context = coldOwnerRoute(exactOwnerContext(req, resolved, bodyText), declaration);
+  if (context instanceof Response) return Promise.resolve(context);
+  sanitizeForwardBody(context);
+  return forwardColdOwner(context, context.coldRoute, owner);
+}
+
+type SelectedLocalChatRoute = { endpoint: string; epoch: string };
+
+function findSelectedLocalChatRoute(
+  context: ProxyContext,
+  declaration: DeclaredModelEntryV1,
+  selected: SelectedLocalChatRoute,
+): RoutedEntry | undefined {
+  const endpoint = URL.parse(selected.endpoint);
+  if (endpoint?.protocol !== "http:" || endpoint.pathname !== "/") return undefined;
+  const matching = (getRouteMap(context.resolved).candidates.get(declaration.id) ?? []).find(
+    ({ entry }) =>
+      entry.isPeer !== true &&
+      entry.kind === "ModelRun" &&
+      entry.engine === "llamacpp" &&
+      entry.workload === declaration.workload &&
+      `pid:${String(entry.pid)}` === selected.epoch &&
+      URL.parse(targetForEntry(entry, context.pathname, ""))?.origin === endpoint.origin,
+  )?.entry;
+  return matching === undefined
+    ? undefined
+    : { ...matching, target: targetForEntry(matching, context.pathname, "") };
+}
+
+/** The unified selector and the owner must agree on the exact local deployment. */
+export function forwardExactLocalCountedChat(options: {
+  req: Request;
+  resolved: ResolvedEnv;
+  expected: DeclaredModelEntryV1;
+  bodyText: string;
+  owner: ColdEngineForwarder;
+  deadlineMs: number;
+  selected?: SelectedLocalChatRoute;
+}): Promise<Response> | undefined {
+  const { req, resolved, expected, bodyText, owner, deadlineMs, selected } = options;
+  const context = exactOwnerContext(req, resolved, bodyText);
+  if (!localCountedChatRequest(context) || owner.canCountLocalChat?.(expected) !== true)
+    return undefined;
+  const model = expected.id;
+  const declaration = exactLocalModelRun(expected);
+  const refuse = (): Promise<Response> =>
+    Promise.resolve(declaredNotLoadedResponse(model, expected, bodyText));
+  if (declaration === undefined || requestedModelFromBody(bodyText) !== model) return refuse();
+  if (excessiveOwnerBody(req, bodyText)) {
+    return Promise.resolve(new Response("Payload Too Large", { status: 413 }));
+  }
+  const unavailable = declaredUnavailableRejectionFor(model, resolved);
+  if (unavailable !== null) return Promise.resolve(unavailable);
+  sanitizeForwardBody(context);
+  if (selected === undefined) {
+    if (
+      defaultTargetModelIds(resolved).has(model) ||
+      (getRouteMap(resolved).candidates.get(model)?.length ?? 0) > 0
+    )
+      return refuse();
+    const route = coldOwnerRoute(context, declaration);
+    return route instanceof Response
+      ? Promise.resolve(route)
+      : forwardColdOwner(route, route.coldRoute, owner, { deadlineMs });
+  }
+
+  const route = findSelectedLocalChatRoute(context, declaration, selected);
+  if (declaration.state !== "ready" || route === undefined || !routeStillOwned(route, resolved)) {
+    return refuse();
+  }
+  return forwardColdOwner(context, { path: "/v1/chat/completions", declaration }, owner, {
+    deadlineMs,
+    stillOwnsTarget: () => routeStillOwned(route, resolved),
+  });
+}
+
+function prepareProxyForward(context: ProxyContext): Promise<Response> | undefined {
+  if (context.route?.isPeer && requestBodyContainsOmlxRequestHandle(context.bodyText)) {
+    return Promise.resolve(
+      Response.json({ error: "cross-node slot ops not supported" }, { status: 400 }),
+    );
+  }
+  const refused = libosmosCapabilityRefusal(context);
+  if (refused !== undefined) return Promise.resolve(refused);
+  sanitizeForwardBody(context);
+  const { trustedColdOwner, coldRoute, route } = context;
+  if (trustedColdOwner === undefined) return undefined;
+  if (coldRoute !== undefined) return forwardColdOwner(context, coldRoute, trustedColdOwner);
+  if (
+    trustedColdOwner.canCountLocalChat === undefined ||
+    !localCountedChatRequest(context) ||
+    route === undefined ||
+    route.isPeer === true ||
+    route.kind !== "ModelRun" ||
+    route.engine !== "llamacpp" ||
+    context.bodyText === undefined ||
+    requestedModelFromBody(context.bodyText) !== route.model
+  )
+    return undefined;
+  const declaration = declaredModelBinding(route.model, context.resolved);
+  return declaration?.state === "ready" &&
+    declaration.ownerNodeId === LOCAL_NODE_NAME &&
+    declaration.workload === route.workload &&
+    trustedColdOwner.canCountLocalChat(declaration) &&
+    routeStillOwned(route, context.resolved)
+    ? forwardColdOwner(context, { path: "/v1/chat/completions", declaration }, trustedColdOwner, {
+        stillOwnsTarget: () => routeStillOwned(route, context.resolved),
+      })
+    : undefined;
+}
+
 function applyProxyOptions(context: ProxyContext, opts: ProxyOpenAIOptions): void {
+  if (opts.trustedColdOwner !== undefined) context.trustedColdOwner = opts.trustedColdOwner;
   const preferred = opts.preferredWorkload;
   if (preferred !== undefined && preferred.length > 0) {
     context.preferredWorkload = preferred;
@@ -4037,11 +4784,8 @@ export async function proxyOpenAI(
   attachSessionAffinity(parsed, trimmedSessionId, sessionRegistry, leaseRegistry);
   const routed = await resolveRoute(parsed);
   if (routed instanceof Response) return routed;
-  if (routed.route?.isPeer && requestBodyContainsOmlxRequestHandle(routed.bodyText)) {
-    return Response.json({ error: "cross-node slot ops not supported" }, { status: 400 });
-  }
-  stripVendorFieldsFromBody(routed);
-  sanitizeLibosmosGreedyFromBody(routed);
+  const earlyResponse = prepareProxyForward(routed);
+  if (earlyResponse !== undefined) return await earlyResponse;
   let withResponseCacheLookup = routed;
   try {
     withResponseCacheLookup = await maybeResponseCacheLookup(routed);

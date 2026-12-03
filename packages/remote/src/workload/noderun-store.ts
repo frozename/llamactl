@@ -47,9 +47,32 @@ export function saveNodeRun(manifest: NodeRun, dir: string = defaultNodeRunsDir(
   return path;
 }
 
+type NodeRunFile = {
+  entry: string;
+  manifest: NodeRun;
+};
+
+// The canonical file is the one nodeRunPath/saveNodeRun/loadNodeRunByName/
+// deleteNodeRun address, so it always beats a duplicate-named copy; the
+// code-unit `<` comparison (not localeCompare) keeps the fallback winner
+// independent of readdir order.
+function winsOver(candidate: NodeRunFile, current: NodeRunFile): boolean {
+  const canonical = `${candidate.manifest.metadata.name}.yaml`;
+  if (current.entry === canonical) return false;
+  if (candidate.entry === canonical) return true;
+  return candidate.entry < current.entry;
+}
+
+/**
+ * Lists the NodeRun manifests in `dir`, one per metadata.name (Part of #519).
+ * The residency knobs and the node budget are keyed by metadata.name, so a
+ * duplicate-named file is shadowed by the canonical `<name>.yaml` (or,
+ * when that is absent, by the lowest file name) and the reconciler therefore
+ * never saves a shadowed copy over the canonical file.
+ */
 export function listNodeRuns(dir: string = defaultNodeRunsDir()): NodeRun[] {
   if (!existsSync(dir)) return [];
-  const out: NodeRun[] = [];
+  const winners = new Map<string, NodeRunFile>();
   for (const entry of readdirSync(dir)) {
     if (!entry.endsWith(".yaml")) continue;
     const path = join(dir, entry);
@@ -57,14 +80,37 @@ export function listNodeRuns(dir: string = defaultNodeRunsDir()): NodeRun[] {
       const raw = readFileSync(path, "utf8");
       const parsed = parseYaml(raw) as { kind?: string } | null;
       if (parsed?.kind !== "NodeRun") continue;
-      out.push(NodeRunSchema.parse(parsed));
+      const candidate: NodeRunFile = { entry, manifest: NodeRunSchema.parse(parsed) };
+      const current = winners.get(candidate.manifest.metadata.name);
+      if (current === undefined || winsOver(candidate, current)) {
+        winners.set(candidate.manifest.metadata.name, candidate);
+      }
     } catch {
       // Skip malformed / wrong-kind files silently — `apply`-time
-      // validation surfaces real errors there.
+      // validation surfaces real errors there; see `listInvalidNodeRuns`
+      // for a report of what was skipped.
     }
   }
+  const out: NodeRun[] = [];
+  for (const file of winners.values()) out.push(file.manifest);
   out.sort((a, b) => a.metadata.name.localeCompare(b.metadata.name));
   return out;
+}
+
+/**
+ * Returns the NodeRun whose metadata.name matches `name` (Part of #519).
+ * This is the by-name selection the residency knobs (router nodeRunResidency /
+ * nodeRunBudgetGiB, residencyStatus), node budget (nodeBudget), reconciler,
+ * CLI (nodeRunResidencyLookup, createResidencyRankingSource), and
+ * describe-noderun consumers all use.
+ *
+ * Returns the canonical <name>.yaml when it is valid; otherwise the
+ * lowest-named valid file with that metadata.name.  A file whose stem
+ * matches but whose metadata.name differs never matches.  Invalid files
+ * are skipped.
+ */
+export function findNodeRun(name: string, dir: string = defaultNodeRunsDir()): NodeRun | null {
+  return listNodeRuns(dir).find((run) => run.metadata.name === name) ?? null;
 }
 
 export function deleteNodeRun(name: string, dir: string = defaultNodeRunsDir()): boolean {
@@ -72,4 +118,55 @@ export function deleteNodeRun(name: string, dir: string = defaultNodeRunsDir()):
   if (!existsSync(path)) return false;
   rmSync(path, { force: true });
   return true;
+}
+
+export interface InvalidNodeRunFile {
+  file: string;
+  name: string | null;
+  node: string | null;
+  error: string;
+}
+
+// Narrow view of an unvalidated manifest: only the fields the report needs to
+// attribute a failure. Keeps the reads off an index signature (strict gate).
+type NodeRunFileHeader = {
+  kind?: unknown;
+  metadata?: { name?: unknown } | null;
+  spec?: { node?: unknown } | null;
+};
+
+function invalidEntryFor(entry: string, parsed: unknown): InvalidNodeRunFile | null {
+  const header = parsed as NodeRunFileHeader | null;
+  if (header?.kind !== "NodeRun") return null;
+  const result = NodeRunSchema.safeParse(parsed);
+  if (result.success) return null;
+  const issues = result.error.issues;
+  const error = issues
+    .map((i) => `${i.path.map(String).join(".") || "(root)"}: ${i.message}`)
+    .join("; ");
+  return {
+    file: entry,
+    name: typeof header.metadata?.name === "string" ? header.metadata.name : null,
+    node: typeof header.spec?.node === "string" ? header.spec.node : null,
+    error,
+  };
+}
+
+export function listInvalidNodeRuns(dir: string = defaultNodeRunsDir()): InvalidNodeRunFile[] {
+  if (!existsSync(dir)) return [];
+  const out: InvalidNodeRunFile[] = [];
+  for (const entry of readdirSync(dir)) {
+    if (!entry.endsWith(".yaml")) continue;
+    const path = join(dir, entry);
+    try {
+      const raw = readFileSync(path, "utf8");
+      const parsed = parseYaml(raw) as NodeRunFileHeader | null;
+      const item = invalidEntryFor(entry, parsed);
+      if (item !== null) out.push(item);
+    } catch {
+      // Skip files that fail to read or parse as YAML.
+    }
+  }
+  out.sort((a, b) => a.file.localeCompare(b.file, "en"));
+  return out;
 }

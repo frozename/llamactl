@@ -432,4 +432,80 @@ describe("buildResidencyStatus ranking cooldown and tiers (#519)", () => {
       reason: "StoreAbsent",
     });
   });
+
+  test("RC9: a future-dated recorded switch clamps the cooldownCharged instant", () => {
+    // Kills: an unclamped future recorded switch yielding a cooldown charge
+    // beyond nowMs plus the cooldown window.
+    const FUTURE_SWITCH = { "profile-switch:n": NOW_MS + 30_000 };
+    const readoutFn = rankingReadoutExport();
+    expect(typeof readoutFn).toBe("function");
+    if (readoutFn === undefined) return;
+
+    const { signals } = rankingMod.residencyRankingInputs({
+      residency: SWITCH_ONLY_RESIDENCY,
+      store: { ...FULL_STORE, lastSucceededAtMs: FUTURE_SWITCH },
+      nodeId: NODE,
+      nodeName: NODE,
+      now: () => NOW_MS,
+    });
+    const readout = readoutFn({
+      residency: SWITCH_ONLY_RESIDENCY,
+      lifecycle: FULL_LIFECYCLE,
+      nodeName: NODE,
+      lastSucceededAtMs: FUTURE_SWITCH,
+      nowMs: NOW_MS,
+    });
+    expect(readout).not.toBeNull();
+    if (readout === null) return;
+    expect(readout.cooldownCharged).toEqual(
+      ["c", "d", "e", "f"].map((model) => ({ model, untilMs: NOW_MS + 60_000 })),
+    );
+    expectCooldownParity(signals, readout);
+    expect(signals.cooldownUntil?.(rankingAd("c"))).toBe(NOW_MS + 60_000);
+  });
+
+  test("RC10: a future-dated ready occupant clamps the min-residency cooldownCharged instant", () => {
+    // Kills: the readout or live hold using the raw future ready-since.
+    const residency: NodeRunResidency = { minResidencySeconds: 120 };
+    const FUTURE_LIFECYCLE: ResidencyStateRecord[] = [
+      lifecycleRow("a", "ready", GROUP, NOW_MS + 30_000),
+      lifecycleRow("c", "downloaded", GROUP),
+    ];
+    const store: ResidencyStoreSnapshot = {
+      path: "/p",
+      present: true,
+      nonterminal: [],
+      lifecycle: FUTURE_LIFECYCLE,
+    };
+    const readoutFn = rankingReadoutExport();
+    expect(typeof readoutFn).toBe("function");
+    if (readoutFn === undefined) return;
+
+    const readout = readoutFn({
+      residency,
+      lifecycle: FUTURE_LIFECYCLE,
+      nodeName: NODE,
+      nowMs: NOW_MS,
+    });
+    expect(readout).not.toBeNull();
+    if (readout === null) return;
+    expect(readout.cooldownCharged).toEqual([{ model: "c", untilMs: NOW_MS + 120_000 }]);
+
+    const { signals } = rankingMod.residencyRankingInputs({
+      residency,
+      store,
+      nodeId: NODE,
+      nodeName: NODE,
+      now: () => NOW_MS,
+    });
+    expectCooldownParity(signals, readout);
+    expect(signals.cooldownUntil?.(rankingAd("c"))).toBe(NOW_MS + 120_000);
+
+    const ranking = rankingOf(
+      buildStatus({ nodeRun: nodeRunManifest(residency), store, nowMs: NOW_MS }),
+    );
+    expect(ranking?.status).toBe("available");
+    if (ranking?.status !== "available") return;
+    expect(ranking.cooldownCharged).toEqual([{ model: "c", untilMs: NOW_MS + 120_000 }]);
+  });
 });

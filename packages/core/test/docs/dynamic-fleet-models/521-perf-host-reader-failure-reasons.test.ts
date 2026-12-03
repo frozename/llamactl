@@ -26,13 +26,22 @@ describe("#521 perf host reader failure reasons", () => {
     expect(gttReasonBody).toContain(", source: ");
     expect(gttReasonBody).toContain("usedBytes: ");
     expect(runIoPhaseBody).toContain("I/O reader failed: ");
-    expect(runMemoryPhaseBody).toContain("peak-RSS (VmHWM) reader failed: ");
+    expect(runMemoryPhaseBody).toContain("peak-RSS reader failed: ");
     expect(readerErrorBody).toContain("instanceof Error");
   });
 
-  test("guard: shipped host readers still turn a failed /proc read into null", () => {
-    expect(hostReadersBody).toContain("catch {");
-    expect(hostReadersBody).toContain("return null;");
+  test("linux host readers let a failed /proc read reject; darwin rejects a failed proc_pid_rusage call", () => {
+    const linuxPart = hostReadersBody.slice(hostReadersBody.indexOf('if (platform !== "linux")'));
+    expect(linuxPart).not.toContain("catch");
+
+    const darwinPart = hostReadersBody.slice(
+      hostReadersBody.indexOf('if (platform === "darwin")'),
+      hostReadersBody.indexOf('if (platform !== "linux")'),
+    );
+    expect(darwinPart).toContain("RUSAGE_INFO_V2) returned ");
+    expect(darwinPart).toContain("RUSAGE_INFO_V4) returned ");
+    expect(darwinPart).not.toContain("catch {");
+    expect(darwinPart).not.toContain("if (rc !== 0) return null");
   });
 
   test("doc subsection sits after the load and prefill metrics subsection", () => {
@@ -50,8 +59,8 @@ describe("#521 perf host reader failure reasons", () => {
     for (const needle of [
       "`I/O reader failed: <message>`",
       "`I/O reader returned no sample`",
-      "`peak-RSS (VmHWM) reader failed: <message>`",
-      "`peak-RSS (VmHWM) reader returned no sample`",
+      "`peak-RSS reader failed: <message>`",
+      "`peak-RSS reader returned no sample`",
       "`GTT reader failed: <message>`",
       "`GTT reader returned no sample`",
       "`GTT reader returned no sample (status: <status>)`",
@@ -76,12 +85,28 @@ describe("#521 perf host reader failure reasons", () => {
   test("doc pins the failure-semantics phrases", () => {
     for (const needle of [
       "never recorded as 0",
-      "turns a failed /proc read into null",
-      "only to an injected reader that throws",
+      "lets a failed /proc read reject with the read error",
+      "/proc text it cannot parse still resolves null",
+      "`I/O reader failed: EACCES: permission denied, open '/proc/<pid>/io'`",
       "reports an empty source",
       "status-only form",
     ]) {
       expect(sec, needle).toContain(needle);
     }
+  });
+
+  test("doc pins the darwin proc_pid_rusage failure contract", () => {
+    for (const needle of [
+      "a non-zero `proc_pid_rusage` return",
+      "`I/O reader failed: proc_pid_rusage(<pid>, RUSAGE_INFO_V2) returned <rc>`",
+      "`peak-RSS reader failed: proc_pid_rusage(<pid>, RUSAGE_INFO_V4) returned <rc>`",
+      "a throwing `proc_pid_rusage` call rejects with its own error",
+    ]) {
+      expect(sec, needle).toContain(needle);
+    }
+  });
+
+  test("doc no longer pins darwin rusage failures as null", () => {
+    expect(sec).not.toContain("into null the same way");
   });
 });

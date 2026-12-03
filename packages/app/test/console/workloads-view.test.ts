@@ -67,6 +67,7 @@ const nodeTrpcReal = { ...(await import("../../src/console/node-trpc.ts")) };
 const accessedProcedures = new Set<string>();
 const describeCalls: { input: unknown; enabled: unknown }[] = [];
 const statusCalls: unknown[] = [];
+const residencyCalls: unknown[] = [];
 const stopCalls: unknown[] = [];
 const invalidatedKeys: string[] = [];
 let queryResults: Record<string, unknown> = {};
@@ -75,6 +76,7 @@ let consoleNode = CONSOLE_NODE;
 function queryResult(procedure: string, input: unknown, enabled: unknown): Record<string, unknown> {
   if (procedure === "workloadDescribe") describeCalls.push({ input, enabled });
   if (procedure === "serverStatus") statusCalls.push(input);
+  if (procedure === "residencyStatus") residencyCalls.push(input);
   return {
     data: queryResults[procedure],
     error: null,
@@ -198,6 +200,7 @@ const ROWS: WorkloadRow[] = [
 const ALLOWED_PROCEDURES = new Set([
   "workloadList",
   "workloadDescribe",
+  "residencyStatus",
   "serverStop",
   "serverStatus",
 ]);
@@ -206,6 +209,7 @@ beforeEach(() => {
   accessedProcedures.clear();
   describeCalls.length = 0;
   statusCalls.length = 0;
+  residencyCalls.length = 0;
   stopCalls.length = 0;
   invalidatedKeys.length = 0;
   renderedButtons.length = 0;
@@ -421,6 +425,148 @@ describe("workloads view (#410 P5a-3b)", () => {
     expect(openWorkloadName(ROWS, "far", "remote1")).toBe("far");
   });
 
+  test("running process rows use coordinator loading, draining and failed states", () => {
+    queryResults["residencyStatus"] = {
+      node: "local",
+      lifecycle: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [
+          { model: "qwen", state: "warming" },
+          { model: "big", state: "ready" },
+          { model: "omlx", state: "failed" },
+        ],
+      },
+      leases: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [{ workload: "big", phase: "draining" }],
+      },
+      store: {
+        present: true,
+        scope: "serving-process",
+        nonterminal: [{ operationId: "op-switch", phase: "pending" }],
+      },
+      managed: {
+        ownerNodeId: "worker-a",
+        ledger: "available",
+        profile: { kind: "selected", profile: "interactive" },
+        budgetGiB: 24,
+        claims: [{ workload: "qwen", kind: "ModelRun", state: "resident", allocationGiB: 8 }],
+        execution: [
+          { group: "metal", executing: 1, queued: 2, oldestQueuedWaitMs: 185, fenced: true },
+        ],
+      },
+      omlxNative: {
+        scope: "serving-process",
+        workloads: [{ workload: "omlx", mode: "process-fallback" }],
+      },
+    };
+    const markup = renderView({ view: "workloads" });
+
+    expect(residencyCalls).toEqual([{ node: "local" }]);
+    expect(rowBlock(markup, "qwen")).toContain("Running");
+    expect(rowBlock(markup, "qwen")).toContain("Residency: Loading");
+    expect(rowBlock(markup, "big")).toContain("Residency: Draining");
+    expect(rowBlock(markup, "omlx")).toContain("Residency: Failed");
+    expect(rowBlock(markup, "omlx")).toContain("Whole-process mode");
+    expect(markup).toContain("op-switch");
+    expect(markup).toContain("Pending");
+    expect(markup).toContain("Profile interactive · 8.0 / 24.0 GiB · 0 pending");
+    expect(markup).toContain("metal · 1 active · 2 queued · oldest 185 ms · fenced");
+  });
+
+  test("managed claims label exact workload rows only when the ledger is available", () => {
+    const fixture = (ledger: "available" | "unavailable"): Record<string, unknown> => ({
+      node: "local",
+      lifecycle: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [
+          { model: "qwen", state: "warming" },
+          { model: "big", state: "ready" },
+        ],
+      },
+      leases: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [],
+      },
+      store: {
+        present: true,
+        scope: "serving-process",
+        nonterminal: [],
+      },
+      managed: {
+        ownerNodeId: "local",
+        ledger,
+        profile: { kind: "selected", profile: "interactive" },
+        budgetGiB: 24,
+        claims: [
+          { workload: "qwen", kind: "ModelRun", state: "resident", allocationGiB: 8 },
+          { workload: "big", kind: "ModelRun", state: "pending", allocationGiB: 4 },
+        ],
+        execution: null,
+      },
+      omlxNative: {
+        scope: "serving-process",
+        workloads: [],
+      },
+    });
+
+    queryResults["residencyStatus"] = fixture("available");
+    const availableMarkup = renderView({ view: "workloads" });
+    const qwenRow = rowBlock(availableMarkup, "qwen");
+    const bigRow = rowBlock(availableMarkup, "big");
+    const omlxRow = rowBlock(availableMarkup, "omlx");
+
+    expect(qwenRow).toContain("Residency: Loading");
+    expect(qwenRow).toContain("Managed resident · 8.0 GiB");
+    expect(bigRow).toContain("Running");
+    expect(bigRow).toContain("Managed pending · 4.0 GiB");
+    expect(omlxRow).not.toContain("Managed");
+
+    queryResults["residencyStatus"] = fixture("unavailable");
+    const unavailableMarkup = renderView({ view: "workloads" });
+
+    expect(rowBlock(unavailableMarkup, "qwen")).not.toContain("Managed resident");
+    expect(rowBlock(unavailableMarkup, "qwen")).not.toContain("Managed pending");
+    expect(rowBlock(unavailableMarkup, "big")).not.toContain("Managed resident");
+    expect(rowBlock(unavailableMarkup, "big")).not.toContain("Managed pending");
+    expect(rowBlock(unavailableMarkup, "omlx")).not.toContain("Managed resident");
+    expect(rowBlock(unavailableMarkup, "omlx")).not.toContain("Managed pending");
+    expect(unavailableMarkup).toContain("Managed residency ledger unavailable");
+  });
+
+  test("a different node’s residency snapshot cannot mark a process ready", () => {
+    queryResults["residencyStatus"] = {
+      node: "remote1",
+      lifecycle: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [{ model: "qwen", state: "ready" }],
+      },
+    };
+    const markup = renderView({ view: "workloads" });
+    expect(rowBlock(markup, "qwen")).toContain("Running");
+    expect(rowBlock(markup, "qwen")).toContain("Residency: Unknown");
+    expect(rowBlock(markup, "qwen")).not.toContain("Residency: Ready");
+  });
+
+  test("oMLX inventory is shown separately from coordinator readiness", () => {
+    queryResults["residencyStatus"] = {
+      node: "local",
+      omlxNative: {
+        scope: "serving-process",
+        workloads: [{ workload: "omlx", mode: "native", modelState: "discovered" }],
+      },
+    };
+    const row = rowBlock(renderView({ view: "workloads" }), "omlx");
+    expect(row).toContain("Native mode");
+    expect(row).toContain("Engine inventory discovered");
+    expect(row).not.toContain("Residency: Ready");
+  });
+
   test("phaseTone maps each phase bucket to its status tone", () => {
     expect(phaseTone("Running")).toBe("ok");
     expect(phaseTone("Mismatch")).toBe("warn");
@@ -471,6 +617,37 @@ describe("workloads view (#410 P5a-3b)", () => {
     expect(cardKeyIn(plainTree, "big")).toBe(workloadCardKey("big", null));
     expect(cardKeyIn(bigTree, "omlx")).toBe(cardKeyIn(qwenTree, "omlx"));
     expect(cardKeyIn(bigTree, "omlx")).toBe(workloadCardKey("omlx", null));
+  });
+
+  test("V1: active operations render independent started and last-progress ages", () => {
+    const nowMs = Date.now();
+    queryResults["residencyStatus"] = {
+      node: "local",
+      store: {
+        present: true,
+        scope: "serving-process",
+        nonterminal: [
+          {
+            operationId: "op-switch",
+            phase: "committed",
+            createdAtMs: nowMs - 5 * 3_600_000,
+            updatedAtMs: nowMs - 2 * 3_600_000,
+          },
+          { operationId: "op-old", phase: "pending" },
+        ],
+      },
+    };
+
+    const markup = renderView({ view: "workloads" });
+    const items = [...markup.matchAll(/<li>([^<]*)<\/li>/g)].map((match) => match[1] ?? "");
+    const oldItem = items.find((text) => text.includes("op-old"));
+
+    expect(items).toContain(
+      "In progress · op-switch · started 5h 0m ago · last progress 2h 0m ago",
+    );
+    expect(oldItem).toBe("Pending · op-old");
+    expect(oldItem ?? "").not.toContain("started");
+    expect(oldItem ?? "").not.toContain("last progress");
   });
 
   test("the view touches only the allowed procedures and renders no Delete or Apply actions", () => {
