@@ -564,6 +564,22 @@ export function sanitizeLibosmosGreedyBody(body: Record<string, unknown>): strin
   return rewritten;
 }
 
+// #557: the model file is resolved under the boot-env models root before
+// startModelHost saves the manifest or reaps a prior host. Asset flags are not
+// checked here; prepareLaunch keeps its own checks.
+function launchPreflightError(spec: ModelHostSpecForEngine, env: EngineBootEnv): string | null {
+  const modelsDir = env.LLAMACTL_MODELS_DIR ?? env.LLAMA_CPP_MODELS;
+  if (!modelsDir) return "libosmos requires LLAMACTL_MODELS_DIR or LLAMA_CPP_MODELS";
+  const model = spec.hostedModels[0];
+  if (model === undefined) return "hostedModels must have exactly one entry";
+  try {
+    resolveModelFile(modelsDir, model.rel);
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+  return null;
+}
+
 export const libosmosEngine: EngineAdapter = {
   name: "libosmos",
 
@@ -614,6 +630,11 @@ export const libosmosEngine: EngineAdapter = {
     const binaryError = hostBinaryError(spec.binary);
     if (binaryError !== null) return { ok: false, error: binaryError };
     return { ok: true };
+  },
+
+  preflightLaunch(spec, env) {
+    const error = launchPreflightError(spec, env);
+    return error === null ? { ok: true } : { ok: false, error };
   },
 
   prepareLaunch(spec, env) {
