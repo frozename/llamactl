@@ -302,6 +302,7 @@ function evalSandboxLaunchCatalogRel(model: string): string {
   return canon;
 }
 
+// eslint-disable-next-line sonarjs/cognitive-complexity -- #517: the per-relaunch gate re-check belongs beside the spawn loop, not in a helper
 async function runEvalRun(args: string[]): Promise<number> {
   const model = args[0];
   if (!model) {
@@ -322,11 +323,13 @@ async function runEvalRun(args: string[]): Promise<number> {
   }
 
   const gateRel = evalSandboxLaunchCatalogRel(model);
-  const refusal = exclusiveGroupLaunchRefusal({
-    id: gateRel,
-    group: evalSandboxLaunchGroup(gateRel, parsed.remoteUrl),
-    storePath: defaultResidencyStorePath(),
-  });
+  const launchRefusal = (): string | null =>
+    exclusiveGroupLaunchRefusal({
+      id: gateRel,
+      group: evalSandboxLaunchGroup(gateRel, parsed.remoteUrl),
+      storePath: defaultResidencyStorePath(),
+    });
+  const refusal = launchRefusal();
   if (refusal !== null) {
     process.stderr.write(`eval run: ${refusal}\n`);
     return 1;
@@ -354,6 +357,13 @@ async function runEvalRun(args: string[]): Promise<number> {
   const ubs: (256 | 512)[] = parsed.all ? [256, 512] : [parsed.ub];
   try {
     for (const currentUb of ubs) {
+      // #517: a sandbox eval records no residency_states row, so a group peer
+      // admitted during the -ub 256 pass must be re-checked before the -ub 512 spawn.
+      const ubRefusal = launchRefusal();
+      if (ubRefusal !== null) {
+        process.stderr.write(`eval run: ${ubRefusal}\n`);
+        return 1;
+      }
       await runSingleUb({
         model,
         node,
