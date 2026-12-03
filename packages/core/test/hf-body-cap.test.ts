@@ -5,8 +5,16 @@ import { dirname, join } from "node:path";
 
 import type { ResolvedEnv } from "../src/types.js";
 
-import { fetchModelInfo, fetchRepoTree, modelInfoCacheFile, repoTreeCacheFile } from "../src/hf.js";
 import {
+  fetchModelInfo,
+  fetchRepoTree,
+  fetchWithCache,
+  HF_FETCH_TIMEOUT_MS,
+  modelInfoCacheFile,
+  repoTreeCacheFile,
+} from "../src/hf.js";
+import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -40,6 +48,28 @@ function controlledBody(chunks: Uint8Array[]): ControlledBody {
         } else {
           controller.close();
         }
+      },
+      cancel(): void {
+        state.cancelled = true;
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return { stream, state };
+}
+
+/** A body that yields `head` and then stalls forever without closing. */
+function stalledBody(head: Uint8Array): ControlledBody {
+  const state = { cancelled: false, pulls: 0 };
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      pull(controller): Promise<void> | undefined {
+        state.pulls += 1;
+        if (state.pulls === 1) {
+          controller.enqueue(head);
+          return undefined;
+        }
+        return new Promise<void>(() => undefined);
       },
       cancel(): void {
         state.cancelled = true;
@@ -203,5 +233,86 @@ describe("HF response body bounds", () => {
     expect(result).toEqual(payload);
     const cacheFile = modelInfoCacheFile(resolved.LOCAL_AI_RUNTIME_DIR, "org/a");
     expect(readCache(cacheFile)).toBe(json);
+  });
+
+  test("the HF request deadline is 30 s", () => {
+    expect(HF_FETCH_TIMEOUT_MS).toBe(30_000);
+  });
+
+  test("a body that stalls mid-read times out, keeps the stale cache and caches nothing truncated", async () => {
+    const cacheFile = modelInfoCacheFile(resolved.LOCAL_AI_RUNTIME_DIR, "org/a");
+    const staleBody = JSON.stringify({ id: "org/a", downloads: 7 });
+    writeCache(cacheFile, staleBody, 0);
+    const body = stalledBody(encoder.encode('{"id":"org/a",'));
+    setFetchStub(() => Promise.resolve(new Response(body.stream, { status: 200 })));
+
+    const result = await fetchWithCache({
+      url: "https://huggingface.co/api/models/org/a",
+      cacheFile,
+      ttlSeconds: 1,
+      timeoutMs: 50,
+    });
+
+    expect(result).toBe(staleBody);
+    expect(readCache(cacheFile)).toBe(staleBody);
+    expect(body.state.pulls).toBeGreaterThanOrEqual(2);
+    expect(fetchInits[0]?.signal?.aborted).toBe(true);
+    expect(stderrChunks.join("")).toContain("HF fetch failed for");
+  }, 2_000);
+
+  test("a streamed body of exactly the cap is accepted and cached", async () => {
+    const cacheFile = repoTreeCacheFile(resolved.LOCAL_AI_RUNTIME_DIR, "org/a");
+    const body = controlledBody(repeatedChunks(CAP, MIB));
+    setFetchStub(() => Promise.resolve(new Response(body.stream, { status: 200 })));
+
+    const result = await fetchWithCache({
+      url: "https://huggingface.co/api/models/org/a/tree/main",
+      cacheFile,
+      ttlSeconds: 1,
+    });
+
+    expect(result?.length).toBe(CAP);
+    expect(readCache(cacheFile).length).toBe(CAP);
+    expect(body.state.cancelled).toBe(false);
+  });
+
+  test("a declared content-length of exactly the cap is accepted and cached", async () => {
+    const cacheFile = repoTreeCacheFile(resolved.LOCAL_AI_RUNTIME_DIR, "org/a");
+    const body = controlledBody(repeatedChunks(CAP, MIB));
+    setFetchStub(() =>
+      Promise.resolve(
+        new Response(body.stream, {
+          status: 200,
+          headers: { "content-length": String(CAP) },
+        }),
+      ),
+    );
+
+    const result = await fetchWithCache({
+      url: "https://huggingface.co/api/models/org/a/tree/main",
+      cacheFile,
+      ttlSeconds: 1,
+    });
+
+    expect(result?.length).toBe(CAP);
+    expect(readCache(cacheFile).length).toBe(CAP);
+    expect(body.state.pulls).toBeGreaterThan(0);
+  });
+
+  test("a 404 reply is not cached as success and its body is cancelled", async () => {
+    const cacheFile = modelInfoCacheFile(resolved.LOCAL_AI_RUNTIME_DIR, "org/missing");
+    const body = controlledBody([encoder.encode('{"error":"Repository not found"}')]);
+    setFetchStub(() => Promise.resolve(new Response(body.stream, { status: 404 })));
+
+    const result = await fetchWithCache({
+      url: "https://huggingface.co/api/models/org/missing",
+      cacheFile,
+      ttlSeconds: 1,
+    });
+
+    expect(result).toBeNull();
+    expect(existsSync(cacheFile)).toBe(false);
+    expect(body.state.cancelled).toBe(true);
+    expect(stderrChunks.join("")).toContain("HF returned status 404");
   });
 });

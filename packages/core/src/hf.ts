@@ -12,7 +12,7 @@ const DEFAULT_TTL_SECONDS = 43_200; // 12h
 // response only under this cap so a fat reply cannot balloon the CLI's memory.
 const HF_API_MAX_BODY_BYTES = 16 * 1024 * 1024;
 // #367: a hung HF request used to pin the command indefinitely.
-const HF_FETCH_TIMEOUT_MS = 30_000;
+export const HF_FETCH_TIMEOUT_MS = 30_000;
 
 /**
  * Whether HF network access is allowed. Mirrors the historical shell
@@ -114,10 +114,32 @@ function writeJsonFile(file: string, body: string): void {
   renameSync(tmp, file);
 }
 
-interface FetchWithCacheOpts {
+export interface FetchWithCacheOpts {
   url: string;
   cacheFile: string;
   ttlSeconds: number;
+  /** Overall request + body-read deadline; defaults to HF_FETCH_TIMEOUT_MS. Tests shorten it. */
+  timeoutMs?: number;
+}
+
+/** The error an aborted body read throws: the signal's own reason when it is an Error. */
+function abortError(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  return reason instanceof Error ? reason : new Error("HF response read aborted");
+}
+
+function throwIfAborted(signal: AbortSignal): void {
+  if (signal.aborted) throw abortError(signal);
+}
+
+function concatChunks(chunks: Uint8Array[], total: number): Uint8Array {
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
 }
 
 /**
@@ -146,7 +168,7 @@ async function readBodyCapped(
   if (body === null) return "";
   if (signal.aborted) {
     await body.cancel().catch(() => undefined);
-    throw new Error("HF response read aborted");
+    throw abortError(signal);
   }
 
   const reader = body.getReader();
@@ -161,6 +183,9 @@ async function readBodyCapped(
     for (;;) {
       const chunk = await reader.read();
       if (chunk.done) {
+        // An abort cancels the reader, which ends a pending read as `done`:
+        // that is a truncated body, not EOF, and must never be cached.
+        throwIfAborted(signal);
         done = true;
         break;
       }
@@ -175,13 +200,7 @@ async function readBodyCapped(
     if (!done) await reader.cancel().catch(() => undefined);
   }
 
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder().decode(bytes);
+  return new TextDecoder().decode(concatChunks(chunks, total));
 }
 
 /**
@@ -189,8 +208,12 @@ async function readBodyCapped(
  * and null on a non-2xx status (after logging it); network/read errors
  * propagate to the caller so it can fall back to a stale cache entry.
  */
-async function fetchAndCache(url: string, cacheFile: string): Promise<string | null> {
-  const signal = AbortSignal.timeout(HF_FETCH_TIMEOUT_MS);
+async function fetchAndCache(
+  url: string,
+  cacheFile: string,
+  timeoutMs: number,
+): Promise<string | null> {
+  const signal = AbortSignal.timeout(timeoutMs);
   const res = await fetch(url, {
     headers: { Accept: "application/json", "User-Agent": "llamactl" },
     signal,
@@ -227,8 +250,8 @@ async function fetchAndCache(url: string, cacheFile: string): Promise<string | n
  * Returns null when HF is disabled, the network failed, AND no cache
  * entry exists at all.
  */
-async function fetchWithCache(opts: FetchWithCacheOpts): Promise<string | null> {
-  const { url, cacheFile, ttlSeconds } = opts;
+export async function fetchWithCache(opts: FetchWithCacheOpts): Promise<string | null> {
+  const { url, cacheFile, ttlSeconds, timeoutMs = HF_FETCH_TIMEOUT_MS } = opts;
 
   if (isCacheFresh(cacheFile, ttlSeconds)) {
     const cached = readJsonFile(cacheFile);
@@ -236,7 +259,7 @@ async function fetchWithCache(opts: FetchWithCacheOpts): Promise<string | null> 
   }
 
   try {
-    const fetched = await fetchAndCache(url, cacheFile);
+    const fetched = await fetchAndCache(url, cacheFile, timeoutMs);
     if (fetched !== null) return fetched;
   } catch (err) {
     process.stderr.write(
