@@ -2472,6 +2472,12 @@ the same `perf.sqlite` as `bench schedule` suites. The run prints
 `packages/cli/src/commands/eval-perf.ts`). `--run-id <id>` overrides the
 id; otherwise it is generated from the model and the run timestamp.
 
+Part of #521. Reusing that id for the same model is refused with `eval perf: run '<id>'
+already has perf rows for model '<model>' in <db>; pass a new --run-id`
+before provenance is collected or the suite runs (`existingRunRefusal`,
+`packages/cli/src/commands/eval-perf.ts`); rows other models hold under the
+same run id are kept, and the printed table lists only the `--model` rows.
+
 Because host counters are read on this machine, `--pid` needs a loopback
 `--url` (`resolveRunInput`, `packages/cli/src/commands/eval-perf.ts`). On Linux with `--pid`,
 SSD read and write bytes come from `/proc/<pid>/io` and peak RSS comes from
