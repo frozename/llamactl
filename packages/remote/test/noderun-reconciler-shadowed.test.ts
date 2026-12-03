@@ -167,6 +167,30 @@ describe("reconcileNodeRunsOnce shadowed NodeRuns (#519)", () => {
     expect("shadowed" in result).toBe(false);
   });
 
+  test("R4: a shadowed-report read failure never fails the pass", async () => {
+    writeMacMiniFixtures(dir);
+    let calls = 0;
+
+    const result = await reconcileNodeRunsOnce({
+      workloadsDir: dir,
+      getClient: () => mockClient(),
+      getArtifactResolver: () => (): Promise<{ tarballUrl: string; sha256: string }> => {
+        throw new Error("resolver must not be called");
+      },
+      listShadowed: () => {
+        calls += 1;
+        throw new Error("EACCES: shadow read failed");
+      },
+    });
+
+    expect(calls).toBe(1);
+    expect("shadowed" in result).toBe(false);
+    expect(result.reports).toHaveLength(1);
+    expect(result.reports[0]?.name).toBe("mac-mini");
+    expect(result.reports[0]?.phase).toBe("Converged");
+    expect(result.errors).toBe(0);
+  });
+
   test("R3 guard: reconciliation leaves a shadowed duplicate byte-identical", async () => {
     writeMacMiniFixtures(dir);
     const before = readFileSync(join(dir, "mac-mini-tuning.yaml"), "utf8");

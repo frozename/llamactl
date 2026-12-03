@@ -66,9 +66,12 @@ function winsOver(candidate: NodeRunFile, current: NodeRunFile): boolean {
 // Every valid NodeRun file in `dir`, in readdir order. Non-.yaml entries,
 // non-NodeRun kinds and files that fail to read, parse or validate are skipped
 // here; `listInvalidNodeRuns` is the report for what was skipped.
-function validNodeRunFiles(dir: string): NodeRunFile[] {
+function validNodeRunFiles(
+  dir: string,
+  readEntries: (dir: string) => readonly string[] = readdirSync,
+): NodeRunFile[] {
   const files: NodeRunFile[] = [];
-  for (const entry of readdirSync(dir)) {
+  for (const entry of readEntries(dir)) {
     if (!entry.endsWith(".yaml")) continue;
     const path = join(dir, entry);
     try {
@@ -126,6 +129,12 @@ export interface ShadowedNodeRunFile {
   shadowedBy: string;
 }
 
+export interface ListShadowedNodeRunsDeps {
+  /** Lists the entry names in `dir`. Defaults to readdirSync; a test seam so the
+   *  code-unit sort is exercised against an unsorted directory order. */
+  readEntries?: (dir: string) => readonly string[];
+}
+
 /**
  * Lists every valid NodeRun file that is not the winner for its metadata.name
  * (Part of #519), sorted by file name in code-unit order. The winner is the
@@ -133,9 +142,12 @@ export interface ShadowedNodeRunFile {
  * same selection `listNodeRuns` makes — so these files carry knobs that nothing
  * ever reads. Files that fail validation are left to `listInvalidNodeRuns`.
  */
-export function listShadowedNodeRuns(dir: string = defaultNodeRunsDir()): ShadowedNodeRunFile[] {
+export function listShadowedNodeRuns(
+  dir: string = defaultNodeRunsDir(),
+  deps: ListShadowedNodeRunsDeps = {},
+): ShadowedNodeRunFile[] {
   if (!existsSync(dir)) return [];
-  const files = validNodeRunFiles(dir);
+  const files = validNodeRunFiles(dir, deps.readEntries);
   const winners = nodeRunWinners(files);
   const out: ShadowedNodeRunFile[] = [];
   for (const file of files) {

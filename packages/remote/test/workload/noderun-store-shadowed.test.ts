@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "../../src/safe-fs.js";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "../../src/safe-fs.js";
 import * as store from "../../src/workload/noderun-store.js";
 
 type ShadowedNodeRun = {
@@ -189,6 +189,22 @@ spec:
     ).toBe(
       "NodeRun file 'mac-mini-tuning.yaml' sets metadata.name 'mac-mini', which 'mac-mini.yaml' already provides: admission, the residency planner, ranking and the controller read one NodeRun per metadata.name, so this file's spec.budget, spec.residency and spec.infra are ignored; merge it into 'mac-mini.yaml' and delete it",
     );
+  });
+
+  test("S6: the report is in code-unit file order even when readdir returns another order", () => {
+    writeOtherNodeRun(dir, "a.yaml");
+    writeOtherNodeRun(dir, "m.yaml");
+    writeOtherNodeRun(dir, "z.yaml");
+    writeOtherNodeRun(dir, "B.yaml");
+    // APFS already returns sorted names, so feed a reversed order to exercise the sort.
+    const reversed = (target: string): string[] => [...readdirSync(target)].sort().reverse();
+    expect(reversed(dir)).toEqual(["z.yaml", "m.yaml", "a.yaml", "B.yaml"]);
+
+    expect(store.listShadowedNodeRuns(dir, { readEntries: reversed })).toEqual([
+      { file: "a.yaml", name: "other", shadowedBy: "B.yaml" },
+      { file: "m.yaml", name: "other", shadowedBy: "B.yaml" },
+      { file: "z.yaml", name: "other", shadowedBy: "B.yaml" },
+    ]);
   });
 
   test("S5 guard: listNodeRuns still returns only the canonical mac-mini manifest", () => {

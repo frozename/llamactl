@@ -101,6 +101,10 @@ export interface NodeRunReconcileOptions {
    *  resolveNodeIdentity is supplied. Defaults to
    *  DEFAULT_RECONCILE_NODE_CONCURRENCY. */
   nodeConcurrency?: number;
+  /** Part of #519: lists the shadowed NodeRun files in the workloads dir.
+   *  Defaults to listShadowedNodeRuns; a test seam for the advisory contract
+   *  that a read failure never fails the pass. */
+  listShadowed?: (dir: string) => ShadowedNodeRunFile[];
 }
 
 /** #221: bound node queries; leave .mutate unbounded (null) so a long infraInstall
@@ -134,7 +138,7 @@ export async function reconcileNodeRunsOnce(
   // Part of #519: advisory, so a read failure must never fail the pass.
   let shadowed: ShadowedNodeRunFile[] = [];
   try {
-    shadowed = listShadowedNodeRuns(dir);
+    shadowed = (opts.listShadowed ?? listShadowedNodeRuns)(dir);
   } catch {
     // The duplicate report is dropped; the reconcile itself still runs.
   }
