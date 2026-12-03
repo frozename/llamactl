@@ -251,3 +251,57 @@ describe("#517 admit measure model-source flag refusal", () => {
     expect(r.stderr).not.toContain("cannot carry");
   }, 20_000);
 });
+
+// Literal copy of ADMIT_MEASURE_MODEL_SOURCE_FLAGS, kept independent of the
+// source constant so deleting an entry there fails a row here. Only long
+// (--) flags accept the single-token --flag=value spelling.
+const MODEL_SOURCE_FLAG_ROWS: readonly { flag: string; equalsForm: boolean }[] = [
+  { flag: "-m", equalsForm: false },
+  { flag: "--model", equalsForm: true },
+  { flag: "-mu", equalsForm: false },
+  { flag: "--model-url", equalsForm: true },
+  { flag: "-hf", equalsForm: false },
+  { flag: "-hfr", equalsForm: false },
+  { flag: "--hf-repo", equalsForm: true },
+  { flag: "-dr", equalsForm: false },
+  { flag: "--docker-repo", equalsForm: true },
+];
+
+interface ModelSourceCase {
+  label: string;
+  flag: string;
+  extraArgs: string[];
+}
+
+const MODEL_SOURCE_CASES: ModelSourceCase[] = [
+  ...MODEL_SOURCE_FLAG_ROWS.map(({ flag }) => ({
+    label: `${flag} value`,
+    flag,
+    extraArgs: [flag, "/x/other.gguf"],
+  })),
+  ...MODEL_SOURCE_FLAG_ROWS.filter(({ equalsForm }) => equalsForm).map(({ flag }) => ({
+    label: `${flag}=value`,
+    flag,
+    extraArgs: [`${flag}=/x/other.gguf`],
+  })),
+];
+
+describe("#517 admit measure refuses every model-source flag", () => {
+  // Kills: dropping any entry from ADMIT_MEASURE_MODEL_SOURCE_FLAGS — that
+  // flag would reach the sandbox launch and override spec.target.
+  test.each(MODEL_SOURCE_CASES)(
+    "T: $label refuses before any spawn",
+    async ({ label, flag, extraArgs }: ModelSourceCase) => {
+      const yamlPath = join(yamlDir, `t-${label.replaceAll(/[^A-Za-z0-9]+/g, "_")}.yaml`);
+      writeFileSync(yamlPath, buildWorkloadYaml(extraArgs));
+      const port = await freePort();
+      const r = runMeasure(yamlPath, port);
+      expect(r.error).toBeUndefined();
+      expect(r.status).toBe(2);
+      expect(r.stderr).toContain(`ModelRun spec.extraArgs cannot carry ${flag};`);
+      expect(existsSync(markerPath)).toBe(false);
+      expect(existsSync(cachePath)).toBe(false);
+    },
+    20_000,
+  );
+});
