@@ -16,7 +16,13 @@ import {
   type NodeRunInfraClient,
 } from "./noderun-apply.js";
 import { nodeRunInertKnobWarnings, nodeRunKnobScopeMismatch } from "./noderun-schema.js";
-import { defaultNodeRunsDir, listNodeRuns, saveNodeRun } from "./noderun-store.js";
+import {
+  defaultNodeRunsDir,
+  listNodeRuns,
+  listShadowedNodeRuns,
+  saveNodeRun,
+  type ShadowedNodeRunFile,
+} from "./noderun-store.js";
 
 /**
  * Single-pass NodeRun reconciliation. Iterates every persisted
@@ -56,6 +62,11 @@ export interface NodeRunReconcileReport {
 export interface NodeRunReconcileResult {
   reports: NodeRunReconcileReport[];
   errors: number;
+  /** Part of #519: advisory only — the valid NodeRun files that are shadowed by a
+   *  same-`metadata.name` winner, so their knobs are never read. Omitted when there
+   *  are none, never counted in `errors`, and independent of `opts.filter`: the
+   *  report describes the directory, not the manifests this pass reconciled. */
+  shadowed?: ShadowedNodeRunFile[];
 }
 
 export interface NodeRunReconcileOptions {
@@ -120,6 +131,13 @@ export async function reconcileNodeRunsOnce(
 ): Promise<NodeRunReconcileResult> {
   const dir = opts.workloadsDir ?? defaultNodeRunsDir();
   const manifests = listNodeRuns(dir);
+  // Part of #519: advisory, so a read failure must never fail the pass.
+  let shadowed: ShadowedNodeRunFile[] = [];
+  try {
+    shadowed = listShadowedNodeRuns(dir);
+  } catch {
+    // The duplicate report is dropped; the reconcile itself still runs.
+  }
   const filtered = opts.filter ? manifests.filter(opts.filter) : manifests;
   // One pass state per call: after a node's first timeout, its later NodeRuns in this
   // pass fail fast with NodeRpcSkippedError. The next pass tries the node again.
@@ -187,5 +205,6 @@ export async function reconcileNodeRunsOnce(
   return {
     reports: slotReports.flat(),
     errors: slotErrors.reduce((sum, count) => sum + count, 0),
+    ...(shadowed.length > 0 ? { shadowed } : {}),
   };
 }

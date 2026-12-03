@@ -63,16 +63,11 @@ function winsOver(candidate: NodeRunFile, current: NodeRunFile): boolean {
   return candidate.entry < current.entry;
 }
 
-/**
- * Lists the NodeRun manifests in `dir`, one per metadata.name (Part of #519).
- * The residency knobs and the node budget are keyed by metadata.name, so a
- * duplicate-named file is shadowed by the canonical `<name>.yaml` (or,
- * when that is absent, by the lowest file name) and the reconciler therefore
- * never saves a shadowed copy over the canonical file.
- */
-export function listNodeRuns(dir: string = defaultNodeRunsDir()): NodeRun[] {
-  if (!existsSync(dir)) return [];
-  const winners = new Map<string, NodeRunFile>();
+// Every valid NodeRun file in `dir`, in readdir order. Non-.yaml entries,
+// non-NodeRun kinds and files that fail to read, parse or validate are skipped
+// here; `listInvalidNodeRuns` is the report for what was skipped.
+function validNodeRunFiles(dir: string): NodeRunFile[] {
+  const files: NodeRunFile[] = [];
   for (const entry of readdirSync(dir)) {
     if (!entry.endsWith(".yaml")) continue;
     const path = join(dir, entry);
@@ -80,21 +75,82 @@ export function listNodeRuns(dir: string = defaultNodeRunsDir()): NodeRun[] {
       const raw = readFileSync(path, "utf8");
       const parsed = parseYaml(raw) as { kind?: string } | null;
       if (parsed?.kind !== "NodeRun") continue;
-      const candidate: NodeRunFile = { entry, manifest: NodeRunSchema.parse(parsed) };
-      const current = winners.get(candidate.manifest.metadata.name);
-      if (current === undefined || winsOver(candidate, current)) {
-        winners.set(candidate.manifest.metadata.name, candidate);
-      }
+      files.push({ entry, manifest: NodeRunSchema.parse(parsed) });
     } catch {
       // Skip malformed / wrong-kind files silently — `apply`-time
       // validation surfaces real errors there; see `listInvalidNodeRuns`
       // for a report of what was skipped.
     }
   }
+  return files;
+}
+
+function nodeRunWinners(files: readonly NodeRunFile[]): Map<string, NodeRunFile> {
+  const winners = new Map<string, NodeRunFile>();
+  for (const candidate of files) {
+    const current = winners.get(candidate.manifest.metadata.name);
+    if (current === undefined || winsOver(candidate, current)) {
+      winners.set(candidate.manifest.metadata.name, candidate);
+    }
+  }
+  return winners;
+}
+
+// Code-unit order (`<`), the same comparison winsOver uses, so the report is
+// independent of locale and readdir order.
+function byCodeUnit(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+/**
+ * Lists the NodeRun manifests in `dir`, one per metadata.name (Part of #519).
+ * The residency knobs and the node budget are keyed by metadata.name, so a
+ * duplicate-named file is shadowed by the canonical `<name>.yaml` (or,
+ * when that is absent, by the lowest file name) and the reconciler therefore
+ * never saves a shadowed copy over the canonical file. `listShadowedNodeRuns`
+ * reports the duplicates this function leaves out.
+ */
+export function listNodeRuns(dir: string = defaultNodeRunsDir()): NodeRun[] {
+  if (!existsSync(dir)) return [];
   const out: NodeRun[] = [];
-  for (const file of winners.values()) out.push(file.manifest);
+  for (const file of nodeRunWinners(validNodeRunFiles(dir)).values()) out.push(file.manifest);
   out.sort((a, b) => a.metadata.name.localeCompare(b.metadata.name));
   return out;
+}
+
+export interface ShadowedNodeRunFile {
+  file: string;
+  name: string;
+  shadowedBy: string;
+}
+
+/**
+ * Lists every valid NodeRun file that is not the winner for its metadata.name
+ * (Part of #519), sorted by file name in code-unit order. The winner is the
+ * canonical `<name>.yaml`, or the lowest file name when that is absent — the
+ * same selection `listNodeRuns` makes — so these files carry knobs that nothing
+ * ever reads. Files that fail validation are left to `listInvalidNodeRuns`.
+ */
+export function listShadowedNodeRuns(dir: string = defaultNodeRunsDir()): ShadowedNodeRunFile[] {
+  if (!existsSync(dir)) return [];
+  const files = validNodeRunFiles(dir);
+  const winners = nodeRunWinners(files);
+  const out: ShadowedNodeRunFile[] = [];
+  for (const file of files) {
+    const name = file.manifest.metadata.name;
+    const winner = winners.get(name);
+    if (winner === undefined || winner.entry === file.entry) continue;
+    out.push({ file: file.entry, name, shadowedBy: winner.entry });
+  }
+  out.sort((a, b) => byCodeUnit(a.file, b.file));
+  return out;
+}
+
+/** The operator-facing remedy for a shadowed NodeRun file (Part of #519). */
+export function shadowedNodeRunWarning(s: ShadowedNodeRunFile): string {
+  return `NodeRun file '${s.file}' sets metadata.name '${s.name}', which '${s.shadowedBy}' already provides: admission, the residency planner, ranking and the controller read one NodeRun per metadata.name, so this file's spec.budget, spec.residency and spec.infra are ignored; merge it into '${s.shadowedBy}' and delete it`;
 }
 
 /**
