@@ -149,6 +149,32 @@ function emptyWorkloadsManifestYaml(): string {
   });
 }
 
+function collidingNamesManifestYaml(): string {
+  return stringifyYaml({
+    apiVersion: "llamactl/v1",
+    kind: "Composite",
+    metadata: { name: "q518-collide" },
+    spec: {
+      services: [
+        {
+          kind: "chroma",
+          name: "gpu-a",
+          node: "local",
+          runtime: "docker",
+          port: 8001,
+          image: { repository: "chromadb/chroma", tag: "1.5.8" },
+        },
+      ],
+      workloads: [workload("gpu-a", { kind: "rel", value: REL_EXP })],
+      ragNodes: [],
+      gateways: [],
+      pipelines: [],
+      dependencies: [],
+      onFailure: "rollback",
+    },
+  });
+}
+
 function writePin(rel: string, stage: "degraded" | "production"): void {
   qualificationOverrides.writeQualificationOverride(join(tmp, "qualification-overrides.tsv"), {
     rel,
@@ -241,5 +267,14 @@ describe("composite apply --dry-run qualification suffixes (#518)", () => {
     expect(withOverrides.stdout).toBe(withoutOverrides.stdout);
     expect(withoutOverrides.stdout).not.toContain("qualification=");
     expect(withOverrides.stdout).not.toContain("qualification=");
+  });
+
+  test("G4: a non-workload component sharing a flagged workload's name stays unsuffixed", async () => {
+    const res = await applyDryRun(collidingNamesManifestYaml());
+
+    expect(res.code).toBe(0);
+    expect(res.stdout).toMatch(/\d+\. workload\/gpu-a qualification=experimental\n/);
+    expect(res.stdout).toMatch(/\d+\. service\/gpu-a\n/);
+    expect(res.stdout).not.toContain("service/gpu-a qualification");
   });
 });
