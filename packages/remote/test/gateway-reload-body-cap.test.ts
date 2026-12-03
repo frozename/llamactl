@@ -18,9 +18,12 @@ import { siriusHandler } from "../src/workload/gateway-handlers/sirius.js";
 
 const LARGE_BODY_BYTES = 16 * 1024 * 1024;
 const CHUNK_BYTES = 1024;
+// The intended preview cap, as a literal so that raising the exported
+// constant fails the pin test below instead of loosening every bound.
+const INTENDED_PREVIEW_MAX_BYTES = 4096;
 // The reader may overshoot the cap by the last chunk it read, and the stream
 // may have queued one more chunk ahead of the reader (highWaterMark 1).
-const MAX_PULLED_BYTES = GATEWAY_RELOAD_ERROR_PREVIEW_MAX_BYTES + 2 * CHUNK_BYTES;
+const MAX_PULLED_BYTES = INTENDED_PREVIEW_MAX_BYTES + 2 * CHUNK_BYTES;
 // Odd-sized prefix chunks split two-byte UTF-8 sequences across reads.
 const PREFIX_CHUNK_BYTES = 3;
 
@@ -211,6 +214,10 @@ function expectFailedPreview(
 }
 
 describe("gateway reload response body caps (#367)", () => {
+  test("error preview cap stays at 4096 bytes", () => {
+    expect(GATEWAY_RELOAD_ERROR_PREVIEW_MAX_BYTES).toBe(INTENDED_PREVIEW_MAX_BYTES);
+  });
+
   test("sirius non-2xx reload reads a bounded preview and cancels the remainder", async () => {
     seedKubeconfig();
     seedSiriusProviders();
