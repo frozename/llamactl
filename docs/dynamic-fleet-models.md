@@ -1300,7 +1300,7 @@ its output unchanged. Its stage is also read from this node's catalog and overri
 a workload on another node.
 
 The flag is a signal only: in both commands it never changes routing, row order, the exit code
-or any file. `get workloads --help` and `describe workload --help` describe it.
+or any file. `get workloads --help` and `describe workload <name> --help` describe it; a bare `describe workload --help` reads `--help` as the workload name and is refused (see [Arguments and refusals for get workloads and describe workload](#arguments-and-refusals-for-get-workloads-and-describe-workload)).
 Coverage: `packages/cli/test/workload-get-qualification.test.ts` and
 `packages/cli/test/workload-describe-qualification.test.ts`.
 
@@ -2101,6 +2101,63 @@ residency lease registry installed; nothing to fence`, stops nothing
 
 Never run two group members at once, given the two-process race in
 the guard.
+
+### Arguments and refusals for get workloads and describe workload
+
+Part of #522. `packages/cli/src/commands/workload.ts` implements both argument
+parsers and the output contract, `packages/remote/src/workload/store.ts` resolves
+workload names to manifest files, and `packages/cli/src/dispatcher.ts` removes the
+global flags before either command runs.
+
+`get workloads` usage is `llamactl get workloads [--json]`; `get workload` is
+accepted too. `runGet` scans every argument after the subcommand left to right
+before it checks the subcommand. `--json` selects JSON. `-h` or `--help` prints
+the usage on stdout and exits 0. Any other argument prints
+`get: unknown argument <arg>` on stderr and exits 1, and the earlier bad argument
+wins. A missing or unknown subcommand prints the usage on stderr and exits 1.
+That includes `llamactl get --help`, where `--help` is the subcommand, so
+`llamactl get --help` prints the usage on stderr and exits 1. Because arguments
+are scanned first, `llamactl get bogus --help` prints the usage on stdout and
+exits 0; it still prints help rather than rejecting the unknown subcommand.
+`get noderuns` is a separate listing. Once dispatch reaches the workload listing,
+`get workloads` exits 0 even when a row reads `Unreachable`.
+
+`describe workload` usage is `llamactl describe workload <name> [--json]`, and
+`describe workloads` is accepted too. `runDescribe` takes the first two arguments
+as kind and name, and `parseDescribeArgs` parses only what follows the name. It
+reads `--json`, prints the usage on stdout with exit 0 for `-h` or `--help`, and
+refuses anything else, including a second positional, with
+`describe: unknown argument <arg>` on stderr and exit 1. Argument parsing runs
+before the kind check. Thus `describe workload <name> --help` prints the usage
+even when `<name>` does not exist. A bare `describe workload --help` reads
+`--help` as the name and exits 1 with
+`describe: workload manifest not found: <workloads-dir>/--help.yaml`.
+`describe workload --json <name>` takes `--json` as the name and refuses `<name>`
+with `describe: unknown argument <name>`; put the flag after the name. A missing
+or unknown kind, or a missing name, prints the usage on stderr and exits 1. That
+includes `llamactl describe --help`.
+
+The manifest is `<name>.yaml` under `LLAMACTL_WORKLOADS_DIR`, or under `workloads`
+in the llamactl home when the variable is unset. ModelHosts share that directory.
+An absent file is refused as `describe: workload manifest not found: <path>`, with
+the absolute path. A name that resolves outside the directory, such as
+`describe workload sub/../../x`, is refused as
+`describe: workload path escapes workloads dir: <path> not within <dir>`. A
+manifest that fails schema parsing is refused with `describe: ` plus the parser
+message.
+
+When the live node query fails or misses its deadline, describe still exits 0 even
+when the engine state cannot be learned. The failure appears as an `"error"` object
+under `LiveStatus:` (`liveStatus` in --json), for example
+`node '<node>' did not answer within <ms> ms`. --json prints
+`{ manifest, liveStatus }` plus `qualificationStage` when flagged. A ModelHost
+whose `spec.node` is not local also carries `controllerHistory`. An exit 0
+therefore never proves the engine is down. Step 7's `LiveStatus` reading still
+applies.
+
+`extractGlobalFlags` removes `--node`, `--context` and `--cluster-config` before
+either command runs. `--node` neither filters the rows nor is refused, and each
+row is still queried on its manifest's `spec.node`.
 
 ## Download, checksum and rollback
 
