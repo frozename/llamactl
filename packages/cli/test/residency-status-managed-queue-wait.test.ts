@@ -95,7 +95,7 @@ describe("llamactl residency status managed queue wait", () => {
   });
 
   test("G2: invalid oldest queued waits render like an absent field", () => {
-    for (const oldestQueuedWaitMs of [-1, Number.NaN]) {
+    for (const oldestQueuedWaitMs of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
       const out = render(
         withExecution([
           { group: "metal", executing: 1, queued: 2, oldestQueuedWaitMs, fenced: true },
@@ -104,6 +104,7 @@ describe("llamactl residency status managed queue wait", () => {
 
       expect(groupLine(out, "metal")).toBe("  metal  1 active  2 queued  fenced");
       expect(out.split("\n").some((line) => line.includes("oldest"))).toBe(false);
+      expect(out).not.toContain("Infinity");
     }
   });
 
