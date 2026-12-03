@@ -146,6 +146,21 @@ export function residencyOperationProgress(
   return parts.length > 0 ? ` · ${parts.join(" · ")}` : "";
 }
 
+// Part of #284: the managed owner's ledger claim for this exact workload,
+// shown beside the serving-process lifecycle label so a Running PID is not
+// read as resident. Null when there is no managed section, the ledger is
+// unavailable (the overview already says so) or there is no claim.
+export function workloadManagedClaimOf(
+  status: WorkloadResidencyStatus | undefined,
+  workload: string,
+): string | null {
+  const managed = status?.managed;
+  if (managed?.ledger !== "available") return null;
+  const claim = managed.claims.find((entry) => entry.workload === workload);
+  if (claim === undefined) return null;
+  return `Managed ${claim.state} · ${claim.allocationGiB.toFixed(1)} GiB`;
+}
+
 export function workloadResidencyOf(
   status: WorkloadResidencyStatus | undefined,
   workload: string,
