@@ -13,6 +13,7 @@
  * Without --models, lists every model present in the DB. Without
  * --workloads, lists every workload. Without --all-runs, picks the
  * latest run per (model, workload).
+ * Flags take `--flag value` or `--flag=value`.
  */
 
 import { Database, type SQLQueryBindings } from "bun:sqlite";
@@ -43,15 +44,70 @@ export interface Cell {
   started_at: string;
 }
 
+const MATRIX_DIFF_VALUED_FLAGS = new Set(["--db", "--models", "--workloads", "--format"]);
+const MATRIX_DIFF_BOOLEAN_FLAGS = new Set(["--all-runs"]);
+
+function readMatrixDiffFlag(
+  argv: string[],
+  index: number,
+): { name: string; value: string | true; next: number } {
+  const tok = argv[index] ?? "";
+  if (!tok.startsWith("--")) {
+    throw new Error(`unexpected argument '${tok}'`);
+  }
+  const eq = tok.indexOf("=");
+  const name = eq === -1 ? tok : tok.slice(0, eq);
+  const valued = MATRIX_DIFF_VALUED_FLAGS.has(name);
+  if (!valued && !MATRIX_DIFF_BOOLEAN_FLAGS.has(name)) {
+    throw new Error(`unknown flag '${tok}'`);
+  }
+  if (!valued) {
+    if (eq !== -1) {
+      throw new Error(`${name} takes no value`);
+    }
+    return { name, value: true, next: index + 1 };
+  }
+  // An inline value may legitimately start with "--"; only the separate-token
+  // form reads a leading "--" as "the value was never given".
+  if (eq === -1) {
+    const value = argv[index + 1];
+    if (value === undefined || value === "" || value.startsWith("--")) {
+      throw new Error(`missing value for ${name}`);
+    }
+    return { name, value, next: index + 2 };
+  }
+  const inline = tok.slice(eq + 1);
+  if (inline === "") {
+    throw new Error(`missing value for ${name}`);
+  }
+  return { name, value: inline, next: index + 1 };
+}
+
+function parseMatrixDiffFlags(argv: string[]): Map<string, string | true> {
+  const flags = new Map<string, string | true>();
+  let i = 0;
+  while (i < argv.length) {
+    const { name, value, next } = readMatrixDiffFlag(argv, i);
+    if (flags.has(name)) {
+      throw new Error(`${name} given more than once`);
+    }
+    flags.set(name, value);
+    i = next;
+  }
+  return flags;
+}
+
+function matrixDiffStringFlag(flags: Map<string, string | true>, name: string): string | undefined {
+  const value = flags.get(name);
+  return typeof value === "string" ? value : undefined;
+}
+
 export function parseArgs(argv: string[]): DiffArgs {
-  const readArg = (flag: string): string | undefined => {
-    const index = argv.indexOf(flag);
-    return index >= 0 ? argv[index + 1] : undefined;
-  };
-  const db = readArg("--db") ?? "packages/eval/results/matrix.db";
-  const modelsRaw = readArg("--models");
-  const workloadsRaw = readArg("--workloads");
-  const formatRaw = readArg("--format") ?? "md";
+  const flags = parseMatrixDiffFlags(argv);
+  const db = matrixDiffStringFlag(flags, "--db") ?? "packages/eval/results/matrix.db";
+  const modelsRaw = matrixDiffStringFlag(flags, "--models");
+  const workloadsRaw = matrixDiffStringFlag(flags, "--workloads");
+  const formatRaw = matrixDiffStringFlag(flags, "--format") ?? "md";
   if (formatRaw !== "md" && formatRaw !== "csv" && formatRaw !== "json") {
     throw new Error(`--format must be md|csv|json, got: ${formatRaw}`);
   }
@@ -72,7 +128,7 @@ export function parseArgs(argv: string[]): DiffArgs {
     ...(models !== undefined ? { models } : {}),
     ...(workloads !== undefined ? { workloads } : {}),
     format: formatRaw,
-    allRuns: argv.includes("--all-runs"),
+    allRuns: flags.has("--all-runs"),
   };
 }
 

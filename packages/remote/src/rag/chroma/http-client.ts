@@ -31,6 +31,19 @@ export const CHROMA_DEFAULT_TENANT = "default_tenant";
 export const CHROMA_DEFAULT_DATABASE = "default_database";
 
 /**
+ * A control-plane client must never buffer an unbounded Chroma body. This
+ * cap matches the agent's 32 MiB RAG chat body cap. Part of #367.
+ */
+export const CHROMA_HTTP_MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Cap on the error-body read behind `safeErrorSnippet` — an error body only
+ * ever contributes one short operator-facing line, so it stays well under the
+ * response cap. Part of #367.
+ */
+export const CHROMA_HTTP_MAX_ERROR_BYTES = 64 * 1024;
+
+/**
  * Shape of the `POST /collections` response. Only `id` + `name` are
  * load-bearing for the adapter; the rest passes through and is
  * exposed on `listCollections()` when operators want more detail.
@@ -211,11 +224,15 @@ export class HttpChromaClient {
       );
     }
     if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
       throw new RagError(
         statusToCode(res.status),
         `chroma http: heartbeat returned ${String(res.status)} at ${this.baseUrl}`,
       );
     }
+    // The heartbeat payload is unused; release the body instead of leaving
+    // the connection (and its buffers) attached to the response.
+    await res.body?.cancel().catch(() => undefined);
   }
 
   /**
@@ -357,7 +374,14 @@ export class HttpChromaClient {
     }
     // Empty 2xx (some chroma responses are `{}` — upsert, delete) are
     // valid. Parse leniently.
-    const text = await res.text();
+    const capped = await readCappedText(res, CHROMA_HTTP_MAX_RESPONSE_BYTES, false);
+    if (capped.kind === "too-large") {
+      throw new RagError(
+        "invalid-response",
+        `chroma http: ${method} ${path} response exceeds ${String(CHROMA_HTTP_MAX_RESPONSE_BYTES)} bytes`,
+      );
+    }
+    const text = capped.text;
     if (text.length === 0) return undefined as T;
     try {
       return JSON.parse(text) as T;
@@ -371,9 +395,72 @@ export class HttpChromaClient {
   }
 }
 
+// Check the advertised size first so an over-cap body is refused without pulling a byte.
+function declaredOverCap(res: Response, maxBytes: number): boolean {
+  const declared = res.headers.get("content-length");
+  if (declared === null) return false;
+  const bytes = Number(declared);
+  return Number.isFinite(bytes) && bytes > maxBytes;
+}
+
+/**
+ * Outcome of a capped body read: either the text (possibly truncated to the
+ * cap) or a verdict that the body is larger than the cap and was released
+ * unread.
+ */
+type CappedText = { kind: "ok"; text: string } | { kind: "too-large" };
+
+/**
+ * Read a response body without ever buffering more than `maxBytes` (#367).
+ *
+ * A declared `content-length` over the cap rejects the body before a single
+ * byte is pulled; otherwise the body is streamed chunk by chunk and the
+ * running byte count enforces the cap mid-flight. Past the cap we either
+ * report `too-large` (`truncate` false) or hand back the prefix (`truncate`
+ * true) — in both cases the reader is cancelled so the socket stops producing.
+ */
+async function readCappedText(
+  res: Response,
+  maxBytes: number,
+  truncate: boolean,
+): Promise<CappedText> {
+  if (res.body === null) return { kind: "ok", text: "" };
+
+  if (declaredOverCap(res, maxBytes)) {
+    await res.body.cancel().catch(() => undefined);
+    return { kind: "too-large" };
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let seen = 0;
+  let text = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!truncate && seen + value.byteLength > maxBytes) {
+        return { kind: "too-large" };
+      }
+      const room = Math.max(0, maxBytes - seen);
+      if (value.byteLength > room) {
+        text += decoder.decode(value.subarray(0, room));
+        return { kind: "ok", text };
+      }
+      text += decoder.decode(value, { stream: true });
+      seen += value.byteLength;
+    }
+    text += decoder.decode();
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  return { kind: "ok", text };
+}
+
 async function safeErrorSnippet(res: Response): Promise<string> {
   try {
-    const text = await res.text();
+    const capped = await readCappedText(res, CHROMA_HTTP_MAX_ERROR_BYTES, true);
+    const text = capped.kind === "too-large" ? "" : capped.text;
     if (!text) return "";
     // Chroma's error envelope: `{"error":"ChromaError","message":"..."}`.
     try {
