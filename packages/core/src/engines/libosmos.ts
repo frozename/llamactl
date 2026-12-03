@@ -9,9 +9,11 @@
 // osmos-api binds IPv4 via inet_pton, and llamactl's state validator and
 // bind gate accept no other IPv4 loopback. Asset flags (--picks, --dspark)
 // must name existing paths inside the models dir (or absolute paths), and a
-// flag token is never taken as a flag value. --budget takes a plain positive
-// decimal GiB value or "auto", with no hex, exponent, sign, leading zero or
-// surrounding whitespace, the same strictness as the integer flags. A declared
+// flag token is never taken as a flag value. --picks must be a regular file
+// and --dspark a directory, both checked at launch with symlinks followed.
+// --budget takes a plain positive decimal GiB value or "auto", with no hex,
+// exponent, sign, leading zero or surrounding whitespace, the same
+// strictness as the integer flags. A declared
 // readiness may only add conditions to the built-in GET /health 200
 // {"status":"ok"} gate, never replace it with an earlier or weaker signal.
 // A split model's rel must name its -00001-of-N first shard. The hosted
@@ -386,6 +388,17 @@ function validateArgsAndReadiness(
   return { ok: true };
 }
 
+function assetKindError(flag: string, resolved: string, value: string): string | null {
+  const stats = statSync(resolved);
+  if (flag === "--picks" && !stats.isFile()) {
+    return `libosmos requires --picks to be a regular file (osmos-serve reads it as a ranking file): ${value}`;
+  }
+  if (flag === "--dspark" && !stats.isDirectory()) {
+    return `libosmos requires --dspark to be a directory (osmos-serve loads the drafter from a directory): ${value}`;
+  }
+  return null;
+}
+
 function resolveAssetPath(modelsDir: string, value: string, flag: string): string {
   const root = resolve(modelsDir);
   const absolute = isAbsolute(value);
@@ -393,12 +406,15 @@ function resolveAssetPath(modelsDir: string, value: string, flag: string): strin
   if (!absolute && !resolved.startsWith(`${root}${sep}`)) {
     throw new Error(`${flag} path escapes models dir: ${value}`);
   }
-  // A picks map or a DSpark drafter directory that is not there yet would
-  // otherwise boot osmos-api into a startup failure; a directory is legal
-  // because the shipped drafter assets are directories.
+  // osmos-api 934b51b9 include/osmos/run/engine.h OsmosOptions and
+  // tools/serve/main.c use --picks as a ranking file and --dspark as the
+  // drafter directory; either asset missing or of the wrong kind would
+  // otherwise boot osmos-api into a startup failure.
   if (!existsSync(resolved)) {
     throw new Error(`libosmos requires an existing ${flag} path: ${value}`);
   }
+  const kindError = assetKindError(flag, resolved, value);
+  if (kindError !== null) throw new Error(kindError);
   return resolved;
 }
 
