@@ -30,6 +30,9 @@ export interface PerfSuiteLoadHooks {
    *  starts, e.g. to tear the cold boot down, so load_warm_ms brackets only
    *  the warm model-load window. A throw records load_warm_ms as failed. */
   beforeWarm?: () => void | Promise<void>;
+  /** Timed as load_warm_ms, but recorded `unavailable` when the cold load
+   *  before it threw: a relaunch that follows a failed cold boot is not a
+   *  warm load (#521). */
   warm?: () => void | Promise<void>;
 }
 
@@ -70,7 +73,8 @@ interface PerfSuiteRun {
   readonly concurrencyWords: number;
   readonly rows: PerfRunRow[];
   record(name: string, metric: MetricValue): void;
-  step(names: readonly string[], fn: () => Promise<void>): Promise<void>;
+  /** Returns the caught error message, or undefined when fn resolved. */
+  step(names: readonly string[], fn: () => Promise<void>): Promise<string | undefined>;
   sampleIo(): Promise<IoSample>;
   sampleIoReason(): string | undefined;
   /** Fold one GTT sample into the in-memory peak (recorded once, at the end). */
@@ -148,9 +152,13 @@ function createPerfSuiteRun(db: Database, opts: PerfSuiteOptions): PerfSuiteRun 
     recorded.add(name);
   };
 
-  const step = async (names: readonly string[], fn: () => Promise<void>): Promise<void> => {
+  const step = async (
+    names: readonly string[],
+    fn: () => Promise<void>,
+  ): Promise<string | undefined> => {
     try {
       await fn();
+      return undefined;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       for (const name of names) {
@@ -158,6 +166,7 @@ function createPerfSuiteRun(db: Database, opts: PerfSuiteOptions): PerfSuiteRun 
           record(name, unavailableMetric(`${name} failed: ${message}`));
         }
       }
+      return message;
     }
   };
 
@@ -202,8 +211,9 @@ async function runLoadHook(
   run: PerfSuiteRun,
   hookName: "cold" | "warm",
   metricName: string,
-): Promise<void> {
-  await run.step([metricName], async () => {
+  coldFailure?: string,
+): Promise<string | undefined> {
+  return await run.step([metricName], async () => {
     const hook = run.opts.load?.[hookName];
     if (hook === undefined) {
       run.record(
@@ -218,6 +228,18 @@ async function runLoadHook(
     if (prepare !== undefined) await prepare();
     const t0 = run.clock.now();
     await hook();
+    // A warm hook that follows a failed cold load relaunches the engine from
+    // scratch, so its time brackets cold work: keep it out of load_warm_ms
+    // but still let the hook serve the rest of the suite (#521).
+    if (coldFailure !== undefined) {
+      run.record(
+        metricName,
+        unavailableMetric(
+          `${metricName} is not a warm load: the cold load before it failed: ${coldFailure}`,
+        ),
+      );
+      return;
+    }
     const elapsed = run.clock.now() - t0;
     run.record(
       metricName,
@@ -229,8 +251,8 @@ async function runLoadHook(
 }
 
 async function runLoadPhase(run: PerfSuiteRun): Promise<void> {
-  await runLoadHook(run, "cold", "load_cold_ms");
-  await runLoadHook(run, "warm", "load_warm_ms");
+  const coldFailure = await runLoadHook(run, "cold", "load_cold_ms");
+  await runLoadHook(run, "warm", "load_warm_ms", coldFailure);
   run.observeGtt(await readPeakGtt(run.opts.readers, run.opts.readerReasons));
 }
 
