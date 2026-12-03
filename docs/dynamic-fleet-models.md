@@ -3603,6 +3603,80 @@ rate with a reason. This measures host-wide swap traffic in page bytes.
 The existing pressure thresholds and routing decisions keep their existing
 inputs.
 
+### Running the eval matrix for an arm
+
+Run the matrix from the repo root with
+`bun packages/eval/src/matrix/cli.ts --models <json> --workloads <names>`. The
+optional flags are `--out-db <path>`, `--concurrency <n>`,
+`--report md|csv|both`, `--report-out <path>`, `--run-id <id>`,
+`--report-all-runs` and `--corpus-override workload=path[,...]` (`parseArgs`,
+`packages/eval/src/matrix/cli.ts`).
+
+`--out-db` defaults to `packages/eval/results/matrix.db`, and that path is
+relative to the working directory, so the same command run from another
+directory writes a different db. `--concurrency` defaults to 1, and an empty
+value also falls back to 1. Its value is read with
+`Number.parseInt(value, 10)`, which keeps the leading integer and drops the
+rest, so `2.5` runs as 2 and `3x` runs as 3; the run refuses when that leading
+integer is missing or outside 1 to 8. `--workloads` is a comma-separated list of known names
+(`getKnownWorkloads`): `code-humaneval`, `code-mbpp`, `kv-warm-bench`,
+`memory-efficacy-binary`, `memory-efficacy-4way`,
+`memory-efficacy-4way-balanced`, `memory-recall`, `project-brief-gen`,
+`reasoning-arc`, `reasoning-gsm8k`, `reasoning-mmlu-pro`,
+`task-refiner-rubric`, `tool-call-grammar`.
+`--run-id <id>` names the run; without it the id is the start time in ISO form
+plus 8 hex characters (`runMatrix`, `packages/eval/src/matrix/runner.ts`).
+
+Each refusal prints the error message on stderr and exits 1, and the order
+below is the order the checks run. `parseArgs` runs first: it refuses
+`unknown report format: <value>` for a `--report` value other than `md`, `csv`
+or `both`, then `--concurrency must be an integer between 1 and 8`, then
+`--run-id and --report-all-runs are mutually exclusive`, then the usage line
+when `--models` or `--workloads` is missing. It then parses
+`--corpus-override`, refusing
+`--corpus-override entry must be workload=path, got: <entry>` for an entry with
+no `=`, and
+`--corpus-override has duplicate entry for workload: <workload>` when one
+workload is listed twice.
+
+`loadModels` then reads the `--models` file and validates every entry before
+any other model-file check runs. A per-entry field error refuses as
+`invalid ModelSpec: ...`, so an engine outside `llamacpp`, `omlx`, `gufo` and
+`kapitsa` refuses as `invalid ModelSpec: unknown engine <engine>`, and
+`managed: true` on an engine eval never boots refuses as
+`invalid ModelSpec: engine <engine> is not managed by eval; set managed=false
+and run the server externally` (`isExternalOnlyEngine`,
+`packages/eval/src/matrix/types.ts`). So `gufo` and `kapitsa` specs cannot set
+`managed: true`. Because validation runs first, a quarantined entry with an
+invalid field refuses as `invalid ModelSpec`, not as quarantined.
+
+Only then comes `--models points to an empty list (<path>); nothing to bench`,
+and then `refusing to run quarantined models spec <path>`, which lists each
+quarantined entry with its reason.
+
+Next `resolveWorkloads` refuses `unknown workload: <name>` for a name the
+matrix does not know, then
+`--corpus-override references workload <name> which is not in --workloads`
+when an override names a workload the run did not ask for.
+
+All of this happens before the matrix db is opened, so none of the refusals
+above opens or writes the db.
+
+On success the command prints `runId=<id> cellsWritten=<n>` on stdout, followed
+by `report-mode=all-runs` when `--report-all-runs` is set. `--report md` or
+`--report csv` writes the `--report-out` path as given, and `--report both`
+writes `<path>.md` and `<path>.csv`. The exception is `--report` without
+`--report-out`: it refuses with `--report-out is required when --report is set`
+after the run's cells are already in the db, and it then prints no `runId=`
+line, so the operator reads the run id from the db or reruns with
+`--report-out`.
+
+`-h` or `--help` prints the usage on stdout and exits 0.
+
+For how a cell that scored no rows reads in a report, see Unscored matrix
+cells for an arm; for the provenance table at the end of a markdown report, see
+Provenance in a matrix report.
+
 ### Unscored matrix cells for an arm
 
 A matrix cell is unscored when its `n_rows` is 0 or less.
