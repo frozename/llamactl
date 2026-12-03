@@ -488,6 +488,18 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
       },
       {
         phrase:
+          "before any suite step runs and without opening the perf store (`runEvalPerf`, `packages/cli/src/commands/eval-perf.ts`).",
+        cited: [
+          {
+            symbol: "runEvalPerf",
+            path: "packages/cli/src/commands/eval-perf.ts",
+            declaration: "export async function runEvalPerf(",
+            credits: ["could not list the models served at "],
+          },
+        ],
+      },
+      {
+        phrase:
           "`$DEV_STORAGE` or `~/.llamactl` (`defaultPerfDbPath`, `packages/cli/src/commands/bench-schedule.ts`), or to `--db`.",
         cited: [
           {
