@@ -224,21 +224,15 @@ const ENGINE_SCOPE_KEY = "LLAMACTL_ENGINE_SCOPE";
 
 const MANAGER_SCOPE_SOURCE = "systemd user manager environment";
 
-/** spawnSync types stdout as string once an encoding is set; at runtime it can be null. */
-interface ManagerEnvironmentProbe {
-  status: number | null;
-  stdout: unknown;
-}
-
 /** stdout of `systemctl --user show-environment`, or null when it cannot be read. */
 export function readManagerEnvironment(): string | null {
   try {
-    const probe: ManagerEnvironmentProbe = spawnSync("systemctl", ["--user", "show-environment"], {
+    const probe = spawnSync("systemctl", ["--user", "show-environment"], {
       encoding: "utf8",
       timeout: 10_000,
     });
-    if (probe.status !== 0) return null;
-    return typeof probe.stdout === "string" ? probe.stdout : null;
+    // A zero exit means the process ran, so the utf8 stdout is a string.
+    return probe.status === 0 ? probe.stdout : null;
   } catch {
     return null;
   }
