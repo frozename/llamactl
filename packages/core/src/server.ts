@@ -19,6 +19,7 @@ import {
 } from "./bench/index.js";
 import { resolveBuildId } from "./build.js";
 import { ctxForModel } from "./ctx.js";
+import { ENGINE_PROBE_MAX_BODY_BYTES, readProbeBodyText } from "./engines/lifecycle.js";
 import { hasDraftModelPathArg, resolveDraftModelPathArgs } from "./engines/llamacpp.js";
 import {
   awaitScopeExec,
@@ -761,14 +762,20 @@ async function detectPortConflict(endpointUrl: string): Promise<string | null> {
 
 const ADOPT_PROBE_TIMEOUT_MS = 3000;
 
+// #367: the adoption /v1/models probe body is decoded under ENGINE_PROBE_MAX_BODY_BYTES.
 async function probeServerModelIds(endpointUrl: string, timeoutMs: number): Promise<string[]> {
   try {
     const res = await fetch(`${endpointUrl}/v1/models`, {
       method: "GET",
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!res.ok) return [];
-    const body = (await res.json()) as { data?: { id?: unknown }[] };
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      return [];
+    }
+    const body = JSON.parse(await readProbeBodyText(res, ENGINE_PROBE_MAX_BODY_BYTES)) as {
+      data?: { id?: unknown }[];
+    };
     return (body.data ?? [])
       .map((m) => (typeof m.id === "string" ? m.id : ""))
       .filter((id): id is string => id.length > 0);
