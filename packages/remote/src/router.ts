@@ -5600,7 +5600,14 @@ export const router = t.router({
       const residencyMutation =
         input.name === RESIDENCY_CONTROL_TOOL || input.name === RESIDENCY_APPLY_PROFILE_TOOL;
       const dryRun = input.dryRun ?? residencyMutation;
-      const ownerScoped = residencyMutation || input.name === RESIDENCY_CALIBRATION_KEY_TOOL;
+      // #284 (DF-11): Ops Chat status/plan read through the managed owner's
+      // context so the plan preview matches the owner-scoped applyProfile it
+      // previews. Both stay read-only; they never mutate or wake a model.
+      const ownerScoped =
+        residencyMutation ||
+        input.name === RESIDENCY_CALIBRATION_KEY_TOOL ||
+        input.name === "llamactl.residency.status" ||
+        input.name === "llamactl.residency.plan";
       const caller = ownerScoped
         ? router.createCaller(omitUndefined(ctx), signal === undefined ? undefined : { signal })
         : router.createCaller({});
