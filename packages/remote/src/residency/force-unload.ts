@@ -63,6 +63,17 @@ export type ForceUnloadResult =
       detail: string;
     };
 
+// The refusal details are hoisted so previewForceUnload below cannot drift
+// from what forceUnloadWorkload actually reports. The Unavailable detail stays
+// inline in both functions because the runbook doc test pins it inside the
+// forceUnloadWorkload body; the preview test pins the two as equal.
+const DRAIN_IN_PROGRESS_DETAIL = "a drain is already in progress; retry after it settles";
+const ALREADY_UNLOADED_DETAIL = "workload is already unloaded at this epoch";
+
+function unknownWorkloadDetail(workload: string): string {
+  return `no ModelRun or ModelHost named ${workload}`;
+}
+
 /** Drops the workload's session refcounts under the caller's drain. An
  * explicit `null` skips the release; `undefined` resolves the installed
  * process-wide registry. A throwing registry is reported, never swallowed. */
@@ -159,6 +170,87 @@ export function releaseResidencySession(opts: {
   }
 }
 
+export type ReleaseSessionPreview = ReleaseSessionResult & { dryRun: true };
+
+/** Reports what releasing one session binding would answer, without dropping
+ * the binding. The registry is read through snapshot only. */
+export function previewReleaseResidencySession(opts: {
+  sessionId: string;
+  force?: boolean;
+  sessions?: SessionRefcounts | null;
+}): ReleaseSessionPreview {
+  const { sessionId, sessions, force } = opts;
+  const registry = sessions === undefined ? currentSessionRefcounts() : sessions;
+  if (registry === null) {
+    return {
+      ok: false,
+      dryRun: true,
+      reason: "Unavailable",
+      sessionId,
+      detail: "no session registry installed; nothing to release",
+    };
+  }
+  try {
+    if (registry.releaseSession === undefined) {
+      return {
+        ok: false,
+        dryRun: true,
+        reason: "Unavailable",
+        sessionId,
+        detail: "the installed session registry does not support per-session release",
+      };
+    }
+    if (registry.snapshot === undefined) {
+      return {
+        ok: false,
+        dryRun: true,
+        reason: "SessionsUnknown",
+        sessionId,
+        detail: `session registry could not preview ${sessionId} (no snapshot)`,
+      };
+    }
+    const row = registry.snapshot().sessions.find((s) => s.sessionId === sessionId);
+    if (row === undefined) {
+      return {
+        ok: false,
+        dryRun: true,
+        reason: "SessionNotFound",
+        sessionId,
+        detail: `no live session ${sessionId} (unknown or idled out)`,
+      };
+    }
+    if (row.refs > 0 && !force) {
+      return {
+        ok: false,
+        dryRun: true,
+        reason: "SessionInFlight",
+        sessionId,
+        workload: row.workload,
+        refs: row.refs,
+        detail: `session ${sessionId} has ${String(row.refs)} in-flight request(s) on ${row.workload}; retry once they settle or pass force`,
+      };
+    }
+    return {
+      ok: true,
+      dryRun: true,
+      sessionId,
+      workload: row.workload,
+      refs: row.refs,
+      forced: row.refs > 0,
+      source: OPERATOR_FORCE_UNLOAD_SOURCE,
+    };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return {
+      ok: false,
+      dryRun: true,
+      reason: "SessionsUnknown",
+      sessionId,
+      detail: `session registry could not release ${sessionId} (${msg})`,
+    };
+  }
+}
+
 export async function forceUnloadWorkload(
   opts: ForceUnloadWorkloadOptions,
 ): Promise<ForceUnloadResult> {
@@ -178,7 +270,7 @@ export async function forceUnloadWorkload(
       ok: false,
       reason: "UnknownWorkload",
       workload,
-      detail: `no ModelRun or ModelHost named ${workload}`,
+      detail: unknownWorkloadDetail(workload),
     };
   }
 
@@ -189,14 +281,14 @@ export async function forceUnloadWorkload(
         ok: false,
         reason: "DrainInProgress",
         workload,
-        detail: "a drain is already in progress; retry after it settles",
+        detail: DRAIN_IN_PROGRESS_DETAIL,
       };
     }
     return {
       ok: false,
       reason: "AlreadyUnloaded",
       workload,
-      detail: "workload is already unloaded at this epoch",
+      detail: ALREADY_UNLOADED_DETAIL,
     };
   }
 
@@ -263,5 +355,111 @@ export async function forceUnloadWorkload(
     revoked: c.revoked,
     releasedSessions,
     detail: detail ?? "stop not verified",
+  };
+}
+
+// #284: previewForceUnload is the read-only twin of forceUnloadWorkload, for
+// the MCP, CLI and tRPC dry runs: same checks in the same order, no beginDrain,
+// commitUnload, cancelDrain, reopen, acquire, forceRelease, releaseSession or
+// checkUnload. It reports the same reason and detail for the Unavailable,
+// UnknownWorkload, DrainInProgress and AlreadyUnloaded refusals, and its own
+// conditional wording for a session registry that cannot list sessions. It
+// cannot predict a forceRelease or stop failure, because it never calls either.
+
+export type ForceUnloadPreviewOptions = Omit<ForceUnloadWorkloadOptions, "stop">;
+
+export type ForceUnloadPreview =
+  | {
+      ok: true;
+      dryRun: true;
+      workload: string;
+      kind: ForceUnloadKind;
+      currentEpoch: number;
+      wouldRevoke: string[];
+      wouldReleaseSessions: string[];
+      source: typeof OPERATOR_FORCE_UNLOAD_SOURCE;
+      reason: string;
+    }
+  | {
+      ok: false;
+      dryRun: true;
+      reason: "Unavailable" | "UnknownWorkload" | "DrainInProgress" | "AlreadyUnloaded";
+      workload: string;
+      detail: string;
+    };
+
+/** Reports what a force unload would do, without doing any of it. The lease
+ * registry is read through snapshot only, and the session registry only
+ * through activeSessions, so a dry run never fences, releases or stops. */
+export function previewForceUnload(opts: ForceUnloadPreviewOptions): ForceUnloadPreview {
+  const { workload, reason, kind, registry } = opts;
+
+  if (registry === null) {
+    return {
+      ok: false,
+      dryRun: true,
+      reason: "Unavailable",
+      workload,
+      detail: "no residency lease registry installed; nothing to fence",
+    };
+  }
+
+  if (kind === null) {
+    return {
+      ok: false,
+      dryRun: true,
+      reason: "UnknownWorkload",
+      workload,
+      detail: unknownWorkloadDetail(workload),
+    };
+  }
+
+  const snap = registry.snapshot(workload);
+  if (snap.phase === "draining") {
+    return {
+      ok: false,
+      dryRun: true,
+      reason: "DrainInProgress",
+      workload,
+      detail: DRAIN_IN_PROGRESS_DETAIL,
+    };
+  }
+  if (snap.phase === "unloaded") {
+    return {
+      ok: false,
+      dryRun: true,
+      reason: "AlreadyUnloaded",
+      workload,
+      detail: ALREADY_UNLOADED_DETAIL,
+    };
+  }
+
+  let wouldReleaseSessions: string[] = [];
+  const sessions = opts.sessions === undefined ? currentSessionRefcounts() : opts.sessions;
+  if (sessions !== null) {
+    try {
+      wouldReleaseSessions = sessions.activeSessions(workload);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      return {
+        ok: false,
+        dryRun: true,
+        reason: "Unavailable",
+        workload,
+        detail: `session registry could not list sessions for ${workload} (${msg}); nothing would be unloaded or stopped`,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    dryRun: true,
+    workload,
+    kind,
+    currentEpoch: snap.epoch,
+    wouldRevoke: [...snap.active],
+    wouldReleaseSessions,
+    source: OPERATOR_FORCE_UNLOAD_SOURCE,
+    reason,
   };
 }

@@ -1,10 +1,13 @@
+import { createSecretResolver, type SecretResolver } from "@llamactl/core/config/secret";
 import { findTcpListenerAddresses } from "@llamactl/core/probe";
 import {
   agentConfig as agentConfigMod,
   auth,
   createChatCompletionsAdmission,
   type RequestAdmission,
+  residencyLeasesEnabled,
   startAgentServer,
+  startManagedAgentServer,
   tls,
 } from "@llamactl/remote";
 import { hostname } from "node:os";
@@ -24,6 +27,7 @@ import {
   writeFileSync,
 } from "../safe-fs.js";
 import { readBearerFile } from "./agent-bearer-file.js";
+import { buildPeerColdGatewayOptions } from "./agent-peer-cold-gateway.js";
 import {
   collectAgentStatus,
   defaultDescribeService,
@@ -31,6 +35,7 @@ import {
   readCertSans,
 } from "./agent-status.js";
 import { writeTokenFile } from "./agent-token.js";
+import { keychainBearerRefProblem, keychainRefShapeError } from "./bearer-ref.js";
 import { runHeal } from "./heal.js";
 
 // #289: default bearer files inside the agent dir, slotted between the
@@ -76,9 +81,13 @@ Subcommands:
        the old cert. Restart the agent afterwards so it loads the new
        cert.
    serve [--dir=<path>] [--bind=<host>] [--host=<host>] [--port=<n>] [--no-auth]
-        [--dial-central=<wss-url>] [--central-bearer=<token> | --central-bearer-file=<abs path>]
+        [--dial-central=<wss-url>] [--central-bearer=<token>
+                          | --central-bearer-file=<abs path>
+                          | --central-bearer-ref=keychain:<service>/<account>]
         [--tunnel-node-name=<name>]
-        [--tunnel-central=true] [--tunnel-bearer=<token> | --tunnel-bearer-file=<abs path>]
+        [--tunnel-central=true] [--tunnel-bearer=<token>
+                          | --tunnel-bearer-file=<abs path>
+                          | --tunnel-bearer-ref=keychain:<service>/<account>]
         [--tunnel-journal=<path>] [--fleet-journal=<path>]
       Run the node agent (blocks until SIGINT/SIGTERM).
       With --dial-central + --central-bearer (or --central-bearer-file),
@@ -98,6 +107,15 @@ Subcommands:
       named by LLAMACTL_TUNNEL_CENTRAL_BEARER_FILE, then
       <dir>/tunnel-central-bearer (0600 required), then the plain
       LLAMACTL_TUNNEL_CENTRAL_BEARER env var (deprecated).
+      --central-bearer-ref / --tunnel-bearer-ref take a
+      keychain:<service>/<account> reference (macOS only, resolved with
+      /usr/bin/security find-generic-password) so the token never enters a
+      plist, a unit file, a command line or the process env. A ref is an
+      explicit source, equal in rank to the literal and file flags (the
+      three must not be combined) and it wins over the *_FILE env vars,
+      the agent-dir default file and the plain env var. Only keychain:
+      refs are accepted: env:/$ refs put the token back in the env and
+      file: refs would bypass the 0600 check.
       --tunnel-journal overrides the JSONL audit path for tunnel
       events (default ~/.llamactl/tunnel/journal.jsonl, also
       settable via LLAMACTL_TUNNEL_JOURNAL).
@@ -197,7 +215,7 @@ Restart the agent afterwards so it loads the new tokenHash.
 
 Flags:
 ${DIR_FLAG_HELP}
-  --host=<host>    Host recorded in the emitted bootstrap URL (default: 127.0.0.1)
+  --host=<host>    Host recorded in the emitted bootstrap URL (default: 127.0.0.1); when passed, recorded in agent.yaml for agent status
   --token-out=<path>  Also write the new bearer token to <path> (mode 0600)
   --grace=<duration>  Keep the previous token authenticating for this long
                    (a positive duration up to 365d like 30m, 12h or 7d).
@@ -232,7 +250,7 @@ Restart the agent afterwards so it loads the new cert.
 
 Flags:
 ${DIR_FLAG_HELP}
-  --host=<host>    Cert CN and host in the emitted bootstrap URL (default: 127.0.0.1)
+  --host=<host>    Cert CN and host in the emitted bootstrap URL (default: 127.0.0.1); when passed, recorded in agent.yaml for agent status
   --san=<host,...> Certificate SANs; repeatable (default: the --host and bindHost).
                    127.0.0.1, ::1 and localhost are also added when
                    agent.yaml's bindHost is a wildcard or loopback address.
@@ -248,6 +266,9 @@ ${DIR_FLAG_HELP}
 const SERVE_USAGE = `Usage: llamactl agent serve [flags]
 
 Run the node agent (blocks until SIGINT/SIGTERM).
+
+The optional agent.yaml managedPeerColdGateway block enables bounded peer
+cold V1 for exact model IDs when LLAMACTL_UNIFIED_PROXY=1.
 
 Flags:
 ${DIR_FLAG_HELP}
@@ -266,6 +287,16 @@ ${DIR_FLAG_HELP}
                               (deprecated; prefer a file under
                               launchd/systemd so the token never lands in
                               a unit file or process env).
+  --central-bearer-ref=keychain:<service>/<account>
+                              Read the dial-side bearer from the macOS
+                              login keychain (/usr/bin/security
+                              find-generic-password); macOS only. An
+                              explicit source, equal in rank to
+                              --central-bearer and
+                              --central-bearer-file (never combine
+                              them): when set it is the source and the
+                              env and agent-dir fallbacks do not apply.
+                              Only keychain: refs are accepted.
   --tunnel-node-name=<name>   Identity in the tunnel hello frame
                               (default: nodeName from agent.yaml)
   --tunnel-central=true       Mount /tunnel and /tunnel-relay so NAT'd nodes can dial in
@@ -281,6 +312,16 @@ ${DIR_FLAG_HELP}
                               prefer a file under launchd/systemd so the
                               token never lands in a unit file or process
                               env).
+  --tunnel-bearer-ref=keychain:<service>/<account>
+                              Read the central-side bearer from the
+                              macOS login keychain (/usr/bin/security
+                              find-generic-password); macOS only. An
+                              explicit source, equal in rank to
+                              --tunnel-bearer and
+                              --tunnel-bearer-file (never combine
+                              them): when set it is the source and the
+                              env and agent-dir fallbacks do not apply.
+                              Only keychain: refs are accepted.
   --tunnel-journal=<path>     Tunnel audit JSONL (default: ~/.llamactl/tunnel/journal.jsonl,
                               or LLAMACTL_TUNNEL_JOURNAL)
   --fleet-journal=<path>      Fleet journal served at GET /v1/fleet/snapshot
@@ -293,16 +334,21 @@ ${DIR_FLAG_HELP}
   -h, --help       Show this help
 
 Environment:
+  LLAMACTL_MANAGED_RESIDENCY  "1" delegates engine lifecycle to this agent.
+                              Requires a finite local NodeRun budget and
+                              authenticated, isolated operation. Off by default.
   LLAMACTL_RESIDENCY_LEASES   "1"/"true" publishes one residency lease
                               registry at start (opt-in, off by default).
   LLAMACTL_RESIDENCY_SESSION_IDLE_MS
                               Session idle timeout in milliseconds: a
                               positive integer up to
-                              Number.MAX_SAFE_INTEGER. Honored only when
-                              LLAMACTL_RESIDENCY_LEASES is on; publishes
-                              a session refcount registry beside the
-                              lease registry once the listener binds.
-                              Other values are ignored.
+                              Number.MAX_SAFE_INTEGER. Publishes a session
+                              refcount registry when leases are enabled by
+                              LLAMACTL_RESIDENCY_LEASES, managed residency,
+                              or execution admission groups. The registries
+                              install once the listener binds. Invalid or
+                              unused timeouts are ignored with a startup
+                              warning.
   LLAMACTL_CHAT_ADMISSION_MAX_EXECUTIONS
                               Inference admission concurrency cap: a positive
                               integer (opt-in, off by default). One cap is
@@ -319,10 +365,13 @@ Environment:
                               LLAMACTL_CHAT_ADMISSION_MAX_EXECUTIONS is
                               valid; an invalid value falls back to 16.
   LLAMACTL_ENGINE_SCOPE       "off" keeps agent-launched engines on direct
-                              spawns; any other value (or unset) lets a Linux
-                              agent launch each engine in its own transient
-                              systemd user scope. Non-Linux hosts always
-                              spawn directly.
+                              spawns; "on" or unset lets a Linux agent launch
+                              each engine in its own transient systemd user
+                              scope. "require" makes that scope mandatory: a
+                              launch that cannot establish one fails instead
+                              of falling back to a direct spawn. Any other
+                              value is treated as on, with a startup warning.
+                              Non-Linux hosts always spawn directly.
   LLAMACTL_AGENT_RUNTIME_ROLE Per-role runtime identity (env fallback for
                               --runtime-role).
   LLAMACTL_AGENT_MEMORY_BUDGET_BYTES
@@ -341,7 +390,7 @@ only).
 
 Flags:
 ${DIR_FLAG_HELP}
-  --host=<host>    Host remote clients dial, to check cert SAN coverage
+  --host=<host>    Host remote clients dial, to check cert SAN coverage (default: the host recorded in agent.yaml by agent init, or by rotate-token/rotate-cert --host)
   --json           Emit a single-line JSON record instead of the human summary
   -h, --help       Show this help
 `;
@@ -417,11 +466,16 @@ export function serveBindWarning(bindHost: string, certSans: readonly string[]):
   );
 }
 
-export async function runAgent(args: string[]): Promise<number> {
+/** Injection surface for #976: tests drive `agent init` without spawning openssl. */
+export interface AgentCommandDeps {
+  generateSelfSignedCert?: typeof tls.generateSelfSignedCert;
+}
+
+export async function runAgent(args: string[], deps: AgentCommandDeps = {}): Promise<number> {
   const [sub, ...rest] = args;
   switch (sub) {
     case "init":
-      return await runInit(rest);
+      return await runInit(rest, deps.generateSelfSignedCert);
     case "rotate-token":
       return await runRotateToken(rest);
     case "set-token":
@@ -523,6 +577,9 @@ function assignInitValueFlag(flags: InitFlags, k: string, v: string): string | n
       flags.dir = v;
       break;
     case "--host":
+      if (v.trim() === "") {
+        return "agent init: --host requires a host; omit --host to use the default 127.0.0.1";
+      }
       flags.host = v;
       break;
     case "--port": {
@@ -612,7 +669,10 @@ export function backupAgentState(
   return { backupDir, moved };
 }
 
-async function runInit(args: string[]): Promise<number> {
+async function runInit(
+  args: string[],
+  generateCert: typeof tls.generateSelfSignedCert = tls.generateSelfSignedCert,
+): Promise<number> {
   if (args.some(isHelpFlag)) {
     process.stdout.write(INIT_USAGE);
     return 0;
@@ -644,7 +704,7 @@ async function runInit(args: string[]): Promise<number> {
 
   const requestedSans = resolveInitSans(f);
   const sans = initCertSans(f, requestedSans);
-  const cert = await tls.generateSelfSignedCert({
+  const cert = await generateCert({
     dir: f.dir,
     commonName: f.host,
     hostnames: sans,
@@ -661,6 +721,7 @@ async function runInit(args: string[]): Promise<number> {
     keyPath: cert.keyPath,
     tokenHash: token.hash,
     fingerprint: cert.fingerprint,
+    advertisedHost: f.host,
   };
   agentConfigMod.saveAgentConfig(config, configPath);
 
@@ -728,9 +789,15 @@ async function runInit(args: string[]): Promise<number> {
 interface RotateTokenFlags {
   dir: string;
   host: string;
+  hostExplicit: boolean;
   tokenOut?: string;
   graceSeconds?: number;
   json: boolean;
+}
+
+function recordedHost(f: { host: string; hostExplicit: boolean }): { advertisedHost?: string } {
+  if (!f.hostExplicit) return {};
+  return { advertisedHost: f.host };
 }
 
 const GRACE_UNIT_SECONDS: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86400 };
@@ -762,7 +829,10 @@ function assignRotateTokenValueFlag(flags: RotateTokenFlags, k: string, v: strin
       flags.dir = v;
       return null;
     case "--host":
+      if (v.trim() === "")
+        return "agent rotate-token: --host requires a host; omit --host to keep the recorded advertised host";
       flags.host = v;
+      flags.hostExplicit = true;
       return null;
     case "--token-out":
       if (v === "") return "agent rotate-token: --token-out requires a path";
@@ -783,6 +853,7 @@ function parseRotateTokenFlags(args: string[]): RotateTokenFlags | { error: stri
   const flags: RotateTokenFlags = {
     dir: agentConfigMod.defaultAgentDir(),
     host: "127.0.0.1",
+    hostExplicit: false,
     json: false,
   };
   for (const arg of args) {
@@ -968,6 +1039,7 @@ export async function runRotateToken(args: string[]): Promise<number> {
     ...existing,
     tokenHash: token.hash,
     ...(grace !== undefined ? { bearerTokens: grace.bearerTokens } : {}),
+    ...recordedHost(f),
   };
   agentConfigMod.saveAgentConfig(updated, configPath);
 
@@ -1134,6 +1206,7 @@ export function runSetToken(args: string[]): number {
 interface RotateCertFlags {
   dir: string;
   host: string;
+  hostExplicit: boolean;
   sans: string[];
   tokenFile?: string;
   json: boolean;
@@ -1144,6 +1217,7 @@ function parseRotateCertFlags(args: string[]): RotateCertFlags | { error: string
   const flags: RotateCertFlags = {
     dir: agentConfigMod.defaultAgentDir(),
     host: "127.0.0.1",
+    hostExplicit: false,
     sans: [],
     json: false,
     loopbackSan: true,
@@ -1164,7 +1238,13 @@ function parseRotateCertFlags(args: string[]): RotateCertFlags | { error: string
         flags.dir = v;
         break;
       case "--host":
+        if (v.trim() === "")
+          return {
+            error:
+              "agent rotate-cert: --host requires a host; omit --host to keep the recorded advertised host",
+          };
         flags.host = v;
+        flags.hostExplicit = true;
         break;
       case "--san":
         flags.sans.push(
@@ -1265,7 +1345,14 @@ export async function runRotateCert(args: string[]): Promise<number> {
     });
     renameSync(cert.keyPath, existing.keyPath);
     renameSync(cert.certPath, existing.certPath);
-    agentConfigMod.saveAgentConfig({ ...existing, fingerprint: cert.fingerprint }, configPath);
+    agentConfigMod.saveAgentConfig(
+      {
+        ...existing,
+        fingerprint: cert.fingerprint,
+        ...recordedHost(f),
+      },
+      configPath,
+    );
 
     const blob =
       token === null
@@ -1346,10 +1433,12 @@ export interface ServeFlags {
   dialCentral?: string;
   centralBearer?: string;
   centralBearerFile?: string;
+  centralBearerRef?: string;
   tunnelNodeName?: string;
   tunnelCentral?: boolean;
   tunnelBearer?: string;
   tunnelBearerFile?: string;
+  tunnelBearerRef?: string;
   tunnelJournal?: string;
   fleetJournal?: string;
   runtimeRole?: string;
@@ -1391,6 +1480,9 @@ export function parseServeFlags(args: string[]): ServeFlags | { error: string } 
       case "--central-bearer-file":
         flags.centralBearerFile = v;
         break;
+      case "--central-bearer-ref":
+        flags.centralBearerRef = v;
+        break;
       case "--tunnel-node-name":
         flags.tunnelNodeName = v;
         break;
@@ -1402,6 +1494,9 @@ export function parseServeFlags(args: string[]): ServeFlags | { error: string } 
         break;
       case "--tunnel-bearer-file":
         flags.tunnelBearerFile = v;
+        break;
+      case "--tunnel-bearer-ref":
+        flags.tunnelBearerRef = v;
         break;
       case "--tunnel-journal":
         flags.tunnelJournal = v;
@@ -1418,7 +1513,21 @@ export function parseServeFlags(args: string[]): ServeFlags | { error: string } 
     }
     if (identityError !== undefined) return identityError;
   }
-  return flags;
+  return checkServeBearerRefs(flags) ?? flags;
+}
+
+// #289: reject a malformed --*-bearer-ref while parsing, before any
+// resolver (and so the `security` binary) is reached.
+function checkServeBearerRefs(flags: ServeFlags): { error: string } | undefined {
+  for (const [ref, refLabel, fileLabel] of [
+    [flags.centralBearerRef, "--central-bearer-ref", "--central-bearer-file"],
+    [flags.tunnelBearerRef, "--tunnel-bearer-ref", "--tunnel-bearer-file"],
+  ] as const) {
+    if (ref === undefined) continue;
+    const err = bearerRefError(ref, refLabel, fileLabel);
+    if (err !== undefined) return { error: `agent serve: ${err}` };
+  }
+  return undefined;
 }
 
 // #367: validate and record --runtime-role / --memory-budget-bytes.
@@ -1442,7 +1551,7 @@ function applyRuntimeIdentityFlag(
   return undefined;
 }
 
-interface ServeWiring {
+export interface ServeWiring {
   dialUrl: string | undefined;
   dialBearer: string | undefined;
   tunnelCentralOn: boolean;
@@ -1461,49 +1570,113 @@ function fileBearer(path: string, label: string): ResolvedBearerSide | { error: 
   return { bearer: read.bearer, fromPlainEnv: false };
 }
 
-// #289: per-side bearer resolution. Literal flag > explicit --*-bearer-file
-// > (when the side is enabled) a *_FILE env var pointing at a 0600 file >
-// the default file <dir>/tunnel-bearer|tunnel-central-bearer when present
-// (0600 required) > the plain env var, so launchd/systemd units never need
-// to embed the token. A source that exists but is rejected (bad mode) is an
-// error, never a fall-through. Only the winning source is read.
-function resolveBearerSide(
-  literal: string | undefined,
-  file: string | undefined,
-  literalLabel: string,
+// #289: only keychain refs are accepted as bearer references. An env:/$
+// ref would put the token back into the process env this function scrubs,
+// and a file: ref would bypass the 0600 check readBearerFile applies.
+function bearerRefError(ref: string, refLabel: string, fileLabel: string): string | undefined {
+  const problem = keychainBearerRefProblem(ref);
+  if (problem === null) return undefined;
+  if (problem === "shape") return keychainRefShapeError(refLabel);
+  return `${refLabel}: only keychain:<service>/<account> refs are supported; for a file use ${fileLabel}=<abs path> (0600)`;
+}
+
+interface BearerSideSources {
+  literal: string | undefined;
+  file: string | undefined;
+  ref: string | undefined;
+  literalLabel: string;
+  fileLabel: string;
+  refLabel: string;
+  enabled: boolean;
+  envFileVar: string;
+  envVar: string;
+  dir: string;
+  defaultFileName: string;
+  env: NodeJS.ProcessEnv;
+  /** Built on demand so a run without a ref never touches `security`. */
+  secretResolver: () => SecretResolver;
+}
+
+function bearerSourceConflict(sources: BearerSideSources): string | undefined {
+  const set: string[] = [];
+  if (sources.literal !== undefined) set.push(sources.literalLabel);
+  if (sources.file !== undefined) set.push(sources.fileLabel);
+  if (sources.ref !== undefined) set.push(sources.refLabel);
+  const [a, b] = set;
+  if (a === undefined || b === undefined) return undefined;
+  return `${a} and ${b} must not be combined; pick one source for the bearer`;
+}
+
+// Errors name the flag, the service and the account only — resolveSecret's
+// own messages are redaction-safe and the resolved value is never shown.
+function keychainBearer(
+  ref: string,
+  refLabel: string,
   fileLabel: string,
-  enabled: boolean,
-  envFileVar: string,
-  envVar: string,
-  dir: string,
-  defaultFileName: string,
-  env: NodeJS.ProcessEnv,
+  secretResolver: () => SecretResolver,
 ): ResolvedBearerSide | { error: string } {
-  if (literal !== undefined && file !== undefined) {
-    return {
-      error: `${literalLabel} and ${fileLabel} must not be combined; pick one source for the bearer`,
-    };
+  const refError = bearerRefError(ref, refLabel, fileLabel);
+  if (refError !== undefined) return { error: refError };
+  const trimmed = ref.trim();
+  let bearer: string;
+  try {
+    bearer = secretResolver().resolve(trimmed);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return { error: `${refLabel}: ${reason}` };
   }
-  if (literal !== undefined) return { bearer: literal, fromPlainEnv: false };
-  if (file !== undefined) return fileBearer(file, fileLabel);
-  if (enabled) {
-    const envFile = env[envFileVar];
-    if (envFile !== undefined && envFile !== "") return fileBearer(envFile, envFileVar);
-    const defaultPath = join(dir, defaultFileName);
-    if (existsSync(defaultPath)) return fileBearer(defaultPath, "agent dir default bearer");
+  if (bearer === "") {
+    return { error: `${refLabel}: keychain ref resolved to an empty value` };
   }
-  const plain = env[envVar];
+  return { bearer, fromPlainEnv: false };
+}
+
+// #289: per-side bearer resolution. Exactly one explicit source
+// (literal flag, --*-bearer-file, --*-bearer-ref) > (when the side is
+// enabled) a *_FILE env var pointing at a 0600 file > the default file
+// <dir>/tunnel-bearer|tunnel-central-bearer when present (0600 required) >
+// the plain env var, so launchd/systemd units never need to embed the
+// token. A source that exists but is rejected (bad mode, non-keychain ref)
+// is an error, never a fall-through. Only the winning source is read.
+function resolveBearerSide(sources: BearerSideSources): ResolvedBearerSide | { error: string } {
+  const conflict = bearerSourceConflict(sources);
+  if (conflict !== undefined) return { error: conflict };
+  if (sources.literal !== undefined) return { bearer: sources.literal, fromPlainEnv: false };
+  if (sources.file !== undefined) return fileBearer(sources.file, sources.fileLabel);
+  if (sources.ref !== undefined) {
+    return keychainBearer(sources.ref, sources.refLabel, sources.fileLabel, sources.secretResolver);
+  }
+  if (sources.enabled) {
+    const envFile = sources.env[sources.envFileVar];
+    if (envFile !== undefined && envFile !== "") return fileBearer(envFile, sources.envFileVar);
+    const defaultPath = join(sources.dir, sources.defaultFileName);
+    if (existsSync(defaultPath)) {
+      return fileBearer(defaultPath, "agent dir default bearer");
+    }
+  }
+  const plain = sources.env[sources.envVar];
   const hasPlain = plain !== undefined && plain !== "";
   return { bearer: hasPlain ? plain : undefined, fromPlainEnv: hasPlain };
+}
+
+/** Injection surface for #289: tests drive the keychain without `security`. */
+export interface ServeBearerDeps {
+  secretResolver?: SecretResolver;
 }
 
 export function resolveServeBearers(
   parsed: ServeFlags,
   env: NodeJS.ProcessEnv,
   warn?: (msg: string) => void,
+  deps: ServeBearerDeps = {},
 ): { dialBearer: string | undefined; tunnelCentralBearer: string | undefined } | { error: string } {
   const dialEnabled = parsed.dialCentral !== undefined;
   const centralEnabled = parsed.tunnelCentral === true;
+  // Built lazily: a run with no --*-bearer-ref must never construct a
+  // resolver, so nothing here can reach for the `security` binary.
+  let secretResolver: SecretResolver | undefined;
+  const makeSecretResolver = (): SecretResolver =>
+    (secretResolver ??= deps.secretResolver ?? createSecretResolver({ env }));
   // #289 step 4: once resolved, scrub both plain bearer vars from the env we
   // were handed (success or error) so llama-server children, spawned later
   // without an env option (packages/core/src/server.ts), never inherit the
@@ -1511,39 +1684,47 @@ export function resolveServeBearers(
   // alone; nothing else in src reads these vars from process.env after
   // validation.
   try {
-    const dial = resolveBearerSide(
-      parsed.centralBearer,
-      parsed.centralBearerFile,
-      "--central-bearer",
-      "--central-bearer-file",
-      dialEnabled,
-      "LLAMACTL_TUNNEL_BEARER_FILE",
-      "LLAMACTL_TUNNEL_BEARER",
-      parsed.dir,
-      DEFAULT_DIAL_BEARER_FILE,
+    const dial = resolveBearerSide({
+      literal: parsed.centralBearer,
+      file: parsed.centralBearerFile,
+      ref: parsed.centralBearerRef,
+      literalLabel: "--central-bearer",
+      fileLabel: "--central-bearer-file",
+      refLabel: "--central-bearer-ref",
+      enabled: dialEnabled,
+      envFileVar: "LLAMACTL_TUNNEL_BEARER_FILE",
+      envVar: "LLAMACTL_TUNNEL_BEARER",
+      dir: parsed.dir,
+      defaultFileName: DEFAULT_DIAL_BEARER_FILE,
       env,
-    );
+      secretResolver: makeSecretResolver,
+    });
     if ("error" in dial) return dial;
-    const central = resolveBearerSide(
-      parsed.tunnelBearer,
-      parsed.tunnelBearerFile,
-      "--tunnel-bearer",
-      "--tunnel-bearer-file",
-      centralEnabled,
-      "LLAMACTL_TUNNEL_CENTRAL_BEARER_FILE",
-      "LLAMACTL_TUNNEL_CENTRAL_BEARER",
-      parsed.dir,
-      DEFAULT_CENTRAL_BEARER_FILE,
+    const central = resolveBearerSide({
+      literal: parsed.tunnelBearer,
+      file: parsed.tunnelBearerFile,
+      ref: parsed.tunnelBearerRef,
+      literalLabel: "--tunnel-bearer",
+      fileLabel: "--tunnel-bearer-file",
+      refLabel: "--tunnel-bearer-ref",
+      enabled: centralEnabled,
+      envFileVar: "LLAMACTL_TUNNEL_CENTRAL_BEARER_FILE",
+      envVar: "LLAMACTL_TUNNEL_CENTRAL_BEARER",
+      dir: parsed.dir,
+      defaultFileName: DEFAULT_CENTRAL_BEARER_FILE,
       env,
-    );
+      secretResolver: makeSecretResolver,
+    });
     if ("error" in central) return central;
+    // A disabled side's bearer is never wired, so warning about its plain
+    // env var would be noise (the operator asked for no such tunnel side).
     if (warn !== undefined) {
-      if (dial.fromPlainEnv) {
+      if (dialEnabled && dial.fromPlainEnv) {
         warn(
           `warning: LLAMACTL_TUNNEL_BEARER is deprecated as a tunnel bearer source; put the token in ${join(parsed.dir, DEFAULT_DIAL_BEARER_FILE)} (chmod 600) or pass --central-bearer-file\n`,
         );
       }
-      if (central.fromPlainEnv) {
+      if (centralEnabled && central.fromPlainEnv) {
         warn(
           `warning: LLAMACTL_TUNNEL_CENTRAL_BEARER is deprecated as a tunnel bearer source; put the token in ${join(parsed.dir, DEFAULT_CENTRAL_BEARER_FILE)} (chmod 600) or pass --tunnel-bearer-file\n`,
         );
@@ -1558,19 +1739,20 @@ export function resolveServeBearers(
 
 // --dial-central / --central-bearer must travel together. The
 // bearer can also come from a 0600 file (--central-bearer-file or
-// LLAMACTL_TUNNEL_BEARER_FILE) or LLAMACTL_TUNNEL_BEARER so neither the
-// CLI line nor the unit file needs to embed secrets. Either both are
-// present (and we wire tunnelDial below) or neither is.
+// LLAMACTL_TUNNEL_BEARER_FILE), a keychain ref (--central-bearer-ref) or
+// LLAMACTL_TUNNEL_BEARER so neither the CLI line nor the unit file needs
+// to embed secrets. Either both are present (and we wire tunnelDial
+// below) or neither is.
 function checkDialFlags(
   parsed: ServeFlags,
   dialUrl: string | undefined,
   dialBearer: string | undefined,
 ): string | null {
-  if (dialUrl || parsed.centralBearer || parsed.centralBearerFile) {
+  if (dialUrl || parsed.centralBearer || parsed.centralBearerFile || parsed.centralBearerRef) {
     if (!dialUrl || !dialBearer) {
       return (
         "--dial-central and --central-bearer must be provided together (or supply the bearer " +
-        `via --central-bearer-file, LLAMACTL_TUNNEL_BEARER_FILE, ${join(parsed.dir, DEFAULT_DIAL_BEARER_FILE)} or LLAMACTL_TUNNEL_BEARER)\n`
+        `via --central-bearer-file, --central-bearer-ref, LLAMACTL_TUNNEL_BEARER_FILE, ${join(parsed.dir, DEFAULT_DIAL_BEARER_FILE)} or LLAMACTL_TUNNEL_BEARER)\n`
       );
     }
   }
@@ -1595,22 +1777,52 @@ function checkTunnelCentral(
   parsed: ServeFlags,
   tunnelCentralOn: boolean,
   tunnelCentralBearer: string | undefined,
+  warn: (msg: string) => void,
 ): string | null {
   if (tunnelCentralOn) {
     if (!tunnelCentralBearer) {
-      return `--tunnel-central=true requires --tunnel-bearer or --tunnel-bearer-file (or set LLAMACTL_TUNNEL_CENTRAL_BEARER / LLAMACTL_TUNNEL_CENTRAL_BEARER_FILE, or write ${join(parsed.dir, DEFAULT_CENTRAL_BEARER_FILE)})\n`;
+      return `--tunnel-central=true requires --tunnel-bearer, --tunnel-bearer-file or --tunnel-bearer-ref (or set LLAMACTL_TUNNEL_CENTRAL_BEARER / LLAMACTL_TUNNEL_CENTRAL_BEARER_FILE, or write ${join(parsed.dir, DEFAULT_CENTRAL_BEARER_FILE)})\n`;
     }
     return null;
   }
-  if (parsed.tunnelBearer !== undefined || parsed.tunnelBearerFile !== undefined) {
-    const label = parsed.tunnelBearer !== undefined ? "--tunnel-bearer" : "--tunnel-bearer-file";
-    process.stderr.write(`warning: ${label} set without --tunnel-central=true; ignoring\n`);
+  // Combining two explicit sources is already an error upstream, so at
+  // most one of these labels applies.
+  for (const [value, label] of [
+    [parsed.tunnelBearer, "--tunnel-bearer"],
+    [parsed.tunnelBearerFile, "--tunnel-bearer-file"],
+    [parsed.tunnelBearerRef, "--tunnel-bearer-ref"],
+  ] as const) {
+    if (value !== undefined) {
+      warn(`warning: ${label} set without --tunnel-central=true; ignoring\n`);
+    }
   }
   return null;
 }
 
-function validateServeWiring(parsed: ServeFlags): ServeWiring | { error: string } {
-  const bearers = resolveServeBearers(parsed, process.env, (m) => process.stderr.write(m));
+/** #289 test seam: env, warning sink and keychain resolver for serve wiring. */
+export interface ServeWiringDeps extends ServeBearerDeps {
+  env?: NodeJS.ProcessEnv;
+  warn?: (msg: string) => void;
+}
+
+export function validateServeWiring(
+  parsed: ServeFlags,
+  deps: ServeWiringDeps = {},
+): ServeWiring | { error: string } {
+  const env = deps.env ?? process.env;
+  const warn =
+    deps.warn ??
+    ((m: string): void => {
+      process.stderr.write(m);
+    });
+  const scopeWarn = engineScopeConfigWarning(env);
+  if (scopeWarn !== null) warn(scopeWarn);
+  const bearers = resolveServeBearers(
+    parsed,
+    env,
+    warn,
+    deps.secretResolver === undefined ? {} : { secretResolver: deps.secretResolver },
+  );
   if ("error" in bearers) return { error: `${bearers.error}\n` };
 
   const dialUrl = parsed.dialCentral;
@@ -1623,7 +1835,7 @@ function validateServeWiring(parsed: ServeFlags): ServeWiring | { error: string 
 
   const tunnelCentralOn = parsed.tunnelCentral === true;
   const tunnelCentralBearer = bearers.tunnelCentralBearer;
-  const tunnelErr = checkTunnelCentral(parsed, tunnelCentralOn, tunnelCentralBearer);
+  const tunnelErr = checkTunnelCentral(parsed, tunnelCentralOn, tunnelCentralBearer, warn);
   if (tunnelErr) return { error: tunnelErr };
 
   return { dialUrl, dialBearer, tunnelCentralOn, tunnelCentralBearer };
@@ -1634,9 +1846,37 @@ function residencyLeasesOptIn(env: Readonly<Record<string, string | undefined>>)
   return env["LLAMACTL_RESIDENCY_LEASES"] === "1" || env["LLAMACTL_RESIDENCY_LEASES"] === "true";
 }
 
-/** #806 phase 3: engine scopes are on unless LLAMACTL_ENGINE_SCOPE=off. */
-function engineScopeOptIn(env: Readonly<Record<string, string | undefined>>): boolean {
-  return env["LLAMACTL_ENGINE_SCOPE"] !== "off";
+/**
+ * #806 phase 3: engine scopes are on unless LLAMACTL_ENGINE_SCOPE=off;
+ * LLAMACTL_ENGINE_SCOPE=require (#806 require mode) refuses the direct-spawn
+ * fallback when a scope cannot be established.
+ */
+function engineScopeOptIn(env: Readonly<Record<string, string | undefined>>): boolean | "require" {
+  const value = env["LLAMACTL_ENGINE_SCOPE"];
+  if (value === "off") return false;
+  return value === "require" ? "require" : true;
+}
+
+/** The engine-scope opt-in as a spreadable option; "off" omits the field. */
+function engineScopeOption(env: Readonly<Record<string, string | undefined>>): {
+  engineScope?: true | "require";
+} {
+  const optIn = engineScopeOptIn(env);
+  return optIn === false ? {} : { engineScope: optIn };
+}
+
+/**
+ * #806 require mode: a near-miss such as "required" silently drops require
+ * mode, so this mirrors engineScopeOptIn's exact comparisons — no trim, no
+ * case folding — and only reports what the opt-in quietly ignored.
+ */
+function engineScopeConfigWarning(
+  env: Readonly<Record<string, string | undefined>>,
+): string | null {
+  const value = env["LLAMACTL_ENGINE_SCOPE"];
+  const quiet: readonly string[] = ["", "on", "off", "require"];
+  if (value === undefined || quiet.includes(value)) return null;
+  return `warning: LLAMACTL_ENGINE_SCOPE=${JSON.stringify(value)} is not "off", "on" or "require"; treating it as on, so a Linux engine launch that cannot establish a systemd scope falls back to a direct spawn inside the agent cgroup\n`;
 }
 
 /** #520: LLAMACTL_RESIDENCY_SESSION_IDLE_MS (milliseconds) as a spreadable option. */
@@ -1647,6 +1887,26 @@ function residencySessionIdleOption(env: Readonly<Record<string, string | undefi
   if (raw === undefined) return {};
   const ms = parsePositiveInteger(raw);
   return ms === null ? {} : { residencySessionIdleMs: ms };
+}
+
+// #520: an idle timeout the agent will not honor is reported, not silently dropped
+export function residencySessionConfigWarning(
+  env: Readonly<Record<string, string | undefined>>,
+  options: Pick<
+    Parameters<typeof startAgentServer>[0],
+    "residencyLeases" | "executionAdmission" | "residencySessionIdleMs"
+  >,
+  managed: boolean,
+): string | null {
+  const raw = env["LLAMACTL_RESIDENCY_SESSION_IDLE_MS"];
+  if (raw === undefined) return null;
+  if (!managed && !residencyLeasesEnabled(options)) {
+    return "warning: LLAMACTL_RESIDENCY_SESSION_IDLE_MS is set but LLAMACTL_RESIDENCY_LEASES is off; no session registry is installed, so bound sessions do not block unloads\n";
+  }
+  if (options.residencySessionIdleMs === undefined) {
+    return "warning: LLAMACTL_RESIDENCY_SESSION_IDLE_MS is not a positive integer of milliseconds; ignoring it, so no session registry is installed\n";
+  }
+  return null;
 }
 
 const CHAT_ADMISSION_DEFAULT_MAX_QUEUED = 16;
@@ -1723,6 +1983,43 @@ function runtimeIdentitySpread(
   return {};
 }
 
+function managedExecutionOptions(
+  cfg: ReturnType<typeof agentConfigMod.loadAgentConfig>,
+): Pick<
+  Parameters<typeof startAgentServer>[0],
+  "executionAdmission" | "managedColdModelRuns" | "managedPeerColdCredentials"
+> {
+  return {
+    ...(cfg.executionAdmission === undefined ? {} : { executionAdmission: cfg.executionAdmission }),
+    ...(cfg.managedColdModelRuns === undefined
+      ? {}
+      : { managedColdModelRuns: cfg.managedColdModelRuns }),
+    ...(cfg.managedPeerColdCredentials === undefined
+      ? {}
+      : {
+          managedPeerColdCredentials: cfg.managedPeerColdCredentials.map(
+            ({ name, tokenHash, models, chatModels, toolChatModels }) => ({
+              name,
+              tokenHash,
+              models,
+              ...(chatModels === undefined ? {} : { chatModels }),
+              ...(toolChatModels === undefined ? {} : { toolChatModels }),
+            }),
+          ),
+        }),
+  };
+}
+
+function declaredModelOptions(
+  cfg: ReturnType<typeof agentConfigMod.loadAgentConfig>,
+): Pick<Parameters<typeof startAgentServer>[0], "declaredModels" | "declaredModelScope"> {
+  if (process.env["LLAMACTL_DECLARED_MODELS"] !== "1") return {};
+  return {
+    declaredModels: true,
+    ...(cfg.declaredModelScope === undefined ? {} : { declaredModelScope: cfg.declaredModelScope }),
+  };
+}
+
 export function buildServeOptions(
   parsed: ServeFlags,
   cfg: ReturnType<typeof agentConfigMod.loadAgentConfig>,
@@ -1736,16 +2033,25 @@ export function buildServeOptions(
     bindHost: parsed.bindHost ?? cfg.bindHost,
     port: parsed.port ?? cfg.port,
     tokenHash: cfg.tokenHash,
+    ...managedExecutionOptions(cfg),
+    ...(cfg.unmanagedPeerInventory === true && cfg.nodeName !== undefined
+      ? { nodeName: cfg.nodeName, unmanagedPeerInventory: true }
+      : {}),
+    ...buildPeerColdGatewayOptions(cfg, join(parsed.dir, "agent.yaml"), parsed.noAuth, env),
     // Named operator bearer tokens (#218), re-read on every request, so
     // 'agent token add' / 'revoke' apply without a restart.
     bearerTokens: agentConfigMod.bearerTokensReader(join(parsed.dir, "agent.yaml")),
+    // #218: when each bearer was last seen, persisted beside agent.yaml so
+    // the last-used gauge survives a restart and `agent token list` can
+    // show it. Labels only — never a token or a hash.
+    bearerLastUsed: agentConfigMod.bearerLastUsedRecorder(
+      agentConfigMod.bearerLastUsedPath(parsed.dir),
+    ),
     tls: { certPath: cfg.certPath, keyPath: cfg.keyPath },
     // Publish cluster peers' fleet snapshots so peer models route through this
     // proxy with prefix-cache. No-op when listPeers() is empty (single-node).
     peerSnapshotPoll: true,
-    // Opt-in, off by default, so the static production fleet stays inert
-    // (#280 DF-07); only the exact string '1' enables it.
-    ...(process.env["LLAMACTL_DECLARED_MODELS"] === "1" ? { declaredModels: true } : {}),
+    ...declaredModelOptions(cfg),
     // Undefined → journal.ts resolves the default path (honors
     // $LLAMACTL_TUNNEL_JOURNAL and $DEV_STORAGE).
     ...(parsed.tunnelJournal ? { tunnelJournalPath: parsed.tunnelJournal } : {}),
@@ -1791,8 +2097,8 @@ export function buildServeOptions(
     ...(residencyLeasesOptIn(env) ? { residencyLeases: true } : {}),
     // #806 phase 3: engine scopes on unless the env opts out; the launcher
     // itself is published only on linux inside startAgentServer.
-    ...(engineScopeOptIn(env) ? { engineScope: true } : {}),
-    // #520: opt-in session idle timeout, honored only when residencyLeases is true.
+    ...engineScopeOption(env),
+    // #520: an installed lease registry publishes the session timeout.
     ...residencySessionIdleOption(env),
     // #281 (DF-08): opt-in inference admission gate shared by
     // /v1/chat/completions, /v1/messages and /v1/responses, off by default.
@@ -1868,7 +2174,13 @@ async function runServe(args: string[]): Promise<number> {
 
   let running;
   try {
-    running = startAgentServer(buildServeOptions(parsed, cfg, wiring, dialNodeName));
+    const options = buildServeOptions(parsed, cfg, wiring, dialNodeName);
+    const managed = process.env["LLAMACTL_MANAGED_RESIDENCY"] === "1";
+    const sessionWarn = residencySessionConfigWarning(process.env, options, managed);
+    if (sessionWarn !== null) process.stderr.write(sessionWarn);
+    running = managed
+      ? await startManagedAgentServer(options, cfg.nodeName)
+      : startAgentServer(options);
   } catch (err) {
     if (reportServeStartFailure(err, parsed, cfg)) return 1;
     throw err;

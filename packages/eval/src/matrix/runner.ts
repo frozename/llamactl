@@ -34,6 +34,10 @@ export interface RunMatrixOpts {
   // returns the refusal text for a model whose exclusive residency group is
   // occupied, or null to let the boot proceed.
   launchRefusal?: ((model: ModelSpec) => string | null) | undefined;
+  // #517: returns a model's declared-exclusive residency group, or null when it
+  // has none; used to keep a judge boot out of the group this run's own model
+  // engine holds.
+  exclusiveGroupOf?: ((model: ModelSpec) => string | null) | undefined;
 }
 
 async function loadCorpusRows(
@@ -322,7 +326,7 @@ function positiveIntOrNull(raw: string | undefined): number | null {
  *  - A `--ctx-size`/`-c` with no following argument, or one that is not
  *    all digits (e.g. `-c auto`), is not a match: the scan falls through
  *    to earlier occurrences. */
-function lastCtxSize(flags: readonly string[]): number | null {
+export function lastCtxSize(flags: readonly string[]): number | null {
   for (let i = flags.length - 1; i >= 0; i -= 1) {
     const flag = flags[i];
     if (flag === undefined) continue;
@@ -345,9 +349,27 @@ function binaryPathReason(model: ModelSpec, engine: EvalEngine): string | null {
 
 function ctxUnavailableReason(model: ModelSpec, engine: EvalEngine): string {
   if (engine === "llamacpp" || engine === "gufo") {
-    return `ModelSpec ${model.name} flags declare no --ctx-size/-c`;
+    return `ModelSpec ${model.name} flags declare no positive --ctx-size/-c`;
   }
-  return `engine ${engine} context size is not declared in ModelSpec flags; no --ctx-size`;
+  return `engine ${engine} context size is not read from ModelSpec flags; eval parses --ctx-size/-c only for llamacpp and gufo`;
+}
+
+/** #521: eval never launches a gufo/kapitsa engine or a spec without
+ *  managed:true, and extra_args is a required ModelSpec field, so an
+ *  empty list there does not say how the engine was started. */
+function flagsUnavailableReason(
+  model: ModelSpec,
+  engine: EvalEngine,
+  flags: readonly string[],
+): string | null {
+  if (flags.length > 0) return null;
+  if (isExternalOnlyEngine(engine)) {
+    return `ModelSpec ${model.name} declares no launch flags (engine ${engine} runs outside eval)`;
+  }
+  if (model.managed !== true) {
+    return `ModelSpec ${model.name} declares no launch flags (managed=false, so eval does not launch it)`;
+  }
+  return null;
 }
 
 function matrixProvenanceInput(model: ModelSpec): ProvenanceInput {
@@ -358,18 +380,30 @@ function matrixProvenanceInput(model: ModelSpec): ProvenanceInput {
   if (binaryReason !== null) reasons.binary_path = binaryReason;
   if (engine === "omlx") {
     reasons.gguf_path = `engine omlx serves an MLX model directory, not a GGUF file`;
+    reasons.hf_revision = `engine omlx serves an MLX model directory, not a GGUF file; declare hf_revision on the ModelSpec to record it`;
   }
   const ctx = engine === "llamacpp" || engine === "gufo" ? lastCtxSize(flags) : null;
   if (ctx === null) reasons.ctx = ctxUnavailableReason(model, engine);
+  const flagsReason = flagsUnavailableReason(model, engine, flags);
+  if (flagsReason !== null) reasons.flags = flagsReason;
   return {
     engine,
     binary_path: model.binary ?? null,
     gguf_path: engine === "omlx" ? null : model.gguf_path,
     quant: model.quant,
-    flags,
+    flags: flagsReason === null ? flags : null,
     ctx,
+    ...(model.hf_revision !== undefined ? { hf_revision: model.hf_revision } : {}),
     ...(Object.keys(reasons).length > 0 ? { reasons } : {}),
   };
+}
+
+/** #521: the stored reason is the first line only, so a llama-server stderr tail
+ * never lands on the cell. */
+function bootErrorReason(prefix: string, err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  const headline = (message.split("\n")[0] ?? "").trim();
+  return headline === "" ? prefix : `${prefix}: ${headline}`;
 }
 
 function recordBootError(
@@ -377,6 +411,7 @@ function recordBootError(
   workloads: WorkloadEval[],
   runId: string,
   db: Database,
+  error: string,
 ): number {
   let cellsWritten = 0;
   for (const workload of workloads) {
@@ -390,7 +425,7 @@ function recordBootError(
       n_rows: 0,
       primary_metric_name: workload.primary_metric_name ?? "macro_f1",
       primary_metric_value: 0,
-      per_class_metrics_json: JSON.stringify({}),
+      per_class_metrics_json: JSON.stringify({ error }),
       latency_p50_ms: 0,
       latency_p95_ms: 0,
       throughput_tps: 0,
@@ -410,15 +445,25 @@ async function runWorkloadCell(
   workload: WorkloadEval,
   runId: string,
   concurrency: number,
+  heldGroup: string | null,
 ): Promise<void> {
   let judgeBoot: Awaited<ReturnType<typeof ensureModelServing>> | undefined;
-  if (workload.judge_model) {
+  const judge = workload.judge_model;
+  // #517: when this run spawned the model under test, its engine is invisible to
+  // the residency store, so a judge that declares the same exclusive group is
+  // refused here; every other judge falls through to the store gate.
+  const judgeLaunchRefusal = (candidate: ModelSpec): string | null =>
+    heldGroup !== null && opts.exclusiveGroupOf?.(candidate) === heldGroup
+      ? `residency lifecycle refused ${candidate.name} downloaded -> loading: ExclusiveGroupOccupied: exclusive group ${heldGroup} is held by ${model.name} (booted by this eval matrix run)`
+      : (opts.launchRefusal?.(candidate) ?? null);
+  if (judge) {
     try {
-      judgeBoot = await ensureModelServing(workload.judge_model, {
-        launchRefusal: opts.launchRefusal,
+      judgeBoot = await ensureModelServing(judge, {
+        launchRefusal: judgeLaunchRefusal,
       });
     } catch (err) {
-      recordBootError(model, [workload], runId, opts.db);
+      const reason = bootErrorReason(`judge ${judge.name} boot failed`, err);
+      recordBootError(model, [workload], runId, opts.db, reason);
       console.warn(
         `[matrix] failed to boot judge for ${workload.name}: ${err instanceof Error ? err.message : String(err)}`,
       );
@@ -509,7 +554,8 @@ async function runModelCells(
   try {
     boot = await ensureModelServing(model, { launchRefusal: opts.launchRefusal });
   } catch (err) {
-    const cellsWritten = recordBootError(model, opts.workloads, runId, opts.db);
+    const reason = bootErrorReason("model boot failed", err);
+    const cellsWritten = recordBootError(model, opts.workloads, runId, opts.db, reason);
     console.warn(
       `[matrix] failed to boot ${model.name}: ${err instanceof Error ? err.message : String(err)}`,
     );
@@ -517,8 +563,11 @@ async function runModelCells(
   }
   let cellsWritten = 0;
   try {
+    // #517: resolved inside the try so a throwing resolver still tears down the
+    // engine this run just booted.
+    const heldGroup = boot.owned ? (opts.exclusiveGroupOf?.(model) ?? null) : null;
     for (const workload of opts.workloads) {
-      await runWorkloadCell(opts, model, workload, runId, concurrency);
+      await runWorkloadCell(opts, model, workload, runId, concurrency, heldGroup);
       cellsWritten += 1;
     }
   } finally {

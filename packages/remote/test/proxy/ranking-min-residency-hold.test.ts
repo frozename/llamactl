@@ -49,6 +49,7 @@ interface HoldRankingInput {
   store: ResidencyStoreSnapshot;
   nodeId: string;
   nodeName?: string;
+  now?: () => number;
 }
 
 interface HoldRankingResult {
@@ -527,5 +528,96 @@ describe("#518 min-residency hold in unified ranking", () => {
     expect(res.status).toBe(200);
     expect(rig.picked).toEqual(["deploy/local/w-free"]);
     expect(rig.preferred).toEqual(["w-free"]);
+  });
+});
+
+describe("#519 min-residency hold clamps the ready-since instant", () => {
+  test("H1: a future-dated ready occupant clamps the hold to now plus the window", () => {
+    // Kills: an unclamped future-dated ready row pushing the hold past now
+    // plus minResidencySeconds.
+    const residencyRankingInputs = rankingInputsFn();
+    expect(typeof residencyRankingInputs).toBe("function");
+    if (residencyRankingInputs === undefined) return;
+    const { signals } = residencyRankingInputs({
+      residency: { minResidencySeconds: 600 },
+      nodeId: "local",
+      nodeName: "n1",
+      now: () => NOW,
+      store: opsStore([
+        lifecycleRow("w-occ", "ready", GROUP, NOW + 3_600_000),
+        lifecycleRow("w-cand", "downloaded", GROUP),
+      ]),
+    });
+    expect(signals.cooldownUntil?.(wiringAd("w-cand", 0))).toBe(NOW + MIN_RESIDENCY_HOLD_MS);
+  });
+
+  test("H2: a past ready-since instant is kept rather than re-anchored to now", () => {
+    // Guard: passes on base too — clamping must apply only to future rows.
+    const residencyRankingInputs = rankingInputsFn();
+    expect(typeof residencyRankingInputs).toBe("function");
+    if (residencyRankingInputs === undefined) return;
+    const { signals } = residencyRankingInputs({
+      residency: { minResidencySeconds: 600 },
+      nodeId: "local",
+      nodeName: "n1",
+      now: () => NOW,
+      store: opsStore([
+        lifecycleRow("w-occ", "ready", GROUP, NOW - 100_000),
+        lifecycleRow("w-cand", "downloaded", GROUP),
+      ]),
+    });
+    expect(signals.cooldownUntil?.(wiringAd("w-cand", 0))).toBe(
+      NOW - 100_000 + MIN_RESIDENCY_HOLD_MS,
+    );
+  });
+
+  test("H3: a non-finite ready-since instant never produces a hold or a NaN score", () => {
+    // Kills: propagating NaN through the hold into cooldownCostMs and score.
+    const residencyRankingInputs = rankingInputsFn();
+    expect(typeof residencyRankingInputs).toBe("function");
+    if (residencyRankingInputs === undefined) return;
+    const { signals } = residencyRankingInputs({
+      residency: { minResidencySeconds: 600 },
+      nodeId: "local",
+      nodeName: "n1",
+      now: () => NOW,
+      store: opsStore([
+        lifecycleRow("w-occ", "ready", GROUP, Number.NaN),
+        lifecycleRow("w-cand", "downloaded", GROUP),
+      ]),
+    });
+    expect(signals.cooldownUntil?.(wiringAd("w-cand", 0))).toBeUndefined();
+
+    const cat = routingCatalog.buildRouteCatalog({
+      routes: [],
+      nodeId: "local",
+      now: NOW,
+      advertisements: [wiringAd("w-cand", 0)],
+    });
+    const candidates = routingCatalog.catalogCandidatesFor(cat, MODEL);
+    expect(candidates).toHaveLength(1);
+    const ranked = routingRanking.rankRouteCandidates(candidates, { now: NOW, signals });
+    expect(Number.isFinite(ranked[0]?.score ?? Number.NaN)).toBe(true);
+  });
+
+  test("H4: a non-finite ready row never overrides a finite occupant", () => {
+    // Kills: maxDefined preferring NaN over the finite latest-ready instant.
+    const residencyRankingInputs = rankingInputsFn();
+    expect(typeof residencyRankingInputs).toBe("function");
+    if (residencyRankingInputs === undefined) return;
+    const { signals } = residencyRankingInputs({
+      residency: { minResidencySeconds: 600 },
+      nodeId: "local",
+      nodeName: "n1",
+      now: () => NOW,
+      store: opsStore([
+        lifecycleRow("w-old", "ready", GROUP, NOW - 10_000),
+        lifecycleRow("w-nan", "ready", GROUP, Number.NaN),
+        lifecycleRow("w-cand", "downloaded", GROUP),
+      ]),
+    });
+    expect(signals.cooldownUntil?.(wiringAd("w-cand", 0))).toBe(
+      NOW - 10_000 + MIN_RESIDENCY_HOLD_MS,
+    );
   });
 });

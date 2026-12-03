@@ -285,12 +285,61 @@ export function deletePresetOverride(
  * Human-facing list of the current promotions. Matches the
  * `llama-curated-promotions` output line format
  * (`profile=... preset=... model=... updated_at=...`).
+ *
+ * Part of #518: when a routing-stage map is supplied, a row whose rel's
+ * stage is `experimental` ends with ` qualification=experimental`,
+ * because `resolvePreset` skips such a row (`skippedExperimental`) and
+ * the promotion is inert. A `degraded` row ends with
+ * ` qualification=degraded`: it is still served, but demoted. Every
+ * other stage, an unmapped rel and a call without the map stay
+ * byte-identical to the unflagged format. The suffix is a signal for
+ * the operator only; it never changes resolution.
  */
-export function formatPromotionsList(overrides: readonly PresetOverride[]): string {
+export function formatPromotionsList(
+  overrides: readonly PresetOverride[],
+  stages?: ReadonlyMap<string, string>,
+): string {
   return overrides
-    .map(
-      (row) =>
-        `profile=${row.profile} preset=${row.preset} model=${row.rel} updated_at=${row.updated_at}`,
-    )
+    .map((row) => {
+      const base = `profile=${row.profile} preset=${row.preset} model=${row.rel} updated_at=${row.updated_at}`;
+      const stage = stages?.get(row.rel);
+      return stage === "experimental" || stage === "degraded"
+        ? `${base} qualification=${stage}`
+        : base;
+    })
     .join("\n");
+}
+
+/** A promotion row with the routing stage attached, when there is one to show. */
+export type FlaggedPresetOverride = PresetOverride & {
+  qualificationStage?: "experimental" | "degraded";
+};
+
+/**
+ * Machine-facing twin of {@link formatPromotionsList}: copy the rows in
+ * input order, attaching `qualificationStage` to the ones the consumer
+ * has to interpret.
+ *
+ * Part of #518: the routing stage is the catalog stage overlaid by
+ * qualification `applied` and `pin` overrides. The caller supplies that
+ * map (`workloadRuntime.catalogQualificationStages`) instead of this
+ * module fetching it, so the row transform stays independent of the
+ * `workloadRuntime` cycle noted above. A row whose stage is
+ * `experimental` becomes inert, because
+ * `resolvePreset` skips it (`skippedExperimental`); a `degraded` row is
+ * still served, but demoted. Every other stage and an unmapped rel get a
+ * plain `{ ...row }` copy with no extra key, so its JSON stays
+ * byte-identical. The key is a signal for the consumer only; it never
+ * changes resolution.
+ */
+export function flagPromotionStages(
+  overrides: readonly PresetOverride[],
+  stages: ReadonlyMap<string, string>,
+): FlaggedPresetOverride[] {
+  return overrides.map((row) => {
+    const stage = stages.get(row.rel);
+    return stage === "experimental" || stage === "degraded"
+      ? { ...row, qualificationStage: stage }
+      : { ...row };
+  });
 }

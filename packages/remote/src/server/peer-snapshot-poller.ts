@@ -5,12 +5,18 @@ import type { PeerSnapshot } from "@llamactl/core/workloadRuntime";
 // package path and the relative path are distinct module instances, so a
 // relative import would publish to a productionPeerSnapshots the proxy never
 // reads (routes silently never appear).
-import { openaiProxy, routingCapabilities } from "@llamactl/core";
+import { openaiProxy, routingCapabilities, routingCatalog } from "@llamactl/core";
 import { resolveToken } from "@llamactl/core/config/kubeconfig";
 import { listPeers, type PeerNode } from "@llamactl/core/config/peers";
 import { callViaTunnelRelay } from "@llamactl/core/tunnel-relay";
+import { readBoundedText } from "@llamactl/fleet-supervisor/peer-fetch";
 
 import { makePinnedFetch } from "../client/links.js";
+import {
+  admitsPeerDeclarationEvidence,
+  type PeerDeclarationHistory,
+  recordPeerDeclarationDenials,
+} from "./peer-declaration-denials.js";
 
 /**
  * Production peer-snapshot poller. Periodically fetches each cluster peer's
@@ -22,15 +28,22 @@ import { makePinnedFetch } from "../client/links.js";
  * collision — so publishing a peer's full model list is safe.
  */
 
+interface RawFleetWorkload {
+  name?: string;
+  kind?: string;
+  models?: unknown;
+  endpoint?: string;
+  reachable?: boolean;
+  revision?: string | null;
+  labels?: unknown;
+}
+
 interface RawFleetSnapshot {
   node_mem?: { free_mb?: number; inactive_mb?: number };
-  workloads?: {
-    models?: string[];
-    endpoint?: string;
-    reachable?: boolean;
-    revision?: string | null;
-    labels?: unknown;
-  }[];
+  workloads?: unknown;
+  declaredProvenance?: unknown;
+  declaredInventory?: unknown;
+  unmanagedPeerInventory?: unknown;
 }
 
 // Treat a peer as HIGH pressure (routes dropped by listClusterRoutes) only when
@@ -39,6 +52,11 @@ interface RawFleetSnapshot {
 // a few hundred MB even when GBs are available. Use free + inactive.
 const HIGH_PRESSURE_AVAILABLE_MB = 768;
 export const DEFAULT_PEER_FETCH_TIMEOUT_MS = 8_000;
+
+// #367: a direct peer snapshot is parsed on every poll tick (15 s), so its decode
+// allocation is bounded by bytes. The tunnel path is already bounded by
+// TUNNEL_MAX_FRAME_BYTES.
+export const PEER_SNAPSHOT_MAX_BODY_BYTES = 2 * 1024 * 1024;
 
 function parseWorkloadPort(endpoint: string | undefined): number {
   if (!endpoint) return 0;
@@ -49,33 +67,37 @@ function parseWorkloadPort(endpoint: string | undefined): number {
   }
 }
 
-// #518: forward only the experimental qualification label onto a peer model
-// row. A peer can add exclusion but never lift a locally inherited stage, so
-// any other label, value or shape is dropped. The plain-object check rejects
-// null, strings and arrays that a malformed snapshot could carry; the
-// Array.isArray and getPrototypeOf guards are defence in depth with no
-// observable effect on JSON-parsed input, which never yields those shapes.
-function peerExperimentalLabels(labels: unknown): Record<string, string> | undefined {
+// #518: forward only the experimental or degraded qualification label onto a
+// peer model row. A peer can add an exclusion or a demotion but never lift a
+// locally inherited stage, so any other label, value or shape is dropped. The
+// plain-object check rejects null, strings and arrays that a malformed snapshot
+// could carry; the Array.isArray and getPrototypeOf guards are defence in depth
+// with no observable effect on JSON-parsed input, which never yields those
+// shapes.
+function peerQualificationLabels(labels: unknown): Record<string, string> | undefined {
   if (labels === null || typeof labels !== "object" || Array.isArray(labels)) return undefined;
   if (Object.getPrototypeOf(labels) !== Object.prototype) return undefined;
   const record = labels as Record<string, unknown>;
-  if (record[routingCapabilities.QUALIFICATION_LABEL] !== "experimental") return undefined;
-  return { [routingCapabilities.QUALIFICATION_LABEL]: "experimental" };
+  const stage = record[routingCapabilities.QUALIFICATION_LABEL];
+  if (stage !== "experimental" && stage !== "degraded") return undefined;
+  return { [routingCapabilities.QUALIFICATION_LABEL]: stage };
+}
+
+function isFleetWorkload(value: unknown): value is RawFleetWorkload {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** Flatten reachable workloads into deduped { modelId, port, revision } rows. */
-function collectPeerWorkloads(
-  rawWorkloads: NonNullable<RawFleetSnapshot["workloads"]>,
-): PeerSnapshot["workloads"] {
+function collectPeerWorkloads(rawWorkloads: RawFleetWorkload[]): PeerSnapshot["workloads"] {
   const seen = new Set<string>();
   const workloads: PeerSnapshot["workloads"] = [];
   for (const w of rawWorkloads) {
-    if (w.reachable === false) continue;
+    if (w.reachable === false || !Array.isArray(w.models)) continue;
     const port = parseWorkloadPort(w.endpoint);
     const revision = w.revision ?? null;
-    const labels = peerExperimentalLabels(w.labels);
-    for (const modelId of w.models ?? []) {
-      if (!modelId || seen.has(modelId)) continue;
+    const labels = peerQualificationLabels(w.labels);
+    for (const modelId of w.models) {
+      if (typeof modelId !== "string" || !modelId || seen.has(modelId)) continue;
       seen.add(modelId);
       workloads.push({
         modelId,
@@ -86,6 +108,43 @@ function collectPeerWorkloads(
     }
   }
   return workloads;
+}
+
+function uniqueWorkloadByAlias(
+  workloads: RawFleetWorkload[],
+): Map<string, RawFleetWorkload | null> {
+  const aliases = new Map<string, RawFleetWorkload | null>();
+  for (const workload of workloads) {
+    if (!Array.isArray(workload.models)) continue;
+    for (const model of new Set(workload.models)) {
+      if (typeof model === "string") aliases.set(model, aliases.has(model) ? null : workload);
+    }
+  }
+  return aliases;
+}
+
+function matchesWorkload(
+  entry: routingCatalog.PeerDeclarationProvenanceV1["entries"][number],
+  workload: RawFleetWorkload | null | undefined,
+): boolean {
+  if (workload === undefined) return entry.state !== "ready";
+  if (workload?.name !== entry.workload) return false;
+  if (workload.kind !== undefined && workload.kind !== entry.kind) return false;
+  return entry.state !== "ready" || workload.reachable === true;
+}
+
+function readDeclarationProvenance(
+  peer: PeerNode,
+  value: unknown,
+  workloads: RawFleetWorkload[],
+): routingCatalog.PeerDeclarationProvenanceV1 | undefined {
+  if (!admitsPeerDeclarationEvidence(peer)) return undefined;
+  const proof = routingCatalog.readPeerDeclarationProvenance(value, peer.id);
+  if (proof === undefined) return undefined;
+  const aliases = uniqueWorkloadByAlias(workloads);
+  return proof.entries.every((entry) => matchesWorkload(entry, aliases.get(entry.id)))
+    ? proof
+    : undefined;
 }
 
 function computePeerPressure(nodeMem: RawFleetSnapshot["node_mem"]): PeerSnapshot["pressure"] {
@@ -111,6 +170,12 @@ async function readPeerSnapshotDirectWithTimeout(
 ): Promise<RawFleetSnapshot | null> {
   const headers: Record<string, string> = {};
   if (peer.token) headers["authorization"] = `Bearer ${peer.token}`;
+  const negotiatedProof = admitsPeerDeclarationEvidence(peer);
+  if (negotiatedProof) {
+    headers[routingCatalog.PEER_DECLARATION_PROVENANCE_HEADER] = "1";
+    headers[routingCatalog.PEER_DECLARATION_INVENTORY_HEADER] = "2";
+    headers[routingCatalog.UNMANAGED_PEER_INVENTORY_HEADER] = "1";
+  }
   const pinnedFetch = makePinnedFetch({
     name: peer.id,
     endpoint: peer.endpoint,
@@ -125,14 +190,21 @@ async function readPeerSnapshotDirectWithTimeout(
     controller.abort();
   }, timeoutMs);
   try {
-    const res = await pinnedFetch(target, { method: "GET", headers, signal: controller.signal });
+    const res = await pinnedFetch(target, {
+      method: "GET",
+      headers,
+      signal: controller.signal,
+      ...(negotiatedProof ? { redirect: "error" } : {}),
+    });
     if (!res.ok) {
       // Discarding the response leaves Bun transferring its body after this tick.
       controller.abort();
       return null;
     }
     return (await Promise.race([
-      res.json(),
+      readBoundedText(res, PEER_SNAPSHOT_MAX_BODY_BYTES, "peer snapshot").then((text): unknown =>
+        JSON.parse(text),
+      ),
       new Promise<never>((_, reject) => {
         if (controller.signal.aborted) {
           reject(new Error("peer snapshot fetch timed out"));
@@ -146,7 +218,11 @@ async function readPeerSnapshotDirectWithTimeout(
           { once: true },
         );
       }),
-    ]).catch(() => null)) as RawFleetSnapshot | null;
+    ]).catch(() => {
+      // Discarding the response leaves Bun transferring its body after this tick.
+      controller.abort();
+      return null;
+    })) as RawFleetSnapshot | null;
   } catch {
     return null; // unreachable / TLS error / timeout -> no peer routes this tick
   } finally {
@@ -189,11 +265,68 @@ async function fetchPeerSnapshot(
     peer.tunnelPreferred === true
       ? await readPeerSnapshotViaTunnel(peer).catch(() => null)
       : await readPeerSnapshotDirectWithTimeout(peer, timeoutMs).catch(() => null);
-  if (!snap?.workloads?.length) return null;
+  if (!snap || !Array.isArray(snap.workloads)) return null;
 
-  const workloads = collectPeerWorkloads(snap.workloads);
-  if (workloads.length === 0) return null;
-  return { workloads, pressure: computePeerPressure(snap.node_mem), fetchedAt: nowMs };
+  const rawWorkloads = snap.workloads.filter(isFleetWorkload);
+  const workloads = collectPeerWorkloads(rawWorkloads);
+  const declaredProvenance = readDeclarationProvenance(peer, snap.declaredProvenance, rawWorkloads);
+  const declaredInventory =
+    snap.declaredProvenance === undefined &&
+    snap.unmanagedPeerInventory === undefined &&
+    admitsPeerDeclarationEvidence(peer)
+      ? routingCatalog.readEmptyPeerDeclarationInventory(snap.declaredInventory, peer.id)
+      : undefined;
+  const unmanagedPeerInventory =
+    snap.declaredProvenance === undefined &&
+    snap.declaredInventory === undefined &&
+    admitsPeerDeclarationEvidence(peer)
+      ? routingCatalog.readUnmanagedPeerInventory(snap.unmanagedPeerInventory, peer.id)
+      : undefined;
+  if (
+    workloads.length === 0 &&
+    declaredProvenance === undefined &&
+    declaredInventory === undefined &&
+    unmanagedPeerInventory === undefined
+  )
+    return null;
+  return {
+    workloads,
+    ...(declaredProvenance === undefined ? {} : { declaredProvenance }),
+    ...(declaredInventory === undefined ? {} : { declaredInventory }),
+    ...(unmanagedPeerInventory === undefined ? {} : { unmanagedPeerInventory }),
+    pressure: computePeerPressure(snap.node_mem),
+    fetchedAt: nowMs,
+  };
+}
+
+function hasPeerInventory(snapshot: PeerSnapshot): boolean {
+  return (
+    snapshot.declaredProvenance !== undefined ||
+    snapshot.declaredInventory !== undefined ||
+    snapshot.unmanagedPeerInventory !== undefined
+  );
+}
+
+function withoutDeclarationProvenance(snapshot: PeerSnapshot): PeerSnapshot {
+  if (!hasPeerInventory(snapshot)) return snapshot;
+  const {
+    declaredProvenance: _discarded,
+    declaredInventory: _inventory,
+    unmanagedPeerInventory: _nonOwner,
+    declarationIdentity: _identity,
+    ...legacy
+  } = snapshot;
+  return legacy;
+}
+
+function duplicatePeerIds(peers: PeerNode[]): Set<string> {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const { id } of peers) {
+    if (seen.has(id)) duplicates.add(id);
+    seen.add(id);
+  }
+  return duplicates;
 }
 
 export interface PeerSnapshotPollerOptions {
@@ -209,14 +342,17 @@ export interface PeerSnapshotPollerOptions {
   publish?: (snapshots: Map<string, PeerSnapshot>) => void;
 }
 
+export type PeerSnapshotPoller = (() => void) & { refresh: () => Promise<boolean> };
+
 /**
- * Start the poller. Runs one tick immediately, then every intervalMs. Returns a
- * stop function. A no-peer cluster publishes an empty map (local-only routing).
+ * Runs one tick immediately, then every intervalMs. A no-peer cluster
+ * publishes an empty map (local-only routing).
  */
-export function startPeerSnapshotPoller(opts: PeerSnapshotPollerOptions = {}): () => void {
+export function startPeerSnapshotPoller(opts: PeerSnapshotPollerOptions = {}): PeerSnapshotPoller {
   const intervalMs = opts.intervalMs ?? 15_000;
   const nowFn = opts.nowFn ?? ((): number => Date.now());
-  const discover = opts.listPeersFn ?? ((): PeerNode[] => listPeers());
+  // A synthesized empty config would turn a failed read into peer removal.
+  const discover = opts.listPeersFn ?? ((): PeerNode[] => listPeers({ requireConfig: true }));
   const peerSnapshotFetchTimeoutMs =
     opts.peerSnapshotFetchTimeoutMs ?? DEFAULT_PEER_FETCH_TIMEOUT_MS;
   const fetchOne =
@@ -225,15 +361,33 @@ export function startPeerSnapshotPoller(opts: PeerSnapshotPollerOptions = {}): (
       fetchPeerSnapshot(peer, nowMs, peerSnapshotFetchTimeoutMs));
   const publish = opts.publish ?? openaiProxy.setPeerSnapshots;
   let stopped = false;
-  let inflight = false;
+  let inflight: Promise<boolean> | undefined;
+  let requested: Promise<boolean> | undefined;
   let lastPublished = new Map<string, PeerSnapshot>();
+  const declarationHistory: PeerDeclarationHistory = new Map();
   const isStopped = (): boolean => stopped;
 
-  const tick = async (): Promise<void> => {
-    if (stopped || inflight) return;
-    inflight = true;
+  const discoverPeers = (): PeerNode[] | null => {
     try {
-      const peers = discover();
+      return discover();
+    } catch {
+      // A broken kubeconfig cannot vouch for the previous set of owners.
+      if ([...lastPublished.values()].some(hasPeerInventory)) {
+        const legacy = new Map(
+          [...lastPublished].map(([id, snap]) => [id, withoutDeclarationProvenance(snap)]),
+        );
+        publish(legacy);
+        lastPublished = legacy;
+      }
+      return null;
+    }
+  };
+
+  const tick = async (): Promise<boolean> => {
+    try {
+      const peers = discoverPeers();
+      if (peers === null) return false;
+      const duplicates = duplicatePeerIds(peers);
       // Seed with the previous snapshot for each still-configured peer so a
       // single transient fetch failure (TLS keepalive, a 204 between supervisor
       // journal writes) does NOT wipe the peer's routes. listClusterRoutes
@@ -243,20 +397,26 @@ export function startPeerSnapshotPoller(opts: PeerSnapshotPollerOptions = {}): (
       const next = new Map<string, PeerSnapshot>();
       for (const peer of peers) {
         const prev = lastPublished.get(peer.id);
-        if (prev !== undefined) next.set(peer.id, prev);
+        if (prev !== undefined) next.set(peer.id, withoutDeclarationProvenance(prev));
       }
       const nowMs = nowFn();
       await Promise.all(
         peers.map(async (peer) => {
           try {
             const snap = await fetchOne(peer, nowMs);
-            if (snap) next.set(peer.id, snap);
+            if (snap) {
+              next.set(
+                peer.id,
+                duplicates.has(peer.id) ? withoutDeclarationProvenance(snap) : snap,
+              );
+            }
           } catch {
             // Per-peer failure must not block peers already in flight.
           }
         }),
       );
       if (!isStopped()) {
+        recordPeerDeclarationDenials(declarationHistory, peers, duplicates, next);
         const before = [...lastPublished.values()]
           .flatMap((s) => s.workloads.map((w) => w.modelId))
           .sort()
@@ -273,22 +433,45 @@ export function startPeerSnapshotPoller(opts: PeerSnapshotPollerOptions = {}): (
           );
         }
       }
+      return !isStopped();
     } catch {
       // Keep the previous published snapshots on a transient failure.
-    } finally {
-      inflight = false;
+      return false;
     }
   };
 
-  void tick();
-  const handle = setInterval(() => void tick(), intervalMs);
+  const poll = (): Promise<boolean> => {
+    if (stopped) return Promise.resolve(false);
+    return (inflight ??= tick().finally(() => {
+      inflight = undefined;
+    }));
+  };
+  const refreshAfterCurrentTick = async (): Promise<boolean> => {
+    // An earlier tick may have observed the owner before the engine settled.
+    if (inflight !== undefined) await inflight;
+    return await poll();
+  };
+  const refresh = (): Promise<boolean> =>
+    (requested ??= refreshAfterCurrentTick().finally(() => {
+      requested = undefined;
+    }));
+
+  void poll();
+  const handle = setInterval(() => void poll(), intervalMs);
   if (typeof (handle as { unref?: () => void }).unref === "function") {
     (handle as { unref: () => void }).unref();
   }
-  return () => {
-    stopped = true;
-    clearInterval(handle);
-  };
+  return Object.assign(
+    () => {
+      stopped = true;
+      clearInterval(handle);
+    },
+    { refresh },
+  );
 }
 
-export const __peerSnapshotInternals = { fetchPeerSnapshot, DEFAULT_PEER_FETCH_TIMEOUT_MS };
+export const __peerSnapshotInternals = {
+  fetchPeerSnapshot,
+  DEFAULT_PEER_FETCH_TIMEOUT_MS,
+  PEER_SNAPSHOT_MAX_BODY_BYTES,
+};

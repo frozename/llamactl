@@ -10,12 +10,16 @@
  * `residencyPlanFor`) into the store so the reservation is budget-admitted; an
  * unknown budget keeps the pre-#276 behaviour and logs once to `args.log`. A
  * foreign fence, or any fence with a nonterminal `profile-switch:<node>` row,
- * is never claimed over — it reports busy without touching authority (see
- * `runWet` for the cross-process window that remains). The wet run also passes
+ * is never claimed over. Fence and reservation are recorded in one IMMEDIATE
+ * transaction before the executor can run steps. The wet run also passes
  * `operation.lifecycle` (the operation store plus a `groupOf` that reads the
- * `llamactl.io/residency-group` manifest label) into the executor, so each stop
+ * `llamactl.io/residency-group` manifest label, falling back to the catalog
+ * `residencyGroup` of the resolved target rel or the first hosted rel through
+ * a canonical-first, then raw, `catalogResidencyGroupOf` lookup (#517), so the
+ * executor agrees with the planner) into the executor, so each stop
  * and start drives its `residency_states` row, a corroborated exclusive-group
- * occupant refuses the start, and a stale same-group occupant is reconciled.
+ * occupant refuses the start, and a stale same-group occupant is reconciled only
+ * when it is a `ready` row that `args.isProvenDown` proves down.
  *
  * `applyResidencyProfile` is wired (router procedure, CLI verb, MCP tool).
  * `cancelResidencyProfileOperation` aborts a switch this process owns at its
@@ -23,11 +27,15 @@
  * is recorded as `cancelled` only when it reaches one (a step already running
  * completes and can still succeed). The cancel is process-local: it reaches
  * only switches whose AbortController is registered in this serving process.
+ * `previewCancelResidencyProfileOperation` is its read-only twin: the same
+ * checks in the same order, `would-request-cancel` in place of the abort, and
+ * it never reads or calls the in-flight controller.
  */
 import type { ResidencyLeases } from "@llamactl/core/residency/leases";
 import type { OkPlan } from "@llamactl/core/residency/planner";
 
 import { server as serverMod } from "@llamactl/core";
+import { omitUndefined } from "@llamactl/core/object";
 import { randomUUID } from "node:crypto";
 
 import type { ResidencyPlan } from "./procedures.js";
@@ -42,18 +50,30 @@ import {
   saveWorkload,
   withWorkloadsMutex,
 } from "../workload/store.js";
-import { residencyGroupLabelOf } from "./coordinator.js";
+import { catalogResidencyGroupOf, residencyGroupLabelOf } from "./coordinator.js";
+import {
+  ManagedApplyBudgetUnavailableError,
+  type ManagedLaunchAdmission,
+} from "./managed-launch-admission.js";
+import {
+  managedProfileTargetState,
+  withManagedProfilePermit,
+} from "./managed-profile-selection.js";
+import { isProfileDesiredCurrent, type ProfileDesiredSnapshot } from "./profile-desired.js";
+import { profileOwnerIncarnation, RESIDENCY_APPLY_PROFILE_FENCE_OWNER } from "./profile-owner.js";
 import {
   executeProfileSwitch,
   type ProfileSwitchExecutionReport,
   type ProfileSwitchExecutionStep,
   type ProfileSwitchExecutorDeps,
   profileSwitchOperationKey,
+  profileSwitchOperationRefusal,
   profileSwitchReservationGiB,
   type ProfileSwitchStepOutcome,
 } from "./profile-transition.js";
 import { reopenWorkloadAfterLoad } from "./stop-fence.js";
 import {
+  type BeginOperationResult,
   openResidencyOperationStore,
   type ResidencyLifecycleStore,
   type ResidencyOperationOutcome,
@@ -65,7 +85,7 @@ import {
 // uses (only the incarnation differs). #279 DF-06 agent-boot recovery claims
 // with it too, so a recovery claim never turns later apply-profile calls into
 // a foreign-owner Busy.
-export const RESIDENCY_APPLY_PROFILE_FENCE_OWNER = "llamactl-residency-apply-profile";
+export { RESIDENCY_APPLY_PROFILE_FENCE_OWNER } from "./profile-owner.js";
 const RESIDENCY_APPLY_PROFILE_DESIRED_REVISION = 0;
 
 // Per-process registry (#693) of the AbortController behind each in-flight wet
@@ -95,7 +115,12 @@ export type ResidencyApplyProfileBusy = {
   detail: string;
 };
 
-export type ResidencyApplyProfileRefusal = { reason: string; detail: string };
+export type ResidencyApplyProfileRefusal = {
+  reason: string;
+  detail: string;
+  retryAfterMs?: number;
+  workloads?: string[];
+};
 
 export type ResidencyApplyProfileResult = {
   ok: boolean;
@@ -111,6 +136,10 @@ export type ResidencyApplyProfileResult = {
   operationId?: string | null;
   inFlightOperationId?: string | null;
   controllerPid?: number;
+  // Part of #519: copied from the plan when a NodeRun's knobs are mis-scoped; omitted otherwise
+  knobScopeWarnings?: string[];
+  // Part of #519: copied from the plan when its noderun budget makes safetyMarginRatio inert; omitted otherwise
+  inertKnobWarnings?: string[];
 };
 
 export type ResidencyCancelOperationOutcome =
@@ -127,8 +156,36 @@ export type ResidencyCancelOperationResult = {
   recordedOutcome?: ResidencyOperationOutcome | null;
 };
 
+export interface ProfileExecutionGuard {
+  signal: AbortSignal;
+  check: () => string | undefined;
+  trackActuator: (actuator: Promise<ProfileSwitchStepOutcome>) => void;
+}
+
+export type ResidencyCancelOperationPreviewOutcome =
+  | "would-request-cancel"
+  | "not-found"
+  | "already-terminal"
+  | "not-owned-by-this-process";
+
+export type ResidencyCancelOperationPreviewResult = {
+  ok: boolean;
+  dryRun: true;
+  outcome: ResidencyCancelOperationPreviewOutcome;
+  operationId: string;
+  detail: string;
+  recordedOutcome?: ResidencyOperationOutcome | null;
+};
+
+// The refusal builders below carry their exact outcome literal (intersected
+// with the unchanged wire type) so `asCancelPreview` can reuse their wording
+// verbatim for a preview without a cast.
+type CancelRefusal<O extends Exclude<ResidencyCancelOperationOutcome, "cancel-requested">> =
+  ResidencyCancelOperationResult & { outcome: O };
+
 export type ApplyResidencyProfileArgs = {
   plan: ResidencyPlan;
+  desired?: ProfileDesiredSnapshot;
   dryRun: boolean;
   storePath: string;
   workloadsDir: string;
@@ -137,9 +194,16 @@ export type ApplyResidencyProfileArgs = {
   node?: string | null;
   to?: string | null;
   from?: string | null;
-  applyModelRun?: (manifest: unknown) => Promise<unknown>;
+  applyModelRun?: (manifest: unknown, signal?: AbortSignal) => Promise<unknown>;
+  managedLaunchAdmission?: ManagedLaunchAdmission;
+  expectedManagedProfileOperationId?: string | null;
+  guard?: ProfileExecutionGuard;
   // sink for a missing node budget and heartbeat failures; default stderr
   log?: (line: string) => void;
+  // proven-down proof for the switch's uncorroborated exclusive-group peers
+  // (the router wires `directWorkloadProvenDown`); absent, the executor keeps
+  // its pre-existing reconcile-all behaviour
+  isProvenDown?: (model: string) => boolean;
 };
 
 let stepsSeam: ProfileSwitchExecutorDeps | null = null;
@@ -163,10 +227,11 @@ export function residencyApplyProfileRefusal(input: {
   to: string;
   from: string | null;
   controllerPid?: number;
+  dryRun?: boolean;
 }): ResidencyApplyProfileResult {
   return {
     ok: false,
-    dryRun: false,
+    dryRun: input.dryRun ?? false,
     outcome: "refused",
     node: input.node,
     from: input.from,
@@ -187,7 +252,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function defaultFenceIdentity(): FenceIdentity {
-  return { ownerId: RESIDENCY_APPLY_PROFILE_FENCE_OWNER, incarnation: randomUUID() };
+  return { ownerId: RESIDENCY_APPLY_PROFILE_FENCE_OWNER, incarnation: profileOwnerIncarnation() };
 }
 
 /**
@@ -215,17 +280,31 @@ function stoppedStatus(iso: string): ModelRunStatus {
 async function stopWorkload(
   workloadsDir: string,
   workload: string,
+  managed?: ManagedLaunchAdmission,
+  signal?: AbortSignal,
 ): Promise<ProfileSwitchStepOutcome> {
   const manifest = loadWorkloadByNameAny(workload, workloadsDir);
-  if (manifest.kind === "ModelHost") {
-    const stopped = await stopModelHost({ key: { name: workload } });
-    return stopped.ok
-      ? { ok: true }
-      : { ok: false, detail: stopped.error ?? "modelHost stop failed" };
+  const release = managed?.prepareStopRelease?.(workload, manifest.kind);
+  const withOwnership = managed?.runOwnedLifecycle;
+  if (managed !== undefined && (release === undefined || withOwnership === undefined)) {
+    return { ok: false, detail: `managed stop cannot prove the claim for ${workload}` };
   }
-  const result = await serverMod.stopServer({ key: { name: workload } });
+  if (manifest.kind === "ModelHost") {
+    return await stopProfileHost(workload, withOwnership, release, signal);
+  }
+  const stop = (): ReturnType<typeof serverMod.stopServer> =>
+    serverMod.stopServer({
+      key: { name: workload },
+      ...(release === undefined
+        ? {}
+        : { identity: { verifyGeneration: release.verifyGeneration } }),
+    });
+  const result = await (withOwnership === undefined ? stop() : withOwnership(stop));
   if (!result.stopped) {
     return { ok: false, detail: `stop did not confirm process removal for ${workload}` };
+  }
+  if (release !== undefined && !claimReleased(result.pid, release)) {
+    return unverifiedCapacity(workload);
   }
   const iso = new Date().toISOString();
   await withWorkloadsMutex(workloadsDir, () => {
@@ -235,6 +314,42 @@ async function stopWorkload(
   });
   reopenWorkloadAfterLoad(workload, true);
   return { ok: true };
+}
+
+async function stopProfileHost(
+  workload: string,
+  withOwnership: ManagedLaunchAdmission["runOwnedLifecycle"],
+  release: ProfileStopProof | undefined,
+  signal: AbortSignal | undefined,
+): Promise<ProfileSwitchStepOutcome> {
+  const stop = (): ReturnType<typeof stopModelHost> =>
+    stopModelHost({
+      key: { name: workload },
+      ...(release === undefined
+        ? {}
+        : {
+            identity: { verifyGeneration: release.verifyGeneration },
+            ...omitUndefined({ signal }),
+          }),
+    });
+  const stopped = await (withOwnership === undefined ? stop() : withOwnership(stop));
+  if (!stopped.ok) return { ok: false, detail: stopped.error ?? "modelHost stop failed" };
+  if (release !== undefined && !claimReleased(stopped.pid, release)) {
+    return unverifiedCapacity(workload);
+  }
+  return { ok: true };
+}
+
+type ProfileStopProof = NonNullable<
+  ReturnType<NonNullable<ManagedLaunchAdmission["prepareStopRelease"]>>
+>;
+
+function claimReleased(pid: number | null, release: ProfileStopProof): boolean {
+  return pid !== null && release.release(pid).kind === "released";
+}
+
+function unverifiedCapacity(workload: string): ProfileSwitchStepOutcome {
+  return { ok: false, detail: `managed stop could not verify capacity release for ${workload}` };
 }
 
 function applyOutcomeDetail(applied: Record<string, unknown>): string {
@@ -256,19 +371,29 @@ function persistApplyStatus(workloadsDir: string, applied: Record<string, unknow
 async function startWorkload(
   workloadsDir: string,
   workload: string,
-  applyModelRun: (manifest: unknown) => Promise<unknown>,
+  opts: ProfileWorkloadSteps,
+  signal?: AbortSignal,
 ): Promise<ProfileSwitchStepOutcome> {
   if (!listWorkloadNames(workloadsDir).includes(workload)) {
     return { ok: false, detail: `unknown workload ${workload}` };
   }
   const manifest = loadWorkloadByNameAny(workload, workloadsDir);
-  if (manifest.kind === "ModelHost") {
+  if (!manifest.spec.enabled) return { ok: false, detail: `workload ${workload} is disabled` };
+  if (manifest.kind === "ModelHost" && opts.managedLaunchAdmission === undefined) {
     const started = await startModelHost({ key: { name: workload } });
     return started.ok
       ? { ok: true }
       : { ok: false, detail: started.error ?? "modelHost start failed" };
   }
-  const applied = await applyModelRun(manifest);
+  let applied: unknown;
+  try {
+    applied = await opts.applyModelRun(manifest, signal);
+  } catch (error: unknown) {
+    if (error instanceof ManagedApplyBudgetUnavailableError) {
+      return { ok: false, detail: error.message, unstarted: true };
+    }
+    throw error;
+  }
   if (!isRecord(applied)) {
     return { ok: false, detail: "apply returned a non-object result" };
   }
@@ -283,13 +408,19 @@ async function startWorkload(
   return { ok: true };
 }
 
-export function defaultResidencyApplyProfileSteps(opts: {
+type ProfileWorkloadSteps = {
   workloadsDir: string;
-  applyModelRun: (manifest: unknown) => Promise<unknown>;
-}): ProfileSwitchExecutorDeps {
+  applyModelRun: NonNullable<ApplyResidencyProfileArgs["applyModelRun"]>;
+  managedLaunchAdmission?: ManagedLaunchAdmission;
+};
+
+export function defaultResidencyApplyProfileSteps(
+  opts: ProfileWorkloadSteps,
+): ProfileSwitchExecutorDeps {
   return {
-    stop: (workload) => stopWorkload(opts.workloadsDir, workload),
-    start: (workload) => startWorkload(opts.workloadsDir, workload, opts.applyModelRun),
+    stop: (workload, ctx) =>
+      stopWorkload(opts.workloadsDir, workload, opts.managedLaunchAdmission, ctx?.signal),
+    start: (workload, ctx) => startWorkload(opts.workloadsDir, workload, opts, ctx?.signal),
   };
 }
 
@@ -346,7 +477,14 @@ function plannerRefusal(
     to: args.to ?? null,
     steps: [],
     deferred: [],
-    refusal: { reason: plan.reason, detail: plan.detail },
+    refusal: {
+      reason: plan.reason,
+      detail: plan.detail,
+      ...(typeof plan.retryAfterMs === "number" && Number.isFinite(plan.retryAfterMs)
+        ? { retryAfterMs: plan.retryAfterMs }
+        : {}),
+      ...(plan.workloads.length > 0 ? { workloads: [...plan.workloads] } : {}),
+    },
     ...(inFlight === null || inFlight === undefined ? {} : { inFlightOperationId: inFlight }),
   };
 }
@@ -372,47 +510,103 @@ function inFlightBusy(plan: OkPlan, operationId: string): ResidencyApplyProfileR
   };
 }
 
+async function runWetNoop(
+  plan: OkPlan,
+  steps: ProfileSwitchExecutorDeps,
+  store: ResidencyOperationStore,
+  identity: FenceIdentity,
+): Promise<ResidencyApplyProfileResult> {
+  const inFlight = nonterminalSwitchId(store, plan.node);
+  if (inFlight !== null) {
+    return inFlightBusy(plan, inFlight);
+  }
+  const current = store.currentFence();
+  if (current !== null && current.ownerId !== identity.ownerId) {
+    return inFlightBusy(plan, "unknown");
+  }
+  return mapReport(await executeProfileSwitch(plan, steps, { dryRun: false }));
+}
+
+function refusedProfileReservation(
+  plan: OkPlan,
+  registry: ResidencyLeases | null,
+  refusal: Extract<ReturnType<ResidencyOperationStore["claimAndBeginOperation"]>, { ok: false }>,
+): ResidencyApplyProfileResult {
+  if (refusal.reason === "profile-selection-changed") {
+    return residencyApplyProfileRefusal({
+      node: plan.node,
+      from: plan.from,
+      to: plan.to,
+      reason: "ProfileSelectionChanged",
+      detail: "the owner committed a different selection after planning; replan the switch",
+    });
+  }
+  return refusal.reason === "busy"
+    ? inFlightBusy(plan, refusal.operationId ?? "unknown")
+    : mapReport(profileSwitchOperationRefusal(plan, registry, refusal.reason));
+}
+
 async function runWet(
   plan: OkPlan,
   steps: ProfileSwitchExecutorDeps,
   args: ApplyResidencyProfileArgs,
 ): Promise<ResidencyApplyProfileResult> {
-  const store = openResidencyOperationStore({ path: args.storePath });
+  const store = openResidencyOperationStore({
+    path: args.storePath,
+    requireExisting: args.managedLaunchAdmission !== undefined,
+  });
   try {
     const identity = args.fenceIdentity ?? defaultFenceIdentity();
-    // Cross-process race. Every apply-profile caller shares one ownerId (only
-    // the incarnation differs), so the foreign-owner check below never stops a
-    // second apply-profile process serving the same node. The planner's
-    // in-flight refusal comes from `readResidencyStoreSnapshot`, taken before
-    // observation collection, so it can be stale by the time we get here: call
-    // B snapshots (no row yet), call A claims and begins
-    // `profile-switch:<node>`, then B's claimOwnership bumps the token. A's
-    // fenced finishOperation then fails stale-fence, A's stops/starts have
-    // already run, and A's row is orphaned nonterminal — every later switch on
-    // the node is NodeBusy until #702's recovery terminalizes it (a row whose
-    // fence is not the current one is recovered, as `unknown`). The agent runs
-    // the synchronous variant at boot (#279 DF-06, boot-recovery.ts), so the
-    // bound is the next agent start once the row is older than the boot
-    // staleness window; nothing recovers it while the agent keeps running.
-    // The re-check below closes the snapshot-to-claim gap down to the synchronous
-    // listNonterminal → claimOwnership pair; a claim landing between those two
-    // calls, or between our claim and beginOperation, is not excluded. In the
-    // latter order our beginOperation fails stale-fence and is reported refused
-    // before any step runs; in the former, #702 recovery is what bounds the
-    // damage. Closing it fully needs a check-and-claim inside one IMMEDIATE
-    // store transaction.
-    const inFlight = nonterminalSwitchId(store, plan.node);
-    if (inFlight !== null) {
-      return inFlightBusy(plan, inFlight);
+    const managed = args.managedLaunchAdmission !== undefined;
+    if (plan.noop && !managed) {
+      return await runWetNoop(plan, steps, store, identity);
     }
-    const current = store.currentFence();
-    if (current !== null && current.ownerId !== identity.ownerId) {
-      return inFlightBusy(plan, "unknown");
+
+    const budgetGiB = plan.budgetGiB;
+    const nodeBudgetGiB =
+      budgetGiB !== null && Number.isFinite(budgetGiB) && budgetGiB >= 0 ? budgetGiB : undefined;
+    const reservationGiB = profileSwitchReservationGiB(plan);
+    let begun: ReturnType<ResidencyOperationStore["claimAndBeginOperation"]>;
+    try {
+      begun = store.claimAndBeginOperation(identity, {
+        operationId: randomUUID(),
+        model: profileSwitchOperationKey(plan.node),
+        targetState: profileTargetState(plan.to, managed),
+        desiredRevision: RESIDENCY_APPLY_PROFILE_DESIRED_REVISION,
+        reservationGiB,
+        nowMs: Date.now(),
+        ...(nodeBudgetGiB === undefined ? {} : { nodeBudgetGiB }),
+        expectedManagedProfileOperationId: args.expectedManagedProfileOperationId,
+      });
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return mapReport(profileSwitchOperationRefusal(plan, args.registry, detail));
     }
-    const fence = store.claimOwnership(identity);
-    return await runFencedSwitch(plan, steps, args, store, fence.fenceToken);
+    if (!begun.ok) return refusedProfileReservation(plan, args.registry, begun);
+    if (nodeBudgetGiB === undefined) {
+      logUnbudgetedSwitch(args, plan.node, reservationGiB);
+    }
+    return await runFencedSwitch(plan, steps, args, store, begun);
   } finally {
     store.close();
+  }
+}
+
+function profileTargetState(profile: string, managed: boolean): string {
+  return managed ? managedProfileTargetState(profile) : `profile:${profile}`;
+}
+
+function logUnbudgetedSwitch(
+  args: ApplyResidencyProfileArgs,
+  node: string,
+  reservationGiB: number,
+): void {
+  try {
+    applyProfileLog(args)(
+      `[residency] profile-switch node budget unknown on node ${node}; reservation of ${String(reservationGiB)} GiB recorded without a budget check\n`,
+    );
+  } catch {
+    // A diagnostic sink cannot strand the already reserved operation.
   }
 }
 
@@ -420,13 +614,18 @@ function defaultApplyProfileLog(line: string): void {
   process.stderr.write(line);
 }
 
-// The exclusive residency group a workload belongs to, read from its manifest's
-// `llamactl.io/residency-group` label. A missing manifest or an empty label is
-// no group; the decorator then reconciles nothing and never passes group on a
-// hop.
+// The executor must fence and record the same group the planner selected.
 function residencyGroupOf(workloadsDir: string, workload: string): string | undefined {
   try {
-    return residencyGroupLabelOf(loadWorkloadByNameAny(workload, workloadsDir).metadata.labels);
+    const manifest = loadWorkloadByNameAny(workload, workloadsDir);
+    return (
+      residencyGroupLabelOf(manifest.metadata.labels) ??
+      catalogResidencyGroupOf(
+        manifest.kind === "ModelHost"
+          ? { kind: "ModelHost", manifest }
+          : { kind: "ModelRun", manifest },
+      )
+    );
   } catch {
     return undefined;
   }
@@ -436,45 +635,150 @@ function applyProfileLog(args: ApplyResidencyProfileArgs): (line: string) => voi
   return args.log ?? defaultApplyProfileLog;
 }
 
+function commitProfileDispatch(
+  store: ResidencyOperationStore,
+  pending: Extract<BeginOperationResult, { ok: true }>,
+): Extract<BeginOperationResult, { ok: true }> | { ok: false; reason: string } {
+  if (!pending.created) return pending;
+  const { operationId, fenceToken, version } = pending.record;
+  const nowMs = Date.now();
+  const input = { operationId, fenceToken, expectedVersion: version, nowMs };
+  let reason: string;
+  try {
+    const result = store.commitReservation(input);
+    if (result.ok) {
+      return {
+        ...pending,
+        record: { ...pending.record, phase: "committed", version: version + 1, updatedAtMs: nowMs },
+      };
+    }
+    reason = result.reason;
+  } catch (error: unknown) {
+    reason = error instanceof Error ? error.message : String(error);
+  }
+  try {
+    store.finishOperation({ ...input, outcome: "failed", detail: reason });
+  } catch {
+    // An unsuccessful cleanup leaves the original phase and fence for recovery.
+  }
+  return { ok: false, reason };
+}
+
+function checkDesiredProfile(plan: OkPlan, args: ApplyResidencyProfileArgs): string | null {
+  const desired = args.desired;
+  if (desired === undefined) return null;
+  return desired.node === plan.node &&
+    isProfileDesiredCurrent(desired, args.workloadsDir, args.managedLaunchAdmission?.ownsNode)
+    ? null
+    : "desired inputs changed since profile planning; replan the switch";
+}
+
+function finishManagedNoop(
+  plan: OkPlan,
+  steps: ProfileSwitchExecutorDeps,
+  args: ApplyResidencyProfileArgs,
+  store: ResidencyOperationStore,
+  record: ResidencyOperationRecord,
+): ResidencyApplyProfileResult {
+  const refusal = checkDesiredProfile(plan, args) ?? steps.beforeTeardown?.();
+  const released = store.finishOperation({
+    operationId: record.operationId,
+    fenceToken: record.fenceToken,
+    expectedVersion: record.version,
+    nowMs: Date.now(),
+    outcome: refusal === undefined ? "succeeded" : "failed",
+    ...(refusal === undefined ? {} : { detail: refusal }),
+  });
+  if (refusal !== undefined || !released.ok) {
+    return residencyApplyProfileRefusal({
+      node: plan.node,
+      from: plan.from,
+      to: plan.to,
+      reason: "ManagedProfileUnverified",
+      detail: refusal ?? (released.ok ? "unable to publish profile" : released.reason),
+    });
+  }
+  return {
+    ok: true,
+    dryRun: false,
+    outcome: "noop",
+    node: plan.node,
+    from: plan.from,
+    to: plan.to,
+    steps: [],
+    deferred: [],
+    operationId: record.operationId,
+  };
+}
+
 async function runFencedSwitch(
   plan: OkPlan,
   steps: ProfileSwitchExecutorDeps,
   args: ApplyResidencyProfileArgs,
   store: ResidencyOperationStore & ResidencyLifecycleStore,
-  fenceToken: number,
+  pending: Extract<BeginOperationResult, { ok: true }>,
 ): Promise<ResidencyApplyProfileResult> {
-  const operationId = randomUUID();
+  const begun = commitProfileDispatch(store, pending);
+  if (!begun.ok) return mapReport(profileSwitchOperationRefusal(plan, args.registry, begun.reason));
+  const { operationId, fenceToken, desiredRevision } = begun.record;
+  const managed = args.managedLaunchAdmission !== undefined;
+  if (managed && plan.noop) return finishManagedNoop(plan, steps, args, store, begun.record);
   const controller = new AbortController();
   const log = applyProfileLog(args);
-  const budgetGiB = plan.budgetGiB;
-  const nodeBudgetGiB =
-    budgetGiB !== null && Number.isFinite(budgetGiB) && budgetGiB >= 0 ? budgetGiB : undefined;
-  if (nodeBudgetGiB === undefined) {
-    log(
-      `[residency] profile-switch node budget unknown on node ${plan.node}; reservation of ${String(profileSwitchReservationGiB(plan))} GiB recorded without a budget check\n`,
-    );
-  }
   inFlightSwitchControllers.set(operationId, controller);
   try {
-    return mapReport(
-      await executeProfileSwitch(plan, steps, {
+    const execute = (): Promise<ProfileSwitchExecutionReport> =>
+      executeProfileSwitch(plan, steps, {
         dryRun: false,
         registry: args.registry,
-        signal: controller.signal,
+        signal:
+          args.guard === undefined
+            ? controller.signal
+            : AbortSignal.any([controller.signal, args.guard.signal]),
+        enforcePlanDeadline: managed,
         operation: {
           store,
           fenceToken,
           operationId,
-          desiredRevision: RESIDENCY_APPLY_PROFILE_DESIRED_REVISION,
-          ...(nodeBudgetGiB === undefined ? {} : { nodeBudgetGiB }),
+          desiredRevision,
+          begun,
+          managed,
           log,
+          ...(args.desired === undefined && args.guard === undefined
+            ? {}
+            : { checkDesired: () => args.guard?.check() ?? checkDesiredProfile(plan, args) }),
+          ...(args.guard === undefined
+            ? {}
+            : {
+                checkBeforePublish: args.guard.check,
+                trackActuator: args.guard.trackActuator,
+              }),
           lifecycle: {
             store,
             groupOf: (workload) => residencyGroupOf(args.workloadsDir, workload),
+            ...(args.isProvenDown === undefined ? {} : { isProvenDown: args.isProvenDown }),
           },
         },
-      }),
-    );
+      });
+    const report = await (managed
+      ? withManagedProfilePermit(
+          { operationId, fenceToken, awaitPhysicalRelease: plan.victims.length > 0 },
+          execute,
+          args.guard?.check,
+        )
+      : execute());
+    const result = mapReport(report);
+    return managed && report.ok && report.operation?.recorded !== true
+      ? {
+          ...result,
+          ok: false,
+          outcome: "failed",
+          refusal: {
+            reason: "ManagedProfileUnverified",
+            detail: report.operation?.recordFailure ?? "unable to publish profile",
+          },
+        }
+      : result;
   } finally {
     inFlightSwitchControllers.delete(operationId);
   }
@@ -484,25 +788,98 @@ function unavailableApplyModelRun(): Promise<unknown> {
   throw new Error("applyModelRun is required for a wet profile switch");
 }
 
+function withKnobWarnings(
+  result: ResidencyApplyProfileResult,
+  knobScopeWarnings: readonly string[] | undefined,
+  inertKnobWarnings: readonly string[] | undefined,
+): ResidencyApplyProfileResult {
+  const hasKnobScopeWarnings = knobScopeWarnings !== undefined && knobScopeWarnings.length > 0;
+  const hasInertKnobWarnings = inertKnobWarnings !== undefined && inertKnobWarnings.length > 0;
+  if (!hasKnobScopeWarnings && !hasInertKnobWarnings) {
+    return result;
+  }
+  return {
+    ...result,
+    ...(hasKnobScopeWarnings ? { knobScopeWarnings: [...knobScopeWarnings] } : {}),
+    ...(hasInertKnobWarnings ? { inertKnobWarnings: [...inertKnobWarnings] } : {}),
+  };
+}
+
 export async function applyResidencyProfile(
   args: ApplyResidencyProfileArgs,
 ): Promise<ResidencyApplyProfileResult> {
   if (!args.plan.ok) {
-    return plannerRefusal(args.plan, args);
+    return withKnobWarnings(
+      plannerRefusal(args.plan, args),
+      args.plan.knobScopeWarnings,
+      args.plan.inertKnobWarnings,
+    );
   }
   const plan = args.plan;
   const steps = resolveResidencyApplyProfileSteps(() =>
     defaultResidencyApplyProfileSteps({
       workloadsDir: args.workloadsDir,
       applyModelRun: args.applyModelRun ?? unavailableApplyModelRun,
+      ...(args.managedLaunchAdmission === undefined
+        ? {}
+        : { managedLaunchAdmission: args.managedLaunchAdmission }),
     }),
   );
   if (args.dryRun) {
-    return mapReport(
-      await executeProfileSwitch(plan, steps, { dryRun: true, registry: args.registry }),
+    return withKnobWarnings(
+      mapReport(await executeProfileSwitch(plan, steps, { dryRun: true, registry: args.registry })),
+      plan.knobScopeWarnings,
+      plan.inertKnobWarnings,
     );
   }
-  return await runWet(plan, steps, args);
+  const stale = checkDesiredProfile(plan, args);
+  if (stale !== null) {
+    return withKnobWarnings(
+      residencyApplyProfileRefusal({
+        node: plan.node,
+        to: plan.to,
+        from: plan.from,
+        reason: "DesiredStateChanged",
+        detail: stale,
+      }),
+      plan.knobScopeWarnings,
+      plan.inertKnobWarnings,
+    );
+  }
+  const managed = args.managedLaunchAdmission;
+  if (managed !== undefined) {
+    const preflight = (): string | undefined => {
+      const lost = args.guard?.check();
+      if (lost !== undefined) return lost;
+      if (args.registry === null) return "managed profiles require a target lease registry";
+      if (managed.preflightProfile === undefined) return "managed profile preflight is unavailable";
+      return managed.preflightProfile(plan);
+    };
+    const refusal = preflight();
+    if (refusal !== undefined) {
+      return withKnobWarnings(
+        residencyApplyProfileRefusal({
+          reason: "ManagedProfilePreflight",
+          detail: refusal,
+          node: plan.node,
+          from: plan.from,
+          to: plan.to,
+        }),
+        plan.knobScopeWarnings,
+        plan.inertKnobWarnings,
+      );
+    }
+    return withKnobWarnings(
+      await runWet(plan, { ...steps, beforeTeardown: preflight }, args),
+      plan.knobScopeWarnings,
+      plan.inertKnobWarnings,
+    );
+  }
+  return withKnobWarnings(
+    await runWet(plan, steps, args),
+    plan.knobScopeWarnings,
+    plan.inertKnobWarnings,
+  );
 }
 
 type CancelStoreLookup = { absent: boolean; record: ResidencyOperationRecord | null };
@@ -522,7 +899,7 @@ function readCancelStoreRecord(storePath: string, operationId: string): CancelSt
 function alreadyTerminalResult(
   operationId: string,
   record: ResidencyOperationRecord,
-): ResidencyCancelOperationResult {
+): CancelRefusal<"already-terminal"> {
   return {
     ok: false,
     outcome: "already-terminal",
@@ -541,7 +918,7 @@ function cancelRequestedResult(operationId: string): ResidencyCancelOperationRes
   };
 }
 
-function notFoundResult(operationId: string): ResidencyCancelOperationResult {
+function notFoundResult(operationId: string): CancelRefusal<"not-found"> {
   return {
     ok: false,
     outcome: "not-found",
@@ -550,7 +927,7 @@ function notFoundResult(operationId: string): ResidencyCancelOperationResult {
   };
 }
 
-function notOwnedResult(operationId: string): ResidencyCancelOperationResult {
+function notOwnedResult(operationId: string): CancelRefusal<"not-owned-by-this-process"> {
   return {
     ok: false,
     outcome: "not-owned-by-this-process",
@@ -577,4 +954,38 @@ export function cancelResidencyProfileOperation(args: {
     return notFoundResult(operationId);
   }
   return notOwnedResult(operationId);
+}
+
+function asCancelPreview<O extends Exclude<ResidencyCancelOperationOutcome, "cancel-requested">>(
+  result: CancelRefusal<O>,
+): ResidencyCancelOperationPreviewResult {
+  return { ...result, dryRun: true };
+}
+
+/** Reports what `cancelResidencyProfileOperation` would answer, running the
+ * same checks in the same order without touching the store's authority or the
+ * in-flight controller: a preview never aborts, never creates the store and
+ * stays process-local like the real cancel. */
+export function previewCancelResidencyProfileOperation(args: {
+  operationId: string;
+  storePath: string;
+}): ResidencyCancelOperationPreviewResult {
+  const { operationId, storePath } = args;
+  const lookup = readCancelStoreRecord(storePath, operationId);
+  if (lookup.record !== null && lookup.record.phase === "terminal") {
+    return asCancelPreview(alreadyTerminalResult(operationId, lookup.record));
+  }
+  if (inFlightSwitchControllers.has(operationId)) {
+    return {
+      ok: true,
+      dryRun: true,
+      outcome: "would-request-cancel",
+      operationId,
+      detail: `operation ${operationId} is in flight in this serving process; cancel-operation --yes would deliver the abort and the switch would stop before its next step boundary (a step already running completes); nothing was aborted`,
+    };
+  }
+  if (lookup.absent || lookup.record === null) {
+    return asCancelPreview(notFoundResult(operationId));
+  }
+  return asCancelPreview(notOwnedResult(operationId));
 }

@@ -100,6 +100,35 @@ export function isExperimentalRoute(route: {
 }
 
 /**
+ * True when a route carries the degraded stage without being experimental
+ * (#518). The experimental guard is not redundant: a route can hold a
+ * `qualificationStage: "degraded"` join result next to an explicit
+ * `llamactl.io/qualification: experimental` label, and experimental wins.
+ * Peer routes need no extra handling because `peerRouteStage` maps a peer
+ * `degraded` label to "degraded" or "experimental" only.
+ */
+export function isDegradedRoute(route: {
+  readonly labels?: Readonly<Record<string, string>>;
+  readonly qualificationStage?: string;
+}): boolean {
+  return !isExperimentalRoute(route) && route.qualificationStage === "degraded";
+}
+
+/**
+ * Legacy route-order tier (#518): experimental 2, degraded 1, healthy 0.
+ * Lower sorts first, so healthy leads, then degraded, then experimental.
+ * `orderedProxyRoutes` and `compareDeployments` order on this tier so the
+ * legacy proxy and the route catalog stay in parity.
+ */
+export function legacyQualificationTier(route: {
+  readonly labels?: Readonly<Record<string, string>>;
+  readonly qualificationStage?: string;
+}): 0 | 1 | 2 {
+  if (isExperimentalRoute(route)) return 2;
+  return isDegradedRoute(route) ? 1 : 0;
+}
+
+/**
  * What the legacy forwarding path will attempt today. The proxy forwards
  * OpenAI/Anthropic/Responses bodies verbatim (translating the latter two),
  * streams SSE, cancels on client disconnect, and carries oMLX session
@@ -124,6 +153,38 @@ export const LEGACY_PROXY_CAPABILITIES: RouteCapabilities = freezeCapabilities({
   cancellation: true,
   sessions: true,
 });
+
+/**
+ * What the libosmos forwarding path serves today (osmos-api 934b51b9).
+ * tools/api/main.c serves only GET /health, GET /v1/models and POST
+ * /v1/chat/completions — no /v1/embeddings and no /tokenize.  The
+ * llamactl proxy translates Messages and Responses to chat, so all
+ * three protocols stay.  request.c never reads response_format or the
+ * llama-server top-level grammar/json_schema.  The deepseek41 and
+ * qwen4exp dialects are text-only.  tools stays true
+ * because tool_choice auto is accepted (request.c refuses any other
+ * tool_choice — 'tool_choice: auto only'), and RouteCapabilities does
+ * not model forced or required tool_choice, so the legacy and unified
+ * proxy path refuses them with unsupported-tool-choice before
+ * forwarding (openaiProxy libosmosCapabilityRefusal).  Sessions and
+ * cancellation are proxy-side, the same as legacy.
+ */
+export const LIBOSMOS_PROXY_CAPABILITIES: RouteCapabilities = freezeCapabilities({
+  operations: ["generate"],
+  protocols: ["openai-chat", "openai-responses", "anthropic-messages"],
+  streaming: "sse",
+  modalities: ["text"],
+  tools: true,
+  structuredOutput: false,
+  tokenCounting: false,
+  cancellation: true,
+  sessions: true,
+});
+
+/** Return the proxy capability surface for an engine name. */
+export function proxyCapabilitiesForEngine(engine: string): RouteCapabilities {
+  return engine === "libosmos" ? LIBOSMOS_PROXY_CAPABILITIES : LEGACY_PROXY_CAPABILITIES;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -213,7 +274,19 @@ function bodyRequestsTools(body: Record<string, unknown>): boolean {
   return scanForToolParts(body["messages"]) || scanForToolParts(body["input"]);
 }
 
+function bodyRequestsLlamaServerStructuredOutput(body: Record<string, unknown>): boolean {
+  const grammar = body["grammar"];
+  if (typeof grammar === "string" && grammar.trim() !== "") return true;
+  const jsonSchema = body["json_schema"];
+  return jsonSchema !== undefined && jsonSchema !== null;
+}
+
 function bodyRequestsStructuredOutput(body: Record<string, unknown>): boolean {
+  // llama-server accepts top-level `grammar` (GBNF) and `json_schema` on
+  // /v1/chat/completions as constrained decoding. A route without
+  // structuredOutput (libosmos: osmos-api never reads them) must be rejected
+  // so unified routing falls through to a llamacpp arm. Part of #557.
+  if (bodyRequestsLlamaServerStructuredOutput(body)) return true;
   const format = body["response_format"];
   if (isRecord(format)) {
     const type = format["type"];

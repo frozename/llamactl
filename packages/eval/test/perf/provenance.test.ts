@@ -35,7 +35,7 @@ type ProvenanceInput = Parameters<CollectEvalProvenance>[0];
 type ProvenanceReaders = NonNullable<Parameters<CollectEvalProvenance>[1]>;
 type CollectedProvenance = Awaited<ReturnType<CollectEvalProvenance>>;
 
-const REVISION = "0123456789abcdef0123456789abcdef0123456789";
+const REVISION = "0123456789abcdef0123456789abcdef01234567";
 const BINARY = "/opt/gufo/bin/gufo";
 const GGUF_SNAPSHOT = `/hf/models--org--repo/snapshots/${REVISION}/m-Q4_K_M.gguf`;
 const GGUF_PLAIN = "/models/m.gguf";

@@ -19,6 +19,11 @@ FLAGS:
                         plane at. Defaults to inferring from
                         ~/.llamactl/agent.yaml (if present).
   --ttl=<minutes>       Token lifetime in minutes. Default 15.
+  --kill-mode=process|mixed
+                        systemd KillMode for the agent unit the install
+                        script writes. Default process; mixed is the #806
+                        opt-in and is refused while other processes share
+                        the unit's cgroup.
   --list                Enumerate outstanding tokens (name, state,
                         expiry). Plaintext never redisplayed.
   --prune               Remove used + expired tokens from disk.
@@ -28,6 +33,7 @@ interface DeployFlags {
   name: string;
   centralUrl: string | null;
   ttlMinutes: number;
+  killMode: "process" | "mixed";
 }
 
 function inferCentralUrl(): string | null {
@@ -65,6 +71,13 @@ function applyDeployFlag(arg: string, flags: DeployFlags): "ok" | "help" | "erro
       flags.ttlMinutes = parsed;
       return "ok";
     }
+    case "kill-mode":
+      if (value !== "process" && value !== "mixed") {
+        process.stderr.write(`deploy-node: --kill-mode must be process|mixed (got ${value})\n`);
+        return "error";
+      }
+      flags.killMode = value;
+      return "ok";
     default:
       process.stderr.write(`deploy-node: unknown flag --${key}\n\n${USAGE}`);
       return "error";
@@ -99,6 +112,7 @@ function parseFlags(argv: string[]): ParseResult {
     name,
     centralUrl: null,
     ttlMinutes: 15,
+    killMode: "process",
   };
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i];
@@ -157,7 +171,16 @@ export async function runDeployNode(argv: string[]): Promise<number> {
     ttlMs: parsed.flags.ttlMinutes * 60_000,
   });
 
-  const installUrl = `${centralUrl}/install-agent.sh?token=${token}`;
+  const installUrl =
+    parsed.flags.killMode === "mixed"
+      ? `${centralUrl}/install-agent.sh?token=${token}&killMode=mixed`
+      : `${centralUrl}/install-agent.sh?token=${token}`;
+  const extraNote =
+    parsed.flags.killMode === "mixed"
+      ? `  (KillMode=mixed: an agent restart kills every process in the agent's cgroup, so engines survive only if each runs in its own systemd scope;\n` +
+        `   an engine spawned inside the agent cgroup (no user bus, LLAMACTL_ENGINE_SCOPE=off, or a failed scope setup) is still killed. The install script\n` +
+        `   refuses only while other processes already share an existing unit's cgroup. systemd (Linux) installs only; no effect on macOS launchd.)\n`
+      : "";
   process.stdout.write(
     `Bootstrap token minted for node '${record.nodeName}'.\n` +
       `Expires: ${record.expiresAt}  (${String(parsed.flags.ttlMinutes)} minute(s))\n` +
@@ -165,6 +188,7 @@ export async function runDeployNode(argv: string[]): Promise<number> {
       `On the target host, run:\n` +
       `  curl -fsSL '${installUrl}' | sh\n` +
       `\n` +
+      extraNote +
       `The token is single-use and never redisplayed — re-run this command if the install is delayed.\n`,
   );
   return 0;

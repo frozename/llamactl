@@ -6,14 +6,16 @@ import { modelhostPidFile, readModelHostState } from "@llamactl/core/engines/sta
 import { resolveEnv } from "@llamactl/core/env";
 import { isRecordedPidAlive } from "@llamactl/core/pidIdentity";
 import { formatEndpoint, probeEndpointOwnership } from "@llamactl/core/probe";
-import { workloadRuntimeDir } from "@llamactl/core/workloadRuntime";
+import { hasManagedRuntimeMarker } from "@llamactl/core/residency/managed-runtime";
+import { catalogQualificationStages, workloadRuntimeDir } from "@llamactl/core/workloadRuntime";
 import {
   type ClusterNode,
   effectiveResidencyPolicy,
   config as kubecfg,
   type NodeClient,
   noderunApply,
-  type noderunSchema,
+  nodeRunKnobScopeWarnings,
+  noderunSchema,
   noderunStore,
   workloadApply,
   workloadGatewayHandlers,
@@ -35,6 +37,7 @@ import {
 import {
   defaultModelHostDir,
   listModelHosts,
+  parseModelHost,
   saveModelHost,
 } from "@llamactl/remote/workload/modelhost-store";
 import { resolve as resolvePath } from "node:path";
@@ -50,6 +53,7 @@ import {
 import { required } from "../required.js";
 import { existsSync, readFileSync, rmSync } from "../safe-fs.js";
 import {
+  formatNodeBudgetSource,
   formatNodeRunBudget,
   formatResidencyKnobs,
   makeSpecArtifactResolver,
@@ -58,6 +62,7 @@ import {
 } from "./noderun-helpers.js";
 
 const APPLY_USAGE = `Usage: llamactl apply -f <manifest.yaml> [--evict <name>]... [--force]
+       llamactl apply -f <manifest.yaml> --managed [--node <owner>] [--json]
 
 Reconcile a ModelRun manifest against the target node:
   * If the node already runs the same rel with the same extraArgs,
@@ -71,10 +76,20 @@ so 'llamactl get workloads' can list it afterwards.
 
 --evict also applies to ModelHost manifests; --force is ModelRun-only.
 
+--managed sends a ModelRun or ModelHost to an authenticated owner agent for
+durable admission. Use --node when the manifest names an owner-local alias.
+
 For a ModelHost with node: local while the controller service holds the
 workloads lock, apply only validates the manifest and hands the start off
 to the controller's next reconcile pass, so the engine runs under the
 controller's limits rather than this shell's.
+
+After a successful ModelRun or ModelHost apply whose rel's routing stage (the
+catalog stage with qualification pin/applied overrides, #518) is experimental or
+degraded, text output prints a 'qualification: <stage> (<detail>)' line and --json
+carries qualificationStage. A ModelRun is keyed by spec.target.value and a
+ModelHost by its first hostedModels rel. The stage is read from this node's
+catalog and qualification overrides file.
 `;
 
 const GET_USAGE = `Usage: llamactl get workloads [--json]
@@ -108,6 +123,13 @@ of a ModelHost (the controller that supervises it), or null for an
 unlabeled ModelHost and for every ModelRun. Each labeled ModelHost gets
 a trailing 'note:' line, because this node's controller does not
 reconcile it.
+
+A row whose rel's routing stage (the catalog stage with qualification
+pin/applied overrides, #518) is experimental or degraded gets a trailing
+'qualification:' line ("experimental" or "degraded"), and its --json row
+carries qualificationStage. The stage is read from this node's catalog and
+qualification overrides file. A ModelHost's rel is its single hosted
+model, as in MCP llamactl.workload.list.
 `;
 
 const DESCRIBE_USAGE = `Usage: llamactl describe workload <name> [--json]
@@ -119,6 +141,12 @@ ModelHost).
 The live status query has a 10 s deadline: when the node does not
 answer within 10 s, LiveStatus (liveStatus in --json) shows the error
 instead of the command waiting on the node.
+
+When the workload's rel (a ModelHost's first hosted model) has a routing
+stage (the catalog stage with qualification pin/applied overrides, #518)
+of experimental or degraded, the text output gets a Qualification: line
+and --json carries qualificationStage. The stage is read from this node's
+catalog and qualification overrides file.
 
 Usage: llamactl describe node <name> [--json]
 
@@ -136,6 +164,14 @@ remove the manifest file from the workloads directory.
 
 export interface NodeBudgetView {
   budget: number;
+  /** Absent on payloads from an older agent, which reported no source. */
+  budgetSource?: "noderun" | "computed";
+  /** Absent on payloads from an older agent, which reported no ratio. */
+  safetyMarginRatio?: { value: number; defaulted: boolean };
+  /** Absent when nothing is mis-scoped, and on payloads from an older agent. */
+  knobScopeWarnings?: string[];
+  /** Absent when the NodeRun makes no knob inert, and on payloads from an older agent. */
+  inertKnobWarnings?: string[];
   reserved: number;
   workloads: {
     name: string;
@@ -220,10 +256,29 @@ export async function withNodeQueryDeadline<T>(node: string, query: () => Promis
   }
 }
 
-export function renderNodeBudget(budget: NodeBudgetView): string {
+// Part of #519: the source arrives as a bare wire string (and tRPC output typing
+// strips `| undefined` from optional properties), so the render input re-widens
+// budgetSource; an unrecognised value renders like an older agent's payload.
+type NodeBudgetRenderInput = Omit<NodeBudgetView, "budgetSource"> & { budgetSource?: string };
+
+export function renderNodeBudget(budget: NodeBudgetRenderInput): string {
   const pad = (s: string, w: number): string => (s.length >= w ? s : s + " ".repeat(w - s.length));
   const out: string[] = [];
-  out.push(`Budget:   ${budget.reserved.toFixed(1)} / ${budget.budget.toFixed(1)} GiB`);
+  const budgetSource =
+    budget.budgetSource === "noderun" || budget.budgetSource === "computed"
+      ? budget.budgetSource
+      : undefined;
+  const source = budgetSource
+    ? ` (${formatNodeBudgetSource(budgetSource, budget.safetyMarginRatio)})`
+    : "";
+  out.push(`Budget:   ${budget.reserved.toFixed(1)} / ${budget.budget.toFixed(1)} GiB${source}`);
+  for (const warning of budget.knobScopeWarnings ?? []) {
+    out.push(`Warning:  ${warning}`);
+  }
+  // Part of #519: advisory only — the budget above is unchanged and nothing is refused.
+  for (const warning of budget.inertKnobWarnings ?? []) {
+    out.push(`Warning:  ${warning}`);
+  }
   out.push(`Workloads:`);
   if (budget.workloads.length === 0) {
     out.push("  (none)");
@@ -257,6 +312,7 @@ interface ApplyFlags {
   json: boolean;
   evict: string[];
   force: boolean;
+  managed: boolean;
 }
 
 function appendEvict(
@@ -297,6 +353,10 @@ function consumeApplyArg(
     draft.force = true;
     return { next: i + 1 };
   }
+  if (arg === "--managed") {
+    draft.managed = true;
+    return { next: i + 1 };
+  }
   if (arg === "-h" || arg === "--help") return { error: "help" };
   if (arg.startsWith("-")) return { error: `Unknown flag: ${arg}` };
   if (!draft.file) {
@@ -307,7 +367,7 @@ function consumeApplyArg(
 }
 
 function parseApplyFlags(args: string[]): ApplyFlags | { error: string } {
-  const draft: ApplyFlags = { file: "", json: false, evict: [], force: false };
+  const draft: ApplyFlags = { file: "", json: false, evict: [], force: false, managed: false };
   let i = 0;
   while (i < args.length) {
     const step = consumeApplyArg(draft, args, i);
@@ -377,8 +437,21 @@ export async function runApply(args: string[]): Promise<number> {
     process.stderr.write(`apply: manifest YAML is not parseable\n`);
     return 1;
   }
+  if (parsed.managed) return await applyManagedFromRaw(raw, kind, parsed);
+  return await applyLegacyFromRaw(raw, kind, parsed);
+}
+
+async function applyLegacyFromRaw(
+  raw: string,
+  kind: string | undefined,
+  parsed: ApplyFlags,
+): Promise<number> {
   if (kind === "NodeRun") {
     return await applyNodeRunFromRaw(raw, parsed.json);
+  }
+  if (hasManagedRuntimeMarker(resolveEnv().LOCAL_AI_RUNTIME_DIR)) {
+    process.stderr.write("apply: use --managed with the owner agent for this runtime\n");
+    return 1;
   }
   if (kind === "ModelHost") {
     const flagRefusal = modelHostApplyFlagsRefusal(parsed);
@@ -389,6 +462,50 @@ export async function runApply(args: string[]): Promise<number> {
     return await applyModelHostFromRaw(raw, parsed.json, parsed);
   }
   return await applyModelRunFromRaw(raw, parsed.json, parsed);
+}
+
+async function applyManagedFromRaw(
+  raw: string,
+  kind: string | undefined,
+  flags: ApplyFlags,
+): Promise<number> {
+  try {
+    if (flags.force || flags.evict.length > 0) {
+      throw new Error("managed apply requires a verified profile transition for replacements");
+    }
+    const manifest = kind === "ModelHost" ? parseModelHost(raw) : workloadStore.parseWorkload(raw);
+    const node = getGlobals().nodeName ?? manifest.spec.node;
+    if (node === LOCAL_NODE_ID || node === "all") {
+      throw new Error("managed apply requires one named owner agent");
+    }
+    const result = await getNodeClientByName(node).managedWorkloadApply.mutate({ yaml: raw });
+    process.stdout.write(
+      flags.json
+        ? JSON.stringify(result) + "\n"
+        : `${result.action} ${result.name} on ${result.node}\n`,
+    );
+    return 0;
+  } catch (error: unknown) {
+    process.stderr.write(`apply: ${error instanceof Error ? error.message : String(error)}\n`);
+    return 1;
+  }
+}
+
+// #519: advisory only — this covers inert-knob warnings too. A persisted
+// NodeRun whose budget or residency knobs are mis-scoped for this node or whose
+// explicit budget makes its ratio inert is surfaced on stderr as
+// `apply: warning:` lines before admission, in human and --json mode alike. It
+// never refuses, never touches stdout and never changes the exit code.
+function writeNodeRunKnobApplyWarnings(node: string): void {
+  const nodeRuns = noderunStore.listNodeRuns();
+  for (const w of nodeRunKnobScopeWarnings(node, nodeRuns)) {
+    process.stderr.write(`apply: warning: ${w}\n`);
+  }
+  const selected = nodeRuns.find((r) => r.metadata.name === node);
+  if (selected === undefined) return;
+  for (const w of noderunSchema.nodeRunInertKnobWarnings(selected)) {
+    process.stderr.write(`apply: warning: ${w}\n`);
+  }
 }
 
 async function applyModelRunFromRaw(
@@ -403,6 +520,9 @@ async function applyModelRunFromRaw(
   } catch (err) {
     process.stderr.write(`apply: manifest rejected: ${(err as Error).message}\n`);
     return 1;
+  }
+  if (manifest.spec.enabled && !manifest.spec.gateway) {
+    writeNodeRunKnobApplyWarnings(manifest.spec.node);
   }
 
   let result: workloadApply.ApplyResult;
@@ -456,11 +576,26 @@ async function applyModelRunFromRaw(
   return renderModelRunApply(manifest, result, savedPath, json);
 }
 
+// #518: the detail behind an apply 'qualification:' line, worded the same as
+// writeQualificationLine in get/describe output but kept separate so that
+// function stays byte-stable.
+function qualificationDetail(stage: "experimental" | "degraded"): string {
+  return stage === "experimental"
+    ? "served only on an exact model pin"
+    : "served but ranked behind healthy routes";
+}
+
+function writeApplyQualificationLine(stage: "experimental" | "degraded" | undefined): void {
+  if (stage === undefined) return;
+  process.stdout.write(`  qualification: ${stage} (${qualificationDetail(stage)})\n`);
+}
+
 function renderModelRunApplyHuman(
   manifest: workloadSchema.ModelRun,
   result: workloadApply.ApplyResult,
   savedPath: string,
   gatewayIncomplete: boolean,
+  stage: "experimental" | "degraded" | undefined,
 ): void {
   const phase = result.statusSection.phase;
   const conditionMessage = result.statusSection.conditions[0]?.message ?? "";
@@ -476,6 +611,7 @@ function renderModelRunApplyHuman(
   if (result.statusSection.serverPid) {
     process.stdout.write(`  pid:      ${String(result.statusSection.serverPid)}\n`);
   }
+  writeApplyQualificationLine(stage);
   if (gatewayIncomplete) {
     process.stderr.write(
       `apply: gateway workload did not reach Running (phase=${phase}, reason=${conditionReason}): ${conditionMessage}\n`,
@@ -496,12 +632,21 @@ function renderModelRunApply(
   json: boolean,
 ): number {
   const gatewayIncomplete = manifest.spec.gateway && result.statusSection.phase !== "Running";
+  // #518: consumer signal only, keyed exactly as `describe workload` keys the
+  // same run — it never touches routing, persistence, files or the exit code.
+  const flag = stageFlag(catalogQualificationStages(resolveEnv()), manifest.spec.target.value);
   if (json) {
     process.stdout.write(
-      `${JSON.stringify({ action: result.action, path: savedPath, status: result.statusSection }, null, 2)}\n`,
+      `${JSON.stringify({ action: result.action, path: savedPath, status: result.statusSection, ...flag }, null, 2)}\n`,
     );
   } else {
-    renderModelRunApplyHuman(manifest, result, savedPath, gatewayIncomplete);
+    renderModelRunApplyHuman(
+      manifest,
+      result,
+      savedPath,
+      gatewayIncomplete,
+      flag.qualificationStage,
+    );
   }
   return gatewayIncomplete ? 1 : 0;
 }
@@ -513,6 +658,18 @@ async function applyNodeRunFromRaw(raw: string, json: boolean): Promise<number> 
   } catch (err) {
     process.stderr.write(`apply: NodeRun manifest rejected: ${(err as Error).message}\n`);
     return 1;
+  }
+  const knobScope = noderunSchema.nodeRunKnobScopeMismatch(manifest);
+  if (knobScope !== null) {
+    process.stderr.write(`apply: NodeRun manifest rejected: ${knobScope}\n`);
+    return 1;
+  }
+  // #519: advisory only — an explicit spec.budget.memoryGiB makes
+  // spec.residency.safetyMarginRatio inert. Warn in both human and --json mode
+  // before the node client is built; never refuses, never changes the exit code.
+  const inertWarnings = noderunSchema.nodeRunInertKnobWarnings(manifest);
+  for (const w of inertWarnings) {
+    process.stderr.write(`apply: warning: ${w}\n`);
   }
   const node = manifest.spec.node;
   const nodeClient = getWorkloadNodeClient(node);
@@ -547,7 +704,17 @@ async function applyNodeRunFromRaw(raw: string, json: boolean): Promise<number> 
   const savedPath = noderunStore.saveNodeRun(persisted);
   if (json) {
     process.stdout.write(
-      `${JSON.stringify({ actions: result.actions, outcomes: result.outcomes, status: result.status, path: savedPath }, null, 2)}\n`,
+      `${JSON.stringify(
+        {
+          actions: result.actions,
+          outcomes: result.outcomes,
+          status: result.status,
+          path: savedPath,
+          ...(inertWarnings.length > 0 ? { warnings: inertWarnings } : {}),
+        },
+        null,
+        2,
+      )}\n`,
     );
   } else {
     process.stdout.write(
@@ -697,6 +864,7 @@ function parseModelHostApplyInput(
 function writeModelHostStarted(
   outcome: { manifest: ModelHostManifest; pid: number | null; endpoint: string },
   json: boolean,
+  flag: { qualificationStage?: "experimental" | "degraded" },
 ): void {
   if (json) {
     process.stdout.write(
@@ -707,6 +875,7 @@ function writeModelHostStarted(
           name: outcome.manifest.metadata.name,
           pid: outcome.pid,
           endpoint: outcome.endpoint,
+          ...flag,
         },
         null,
         2,
@@ -717,6 +886,7 @@ function writeModelHostStarted(
   process.stdout.write(
     `modelhost/${outcome.manifest.metadata.name}: ModelHost ready at ${outcome.endpoint}${typeof outcome.pid === "number" ? ` pid=${String(outcome.pid)}` : " pid=remote"}\n`,
   );
+  writeApplyQualificationLine(flag.qualificationStage);
 }
 
 async function applyModelHostFromRaw(
@@ -744,6 +914,10 @@ async function applyModelHostFromRaw(
   // manifest inline and do not need a local pre-save.
   preserveDisabledModelHostIntent(parsedHost);
 
+  if (parsedHost.spec.enabled) {
+    writeNodeRunKnobApplyWarnings(parsedHost.spec.node);
+  }
+
   try {
     const outcome = await workloadApply.applyManifest({
       manifest: parsedHost,
@@ -763,7 +937,13 @@ async function applyModelHostFromRaw(
       return 1;
     }
     saveModelHost(outcome.manifest);
-    writeModelHostStarted(outcome, json);
+    // #518: keyed by the first hosted model rel, exactly as get/describe key a
+    // ModelHost. Signal only: routing, state and the exit code are untouched.
+    const flag = stageFlag(
+      catalogQualificationStages(resolveEnv()),
+      outcome.manifest.spec.hostedModels[0]?.rel ?? "",
+    );
+    writeModelHostStarted(outcome, json, flag);
     return 0;
   } catch (err) {
     process.stderr.write(`apply: ${(err as Error).message}\n`);
@@ -962,6 +1142,17 @@ interface GetHostRow {
   allowExternalBind: boolean;
   managedBy: string | null;
   nodeQuery?: NodeQueryOutcome | undefined;
+  qualificationStage?: "experimental" | "degraded";
+}
+
+// Mirrors MCP withQualificationStage (#1081): consumer signal only,
+// never changes routing, row order, or the exit code.
+function stageFlag(
+  stages: ReadonlyMap<string, string>,
+  rel: string,
+): { qualificationStage?: "experimental" | "degraded" } {
+  const stage = stages.get(rel);
+  return stage === "experimental" || stage === "degraded" ? { qualificationStage: stage } : {};
 }
 
 export async function runGet(args: string[]): Promise<number> {
@@ -987,10 +1178,12 @@ export async function runGet(args: string[]): Promise<number> {
 
   const manifests = workloadStore.listWorkloads();
   const modelHosts = listModelHosts();
+  const stages = catalogQualificationStages(resolveEnv());
   const runRows = (await Promise.all(manifests.map(inspect))).map((row) => ({
     ...row,
     kind: "modelrun" as const,
     managedBy: null,
+    ...stageFlag(stages, row.rel),
   }));
   const hostRows = await Promise.all(
     modelHosts.map(async (manifest): Promise<GetHostRow> => {
@@ -1012,6 +1205,7 @@ export async function runGet(args: string[]): Promise<number> {
         allowExternalBind: manifest.spec.allowExternalBind === true,
         managedBy: externalManagerOf(manifest),
         nodeQuery: live.nodeQuery,
+        ...stageFlag(stages, manifest.spec.hostedModels[0]?.rel ?? ""),
       };
     }),
   );
@@ -1048,6 +1242,7 @@ export async function runGet(args: string[]): Promise<number> {
   writeExternalBindWarnings(rows);
   writeManagedByNotes(rows);
   writeUnreachableNotes(rows);
+  writeQualificationNotes(rows);
   return 0;
 }
 
@@ -1179,6 +1374,30 @@ function writeUnreachableNotes(
   }
 }
 
+// #518: print qualification notes for rows whose rel's routing stage is
+// experimental or degraded, after the unreachable notes so the order
+// stays writeExternalBindWarnings < writeManagedByNotes < writeUnreachableNotes < writeQualificationNotes.
+function writeQualificationNotes(
+  rows: readonly {
+    kind: string;
+    name: string;
+    qualificationStage?: "experimental" | "degraded";
+  }[],
+): void {
+  for (const r of rows) {
+    if (r.qualificationStage === undefined) continue;
+    if (r.qualificationStage === "experimental") {
+      process.stdout.write(
+        `qualification: ${r.kind}/${r.name} is experimental (served only on an exact model pin)\n`,
+      );
+    } else {
+      process.stdout.write(
+        `qualification: ${r.kind}/${r.name} is degraded (served but ranked behind healthy routes)\n`,
+      );
+    }
+  }
+}
+
 function parseDescribeArgs(rest: string[]): { json: boolean } | { exit: number } {
   let json = false;
   for (const arg of rest) {
@@ -1198,6 +1417,15 @@ function writeLiveStatus(liveStatus: unknown): void {
   process.stdout.write(
     `LiveStatus: ${JSON.stringify(liveStatus, null, 2).replaceAll("\n", "\n            ")}\n`,
   );
+}
+
+function writeQualificationLine(stage: "experimental" | "degraded" | undefined): void {
+  if (stage === undefined) return;
+  const detail =
+    stage === "experimental"
+      ? "served only on an exact model pin"
+      : "served but ranked behind healthy routes";
+  process.stdout.write(`Qualification: ${stage} (${detail})\n`);
 }
 
 /** The persistent ModelHost conditions, one block per condition. */
@@ -1320,6 +1548,7 @@ export function formatIdleHoldLine(manifest: {
 
 async function runDescribeModelHost(manifest: ModelHostManifest, json: boolean): Promise<number> {
   const { spec } = manifest;
+  const flag = stageFlag(catalogQualificationStages(resolveEnv()), spec.hostedModels[0]?.rel ?? "");
   const nowMs = (workloadTestSeams.now ?? ((): Date => new Date()))().getTime();
   let liveStatus: unknown = null;
   let runtime: ModelHostRuntimeStatus | undefined;
@@ -1338,7 +1567,9 @@ async function runDescribeModelHost(manifest: ModelHostManifest, json: boolean):
     const controllerHistory = remote
       ? readControllerHostHistory(defaultModelHostDir(), spec.node, manifest.metadata.name)
       : null;
-    const payload = remote ? { manifest, liveStatus, controllerHistory } : { manifest, liveStatus };
+    const payload = remote
+      ? { manifest, liveStatus, controllerHistory, ...flag }
+      : { manifest, liveStatus, ...flag };
     process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
     return 0;
   }
@@ -1357,6 +1588,7 @@ async function runDescribeModelHost(manifest: ModelHostManifest, json: boolean):
   process.stdout.write(`RestartPolicy: ${spec.restartPolicy}\n`);
   const idleHold = formatIdleHoldLine(manifest);
   if (idleHold !== null) process.stdout.write(idleHold);
+  writeQualificationLine(flag.qualificationStage);
   writeHostHistory(manifest, runtime, nowMs);
   writeLiveStatus(liveStatus);
   return 0;
@@ -1373,6 +1605,7 @@ async function runDescribeWorkload(name: string, json: boolean): Promise<number>
   if (manifest.kind === "ModelHost") {
     return await runDescribeModelHost(manifest, json);
   }
+  const flag = stageFlag(catalogQualificationStages(resolveEnv()), manifest.spec.target.value);
   let liveStatus: unknown = null;
   try {
     const client = getWorkloadNodeClient(manifest.spec.node);
@@ -1383,7 +1616,7 @@ async function runDescribeWorkload(name: string, json: boolean): Promise<number>
     liveStatus = { error: (err as Error).message };
   }
   if (json) {
-    process.stdout.write(`${JSON.stringify({ manifest, liveStatus }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ manifest, liveStatus, ...flag }, null, 2)}\n`);
     return 0;
   }
   process.stdout.write(`Name:       ${manifest.metadata.name}\n`);
@@ -1393,6 +1626,7 @@ async function runDescribeWorkload(name: string, json: boolean): Promise<number>
   process.stdout.write(`RestartPolicy: ${manifest.spec.restartPolicy}\n`);
   const idleHold = formatIdleHoldLine(manifest);
   if (idleHold !== null) process.stdout.write(idleHold);
+  writeQualificationLine(flag.qualificationStage);
   if (manifest.status) {
     process.stdout.write(
       `Status:     phase=${manifest.status.phase} endpoint=${manifest.status.endpoint ?? "none"} pid=${String(manifest.status.serverPid ?? "none")} since=${manifest.status.lastTransitionTime}\n`,
@@ -1629,6 +1863,10 @@ export async function runDelete(args: string[]): Promise<number> {
     process.stderr.write(DELETE_USAGE);
     return 1;
   }
+  if (hasManagedRuntimeMarker(resolveEnv().LOCAL_AI_RUNTIME_DIR)) {
+    process.stderr.write("delete: ManagedWorkloadRetirementRequired\n");
+    return 1;
+  }
   let manifest: workloadSchema.ModelRun | ModelHostManifest;
   try {
     manifest = workloadStore.loadWorkloadByNameAny(name);
@@ -1676,30 +1914,52 @@ async function runGetNodeRuns(json: boolean): Promise<number> {
   return 0;
 }
 
-async function runDescribeNodeRun(name: string, json: boolean): Promise<number> {
-  let manifest: noderunSchema.NodeRun;
+async function nodeRunLiveInfra(node: string): Promise<unknown> {
   try {
-    manifest = noderunStore.loadNodeRunByName(name);
+    const client = getWorkloadNodeClient(node);
+    return await withNodeQueryDeadline(node, () => client.infraList.query());
   } catch (err) {
-    process.stderr.write(`describe: ${(err as Error).message}\n`);
+    return { error: (err as Error).message };
+  }
+}
+
+function writeNodeRunKnobWarnings(
+  knobScopeWarning: string | null,
+  inertKnobWarnings: readonly string[],
+): void {
+  if (knobScopeWarning !== null) {
+    process.stdout.write(`Warning:    ${knobScopeWarning}\n`);
+  }
+  for (const w of inertKnobWarnings) {
+    process.stdout.write(`Warning:    ${w}\n`);
+  }
+}
+
+async function runDescribeNodeRun(name: string, json: boolean): Promise<number> {
+  const found = noderunStore.findNodeRun(name);
+  if (found === null) {
+    process.stderr.write(
+      `describe: NodeRun ${name} not found in ${noderunStore.defaultNodeRunsDir()} (no valid NodeRun manifest has metadata.name ${name})\n`,
+    );
     return 1;
   }
+  const manifest: noderunSchema.NodeRun = found;
   const effectivePolicy = effectiveResidencyPolicy(manifest.spec.residency);
-  let liveInfra: unknown = null;
-  try {
-    const client = getWorkloadNodeClient(manifest.spec.node);
-    liveInfra = await withNodeQueryDeadline(manifest.spec.node, () => client.infraList.query());
-  } catch (err) {
-    liveInfra = { error: (err as Error).message };
-  }
+  const knobScopeWarning = noderunSchema.nodeRunKnobScopeMismatch(manifest);
+  // Part of #519: the same advisory apply prints; never refuses.
+  const inertKnobWarnings = noderunSchema.nodeRunInertKnobWarnings(manifest);
+  const liveInfra = await nodeRunLiveInfra(manifest.spec.node);
   if (json) {
-    process.stdout.write(`${JSON.stringify({ manifest, effectivePolicy, liveInfra }, null, 2)}\n`);
+    process.stdout.write(
+      `${JSON.stringify({ manifest, effectivePolicy, liveInfra, ...(knobScopeWarning !== null ? { knobScopeWarning } : {}), ...(inertKnobWarnings.length > 0 ? { inertKnobWarnings } : {}) }, null, 2)}\n`,
+    );
     return 0;
   }
   process.stdout.write(`Name:       ${manifest.metadata.name}\n`);
   process.stdout.write(`Node:       ${manifest.spec.node}\n`);
   process.stdout.write(`Budget:     ${formatNodeRunBudget(manifest.spec.budget)}\n`);
   process.stdout.write(`Residency:  ${formatResidencyKnobs(effectivePolicy)}\n`);
+  writeNodeRunKnobWarnings(knobScopeWarning, inertKnobWarnings);
   process.stdout.write(`Infra:\n`);
   for (const item of manifest.spec.infra) {
     const flags = [

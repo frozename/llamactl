@@ -167,8 +167,9 @@ const ARMS: readonly ArmSpec[] = [
       "unverified",
       "catalog.ts:158",
       "derived",
-      "catalog follow-up",
+      "glm53-flash-ud-iq2xxs",
     ],
+    catalogRowId: "glm53-flash-ud-iq2xxs",
   },
   {
     file: "llamacpp-mimo26-bpw25-vulkan-halo-z13.yaml",

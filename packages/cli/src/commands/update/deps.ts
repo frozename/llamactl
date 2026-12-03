@@ -3,8 +3,14 @@
 // without git, systemctl, launchctl or a network. Nothing here imports from the
 // checkout lazily: after the update switches HEAD the running process must keep
 // using what it loaded at startup.
+import type { ModelHostReadiness } from "@llamactl/core/engines/types";
+import type { LocalRoute } from "@llamactl/core/workloadRuntime";
+
 import { resolveEnv } from "@llamactl/core/env";
-import { listLocalRoutes } from "@llamactl/core/workloadRuntime";
+import {
+  listLocalRoutes,
+  listPrivateOwnerTransportWorkloads,
+} from "@llamactl/core/workloadRuntime";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -70,6 +76,8 @@ export interface ManagedHost {
   pid: number;
   host: string;
   port: number;
+  /** Declared serving probe (#220) from the ModelHost/ModelRun sidecar; absent = /v1/models only. */
+  readiness?: ModelHostReadiness;
 }
 
 export interface UpdateDeps {
@@ -82,6 +90,7 @@ export interface UpdateDeps {
   fileSize: (path: string) => number | null;
   appendFile: (path: string, data: string) => void;
   listManagedHosts: (env: NodeJS.ProcessEnv) => ManagedHost[];
+  listPrivateOwnerHosts: (env: NodeJS.ProcessEnv) => string[];
   pid: number;
   platform: NodeJS.Platform;
   uid: number;
@@ -297,9 +306,9 @@ function defaultAppendFile(path: string, data: string): void {
 }
 
 /** Running local ModelHosts and ModelRuns, one entry per workload. */
-function defaultListManagedHosts(env: NodeJS.ProcessEnv): ManagedHost[] {
+export function managedHostsFromRoutes(routes: readonly LocalRoute[]): ManagedHost[] {
   const byName = new Map<string, ManagedHost>();
-  for (const route of listLocalRoutes(resolveEnv(env))) {
+  for (const route of routes) {
     if (byName.has(route.workload)) continue;
     byName.set(route.workload, {
       name: route.workload,
@@ -307,9 +316,19 @@ function defaultListManagedHosts(env: NodeJS.ProcessEnv): ManagedHost[] {
       pid: route.pid,
       host: route.host,
       port: route.port,
+      ...(route.readiness !== undefined ? { readiness: route.readiness } : {}),
     });
   }
   return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export function ownerTransportRestartRefusal(hosts: readonly string[]): string | null {
+  if (hosts.length === 0) return null;
+  return `resident native oMLX workloads require private owner transport (${hosts.join(", ")}); plan a managed relaunch in a drained window before restarting the owner`;
+}
+
+function defaultListManagedHosts(env: NodeJS.ProcessEnv): ManagedHost[] {
+  return managedHostsFromRoutes(listLocalRoutes(resolveEnv(env)));
 }
 
 export function defaultUpdateDeps(): UpdateDeps {
@@ -322,6 +341,7 @@ export function defaultUpdateDeps(): UpdateDeps {
     fileSize: defaultFileSize,
     appendFile: defaultAppendFile,
     listManagedHosts: defaultListManagedHosts,
+    listPrivateOwnerHosts: (env) => listPrivateOwnerTransportWorkloads(resolveEnv(env)),
     pid: process.pid,
     platform: process.platform,
     uid: process.getuid?.() ?? 0,

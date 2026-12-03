@@ -1,3 +1,9 @@
+import { resolveEnv } from "@llamactl/core/env";
+import {
+  isOccupyingResidencyState,
+  RESIDENCY_GROUPS,
+  type ResidencyGroupDeclaration,
+} from "@llamactl/core/residency/lifecycle";
 /**
  * #517: fenced residency lifecycle for the direct ModelHost and ModelRun
  * start/stop writers. `runDirectResidencyStart`/`runDirectResidencyStop` wrap
@@ -37,6 +43,9 @@
  * - A row left `loading` because the post-dep refence was refused (a switch
  *   began mid-dep) is reconciled by that switch or by boot recovery, not here;
  *   the post-walk rides the stolen-fence rejection and logs `not recorded`.
+ * - A row recorded in a group whose start now carries no declared group is
+ *   still adopted and keeps its old group: fail closed, it over-reserves the
+ *   group until the row is next stopped.
  *
  * `exclusiveGroupLaunchRefusal` is the read-only, unfenced sandbox-launch
  * refusal (#517) that `llamactl eval run` and `llamactl admit measure` consult
@@ -50,11 +59,7 @@
  * admit measure's is a workload name, so the self-row case triggers only when a
  * store row's model happens to match that name.
  */
-import {
-  isOccupyingResidencyState,
-  RESIDENCY_GROUPS,
-  type ResidencyGroupDeclaration,
-} from "@llamactl/core/residency/lifecycle";
+import { hasManagedRuntimeMarker } from "@llamactl/core/residency/managed-runtime";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 
@@ -106,6 +111,8 @@ export type DirectLifecycleOpts = {
   isRunning: (model: string) => boolean;
   log: (line: string) => void;
   openStore?: (path: string) => Store;
+  /** Managed-owned stops require the existing transition journal and fence. */
+  requireVerifiedStopJournal?: boolean;
   incarnation?: string;
   nowMs?: () => number;
   groups?: readonly ResidencyGroupDeclaration[];
@@ -114,6 +121,8 @@ export type DirectLifecycleOpts = {
 export type DirectLifecycleOutcome<T> = { ran: true; result: T } | { ran: false; detail: string };
 
 type DepEnv<T> = {
+  managed: boolean;
+  strictStop: boolean;
   lifecycleGroup: string | undefined;
   groups: readonly ResidencyGroupDeclaration[];
   nowMs: () => number;
@@ -132,10 +141,6 @@ function logSafe(log: (line: string) => void, line: string): void {
   } catch {
     // logging must never change a dep outcome
   }
-}
-
-function defaultOpenStore(path: string): Store {
-  return openResidencyOperationStore({ path });
 }
 
 // A group is recorded only when the caller's declarations name it; an
@@ -273,9 +278,53 @@ async function releaseReadyRow<T extends DepResult>(
   }
 }
 
+// The peer an adopted re-start must not step over: the first corroborated
+// occupant of the start's declared-exclusive group, sorted by model the way
+// core's `evaluateExclusiveEntry` and `exclusiveGroupLaunchRefusal` pick one.
+// An undeclared or non-exclusive group has nothing to refuse. A store that
+// cannot be listed fails closed with `{ unavailable }`, unlike `occupyingPeers`:
+// that set only seeds the walk's plan-time occupancy and the walked transition
+// still runs core's exclusive-group check against the store, but an adopt runs
+// no store transition, so this listing is the only exclusive check it gets
+// (the same reason `unrecordedOrFail` and `exclusiveGroupLaunchRefusal`
+// refuse a grouped start when the store is unavailable).
+function exclusiveAdoptPeer<T extends DepResult>(
+  store: Store,
+  workload: string,
+  env: DepEnv<T>,
+  opts: DirectLifecycleOpts,
+): { peer?: ResidencyStateRecord } | { unavailable: string } {
+  const group = env.lifecycleGroup;
+  if (group === undefined) {
+    return {};
+  }
+  if (env.groups.find((declared) => declared.name === group)?.exclusive !== true) {
+    return {};
+  }
+  let rows: ResidencyStateRecord[];
+  try {
+    rows = store.listResidencyStates();
+  } catch (error) {
+    return { unavailable: messageOf(error) };
+  }
+  const peer = rows
+    .filter((row) => isCorroboratedOccupant(row, workload, group, opts))
+    .sort((a, b) => {
+      if (a.model < b.model) {
+        return -1;
+      }
+      return a.model > b.model ? 1 : 0;
+    })[0];
+  return peer === undefined ? {} : { peer };
+}
+
 // Adopts a `ready` row for an already-running host (start only): run the dep
 // with no walk, keep the row if the host is still up, else release it to
-// failed. Returns null when there is nothing to adopt.
+// failed. An adopted re-start still refuses while a corroborated peer occupies
+// a declared-exclusive group, and a row whose recorded group differs from the
+// start's declared group is re-walked rather than adopted, because the dep may
+// relaunch a different target under the same key (#517). Returns null when
+// there is nothing to adopt.
 async function adoptReadyStart<T extends DepResult>(
   workload: string,
   opts: DirectLifecycleOpts,
@@ -286,6 +335,26 @@ async function adoptReadyStart<T extends DepResult>(
   const own = getState(store, workload);
   if (own?.state !== "ready" || !isRunningSafe(opts, workload)) {
     return null;
+  }
+  const group = env.lifecycleGroup;
+  if (group !== undefined) {
+    const adoptCheck = exclusiveAdoptPeer(store, workload, env, opts);
+    if ("unavailable" in adoptCheck) {
+      return {
+        ran: false,
+        detail: `residency lifecycle refused ${workload}: store unavailable (${adoptCheck.unavailable})`,
+      };
+    }
+    const peer = adoptCheck.peer;
+    if (peer !== undefined) {
+      return {
+        ran: false,
+        detail: `residency lifecycle refused ${workload} start: ExclusiveGroupOccupied: exclusive group ${group} is held by ${peer.model} in state ${peer.state}`,
+      };
+    }
+    if (own.group !== group) {
+      return null;
+    }
   }
   const result = await env.dep(workload);
   if (result.ok || isRunningSafe(opts, workload)) {
@@ -459,8 +528,7 @@ async function recordSettledStop<T extends DepResult>(
   }
 }
 
-// (d) a store-open or claim failure: a grouped start refuses, anything else
-// runs the dep unrecorded.
+// Managed lifecycle stops and managed or grouped starts require usable journal evidence.
 async function unrecordedOrFail<T extends DepResult>(
   action: DirectAction,
   workload: string,
@@ -468,7 +536,8 @@ async function unrecordedOrFail<T extends DepResult>(
   env: DepEnv<T>,
   message: string,
 ): Promise<DirectLifecycleOutcome<T>> {
-  if (action === "start" && lifecycleGroup !== undefined) {
+  if (env.strictStop) return { ran: false, detail: "TransitionUnavailable" };
+  if (action === "start" && (env.managed || lifecycleGroup !== undefined)) {
     return {
       ran: false,
       detail: `residency lifecycle refused ${workload}: store unavailable (${message})`,
@@ -481,8 +550,8 @@ async function unrecordedOrFail<T extends DepResult>(
   return { ran: true, result: await env.dep(workload) };
 }
 
-// (c) the initial claim: a refusal refuses a start but only logs a stop,
-// which still runs.
+// A legacy stop may run without the fence when freeing the engine is
+// safer than waiting for a journal repair.
 async function initialClaim<T extends DepResult>(
   action: DirectAction,
   workload: string,
@@ -497,6 +566,7 @@ async function initialClaim<T extends DepResult>(
   } catch (error: unknown) {
     return await unrecordedOrFail(action, workload, env.lifecycleGroup, env, messageOf(error));
   }
+  if (env.strictStop) return { ran: false, detail: "NodeBusy" };
   if (action === "start") {
     return {
       ran: false,
@@ -546,12 +616,16 @@ async function runDirect<T extends DepResult>(
   if (inResidencySwitchScope()) {
     return { ran: true, result: await dep(workload) };
   }
-  if (!existsSync(opts.storePath)) {
+  const managed = hasManagedRuntimeMarker(resolveEnv().LOCAL_AI_RUNTIME_DIR);
+  const strictStop = action === "stop" && opts.requireVerifiedStopJournal === true;
+  if (!existsSync(opts.storePath) && !managed && !strictStop) {
     return { ran: true, result: await dep(workload) };
   }
   const groups = opts.groups ?? RESIDENCY_GROUPS;
   const lifecycleGroup = declaredGroup(groups, opts.group);
   const env: DepEnv<T> = {
+    managed,
+    strictStop,
     lifecycleGroup,
     groups,
     nowMs: opts.nowMs ?? Date.now,
@@ -559,10 +633,18 @@ async function runDirect<T extends DepResult>(
     incarnation: opts.incarnation ?? randomUUID(),
     dep,
   };
-  const openStore = opts.openStore ?? defaultOpenStore;
+  if (!existsSync(opts.storePath)) {
+    return await unrecordedOrFail(action, workload, lifecycleGroup, env, "missing journal");
+  }
   let store: Store;
   try {
-    store = openStore(opts.storePath);
+    store =
+      opts.openStore?.(opts.storePath) ??
+      openResidencyOperationStore({
+        path: opts.storePath,
+        requireExisting: managed,
+        verifyExistingSchema: strictStop,
+      });
   } catch (error: unknown) {
     return await unrecordedOrFail(action, workload, lifecycleGroup, env, messageOf(error));
   }

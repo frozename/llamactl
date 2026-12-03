@@ -6,9 +6,9 @@ import { sourceRevision } from "@llamactl/core";
 import { infraServices, workloadStore } from "@llamactl/remote";
 import { join } from "node:path";
 
-import type { UpdateDeps } from "./deps.js";
 import type { UpdateFlags } from "./flags.js";
 
+import { ownerTransportRestartRefusal, type UpdateDeps } from "./deps.js";
 import {
   type CheckoutState,
   fetchArgs,
@@ -31,11 +31,9 @@ import {
 import { controllerLogSource, type LogSource, type SnapshotHost } from "./procedure.js";
 import {
   ancestorPids,
-  cgroupWithin,
   checkServiceMatch,
   DEFAULT_UNITS,
   enclosingService,
-  killModeProblem,
   killsChildren,
   LAUNCHD_AGENT_FALLBACK,
   makeServiceManager,
@@ -47,6 +45,7 @@ import {
   type ServiceManager,
   type ServiceManagerKind,
   type ServiceRole,
+  unitKillModeProblems,
 } from "./services.js";
 
 export interface HostStatus extends SnapshotHost {
@@ -269,6 +268,8 @@ function loadedUnits(services: ServicesState): ServiceInfo[] {
  * A unit stop or restart must not take a model host down. With a readable
  * cgroup, any process besides the unit's main one blocks a KillMode that kills
  * the cgroup; otherwise fall back to the hosts found through their pid files.
+ * A loaded systemd unit with no readable KillMode is refused, matching the
+ * stop-time `killModeRecheck`.
  */
 function killModeProblems(
   deps: UpdateDeps,
@@ -277,27 +278,45 @@ function killModeProblems(
 ): string[] {
   if (services.kind !== "systemd") return [];
   return loadedUnits(services).flatMap((unit) => {
-    if (unit.cgroup === null || !killsChildren(unit)) return [];
-    if (unit.cgroupProcs === null) return hostsInUnitCgroup(deps, unit, unit.cgroup, hosts);
-    const problem = killModeProblem(unit);
-    return problem === null ? [] : [problem];
+    if (unit.killMode === null) {
+      return [
+        `${unit.name} reports no KillMode from systemd, so its KillMode/cgroup guard cannot be checked; re-run once \`systemctl --user show ${unit.name} -p KillMode\` answers, or set KillMode=process on the unit`,
+      ];
+    }
+    return unitKillModeProblems(unit, hosts, deps.readFile);
   });
 }
 
-/** Fallback when the unit's cgroup.procs is unreadable: the hosts found through pid files. */
-function hostsInUnitCgroup(
-  deps: UpdateDeps,
-  unit: ServiceInfo,
-  cgroup: string,
-  hosts: readonly HostStatus[],
-): string[] {
-  return hosts.flatMap((h) => {
-    const hostCgroup = parseCgroupPath(deps.readFile(`/proc/${String(h.pid)}/cgroup`) ?? "");
-    if (hostCgroup === null || !cgroupWithin(hostCgroup, cgroup)) return [];
-    return [
-      `${unit.name} has KillMode=${String(unit.killMode)}: stopping it would kill ${h.name} (pid ${String(h.pid)}); set KillMode=process on the unit first`,
-    ];
-  });
+/**
+ * #806 phase 4: a KillMode=mixed/control-group agent unit is engine-safe only
+ * while the agent launches engines into their own systemd scopes. A unit whose
+ * environment sets LLAMACTL_ENGINE_SCOPE=off spawns them directly inside its
+ * cgroup instead, so its next stop or restart would kill them — and
+ * `llamactl update` refuses at that point. Advisory: never a problem.
+ */
+function engineScopeKillModeWarnings(services: ServicesState): string[] {
+  if (services.kind !== "systemd") return [];
+  const agent = services.agent;
+  if (agent?.loaded !== true || !killsChildren(agent)) return [];
+  // Mirrors engineScopeOptIn in commands/agent.ts: exact, no trim, no case folding.
+  if (agent.env["LLAMACTL_ENGINE_SCOPE"] !== "off") return [];
+  return [
+    `${agent.name} has KillMode=${String(agent.killMode)} but its environment sets LLAMACTL_ENGINE_SCOPE=off: engines it launches after this restart are direct spawns inside its cgroup, so its next stop or restart would kill them (and 'llamactl update' refuses then); drop LLAMACTL_ENGINE_SCOPE=off (unit, drop-in or EnvironmentFile) or set KillMode=process on the unit`,
+  ];
+}
+
+/**
+ * #806 phase 4: the controller runs local applies in-process and never uses
+ * engine scopes, so KillMode=process is the only setting keeping its model
+ * hosts alive across a stop; advisory, never a refusal.
+ */
+function controllerKillModeWarnings(services: ServicesState): string[] {
+  if (services.kind !== "systemd") return [];
+  const controller = services.controller;
+  if (controller?.loaded !== true || !killsChildren(controller)) return [];
+  return [
+    `${controller.name} has KillMode=${String(controller.killMode)}, but the controller never launches model hosts in their own systemd scopes: every host it starts after this restart lives in its cgroup, so its next stop or restart would kill them (and 'llamactl update' refuses then); set KillMode=process on the unit`,
+  ];
 }
 
 /** A unit whose main process is a model host is the wrong unit (e.g. a misnamed one). */
@@ -360,6 +379,11 @@ export async function openSession(flags: UpdateFlags, deps: UpdateDeps): Promise
   const settingEnv = { ...managerEnv, ...deps.env };
   const stateEnv = { ...deps.env, ...managerEnv };
   const hosts = await snapshotHosts(deps, stateEnv);
+  if (services.agent?.loaded === true) {
+    const ownerHosts = deps.listPrivateOwnerHosts(services.agent.env);
+    const refusal = ownerTransportRestartRefusal(ownerHosts);
+    if (refusal !== null) services.problems.push(refusal);
+  }
   services.problems.push(
     ...killModeProblems(deps, services, hosts),
     ...hostUnitProblems(services, hosts),
@@ -404,7 +428,13 @@ export async function openSession(flags: UpdateFlags, deps: UpdateDeps): Promise
             nonEmpty(settingEnv["LLAMACTL_UPDATE_CONTROLLER_LOG"]),
           ),
     insideUnit: await findInsideUnit(deps, services),
-    warnings: [...warnings, ...services.warnings, ...missingHostsWarning(deps, stateEnv, hosts)],
+    warnings: [
+      ...warnings,
+      ...services.warnings,
+      ...missingHostsWarning(deps, stateEnv, hosts),
+      ...engineScopeKillModeWarnings(services),
+      ...controllerKillModeWarnings(services),
+    ],
   };
 }
 

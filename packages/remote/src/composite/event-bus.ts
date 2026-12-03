@@ -51,7 +51,9 @@ export const COMPOSITE_RETENTION_MS = 30_000;
 /**
  * Per-run event-count ceiling. Composite applies typically emit 10-30
  * events. We cap at a generous multiple to protect against runaway
- * event loops without changing well-behaved runs.
+ * event loops without changing well-behaved runs. The cap applies to
+ * non-terminal events, and the first terminal done is always kept so
+ * live subscribers drain and are released (#367).
  */
 export const COMPOSITE_MAX_EVENTS_PER_RUN = 1_000;
 
@@ -59,6 +61,7 @@ interface RunState {
   run: CompositeRun;
   listeners: Set<(e: CompositeApplyEvent) => void>;
   retentionTimer: ReturnType<typeof setTimeout> | null;
+  terminalRecorded: boolean;
 }
 
 export function createCompositeEventBus(): CompositeEventBus {
@@ -89,14 +92,23 @@ export function createCompositeEventBus(): CompositeEventBus {
       },
       listeners: new Set(),
       retentionTimer: null,
+      terminalRecorded: false,
     });
   };
 
   const emit: CompositeEventBus["emit"] = (name, event) => {
     const state = runs.get(name);
     if (!state) return;
-    if (state.run.events.length >= COMPOSITE_MAX_EVENTS_PER_RUN) return;
+    if (
+      state.run.events.length >= COMPOSITE_MAX_EVENTS_PER_RUN &&
+      !(event.type === "done" && !state.terminalRecorded)
+    ) {
+      return;
+    }
     state.run.events.push(event);
+    if (event.type === "done") {
+      state.terminalRecorded = true;
+    }
     for (const listener of state.listeners) {
       try {
         listener(event);

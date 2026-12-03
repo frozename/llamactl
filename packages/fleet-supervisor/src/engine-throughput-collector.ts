@@ -3,23 +3,34 @@
 // through the node agent's internal proxy (resolveInternalProxyEndpoint, shared
 // by all useProxy workloads, whose bare /metrics is the agent's own registry)
 // are not supported yet — the later supervisor-CLI-flag PR owns proxied
-// endpoints (frozename/llamactl#249). GET-only: never triggers inference or
-// wakes a model.
+// endpoints (frozename/llamactl#249). /slots can wake a sleeping
+// llama.cpp runtime, so a confirmed sleeping target only reads /metrics.
 
 import type { EngineMetrics, EngineThroughputRecorder } from "./engine-throughput.js";
 import type { EngineThroughputSnapshot, WorkloadSnapshot } from "./types.js";
 import type { WorkloadTarget } from "./workload-probe.js";
 
 import { countBusySlots, parseEngineMetrics } from "./engine-throughput.js";
+import { readBoundedText } from "./peer-fetch.js";
 import { readSlotProgress } from "./slot-progress.js";
-import { InvalidEndpointError, validateProbeEndpoint } from "./workload-probe.js";
+import { InvalidEndpointError, redactEndpoint, validateProbeEndpoint } from "./workload-probe.js";
 
 const DEFAULT_TIMEOUT_MS = 5_000;
+
+// #367: a Prometheus exposition is a few tens of kilobytes; this cap is roomy
+// but still bounds what one /metrics read can buffer.
+export const ENGINE_METRICS_MAX_BODY_BYTES = 1024 * 1024;
+
+const METRICS_BODY_LABEL = "/metrics body";
+// readBoundedText prefixes both of its cap errors with the label; network/abort
+// errors never do, which is how an oversized body is told apart from a failed read.
+const OVERSIZED_METRICS_PREFIX = `${METRICS_BODY_LABEL} `;
 
 export interface ReadEngineMetricsOptions {
   fetch?: typeof globalThis.fetch;
   timeoutMs?: number;
   allowPublicEndpoints?: boolean;
+  redirect?: NonNullable<RequestInit["redirect"]>;
 }
 
 export type EngineMetricsReading =
@@ -57,6 +68,7 @@ export async function readEngineMetrics(
     fetch: fetchFn = globalThis.fetch,
     timeoutMs = DEFAULT_TIMEOUT_MS,
     allowPublicEndpoints = false,
+    redirect,
   } = opts;
 
   try {
@@ -77,11 +89,24 @@ export async function readEngineMetrics(
     controller.abort();
   }, timeoutMs);
   try {
-    const res = await fetchFn(`${endpoint}/metrics`, { method: "GET", signal: controller.signal });
+    const res = await fetchFn(`${endpoint}/metrics`, {
+      method: "GET",
+      signal: controller.signal,
+      ...(redirect === undefined ? {} : { redirect }),
+    });
     if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
       return { available: false, reason: `HTTP ${String(res.status)}`, metrics: nullMetrics() };
     }
-    const body = await res.text();
+    let body: string;
+    try {
+      body = await readBoundedText(res, ENGINE_METRICS_MAX_BODY_BYTES, METRICS_BODY_LABEL);
+    } catch (err) {
+      if ((err as Error).message.startsWith(OVERSIZED_METRICS_PREFIX)) {
+        return { available: false, reason: "oversized /metrics body", metrics: nullMetrics() };
+      }
+      throw err;
+    }
     const metrics = parseEngineMetrics(body);
     if (allNull(metrics)) {
       return { available: false, reason: "no llama.cpp counters", metrics: nullMetrics() };
@@ -139,7 +164,10 @@ function unreachableSnapshot(
     revision: snapshot?.revision ?? null,
     sampledAt,
     metrics: { available: false, reason: "workload unreachable" },
-    slots: { available: false, reason: "workload unreachable" },
+    slots: {
+      available: false,
+      reason: snapshot?.parked ? "parked" : (snapshot?.sleep ?? "workload unreachable"),
+    },
     stats: recorder.get(target.name),
   };
 }
@@ -159,9 +187,15 @@ async function sampleTarget(
   readOptions: CollectorReadOptions,
   now: () => number,
 ): Promise<EngineThroughputSnapshot> {
+  const residency = snapshot.parked ? "parked" : snapshot.sleep;
   const [metrics, slots] = await Promise.all([
-    readEngineMetrics(target.endpoint, readOptions),
-    readSlotProgress(target.endpoint, readOptions),
+    readEngineMetrics(
+      target.endpoint,
+      residency === undefined ? readOptions : { ...readOptions, redirect: "error" },
+    ),
+    residency === undefined
+      ? readSlotProgress(target.endpoint, readOptions)
+      : { available: false, reason: residency, slots: [] },
   ]);
   const atMs = now();
 
@@ -199,7 +233,13 @@ export async function collectEngineThroughput(
   const results = await Promise.all(
     targets.map(async (target): Promise<EngineThroughputSnapshot | null> => {
       if (target.kind !== "ModelHost") return null;
-      const snapshot = workloads.find((workload) => workload.name === target.name);
+      const endpoint = redactEndpoint(target.endpoint);
+      const snapshot = workloads.find(
+        (workload) =>
+          workload.name === target.name &&
+          workload.kind === target.kind &&
+          workload.endpoint === endpoint,
+      );
       if (!snapshot?.reachable) {
         return unreachableSnapshot(target, snapshot, recorder, new Date(tickMs).toISOString());
       }

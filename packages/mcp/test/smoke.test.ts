@@ -208,12 +208,10 @@ const MCP_ONLY_EXCLUDED = new Set([
   "llamactl.fleet.supervisor.audit",
   "llamactl.fleet.supervisor.status",
   "llamactl.models.leaderboard",
-  // operator profile-switch mutation (#284 DF-11, this PR); Ops Chat projection is a later slice
-  "llamactl.residency.applyProfile",
-  // operator cancel of an in-flight profile switch (#284 DF-11, this PR); Ops Chat projection is a later slice
-  "llamactl.residency.cancelOperation",
   // operator-only destructive override (#278 DF-05); deliberately not in Ops Chat dispatch
   "llamactl.residency.forceUnload",
+  // operator per-session release (#520 / #284 DF-11); deliberately not in Ops Chat dispatch
+  "llamactl.residency.releaseSession",
   "llamactl.supervisor.execute",
   "llamactl_admit_measure",
   "llamactl_fleet_audit",
@@ -302,9 +300,14 @@ describe("@llamactl/mcp read surface", () => {
       "llamactl.rag.store",
       "llamactl.reconciler.kick",
       "llamactl.residency.applyProfile",
+      "llamactl.residency.calibration-key",
       "llamactl.residency.cancelOperation",
+      "llamactl.residency.control",
+      "llamactl.residency.evictIdle",
       "llamactl.residency.forceUnload",
       "llamactl.residency.plan",
+      "llamactl.residency.profiles",
+      "llamactl.residency.releaseSession",
       "llamactl.residency.status",
       "llamactl.server.status",
       "llamactl.server.stop",
@@ -491,6 +494,21 @@ describe("@llamactl/mcp read surface", () => {
     expect(row).toBeDefined();
     expect(row?.endpoint).toBe("127.0.0.1:8181");
     expect(row?.phase).toBe("Pending");
+  });
+
+  test("calibration key is read-only and requires a configured authenticated owner", async () => {
+    const { client } = await connected();
+    const name = "llamactl.residency.calibration-key";
+    const tools = await client.listTools();
+    expect(tools.tools.find((tool) => tool.name === name)?.annotations?.readOnlyHint).toBe(true);
+    const result = await client.callTool({
+      name,
+      arguments: { node: "unknown-owner", workload: "fixture" },
+    });
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(textOf(result)) as unknown).toEqual({
+      reason: "ManagedCalibrationOwnerUnavailable",
+    });
   });
 
   test("llamactl.residency.status projects residencyStatus", async () => {
@@ -1058,14 +1076,75 @@ describe("llamactl.residency.forceUnload", () => {
         arguments: { workload: "gemma4-run-a", reason: "drill", dryRun: true },
       });
       expect(textOf(result).startsWith("{")).toBe(true);
-      expect(textOf(result)).toContain("wouldForceUnload");
-      const parsed = JSON.parse(textOf(result)) as { wouldForceUnload?: unknown };
-      expect(parsed.wouldForceUnload).toBeDefined();
+      const parsed = JSON.parse(textOf(result)) as {
+        ok?: boolean;
+        dryRun?: boolean;
+        kind?: string;
+        source?: string;
+        reason?: string;
+        currentEpoch?: number;
+        wouldRevoke?: string[];
+        wouldReleaseSessions?: string[];
+        wouldForceUnload?: unknown;
+      };
+      expect(parsed.ok).toBe(true);
+      expect(parsed.dryRun).toBe(true);
+      expect(parsed.kind).toBe("modelrun");
+      expect(parsed.source).toBe("operator");
+      expect(parsed.reason).toBe("drill");
+      expect(parsed.currentEpoch).toBe(reg.snapshot("gemma4-run-a").epoch);
+      expect(parsed.wouldRevoke).toEqual(reg.snapshot("gemma4-run-a").active);
+      expect(parsed.wouldRevoke).toHaveLength(1);
+      expect(parsed.wouldReleaseSessions).toEqual([]);
+      expect(parsed.wouldForceUnload).toBeUndefined();
       expect(lease.signal.aborted).toBe(false);
       expect(reg.snapshot("gemma4-run-a").phase).toBe("open");
+
+      // The dry run audits the preview with dryRun: true.
+      const audits = auditLines("llamactl");
+      expect(audits).toHaveLength(1);
+      expect(audits[0]!["tool"]).toBe("llamactl.residency.forceUnload");
+      expect(audits[0]!["dryRun"]).toBe(true);
+      expect(audits[0]!["input"]).toEqual({
+        dryRun: true,
+        workload: "gemma4-run-a",
+        reason: "drill",
+      });
+      expect(audits[0]!["result"]).toEqual(JSON.parse(textOf(result)));
     } finally {
       setResidencyLeaseRegistry(null);
     }
+  });
+
+  test("dryRun refusal is audited with dryRun: true and the preview result", async () => {
+    expect(await listMcpToolNames()).toContain("llamactl.residency.forceUnload");
+    seedModelRunFixture();
+    expect(getResidencyLeaseRegistry()).toBeNull();
+    const { client } = await connected();
+    const result = await client.callTool({
+      name: "llamactl.residency.forceUnload",
+      arguments: { workload: "gemma4-run-a", reason: "drill", dryRun: true },
+    });
+    expect(result.isError).toBe(true);
+    const parsed = JSON.parse(textOf(result)) as {
+      ok?: boolean;
+      reason?: string;
+      dryRun?: boolean;
+    };
+    expect(parsed.ok).toBe(false);
+    expect(parsed.reason).toBe("Unavailable");
+    expect(parsed.dryRun).toBe(true);
+
+    const audits = auditLines("llamactl");
+    expect(audits).toHaveLength(1);
+    expect(audits[0]!["tool"]).toBe("llamactl.residency.forceUnload");
+    expect(audits[0]!["dryRun"]).toBe(true);
+    expect(audits[0]!["input"]).toEqual({
+      dryRun: true,
+      workload: "gemma4-run-a",
+      reason: "drill",
+    });
+    expect(audits[0]!["result"]).toEqual(parsed);
   });
 
   test("confirm:false refuses and a blank reason fails schema validation", async () => {
@@ -1223,14 +1302,17 @@ describe("@llamactl/mcp M.1 pipeline-tool pickup", () => {
     // llamactl.residency.forceUnload operator tool + 1 from the #284
     // (DF-11) llamactl.residency.plan read tool + 1 from the #284 (DF-11)
     // llamactl.residency.applyProfile mutation + 1 from the #284 (DF-11)
-    // llamactl.residency.cancelOperation mutation; the retained underscore
-    // aliases use the `llamactl_` prefix and are not counted here).
+    // llamactl.residency.cancelOperation mutation;
+    // + 1 from the #284 (DF-11) llamactl.residency.releaseSession operator tool;
+    // + 1 from the #519 llamactl.residency.evictIdle preview tool
+    // + 1 from the #284 (DF-11) llamactl.residency.profiles read tool
+    // the retained underscore aliases use the `llamactl_` prefix and are not counted here).
     const { client } = await connected();
     const list = await client.listTools();
     const llamactlTools = list.tools
       .map((t) => t.name)
       .filter((n) => n.startsWith("llamactl.") && !n.startsWith("llamactl.pipeline."));
-    expect(llamactlTools.length).toBe(60);
+    expect(llamactlTools.length).toBe(65);
   });
 });
 

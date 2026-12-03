@@ -24,6 +24,7 @@ import type { EvalProvenance, MetricValue, PerfRunRow, ProvenanceField } from ".
 import type { PERF_METRIC_NAMES } from "./metrics.js";
 
 import { compareMetric, formatMetric } from "../matrix/diff.js";
+import { mdCell } from "../matrix/md-cell.js";
 import { listPerfRuns } from "../matrix/store.js";
 import { PROVENANCE_UNAVAILABLE_FIELDS } from "../matrix/types.js";
 import { existsSync } from "../safe-fs.js";
@@ -226,15 +227,30 @@ export function diffPerfProvenance(
   return out;
 }
 
-function mdField(value: string): string {
-  return value.replaceAll("|", "\\|");
+function provenanceCell(value: ProvenanceValue): string {
+  if (value === null) return mdCell("unavailable");
+  if (typeof value === "number") return mdCell(String(value));
+  if (Array.isArray(value)) return mdCell(value.length === 0 ? "(none)" : value.join(" "));
+  return mdCell(value);
 }
 
-function provenanceCell(value: ProvenanceValue): string {
-  if (value === null) return mdField("unavailable");
-  if (typeof value === "number") return mdField(String(value));
-  if (Array.isArray(value)) return mdField(value.length === 0 ? "(none)" : value.join(" "));
-  return mdField(value);
+function unavailableMetricLines(diffs: PerfMetricDiff[]): string[] {
+  const items = diffs
+    .filter((d) => d.verdict === "unavailable")
+    .map(
+      (d) =>
+        `- ${mdCell(d.suite_name)}/${mdCell(d.metric_name)}: ${mdCell(d.reason ?? "no reason recorded")}`,
+    );
+  return items.length > 0 ? ["", "Unavailable metrics:", ...items] : [];
+}
+
+// The provenance table has no reason column, so the reasons the cells leave
+// out are listed after it (#521).
+function unavailableProvenanceLines(provenance: PerfProvenanceDiff[]): string[] {
+  const items = provenance
+    .filter((p) => p.verdict === "unavailable")
+    .map((p) => `- ${p.field}: ${mdCell(p.reason ?? "no reason recorded")}`);
+  return items.length > 0 ? ["", "Unavailable provenance:", ...items] : [];
 }
 
 export function renderPerfDiffMd(diffs: PerfMetricDiff[], meta: PerfDiffMeta): string {
@@ -248,8 +264,8 @@ export function renderPerfDiffMd(diffs: PerfMetricDiff[], meta: PerfDiffMeta): s
   for (const d of diffs) {
     lines.push(
       `| ${[
-        mdField(d.suite_name),
-        mdField(d.metric_name),
+        mdCell(d.suite_name),
+        mdCell(d.metric_name),
         formatMetric(d.baseline, 2),
         formatMetric(d.candidate, 2),
         d.delta === null ? "n/a" : d.delta.toFixed(2),
@@ -257,12 +273,14 @@ export function renderPerfDiffMd(diffs: PerfMetricDiff[], meta: PerfDiffMeta): s
       ].join(" | ")} |`,
     );
   }
+  lines.push(...unavailableMetricLines(diffs));
   if (meta.provenance.length > 0) {
     lines.push("", "| Provenance | Baseline | Candidate | Verdict |", "|---|---|---|---|");
     for (const p of meta.provenance) {
       const cells = [p.field, provenanceCell(p.baseline), provenanceCell(p.candidate), p.verdict];
       lines.push(`| ${cells.join(" | ")} |`);
     }
+    lines.push(...unavailableProvenanceLines(meta.provenance));
   }
   return lines.join("\n") + "\n";
 }
@@ -283,6 +301,13 @@ interface PerfDiffArgs {
 
 function parseTolerance(raw: string | undefined): number {
   if (raw === undefined) return 0;
+  // Number() also accepts hex/binary/octal literals, a leading sign and blank or
+  // padded strings: a typo such as 0x10 would widen the band to 16x |baseline|
+  // and turn a regression into "unchanged" (#521). Exponents parse correctly but
+  // are refused too, so --tolerance has one canonical plain-decimal spelling.
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw)) {
+    throw new Error("--tolerance must be a finite number >= 0");
+  }
   const value = Number(raw);
   if (!Number.isFinite(value) || value < 0) {
     throw new Error("--tolerance must be a finite number >= 0");
@@ -290,28 +315,79 @@ function parseTolerance(raw: string | undefined): number {
   return value;
 }
 
+// Every perf-diff flag takes a value, so any token that is not one of these
+// is a typo or a stray argument rather than something to skip over.
+const PERF_DIFF_VALUED_FLAGS = new Set([
+  "--base",
+  "--candidate",
+  "--db",
+  "--model",
+  "--format",
+  "--tolerance",
+]);
+
+function readPerfDiffFlag(
+  argv: string[],
+  index: number,
+): { name: string; value: string; next: number } {
+  const tok = argv[index] ?? "";
+  if (!tok.startsWith("--")) {
+    throw new Error(`unexpected argument '${tok}'`);
+  }
+  const eq = tok.indexOf("=");
+  const name = eq === -1 ? tok : tok.slice(0, eq);
+  if (!PERF_DIFF_VALUED_FLAGS.has(name)) {
+    throw new Error(`unknown flag '${tok}'`);
+  }
+  // An inline value may legitimately start with "--"; only the separate-token
+  // form reads a leading "--" as "the value was never given".
+  if (eq === -1) {
+    const value = argv[index + 1];
+    if (value === undefined || value === "" || value.startsWith("--")) {
+      throw new Error(`missing value for ${name}`);
+    }
+    return { name, value, next: index + 2 };
+  }
+  const inline = tok.slice(eq + 1);
+  if (inline === "") {
+    throw new Error(`missing value for ${name}`);
+  }
+  return { name, value: inline, next: index + 1 };
+}
+
+function parsePerfDiffFlags(argv: string[]): Map<string, string> {
+  const flags = new Map<string, string>();
+  let i = 0;
+  while (i < argv.length) {
+    const { name, value, next } = readPerfDiffFlag(argv, i);
+    if (flags.has(name)) {
+      throw new Error(`${name} given more than once`);
+    }
+    flags.set(name, value);
+    i = next;
+  }
+  return flags;
+}
+
 function parsePerfDiffArgs(argv: string[], env: NodeJS.ProcessEnv): PerfDiffArgs {
-  const readArg = (flag: string): string | undefined => {
-    const index = argv.indexOf(flag);
-    return index >= 0 ? argv[index + 1] : undefined;
-  };
-  const base = readArg("--base");
-  const candidate = readArg("--candidate");
+  const flags = parsePerfDiffFlags(argv);
+  const base = flags.get("--base");
+  const candidate = flags.get("--candidate");
   if (base === undefined || candidate === undefined) {
     throw new Error("--base and --candidate are required");
   }
-  const formatRaw = readArg("--format") ?? "md";
+  const formatRaw = flags.get("--format") ?? "md";
   if (formatRaw !== "md" && formatRaw !== "json") {
     throw new Error("--format must be md or json");
   }
-  const model = readArg("--model");
+  const model = flags.get("--model");
   return {
-    db: readArg("--db") ?? defaultPerfDbPath(env),
+    db: flags.get("--db") ?? defaultPerfDbPath(env),
     base,
     candidate,
     ...(model !== undefined ? { model } : {}),
     format: formatRaw,
-    tolerance: parseTolerance(readArg("--tolerance")),
+    tolerance: parseTolerance(flags.get("--tolerance")),
   };
 }
 

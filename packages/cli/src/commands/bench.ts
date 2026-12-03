@@ -1,7 +1,16 @@
 import type { ModelClass } from "@llamactl/core";
 
-import { bench, build, catalog, ctx, env as envMod, target as targetMod } from "@llamactl/core";
+import {
+  bench,
+  build,
+  catalog,
+  ctx,
+  env as envMod,
+  target as targetMod,
+  workloadRuntime,
+} from "@llamactl/core";
 import { defaultResidencyStorePath, exclusiveGroupLaunchRefusal } from "@llamactl/remote";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import {
   getGlobals,
@@ -21,15 +30,30 @@ Subcommands:
                             target may be a named preset (best, vision, fast,
                             balanced, qwen, qwen27, etc.), a rel path, or
                             'current' (default) to use LOCAL_AI_SOURCE_MODEL.
+                            When the target rel's effective stage (catalog stage
+                            with qualification pin/applied overrides, #518) is
+                            experimental or degraded, a final
+                            'qualification=<stage>' line follows launch_args.
+                            The stage is the current one, not the stage at
+                            record time.
 
   history [target]          Print the 20 most recent bench-history rows.
                             target 'all' (default) shows every model; any
                             other value filters to that rel.
+                            When a row's rel has an effective stage (catalog
+                            stage with qualification pin/applied overrides,
+                            #518) of experimental or degraded, the row ends with
+                            '| qualification=<stage>'. The stage is the current
+                            one, not the stage at record time.
 
   compare [class] [scope]   Side-by-side view of tuned bench + vision rows for
                             every catalog entry. class and scope default to 'all'.
                             A 'vision=' continuation line is emitted under any
-                            row that has a recorded vision bench.
+                            row that has a recorded vision bench. A row whose rel is
+                            experimental or degraded (catalog stage with
+                            qualification pin/applied overrides, #518) ends with
+                            'qualification=experimental' or 'qualification=degraded',
+                            the stage /v1/models flags; the order is unchanged.
 
   preset <target> [auto|text|vision] [--json]
                             Sweep llama-bench across the three canonical
@@ -59,24 +83,36 @@ function printShow(opts: {
   prompt_ts: number | string;
   updated_at: string;
   launch_args: string;
+  qualification?: string | null;
 }): void {
-  const { machine, rel, mode, ctx, build, profile, gen_ts, prompt_ts, updated_at, launch_args } =
-    opts;
-  process.stdout.write(
-    [
-      `machine=${machine}`,
-      `model=${rel}`,
-      `mode=${mode}`,
-      `ctx=${ctx}`,
-      `build=${build}`,
-      `profile=${profile}`,
-      `gen_tps=${String(gen_ts)}`,
-      `prompt_tps=${String(prompt_ts)}`,
-      `updated_at=${updated_at}`,
-      `launch_args=${launch_args}`,
-      "",
-    ].join("\n"),
-  );
+  const {
+    machine,
+    rel,
+    mode,
+    ctx,
+    build,
+    profile,
+    gen_ts,
+    prompt_ts,
+    updated_at,
+    launch_args,
+    qualification,
+  } = opts;
+  const lines = [
+    `machine=${machine}`,
+    `model=${rel}`,
+    `mode=${mode}`,
+    `ctx=${ctx}`,
+    `build=${build}`,
+    `profile=${profile}`,
+    `gen_tps=${String(gen_ts)}`,
+    `prompt_tps=${String(prompt_ts)}`,
+    `updated_at=${updated_at}`,
+    `launch_args=${launch_args}`,
+  ];
+  if (qualification) lines.push(`qualification=${qualification}`);
+  lines.push("");
+  process.stdout.write(lines.join("\n"));
 }
 
 // eslint-disable-next-line @typescript-eslint/require-await -- Async signature mirrors the command or client interface.
@@ -94,6 +130,7 @@ async function runShow(args: string[]): Promise<number> {
   }
 
   const resolved = envMod.resolveEnv();
+  const stage = qualificationFlag(workloadRuntime.catalogQualificationStages(resolved).get(rel));
   const rows = bench.readBenchProfiles(bench.benchProfileFile(resolved));
   const mode = bench.defaultModeForRel(rel, resolved);
   const ctxValue = ctx.ctxForModel(rel, resolved);
@@ -119,6 +156,7 @@ async function runShow(args: string[]): Promise<number> {
       prompt_ts: row.prompt_ts,
       updated_at: row.updated_at,
       launch_args: bench.serverProfileArgs(row.profile),
+      qualification: stage,
     });
     return 0;
   }
@@ -136,6 +174,7 @@ async function runShow(args: string[]): Promise<number> {
       prompt_ts: legacy.prompt_ts,
       updated_at: legacy.updated_at,
       launch_args: bench.serverProfileArgs(legacy.profile),
+      qualification: stage,
     });
     return 0;
   }
@@ -154,6 +193,7 @@ async function runHistory(args: string[]): Promise<number> {
   const targetArg = args[0] ?? "all";
   const resolved = envMod.resolveEnv();
   const rows = bench.readBenchHistory(bench.benchHistoryFile(resolved));
+  const stages = workloadRuntime.catalogQualificationStages(resolved);
 
   let filterRel: string | null = null;
   if (targetArg !== "all" && targetArg !== "") {
@@ -165,7 +205,7 @@ async function runHistory(args: string[]): Promise<number> {
     filterRel = rel;
   }
 
-  const lines = collectHistoryLines(rows, filterRel);
+  const lines = collectHistoryLines(rows, filterRel, stages);
 
   if (lines.length === 0 && rows.current.length === 0 && rows.legacy.length === 0) {
     process.stdout.write("No benchmark history recorded yet\n");
@@ -189,20 +229,25 @@ type HistoryLine = { updated_at: string; text: string };
 function collectHistoryLines(
   rows: ReturnType<typeof bench.readBenchHistory>,
   filterRel: string | null,
+  stages: ReadonlyMap<string, string>,
 ): HistoryLine[] {
   const lines: HistoryLine[] = [];
+  const suffixFor = (rel: string): string => {
+    const stage = qualificationFlag(stages.get(rel));
+    return stage === null ? "" : ` | qualification=${stage}`;
+  };
   for (const r of rows.current) {
     if (filterRel && r.rel !== filterRel) continue;
     lines.push({
       updated_at: r.updated_at,
-      text: `${r.updated_at} | ${r.machine} | model=${r.rel} | mode=${r.mode} | ctx=${r.ctx} | build=${r.build} | profile=${r.profile} | gen_tps=${r.gen_ts} | prompt_tps=${r.prompt_ts} | launch_args=${r.launch_args}`,
+      text: `${r.updated_at} | ${r.machine} | model=${r.rel} | mode=${r.mode} | ctx=${r.ctx} | build=${r.build} | profile=${r.profile} | gen_tps=${r.gen_ts} | prompt_tps=${r.prompt_ts} | launch_args=${r.launch_args}${suffixFor(r.rel)}`,
     });
   }
   for (const r of rows.legacy) {
     if (filterRel && r.rel !== filterRel) continue;
     lines.push({
       updated_at: r.updated_at,
-      text: `${r.updated_at} | legacy | model=${r.rel} | profile=${r.profile} | gen_tps=${r.gen_ts} | prompt_tps=${r.prompt_ts} | launch_args=${r.launch_args}`,
+      text: `${r.updated_at} | legacy | model=${r.rel} | profile=${r.profile} | gen_tps=${r.gen_ts} | prompt_tps=${r.prompt_ts} | launch_args=${r.launch_args}${suffixFor(r.rel)}`,
     });
   }
   return lines;
@@ -236,6 +281,20 @@ function compareTunedRows(a: { tuned: Tuned }, b: { tuned: Tuned }): number {
   return pb - pa;
 }
 
+/**
+ * The two routing-relevant stages (#518): /v1/models excludes an experimental
+ * rel except on an exact pin and demotes a degraded one, so every bench view
+ * surfaces exactly those two and leaves every other stage silent.
+ */
+function qualificationFlag(stage: string | undefined): string | null {
+  return stage === "experimental" || stage === "degraded" ? stage : null;
+}
+
+export function qualificationSuffix(row: bench.BenchCompareRow): string {
+  const stage = qualificationFlag(row.qualificationStage);
+  return stage === null ? "" : ` qualification=${stage}`;
+}
+
 function printTunedCompareRow(row: bench.BenchCompareRow, tuned: Tuned): void {
   const label = padRight(row.label, 24);
   const cls = padRight(row.class, 11);
@@ -247,7 +306,7 @@ function printTunedCompareRow(row: bench.BenchCompareRow, tuned: Tuned): void {
   const ctx = padRight(row.ctx, 6);
   const installed = padRight(row.installed ? "yes" : "no", 3);
   process.stdout.write(
-    `${label} class=${cls} scope=${scope} gen=${gen} prompt=${prompt} tuned=${profile} mode=${mode} ctx=${ctx} installed=${installed} model=${row.rel}\n`,
+    `${label} class=${cls} scope=${scope} gen=${gen} prompt=${prompt} tuned=${profile} mode=${mode} ctx=${ctx} installed=${installed} model=${row.rel}${qualificationSuffix(row)}\n`,
   );
   if (row.vision) {
     const pad = padRight("", 24);
@@ -272,7 +331,7 @@ function printMissingBenchmarks(missing: bench.BenchCompareRow[]): void {
     const ctx = padRight(row.ctx, 6);
     const installed = padRight(row.installed ? "yes" : "no", 3);
     process.stdout.write(
-      `${label} class=${cls} scope=${scope} mode=${mode} ctx=${ctx} installed=${installed} model=${row.rel}\n`,
+      `${label} class=${cls} scope=${scope} mode=${mode} ctx=${ctx} installed=${installed} model=${row.rel}${qualificationSuffix(row)}\n`,
     );
   }
 }
@@ -355,22 +414,45 @@ function parseBenchRunArgs(args: string[]): BenchRunArgs | { exit: number } {
 }
 
 /**
+ * Canonical rel under the models root for a resolved target, the same lexical
+ * rule as `evalSandboxLaunchRel` (#1087). Deliberately lexical with no realpath:
+ * `./`, `//` and interior `..` spellings that stay inside the root collapse to
+ * the canonical rel; a spelling that escapes the root keeps its raw form.
+ */
+function benchLaunchGateRel(rel: string): string {
+  const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
+  if (!root) return rel;
+  const canon = relative(resolve(root), resolve(join(root, rel)));
+  return canon !== "" && canon !== ".." && !canon.startsWith(`..${sep}`) && !isAbsolute(canon)
+    ? canon
+    : rel;
+}
+
+/**
  * Read-only exclusive-group gate for a bench launch (#517). Resolves `<target>`
- * with `resolveTarget`, reads the rel's `residencyGroup` and delegates to
- * `exclusiveGroupLaunchRefusal` with the local store, using the rel as the
- * refusal id. An unresolvable target or a rel with no catalog row returns null,
- * so the bench launches as before; a node with no store file launches as before.
+ * with `resolveTarget`, canonicalizes that rel under `LLAMA_CPP_MODELS` before
+ * the catalog lookup and delegates to `exclusiveGroupLaunchRefusal` with the
+ * local store, so the refusal names the canonicalized rel. A canonical spelling
+ * that misses still falls back to the raw spelling, so a custom catalog row
+ * keyed on the raw form matches. An unresolvable target or a rel with no
+ * catalog row returns null, so the bench launches as before; a node with no
+ * store file launches as before.
  */
 export function benchLaunchRefusal(target: string): string | null {
   const rel = targetMod.resolveTarget(target);
   if (rel === null) return null;
-  const entry = catalog.findByRel(rel);
-  if (!entry) return null;
-  return exclusiveGroupLaunchRefusal({
-    id: rel,
-    group: entry.residencyGroup,
-    storePath: defaultResidencyStorePath(),
-  });
+  const gateRel = benchLaunchGateRel(rel);
+  for (const candidate of gateRel === rel ? [rel] : [gateRel, rel]) {
+    const entry = catalog.findByRel(candidate);
+    if (entry) {
+      return exclusiveGroupLaunchRefusal({
+        id: candidate,
+        group: entry.residencyGroup,
+        storePath: defaultResidencyStorePath(),
+      });
+    }
+  }
+  return null;
 }
 
 async function runPresetRemote(

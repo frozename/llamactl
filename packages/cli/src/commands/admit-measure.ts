@@ -5,9 +5,14 @@ import type { ChildProcess } from "node:child_process";
 // bypassing the node_modules symlink that points at the main checkout.
 import { catalog } from "@llamactl/core";
 import { writeMeasuredMemoryCache } from "@llamactl/fleet-supervisor/measured-memory";
-import { defaultResidencyStorePath, exclusiveGroupLaunchRefusal } from "@llamactl/remote";
+import {
+  defaultResidencyStorePath,
+  exclusiveGroupLaunchRefusal,
+  residencyGroupLabelOf,
+} from "@llamactl/remote";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:net";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import yaml from "yaml";
 
 import { required } from "../required.js";
@@ -142,16 +147,48 @@ interface LaunchConfig {
   residencyGroup?: string;
 }
 
+function admitMeasureGateRel(modelRel: string, modelsDir: string): string {
+  if (!modelsDir) return modelRel;
+  const canon = relative(resolve(modelsDir), resolve(join(modelsDir, modelRel)));
+  if (canon === "" || canon === ".." || canon.startsWith(`..${sep}`) || isAbsolute(canon)) {
+    return modelRel;
+  }
+  return canon;
+}
+
+function admitMeasureResidencyRels(modelRel: string, modelsDir: string): readonly string[] {
+  const gateRel = admitMeasureGateRel(modelRel, modelsDir);
+  return gateRel === modelRel ? [modelRel] : [gateRel, modelRel];
+}
+
+// Membership comes from the shared residency normalizer (remote
+// residencyGroupLabelOf, #517) so `llamactl admit measure` sees the same group
+// as the planner and the lifecycle decorator: a trimmed non-empty label wins
+// even when it names an undeclared group, and a missing, blank or
+// whitespace-only label hands membership to the catalog fallback. The ModelRun
+// and oMLX ModelHost catalog fallbacks both canonicalize the rel under
+// LLAMA_CPP_MODELS first (#517) and keep the raw spelling as a fallback, which
+// matches the agent's modelhost.ts modelHostResidencyGroup and router.ts
+// directStartGroupRels for ModelHost first hosted rels. yaml.parse can yield
+// non-string label values, and the normalizer trims what it reads, so the
+// record is filtered to strings first.
 function resolveResidencyGroup(
   meta: Record<string, unknown>,
-  modelRel: string,
+  rels: readonly string[],
 ): string | undefined {
-  const labels = meta["labels"] as Record<string, unknown> | undefined;
-  const label = labels?.["llamactl.io/residency-group"];
-  if (typeof label === "string" && label.length > 0) {
-    return label;
+  const labels: Record<string, string> = {};
+  for (const [key, value] of Object.entries((meta["labels"] ?? {}) as Record<string, unknown>)) {
+    if (typeof value === "string") {
+      labels[key] = value;
+    }
   }
-  return catalog.findByRel(modelRel)?.residencyGroup;
+  const labelGroup = residencyGroupLabelOf(labels);
+  if (labelGroup !== undefined) return labelGroup;
+  for (const candidate of rels) {
+    const entry = catalog.findByRel(candidate);
+    if (entry) return entry.residencyGroup;
+  }
+  return undefined;
 }
 
 function readLaunchConfig(target: string, manifestPath: string): LaunchConfig | { error: string } {
@@ -175,20 +212,20 @@ function readLaunchConfig(target: string, manifestPath: string): LaunchConfig | 
   let healthPath: string;
   let timeoutSecs: number;
   let residencyGroup: string | undefined;
+  const modelsDir = process.env["LLAMA_CPP_MODELS"] ?? "";
 
   if (kind === "ModelRun") {
     engineKind = "llama.cpp";
     binary = (spec["binary"] as string | undefined) ?? "llama-server";
     const targetSpec = (spec["target"] ?? {}) as Record<string, unknown>;
     const modelRel = (targetSpec["value"] as string | undefined) ?? "";
-    const modelsDir = process.env["LLAMA_CPP_MODELS"] ?? "";
     const resolvedModel = modelsDir ? `${modelsDir}/${modelRel}` : modelRel;
     modelKey = `${modelRel}::`;
     const extraArgs = stripPortHost((spec["extraArgs"] as string[] | undefined) ?? []);
     launchArgs = ["--model", resolvedModel, ...extraArgs];
     healthPath = "/health";
     timeoutSecs = (spec["timeoutSeconds"] as number | undefined) ?? 60;
-    residencyGroup = resolveResidencyGroup(meta, modelRel);
+    residencyGroup = resolveResidencyGroup(meta, admitMeasureResidencyRels(modelRel, modelsDir));
   } else if (kind === "ModelHost") {
     const engine = spec["engine"] as string | undefined;
     if (engine !== "omlx") {
@@ -206,7 +243,7 @@ function readLaunchConfig(target: string, manifestPath: string): LaunchConfig | 
     launchArgs = ["serve", modelRel, ...extraArgs];
     healthPath = "/v1/models";
     timeoutSecs = (spec["timeoutSeconds"] as number | undefined) ?? 60;
-    residencyGroup = resolveResidencyGroup(meta, modelRel);
+    residencyGroup = resolveResidencyGroup(meta, admitMeasureResidencyRels(modelRel, modelsDir));
   } else {
     return { error: `admit measure: unsupported manifest kind '${kind ?? "none"}'` };
   }
@@ -434,21 +471,22 @@ export async function runAdmitMeasure(args: string[]): Promise<number> {
     return 2;
   }
 
-  const refusal = exclusiveGroupLaunchRefusal({
-    id: config.workloadName,
-    group: config.residencyGroup,
-    storePath: defaultResidencyStorePath(),
-  });
-  if (refusal !== null) {
-    console.error(`admit measure: ${refusal}`);
-    return 1;
-  }
-
   const maxAttempts = overridePort === undefined ? MAX_ADMIT_MEASURE_ATTEMPTS : 1;
   let attempt = 0;
 
   while (attempt < maxAttempts) {
     attempt += 1;
+    // #517: every retry spawns a fresh sandbox engine and a peer may take the
+    // exclusive group between attempts, so re-check the gate before each spawn.
+    const refusal = exclusiveGroupLaunchRefusal({
+      id: config.workloadName,
+      group: config.residencyGroup,
+      storePath: defaultResidencyStorePath(),
+    });
+    if (refusal !== null) {
+      console.error(`admit measure: ${refusal}`);
+      return 1;
+    }
     const scanStart = overridePort ?? randomStartPort(18000);
     let port: number;
     try {

@@ -43,6 +43,7 @@ export interface FakeUnit {
 }
 
 export interface FakeHost extends ManagedHost {
+  requiresOwnerTransport?: true;
   ready: boolean;
   idle: "busy" | "idle";
 }
@@ -543,6 +544,8 @@ export function fakeDeps(
     },
     listManagedHosts: () =>
       w.hosts.map(({ name, kind, pid, host, port }) => ({ name, kind, pid, host, port })),
+    listPrivateOwnerHosts: () =>
+      w.hosts.filter((host) => host.requiresOwnerTransport === true).map(({ name }) => name),
     pid: 777,
     platform: w.platform,
     uid: 501,

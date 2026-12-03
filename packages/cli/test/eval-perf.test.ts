@@ -37,6 +37,7 @@ interface EvalPerfTestSeams {
   provenanceReaders?: EvalPerfProvenanceReaders;
   platform?: NodeJS.Platform;
   readFile?: (path: string) => Promise<string>;
+  procPidRusage?: (pid: number, flavor: number, buffer: Uint8Array) => number | Promise<number>;
   probeGtt?: () => Promise<GttObservation>;
   clock?: { now(): number };
 }
@@ -52,6 +53,9 @@ const GTT_OK: GttObservation = {
 
 const LOOPBACK_URL = "http://127.0.0.1:18080";
 const REMOTE_URL = "http://10.0.0.5:8080";
+const HF_REVISION_REFUSAL =
+  "eval perf: --hf-revision must be a 40-character lowercase hex commit hash";
+const VALID_HF_REVISION = "0123456789abcdef0123456789abcdef01234567";
 
 function perfSeams(): (seams: EvalPerfTestSeams) => void {
   const setSeams = Reflect.get(evalCmd, "__setEvalPerfTestSeams") as unknown;
@@ -278,13 +282,23 @@ test("linux loopback engine wires a GTT reader from probeGtt (kills: gtt reader 
   }
 });
 
-test("darwin --pid gives platform reasons, not agent-gateway reasons (kills: reusing bench-schedule gateway reasons)", async () => {
+test("darwin --pid wires proc_pid_rusage io/peakRss and keeps the GTT platform reason (kills: hostReaders not forwarding seams.procPidRusage)", async () => {
+  // Kills: dropping the procPidRusage seam before createPerfHostReaders, or
+  //        reusing bench-schedule gateway reasons for the remaining readers.
   const proc = fakeProcFs();
   const run = fakeRunPerfSuite();
+  const rusageCalls: number[] = [];
   perfSeams()({
     platform: "darwin",
     fetchImpl: fakeEngineFetch(["m"]),
     readFile: proc.readFile,
+    procPidRusage: (pid, _flavor, buffer) => {
+      rusageCalls.push(pid);
+      const view = new DataView(buffer.buffer, buffer.byteOffset);
+      view.setBigUint64(144, 12288n, true);
+      view.setBigUint64(152, 8192n, true);
+      return 0;
+    },
     probeGtt: () => Promise.resolve(GTT_OK),
     runPerfSuite: run.runPerfSuite,
   });
@@ -309,18 +323,19 @@ test("darwin --pid gives platform reasons, not agent-gateway reasons (kills: reu
   expect(run.calls).toHaveLength(1);
   const opts = runOpts(run.calls[0]);
   const readers = readersOf(opts) ?? {};
-  expect(readers["io"]).toBeUndefined();
-  expect(readers["peakRss"]).toBeUndefined();
+  expect(typeof readers["io"]).toBe("function");
+  const io = readerFn(opts, "io");
+  expect(await io!()).toEqual({ readBytes: 12288, writeBytes: 8192 });
+  expect(rusageCalls).toEqual([4242]);
+  expect(typeof readers["peakRss"]).toBe("function");
   expect(readers["gtt"]).toBeUndefined();
   const reasons = readerReasonsOf(opts);
-  const ioReason = reasonText(reasons, "io");
-  expect(ioReason).toContain("Linux-only");
-  expect(ioReason).toContain("darwin");
+  expect(reasons["io"]).toBeUndefined();
   expect(reasonText(reasons, "gtt")).toBe(
     "GTT counters (/sys/class/drm/card*/device/mem_info_gtt_used) are Linux-only; " +
       "no GTT reader on darwin",
   );
-  for (const key of ["io", "peakRss", "gtt"] as const) {
+  for (const key of ["gtt"] as const) {
     expect(reasonText(reasons, key).toLowerCase()).not.toContain("agent gateway");
   }
 });
@@ -493,6 +508,95 @@ test("--hf-revision is recorded verbatim in provenance (kills: dropping the hf_r
     throw new Error("expected provenance.unavailable to be a record");
   }
   expect("hf_revision" in unavailable).toBe(false);
+});
+
+for (const [label, tail, kills] of [
+  ["a branch name", ["--hf-revision", "main"], "accepting a branch name as a pinned revision"],
+  [
+    "an uppercase commit hash",
+    ["--hf-revision", VALID_HF_REVISION.toUpperCase()],
+    "case-insensitive match",
+  ],
+  [
+    "a 39-character hash",
+    [`--hf-revision=${VALID_HF_REVISION.slice(1)}`],
+    "accepting a shortened commit hash",
+  ],
+  ["a 41-character hash", ["--hf-revision", `${VALID_HF_REVISION}0`], "missing ^/$ anchors"],
+  [
+    "a hash with trailing whitespace",
+    ["--hf-revision", `${VALID_HF_REVISION} `],
+    "trimming before validation",
+  ],
+  ["an empty value", ["--hf-revision="], "accepting empty"],
+] as const) {
+  test(`--hf-revision as ${label} is refused before the engine is contacted (kills: ${kills})`, async () => {
+    const prov = provenanceFakes({});
+    const run = fakeRunPerfSuite();
+    const engineFetch = fakeEngineFetch(["m"]);
+    let engineRequests = 0;
+    const countingFetch = ((input: string | URL | Request): Promise<Response> => {
+      engineRequests += 1;
+      return engineFetch(input);
+    }) as typeof fetch;
+    perfSeams()({
+      platform: "darwin",
+      fetchImpl: countingFetch,
+      provenanceReaders: prov.readers,
+      runPerfSuite: run.runPerfSuite,
+    });
+    const dbPath = join(tmp, "perf.sqlite");
+
+    const { result, stderr } = await captureProcessStreams(() =>
+      runEval(
+        perfArgv(dbPath, ["--url", LOOPBACK_URL, "--engine", "llamacpp", "--model", "m", ...tail]),
+      ),
+    );
+
+    expect(result).toBe(1);
+    expect(stderr).toContain(HF_REVISION_REFUSAL);
+    expect(run.calls).toHaveLength(0);
+    expect(engineRequests).toBe(0);
+  });
+}
+
+test("--launch --hf-revision main is refused before launch validation (kills: placing the check after prepareRequestedLaunch, or only on the non-launch path)", async () => {
+  const prov = provenanceFakes({});
+  const run = fakeRunPerfSuite();
+  const engineFetch = fakeEngineFetch(["m"]);
+  let engineRequests = 0;
+  const countingFetch = ((input: string | URL | Request): Promise<Response> => {
+    engineRequests += 1;
+    return engineFetch(input);
+  }) as typeof fetch;
+  perfSeams()({
+    platform: "darwin",
+    fetchImpl: countingFetch,
+    provenanceReaders: prov.readers,
+    runPerfSuite: run.runPerfSuite,
+  });
+  const dbPath = join(tmp, "perf.sqlite");
+
+  const { result, stderr } = await captureProcessStreams(() =>
+    runEval(
+      perfArgv(dbPath, [
+        "--url",
+        LOOPBACK_URL,
+        "--engine",
+        "llamacpp",
+        "--model",
+        "m",
+        "--launch",
+        "--hf-revision",
+        "main",
+      ]),
+    ),
+  );
+
+  expect(result).toBe(1);
+  expect(stderr).toContain(HF_REVISION_REFUSAL);
+  expect(run.calls).toHaveLength(0);
+  expect(engineRequests).toBe(0);
 });
 
 test("non-loopback --url without --pid sets no host readers and names the remote host (kills: reading this host's GTT for a remote engine)", async () => {

@@ -774,6 +774,8 @@ describe("I1: clean install", () => {
     BASELINE_ENV.add("LLAMACTL_DECLARED_MODELS");
     // #278 (DF-05): opt-in residency lease registry read by `agent serve`, not the worker RPC.
     BASELINE_ENV.add("LLAMACTL_RESIDENCY_LEASES");
+    // #274: opt-in whole-process ownership on the serving agent.
+    BASELINE_ENV.add("LLAMACTL_MANAGED_RESIDENCY");
     // #520: opt-in session refcount idle timeout read by `agent serve`, not the worker RPC.
     BASELINE_ENV.add("LLAMACTL_RESIDENCY_SESSION_IDLE_MS");
     // #367: per-role runtime memory identity env fallbacks read by `agent serve`, not the worker RPC.
@@ -790,6 +792,13 @@ describe("I1: clean install", () => {
     BASELINE_ENV.add("LLAMACTL_OBSERVED_MODELS_FILE");
     BASELINE_ENV.add("LLAMACTL_PENUMBRA_URL");
     BASELINE_ENV.add("LLAMACTL_PENUMBRA_TOKEN_FILE");
+    // Opt-in capture store shared by the inference ingress and authenticated reader.
+    BASELINE_ENV.add("LLAMACTL_REQUEST_CAPTURE_FILE");
+    // #806 phase 4: shell locals of the KillMode=mixed cgroup guard rendered into the
+    // install script (renderSystemdKillModeGuard), not environment reads or the worker RPC.
+    for (const name of "CG CGROUP_ROOT COUNT LOAD MAIN OTHERS PID PROCS SHOW UNIT".split(" ")) {
+      BASELINE_ENV.add(`LLAMACTL_KM_${name}`);
+    }
     const sources = join(import.meta.dir, "..", "..");
     const read = new Map<string, string[]>();
     for (const pkg of readdirSync(sources)) {

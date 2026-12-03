@@ -46,6 +46,33 @@ Runs `git fetch` and changes nothing else. It reports:
 `--json` prints the same as one JSON object on stdout; progress lines go to
 stderr.
 
+### Native oMLX owner restart preflight
+
+`llamactl update` reports resident native oMLX workloads that require the
+owner's private transport. It refuses to restart the owner while those
+workloads remain resident, and checks again immediately before restart.
+The scan uses the runtime resolved from the agent unit's declared environment.
+When a wrapper sets its own runtime directory, expose that same setting in
+the unit environment or verify the wrapper's actual runtime before using
+the updater.
+
+Before restarting a managed owner, use `llamactl residency status --node
+<owner> --json` and the owner's workload configuration to identify resident
+native oMLX ModelHosts. A running host can still require its private owner
+transport after its desired manifest changes. The existing runtime record
+marks that requirement as `requiresOwnerTransport`.
+
+A detached native oMLX engine can keep its PID through an owner restart.
+Both owner versions must support reattachment, and the incumbent must have a
+valid launch receipt and pass the
+[native oMLX checks](dynamic-residency.md#model-artifact-and-cache-identity).
+The updater still refuses these restarts because its preflight cannot verify
+that the target or rollback build will recover this binding. For a host
+launched without a receipt, plan a verified managed relaunch in a drained
+window. Check that its exact alias is present in the owner's authenticated
+serving catalog before resuming traffic. See
+[reattachment tracking](https://github.com/frozename/llamactl/issues/1217).
+
 ## `--apply`
 
 `--apply` refuses, and changes nothing, when:
@@ -60,7 +87,8 @@ stderr.
   [Service managers](#service-managers)), or a unit's main process is a
   managed model host;
 - a systemd unit's `KillMode` (`control-group`, `mixed`) would kill other
-  processes in its cgroup when stopped;
+  processes in its cgroup when stopped, or a loaded systemd unit reports no
+  `KillMode`, so that guard cannot be checked;
 - a local `main` branch has commits the target does not contain (the switch
   below would move `main` off them);
 - dependencies changed, `LLAMACTL_UPDATE_HEAVY_LOCK` is set, and the lock is
@@ -95,8 +123,14 @@ in this order:
 7. Restart the agent. It never reloads itself; its port is down for a few
    seconds, so a request in flight may fail once.
 8. Verify: HEAD is the target, both services are active, the agent's
-   `/healthz` is `ok`, and every model host answers `/v1/models`. The worker
-   RPC `inferenceRpc.negotiate` outcome is printed for information.
+   `/healthz` is `ok`, and every model host answers `/v1/models` and, when
+   its ModelHost/ModelRun declares `spec.readiness`, that probe passes. The
+   worker RPC `inferenceRpc.negotiate` outcome is printed for information.
+
+Right before step 1 stops the controller and step 7 restarts the agent, the
+updater reads the unit from systemd again and re-runs the KillMode/cgroup
+guard. That step fails when a unit loaded at preflight can no longer be read
+or reports no `KillMode`, or when its cgroup now holds another process.
 
 If any step fails, the same procedure runs back to the previous ref (the
 agent is restarted again only if the failed run got that far), the history
@@ -135,6 +169,15 @@ another branch is restored only if it still points at the recorded commit,
 otherwise the checkout is left detached at it. A rollback refuses only on
 tracked local changes, an unmatched service setup, or running inside a unit
 it restarts; it does not check CI or health.
+
+A binary rollback cannot resolve an unknown residency operation. For a
+dynamic residency canary, fence new traffic and reconcile durable operations
+and engine generations before switching to the previous build. Keep the
+current store and unresolved reservations intact. Pause automated updates
+while an operation remains unresolved. Approve the downgrade only after
+verifying that the target build honors the current ledger. Follow the
+[staged residency rollback](dynamic-residency.md#staged-enable-order-and-rollback)
+before returning the node to service.
 
 ## Worker nodes: `--agent-only`
 
@@ -190,13 +233,97 @@ services, `--apply` and `--rollback` refuse and say what to configure.
 (or `agent serve`). A unit named with `--controller-unit`/`--agent-unit` (or
 the matching environment variable) is trusted, with a warning when its
 command line does not show the checkout, e.g. behind a wrapper script.
-The model hosts the controller starts live in its cgroup, so the controller
-unit needs `KillMode=process`: with `control-group` or `mixed`, the updater
-refuses whenever the unit's `cgroup.procs` lists anything besides its main
-process (when the cgroup is unreadable, it falls back to the model hosts found
-through their pid files). The same holds for the agent unit. It also refuses
+The model hosts the controller starts live in its cgroup (it runs the local
+node's applies in-process and never launches engines in systemd scopes), so
+the controller unit needs `KillMode=process`: with `control-group` or `mixed`,
+the updater refuses whenever the unit's `cgroup.procs` lists anything besides
+its main process (when the cgroup is unreadable, it falls back to the model
+hosts found through their pid files). It also refuses
 a unit whose main process is a managed model host, which catches a wrongly
 named unit. Stops, starts and restarts go through `systemctl --user`.
+
+Engines the agent launches normally run outside its cgroup. On Linux the
+agent starts each ModelHost and ModelRun engine through `systemd-run --user
+--scope` in its own transient scope, `llamactl-engine-<workload>-<12 hex>.scope`,
+in `llamactl-engines.slice`. `LLAMACTL_ENGINE_SCOPE=off` in the agent's
+environment turns this off, so engines are direct spawns inside the agent
+cgroup again. With scopes on, an engine whose scope cannot be set up (an
+environment conflict or a failed systemd check) falls back to a direct spawn
+inside the agent cgroup. `LLAMACTL_ENGINE_SCOPE=require` refuses an engine
+start that cannot get a scope instead of falling back to a direct spawn. With
+scopes on, the agent unit can run `KillMode=mixed`: the same check applies
+(the updater refuses while the cgroup holds any process besides the main one,
+such as an engine that fell back to a direct spawn, with the same pid-file
+fallback), and a unit whose cgroup holds only its main process is stopped and
+restarted normally. New agent units still default to `KillMode=process`. To
+opt in, use `llamactl agent install-systemd --kill-mode=mixed`. It is for user
+units only: it refuses `--scope=system`, `LLAMACTL_ENGINE_SCOPE=off` in
+`--env` or `--env-file`, and an existing unit whose cgroup holds other
+processes.
+A reinstall rewrites only the main unit file, so the unit's existing drop-ins
+keep applying: before it installs anything, it reads the drop-ins systemd lists
+for a loaded unit and refuses when their `Environment=` and `EnvironmentFile=`
+settings, applied in drop-in order, leave `LLAMACTL_ENGINE_SCOPE=off`, or when
+a drop-in that systemd lists cannot be read. `--dry-run` skips the drop-in and
+cgroup checks.
+It checks the cgroup again right before it writes the unit, and
+refuses when a unit that was loaded at the first check can no longer be read
+from systemd. On hosts set up with the install script, use
+`install-agent.sh?token=<token>&killMode=mixed` instead, which checks the same
+cgroup before it downloads the agent, writes the unit or registers the node,
+and checks it again on Linux right before it writes the unit file. Like
+`agent install-systemd`, the script also reads the drop-ins systemd lists for
+a loaded unit before the download, and refuses when their `Environment=`
+settings, applied in drop-in order, leave `LLAMACTL_ENGINE_SCOPE=off`, or when
+a listed drop-in cannot be read. It also reads the files those drop-ins name in
+`EnvironmentFile=` settings, after every `Environment=` setting, and refuses
+when one of them leaves `LLAMACTL_ENGINE_SCOPE=off`; it skips a file it cannot
+read, like `agent install-systemd`.
+A refusal at that second check leaves the node registered and the existing
+unit with its current KillMode. The second check fails closed: when a unit
+that was loaded at the first check can no longer be read from systemd, or
+`systemctl` is no longer found, the script refuses instead of writing a
+`KillMode=mixed` unit.
+`llamactl deploy-node <name> --kill-mode=mixed` mints the bootstrap token and
+prints that install one-liner with `&killMode=mixed` added.
+
+`--check` and `--apply` warn, without refusing, when the agent unit has
+`KillMode=mixed` or `KillMode=control-group` and its environment
+(`Environment=` and `EnvironmentFile=` settings, drop-ins included) sets
+`LLAMACTL_ENGINE_SCOPE=off`: engines the agent launches after the restart are
+direct spawns inside its cgroup, so its next stop or restart would kill them,
+and `llamactl update` refuses at that point. The warning covers every run that
+reads the agent unit, including `--agent-only`. It matches only exactly `off`
+(no trimming or case folding, like the agent itself), and the controller unit's
+`LLAMACTL_ENGINE_SCOPE` is ignored. To clear it, drop
+`LLAMACTL_ENGINE_SCOPE=off` from the unit, drop-in or environment file, or set
+`KillMode=process` on the agent unit.
+
+`--check` and `--apply` also warn, without refusing, when the controller unit
+has `KillMode=mixed` or `KillMode=control-group`, even when its cgroup holds
+only its main process and the update goes ahead: the controller never launches
+model hosts in their own systemd scopes, so every host it starts after the
+restart lives in its cgroup, its next stop or restart would kill them, and
+`llamactl update` refuses at that point. This warning does not depend on the
+controller's environment. `--agent-only` drops the controller unit, so it never
+gives this warning. To clear it, set `KillMode=process` on the controller unit.
+
+`llamactl doctor` reports the controller unit's effective KillMode, so it is
+worth running before an update. On Linux its `units` check reads
+`llamactl-controller.service` and its `.d/*.conf` drop-ins (in file name
+order) from `$XDG_CONFIG_HOME/systemd/user`, or `~/.config/systemd/user`, and
+merges the `[Service]` `KillMode=` settings the way systemd does: the last
+assignment wins, an empty one resets it, and an unknown value is ignored. It
+warns on `KillMode=mixed` or `KillMode=control-group`, and when no file sets
+`KillMode`, since systemd's default `control-group` kills every model host the
+controller started when the unit stops or restarts; `process` and `none` pass.
+The fix it prints adds a `killmode.conf` drop-in with `KillMode=process` in
+`[Service]`, then `systemctl --user daemon-reload` before the next stop or
+restart, since restarting the unit first would kill the hosts. The probe reads
+only that directory: drop-ins under `/etc/systemd/user`, `user.control` and
+`/run` are not read, and backslash line continuations are not joined. It
+reports nothing on non-Linux hosts, with `--skip=units`, or when neither the
+unit file nor a drop-in is installed there.
 
 **launchd (macOS)**: default labels `com.llamactl.controller` and
 `com.llamactl.agent` in `gui/<uid>`. The controller is stopped with
@@ -299,12 +426,15 @@ probes.
   comes from the agent unit's `--bind`/`--port`/`--dir` flags over its
   `agent.yaml`; a wildcard bind is probed on `127.0.0.1`. TLS is not verified
   (the agent's certificate is self-signed) and no credentials are sent.
-- Model hosts: ready when `GET /v1/models` lists a model. Idle, checked in
-  this order: a JSON `/metrics` reports `live.state` `idle` with nothing
-  `queued` (Strata; preferred, since its `/slots` ignores queued requests and
-  is empty while the engine is down); llama-server's `/slots` lists slots and
-  none is processing; llama-server's Prometheus `/metrics` request gauges are
-  zero. Anything else is unknown and does not block.
+- Model hosts: ready when `GET /v1/models` lists a model and, if
+  `spec.readiness` (`path`, `expectStatus`, `expectJson`) is declared,
+  `GET <path>` returns `expectStatus` (default 200) with the expected
+  top-level JSON fields. The probe is unauthenticated and has a 3 s timeout.
+  Idle, checked in this order: a JSON `/metrics` reports `live.state` `idle`
+  with nothing `queued` (Strata; preferred, since its `/slots` ignores queued
+  requests and is empty while the engine is down); llama-server's `/slots`
+  lists slots and none is processing; llama-server's Prometheus `/metrics`
+  request gauges are zero. Anything else is unknown and does not block.
 
 ## Exit codes
 

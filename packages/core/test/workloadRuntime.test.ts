@@ -163,6 +163,33 @@ test("listLocalRoutes returns one route per ModelHost alias", () => {
   }
 });
 
+test("finds a live private owner transport independently of serving routes", () => {
+  const t = tempEnv();
+  try {
+    const state = {
+      kind: "ModelHost" as const,
+      engine: "omlx" as const,
+      pid: process.pid,
+      host: "127.0.0.1",
+      port: 8094,
+      modelAliases: ["inkling"],
+      startedAt: "2026-05-19T00:00:00Z",
+    };
+    const privateState = { ...state, host: "127.0.0.2", requiresOwnerTransport: true as const };
+    writeModelHostState(privateState, { name: "private" }, t.resolved);
+    writeModelHostState({ ...privateState, pid: 99999999 }, { name: "dead" }, t.resolved);
+    writeModelHostState(state, { name: "ordinary" }, t.resolved);
+    rmSync(join(t.runtimeDir, "workloads", "private", "modelhost.pid"));
+
+    expect(workloadRuntimeModule.listPrivateOwnerTransportWorkloads(t.resolved)).toEqual([
+      "private",
+    ]);
+    expect(listLocalRoutes(t.resolved).map((route) => route.workload)).toEqual(["ordinary"]);
+  } finally {
+    t.cleanup();
+  }
+});
+
 test("listLocalRoutes skips dead processes", () => {
   const t = tempEnv();
   try {
@@ -320,6 +347,21 @@ const recordingIdentity = (batches: number[][]): PidIdentityDeps => ({
     batches.push([...pids]);
     return new Map(pids.map((pid) => [pid, 0]));
   },
+});
+
+test("a fresh ModelRun pid cannot publish a stale serving sidecar", () => {
+  const t = tempEnv();
+  try {
+    const name = "stale-sidecar";
+    const dir = join(t.runtimeDir, "workloads", name);
+    writeRunWorkload(dir, 4001, "org/old.gguf");
+    writeFileSync(join(dir, "llama-server.pid"), "4002\n");
+
+    expect(listLocalRoutes(t.resolved, recordingIdentity([]))).toEqual([]);
+    expect(listWorkloadRoutes(t.resolved, name, recordingIdentity([]))).toEqual([]);
+  } finally {
+    t.cleanup();
+  }
 });
 
 test("listWorkloadRoutes lists one workload's routes and verifies its pid alone", () => {

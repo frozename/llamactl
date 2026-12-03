@@ -1,7 +1,12 @@
-import type { CellRow } from "./types.js";
+import type { MatrixProvenanceRow } from "./store.js";
+import type { CellRow, EvalProvenance } from "./types.js";
+
+import { PERF_PROVENANCE_DIFF_FIELDS } from "../perf/diff.js";
+import { mdCell } from "./md-cell.js";
 
 export interface ReportOpts {
   runId?: string;
+  provenance?: readonly MatrixProvenanceRow[];
 }
 
 type Section = "primary_metric" | "latency_p50_ms" | "latency_p95_ms" | "throughput_tps" | "errors";
@@ -61,10 +66,6 @@ function fmtTps(value: number): string {
   return value.toFixed(2);
 }
 
-function mdField(value: string): string {
-  return value.replaceAll("|", "\\|");
-}
-
 function csvField(value: string): string {
   if (/[,"\n\r]/.test(value)) {
     return `"${value.replaceAll('"', '""')}"`;
@@ -106,15 +107,72 @@ function getPrimaryMetricName(cells: CellRow[]): string {
   return names.length === 1 ? (names[0] ?? "mixed") : "mixed";
 }
 
+// #521: returns a string for a provenance field value.
+const NOT_RECORD_REASON = "not recorded";
+const ALIAS_MARKER = "(all)";
+function provenanceValue(p: EvalProvenance, field: string): string {
+  const value = (p as unknown as Record<string, unknown>)[field];
+  if (value === null || value === undefined) {
+    const reason = (p.unavailable as Record<string, string> | undefined)?.[field];
+    return reason !== undefined && reason.trim() !== ""
+      ? `unavailable (${reason})`
+      : `unavailable (${NOT_RECORD_REASON})`;
+  }
+  if (typeof value === "number") return String(value);
+  if (Array.isArray(value)) return value.length === 0 ? "(none)" : value.join(" ");
+  return value as string;
+}
+
+// #521: render the provenance section from recorded rows, appended after winner.
+function renderProvenanceSection(
+  cells: CellRow[],
+  rows: readonly MatrixProvenanceRow[],
+  runId: string | undefined,
+): string[] {
+  const filtered = runId ? rows.filter((r) => r.run_id === runId) : rows;
+  const sorted = [...filtered].sort((a, b) =>
+    a.run_id === b.run_id
+      ? a.model_name.localeCompare(b.model_name)
+      : a.run_id.localeCompare(b.run_id),
+  );
+  const lines: string[] = ["## Provenance", ""];
+  lines.push("| Run | Model | Field | Value |", "| -- | -- | -- | -- |");
+  for (const row of sorted) {
+    for (const field of PERF_PROVENANCE_DIFF_FIELDS) {
+      lines.push(
+        `| ${mdCell(row.run_id)} | ${mdCell(row.model_name)} | ${field} | ${mdCell(provenanceValue(row.provenance, field))} |`,
+      );
+    }
+  }
+  // Emit (all) rows for models in cells with no provenance row.
+  const cellModels = new Set(cells.map((c) => `${c.run_id}\u0000${c.model_name}`));
+  const seen = new Set<string>();
+  for (const row of sorted) {
+    seen.add(`${row.run_id}\u0000${row.model_name}`);
+  }
+  for (const key of cellModels) {
+    if (!seen.has(key)) {
+      const parts = key.split("\u0000");
+      const rId = parts[0];
+      const mName = parts[1];
+      if (rId !== undefined && mName !== undefined) {
+        lines.push(
+          `| ${mdCell(rId)} | ${mdCell(mName)} | ${ALIAS_MARKER} | unavailable (${NOT_RECORD_REASON}) |`,
+        );
+      }
+    }
+  }
+  lines.push("");
+  return lines;
+}
+
 // #521: list each unscored cell with its reason; empty when every cell scored.
 function renderUnavailableList(lookup: Map<string, CellRow>): string[] {
   const lines: string[] = [];
   for (const cell of lookup.values()) {
     const reason = cellUnavailableReason(cell);
     if (reason === null) continue;
-    lines.push(
-      `- ${mdField(cell.model_name)} / ${mdField(cell.workload_name)}: ${mdField(reason)}\n`,
-    );
+    lines.push(`- ${mdCell(cell.model_name)} / ${mdCell(cell.workload_name)}: ${mdCell(reason)}\n`);
   }
   return lines.length > 0 ? ["## Unavailable cells", "", ...lines, ""] : [];
 }
@@ -137,10 +195,10 @@ function renderWinnerList(workloads: string[], lookup: Map<string, CellRow>): st
     }
     if (!winner) {
       const hasCells = [...lookup.values()].some((cell) => cell.workload_name === workload);
-      if (hasCells) return `- ${mdField(workload)}: unavailable (no cell scored any rows)`;
+      if (hasCells) return `- ${mdCell(workload)}: unavailable (no cell scored any rows)`;
       return `- ${workload}: -`;
     }
-    return `- ${mdField(workload)}: **${mdField(winner.model_name)}** (${mdField(fmtMetric(winner.primary_metric_value))})`;
+    return `- ${mdCell(workload)}: **${mdCell(winner.model_name)}** (${mdCell(fmtMetric(winner.primary_metric_value))})`;
   });
   return ["## Per-workload winner", "", ...lines, ""].join("\n");
 }
@@ -153,9 +211,9 @@ export function renderMarkdownReport(cells: CellRow[], opts: ReportOpts = {}): s
     models.map((model) => {
       const values = workloads.map((workload) => {
         const mapped = mapper(lookup.get(cellKey(model, workload)));
-        return mdField(mapped === "" ? "-" : mapped);
+        return mdCell(mapped === "" ? "-" : mapped);
       });
-      return `| ${[mdField(model), ...values].join(" | ")} |`;
+      return `| ${[mdCell(model), ...values].join(" | ")} |`;
     });
   const sections: string[] = [
     "# Matrix report",
@@ -165,13 +223,13 @@ export function renderMarkdownReport(cells: CellRow[], opts: ReportOpts = {}): s
     "",
     `## Primary metric (${primaryMetricName})`,
     "",
-    `| ${["Model", ...workloads.map(mdField)].join(" | ")} |`,
+    `| ${["Model", ...workloads.map(mdCell)].join(" | ")} |`,
     `| ${["--", ...workloads.map(() => "--")].join(" | ")} |`,
     ...sectionRows("primary_metric", (cell) => pivotValue("primary_metric", cell)),
     "",
     `## Latency (p50 / p95, ms)`,
     "",
-    `| ${["Model", ...workloads.map(mdField)].join(" | ")} |`,
+    `| ${["Model", ...workloads.map(mdCell)].join(" | ")} |`,
     `| ${["--", ...workloads.map(() => "--")].join(" | ")} |`,
     ...models.map((model) => {
       const values = workloads.map((workload) => {
@@ -179,38 +237,41 @@ export function renderMarkdownReport(cells: CellRow[], opts: ReportOpts = {}): s
         if (!cell) return "-";
         const reason = cellUnavailableReason(cell);
         return reason !== null
-          ? mdField("unavailable")
-          : mdField(`${fmtMs(cell.latency_p50_ms)} / ${fmtMs(cell.latency_p95_ms)}`);
+          ? mdCell("unavailable")
+          : mdCell(`${fmtMs(cell.latency_p50_ms)} / ${fmtMs(cell.latency_p95_ms)}`);
       });
-      return `| ${[mdField(model), ...values].join(" | ")} |`;
+      return `| ${[mdCell(model), ...values].join(" | ")} |`;
     }),
     "",
     `## Throughput (tps)`,
     "",
-    `| ${["Model", ...workloads.map(mdField)].join(" | ")} |`,
+    `| ${["Model", ...workloads.map(mdCell)].join(" | ")} |`,
     `| ${["--", ...workloads.map(() => "--")].join(" | ")} |`,
     ...models.map((model) => {
       const values = workloads.map((workload) => {
         const value = pivotValue("throughput_tps", lookup.get(cellKey(model, workload)));
-        return value ? mdField(value) : "-";
+        return value ? mdCell(value) : "-";
       });
-      return `| ${[mdField(model), ...values].join(" | ")} |`;
+      return `| ${[mdCell(model), ...values].join(" | ")} |`;
     }),
     "",
     `## Errors`,
     "",
-    `| ${["Model", ...workloads.map(mdField)].join(" | ")} |`,
+    `| ${["Model", ...workloads.map(mdCell)].join(" | ")} |`,
     `| ${["--", ...workloads.map(() => "--")].join(" | ")} |`,
     ...models.map((model) => {
       const values = workloads.map((workload) => {
         const cell = lookup.get(cellKey(model, workload));
-        return cell ? mdField(String(cell.errors)) : "-";
+        return cell ? mdCell(String(cell.errors)) : "-";
       });
-      return `| ${[mdField(model), ...values].join(" | ")} |`;
+      return `| ${[mdCell(model), ...values].join(" | ")} |`;
     }),
     "",
     ...renderUnavailableList(lookup),
     renderWinnerList(workloads, lookup),
+    ...(opts.provenance !== undefined
+      ? renderProvenanceSection(filtered, opts.provenance, opts.runId)
+      : []),
   ];
   return sections.join("\n");
 }
