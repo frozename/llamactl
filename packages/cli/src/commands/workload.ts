@@ -484,12 +484,19 @@ async function applyManagedFromRaw(
   }
 }
 
-// #519: advisory only — a persisted NodeRun whose budget or residency knobs are
-// mis-scoped for this node is surfaced on stderr as `apply: warning:` lines
-// before admission, in human and --json mode alike. It never refuses, never
-// touches stdout and never changes the exit code.
-function writeNodeRunKnobScopeApplyWarnings(node: string): void {
-  for (const w of nodeRunKnobScopeWarnings(node, noderunStore.listNodeRuns())) {
+// #519: advisory only — this covers inert-knob warnings too. A persisted
+// NodeRun whose budget or residency knobs are mis-scoped for this node or whose
+// explicit budget makes its ratio inert is surfaced on stderr as
+// `apply: warning:` lines before admission, in human and --json mode alike. It
+// never refuses, never touches stdout and never changes the exit code.
+function writeNodeRunKnobApplyWarnings(node: string): void {
+  const nodeRuns = noderunStore.listNodeRuns();
+  for (const w of nodeRunKnobScopeWarnings(node, nodeRuns)) {
+    process.stderr.write(`apply: warning: ${w}\n`);
+  }
+  const selected = nodeRuns.find((r) => r.metadata.name === node);
+  if (selected === undefined) return;
+  for (const w of noderunSchema.nodeRunInertKnobWarnings(selected)) {
     process.stderr.write(`apply: warning: ${w}\n`);
   }
 }
@@ -508,7 +515,7 @@ async function applyModelRunFromRaw(
     return 1;
   }
   if (manifest.spec.enabled && !manifest.spec.gateway) {
-    writeNodeRunKnobScopeApplyWarnings(manifest.spec.node);
+    writeNodeRunKnobApplyWarnings(manifest.spec.node);
   }
 
   let result: workloadApply.ApplyResult;
@@ -873,7 +880,7 @@ async function applyModelHostFromRaw(
   preserveDisabledModelHostIntent(parsedHost);
 
   if (parsedHost.spec.enabled) {
-    writeNodeRunKnobScopeApplyWarnings(parsedHost.spec.node);
+    writeNodeRunKnobApplyWarnings(parsedHost.spec.node);
   }
 
   try {
