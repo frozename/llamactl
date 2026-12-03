@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 
-import { defaultBunSpawn, defaultBunSpawnStream } from "../src/cli/adapter.js";
+import {
+  CLI_STDERR_MAX_BYTES,
+  defaultBunSpawn,
+  defaultBunSpawnStream,
+  readStderrHead,
+} from "../src/cli/adapter.js";
 
 /**
  * stderr must be memory-capped without cutting the pipe early: the
@@ -93,5 +98,77 @@ describe("CLI adapter stderr cap", () => {
     expect(lines).toEqual([]);
     expect(await r.stderrPromise).toBe("é");
     expect(await r.exitedPromise).toEqual({ exitCode: 0, aborted: false });
+  });
+});
+
+const enc = new TextEncoder();
+
+/** A stream that enqueues `chunks` in order, then errors or closes. */
+function scripted(
+  chunks: string[],
+  end: "close" | "error",
+): { stream: ReadableStream<Uint8Array>; drained: () => boolean } {
+  let i = 0;
+  let ended = false;
+  // highWaterMark 0: the source is pulled only on an actual read, so
+  // `drained` proves the reader itself consumed the stream to its end.
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      pull(controller): void {
+        if (i < chunks.length) {
+          controller.enqueue(enc.encode(chunks[i] ?? ""));
+          i += 1;
+          return;
+        }
+        ended = true;
+        if (end === "error") controller.error(new Error("stderr pipe broke"));
+        else controller.close();
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return { stream, drained: () => ended };
+}
+
+describe("readStderrHead", () => {
+  test("the production cap is 64 KiB", () => {
+    expect(CLI_STDERR_MAX_BYTES).toBe(64 * 1024);
+  });
+
+  test("a read error after some bytes resolves with the retained head instead of rejecting", async () => {
+    const { stream } = scripted(["partial ", "diagnostic"], "error");
+    expect(await readStderrHead(stream, CAP)).toBe("partial diagnostic");
+  });
+
+  test("a read error after the cap resolves with the capped head", async () => {
+    const { stream } = scripted(["abcd", "efgh", "ijkl"], "error");
+    expect(await readStderrHead(stream, 6)).toBe("abcdef");
+  });
+
+  test("an immediate read error resolves to the empty string", async () => {
+    const { stream } = scripted([], "error");
+    expect(await readStderrHead(stream, CAP)).toBe("");
+  });
+
+  test("keeps exactly maxBytes when a chunk straddles the cap and drains the rest", async () => {
+    const { stream, drained } = scripted(["abc", "defgh", "ijk", "lmn"], "close");
+    expect(await readStderrHead(stream, 5)).toBe("abcde");
+    expect(drained()).toBe(true);
+  });
+
+  test("keeps a chunk ending exactly on the cap and drops the next byte", async () => {
+    const { stream } = scripted(["abcde", "f"], "close");
+    expect(await readStderrHead(stream, 5)).toBe("abcde");
+  });
+
+  test("pins the 64 KiB boundary: CAP bytes kept, CAP + 1 truncated to CAP", async () => {
+    const exact = scripted(["x".repeat(CAP - 1), "y"], "close");
+    expect(await readStderrHead(exact.stream, CLI_STDERR_MAX_BYTES)).toBe(
+      "x".repeat(CAP - 1) + "y",
+    );
+    const over = scripted(["x".repeat(CAP), "z"], "close");
+    const got = await readStderrHead(over.stream, CLI_STDERR_MAX_BYTES);
+    expect(got.length).toBe(CAP);
+    expect(got.endsWith("z")).toBe(false);
   });
 });

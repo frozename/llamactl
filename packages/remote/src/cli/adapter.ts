@@ -1023,7 +1023,7 @@ export const CLI_STDERR_MAX_BYTES = 64 * 1024;
  * killed child's partial stderr still surfaces (and an unawaited
  * `stderrPromise` can never go unhandled).
  */
-async function readStderrHead(
+export async function readStderrHead(
   stream: ReadableStream<Uint8Array>,
   maxBytes: number,
 ): Promise<string> {
