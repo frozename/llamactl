@@ -150,6 +150,12 @@ describe("memory-efficacy-4way-balanced — label gate and normalization", () =>
     expect(r.prediction).toBe("parse_error");
   });
 
+  test("array label is a parse_error even when its string form is a valid label", () => {
+    const r = balancedScore(JSON.stringify({ classification: ["recall_miss"], reason: "r" }));
+    expect(r.prediction).toBe("parse_error");
+    expect(r.metrics.correct).toBe(0);
+  });
+
   test("object without the classification key is a parse_error", () => {
     const r = balancedScore(JSON.stringify({ reason: "r" }));
     expect(r.prediction).toBe("parse_error");
@@ -174,6 +180,16 @@ describe("memory-efficacy-4way-balanced — envelope tolerance", () => {
   test("prose after the closing fence does not leak into the parsed object", () => {
     const r = balancedScore(
       '```json\n{"classification":"memory_ignored","reason":"r"}\n```\nnote {x}',
+      "memory_ignored",
+    );
+    expect(r.prediction).toBe("memory_ignored");
+    expect(r.metrics.correct).toBe(1);
+  });
+
+  test("two fenced blocks parse only the first block", () => {
+    const r = balancedScore(
+      '```json\n{"classification":"memory_ignored","reason":"r"}\n```\n' +
+        'Alternative:\n```json\n{"classification":"recall_miss","reason":"r"}\n```',
       "memory_ignored",
     );
     expect(r.prediction).toBe("memory_ignored");
