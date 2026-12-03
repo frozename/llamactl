@@ -143,7 +143,10 @@ observation reads capacity from the `osmos.json` the adapter wrote: `parallel`
 (defaults to 1) is the slot count and `max_context` is the context length, and
 each `parallel` lane is bounded by the full `max_context`. The reader keeps the
 workload directory inside the runtime root and opens the config `O_NOFOLLOW`, so
-a symlinked config yields no observation rather than an escaped read.
+a symlinked config yields no observation rather than an escaped read. The adapter
+always replaces `osmos.json` through a same-directory temp file and a rename, so
+the config it wrote has exactly one link: a hard-linked config, one with more than
+one link, yields no observation either, and the HTTP slots fallback applies.
 
 ## Example manifest
 

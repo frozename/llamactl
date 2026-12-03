@@ -1,4 +1,5 @@
 import { catalog, env } from "@llamactl/core";
+import { RESIDENCY_GROUPS } from "@llamactl/core/residency/lifecycle";
 import { defaultResidencyStorePath, exclusiveGroupLaunchRefusal } from "@llamactl/remote";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -100,4 +101,47 @@ export function launchGateRefusal(name: string, ggufPath: string): string | null
  */
 export function matrixLaunchRefusal(model: ModelSpec): string | null {
   return launchGateRefusal(model.name, model.gguf_path);
+}
+
+/**
+ * #517: the catalog row behind a launch, resolved in exactly the order
+ * `launchGateRefusal` resolves it — the gguf's lexical rel under the models root,
+ * then its realpath rel, then `name` canonicalized under the root, then `name`
+ * raw. Duplicated rather than shared because `launchGateRefusal`'s body is pinned
+ * byte-for-byte by the #521 eval perf launch-load doc test.
+ */
+function launchCatalogRow(name: string, ggufPath: string): ReturnType<typeof catalog.findByRel> {
+  const root = env.resolveEnv().LLAMA_CPP_MODELS;
+  const lexical = relative(resolve(root), resolve(ggufPath));
+  let row: ReturnType<typeof catalog.findByRel> = isBeneathRoot(lexical)
+    ? catalog.findByRel(lexical)
+    : null;
+  if (row === null) {
+    const realRel = realRelUnder(root, ggufPath);
+    row = realRel === null ? null : catalog.findByRel(realRel);
+  }
+  if (row === null) {
+    const nameRel = nameGateRel(root, name);
+    row = nameRel === name ? null : catalog.findByRel(nameRel);
+  }
+  return row ?? catalog.findByRel(name);
+}
+
+/**
+ * #517: the declared-exclusive residency group of a matrix `ModelSpec` — its
+ * catalog row's `residencyGroup` only when that group is declared
+ * `exclusive: true` in RESIDENCY_GROUPS, else null (no row, no group, and an
+ * undeclared or non-exclusive group all yield null). Unlike `launchGateRefusal`
+ * this never reads the residency store: it answers what the model *declares*, so
+ * the matrix runner can hold a judge out of the group its own sandboxed engine
+ * occupies without a `residency_states` row to look at.
+ */
+export function matrixExclusiveGroup(model: ModelSpec): string | null {
+  const group = launchCatalogRow(model.name, model.gguf_path)?.residencyGroup;
+  if (group === undefined) {
+    return null;
+  }
+  return RESIDENCY_GROUPS.some((declared) => declared.name === group && declared.exclusive)
+    ? group
+    : null;
 }

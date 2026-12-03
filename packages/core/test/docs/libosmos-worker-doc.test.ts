@@ -223,6 +223,16 @@ describe("#557 libosmos worker doc", () => {
     expect(flat(DOC)).toMatch(/parallel[^.]*defaults? to `?1`?/i);
   });
 
+  test("L10b: capacity refuses a hard-linked config", () => {
+    expect(OBS).toContain("nlink");
+    expect(flat(DOC)).toMatch(/hard[- ]link/i);
+    const start = DOC.indexOf("## Capacity");
+    const fromHeading = start === -1 ? "" : DOC.slice(start);
+    const nextHeading = fromHeading.indexOf("\n## ", 1);
+    const section = flat(nextHeading === -1 ? fromHeading : fromHeading.slice(0, nextHeading));
+    expect(section).toMatch(/hard[- ]link/i);
+  });
+
   test("L11: example manifest", () => {
     expect(DOC).not.toBe("");
     const yaml = /```yaml\n([\s\S]*?)```/.exec(DOC)?.[1] ?? "";
