@@ -57,7 +57,7 @@ describe("code-mbpp extractMbppCode fence branches", () => {
   });
 
   // Mutation: drop the `i` flag on the closed python fence regex.
-  test("matches an uppercase Py fence ahead of a lowercase python fence", () => {
+  test("matches the python tag case-insensitively and keeps the last tagged block", () => {
     const completion = `\`\`\`py\nplaceholder\n\`\`\`\n\`\`\`Python\n${SOLUTION}\`\`\``;
     expect(extractMbppCode(completion)).toBe(SOLUTION);
   });
@@ -86,9 +86,9 @@ describe("code-mbpp extractMbppCode fence branches", () => {
     expect(extractMbppCode(completion)).toBe(completion);
   });
 
-  // Mutation: loosen the fence opener from ``` to a single backtick.
+  // Mutation: loosen both ``` delimiters of the generic fence regex to a single backtick.
   test("returns the raw completion when only inline backticks are present", () => {
-    const completion = "Use `def add(a, b): return a + b` for this task.";
+    const completion = "Call `add`\nas `add(1, 2)` to get 3.";
     expect(extractMbppCode(completion)).toBe(completion);
   });
 });
