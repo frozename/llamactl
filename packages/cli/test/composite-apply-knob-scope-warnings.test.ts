@@ -206,7 +206,7 @@ describe("composite apply NodeRun knob-scope warnings (#519)", () => {
   test("C3: warnings are deduped across workload nodes and sorted by metadata.name", async () => {
     writeNodeRun("gpu1", "gpu2", { residency: { minResidencySeconds: 60 } });
     writeNodeRun("a-tuning", "gpu1", { budget: { memoryGiB: 8 } });
-    const path = writeComposite("composite.yaml", [workload("gpu1"), workload("gpu2")]);
+    const path = writeComposite("composite.yaml", [workload("gpu2"), workload("gpu1")]);
 
     const result = await capture(() => runComposite(["apply", "-f", path, "--dry-run"]));
 
