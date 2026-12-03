@@ -164,9 +164,10 @@ export const LEGACY_PROXY_CAPABILITIES: RouteCapabilities = freezeCapabilities({
  * qwen4exp dialects are text-only.  tools stays true
  * because tool_choice auto is accepted (request.c refuses any other
  * tool_choice — 'tool_choice: auto only'), and RouteCapabilities does
- * not model forced or required tool_choice, so those stay an upstream
- * error.  Sessions and cancellation are proxy-side, the same as
- * legacy.
+ * not model forced or required tool_choice, so the legacy and unified
+ * proxy path refuses them with unsupported-tool-choice before
+ * forwarding (openaiProxy libosmosCapabilityRefusal).  Sessions and
+ * cancellation are proxy-side, the same as legacy.
  */
 export const LIBOSMOS_PROXY_CAPABILITIES: RouteCapabilities = freezeCapabilities({
   operations: ["generate"],

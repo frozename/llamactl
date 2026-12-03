@@ -1,7 +1,8 @@
 import { env as envMod, workloadRuntime } from "@llamactl/core";
 import {
   config as kubecfg,
-  type noderunStore,
+  nodeRunKnobScopeWarnings,
+  noderunStore,
   workloadApply,
   type workloadSchema,
   workloadStore,
@@ -210,6 +211,23 @@ function exposeStageFlag(
   return stage === "experimental" || stage === "degraded" ? { qualificationStage: stage } : {};
 }
 
+// Part of #519: advisory only. The same nodeRunKnobScopeMismatch texts that
+// `llamactl apply -f` prints reach stderr as `expose: warning:` lines, before
+// admission and in human and --json mode alike. A listing failure is not an
+// outcome change: it warns about nothing.
+function writeNodeRunKnobScopeWarnings(node: string, deps: ExposeDeps): void {
+  let warnings: string[];
+  try {
+    const listNodeRuns = deps.listNodeRuns ?? noderunStore.listNodeRuns;
+    warnings = nodeRunKnobScopeWarnings(node, listNodeRuns());
+  } catch {
+    return;
+  }
+  for (const warning of warnings) {
+    process.stderr.write(`expose: warning: ${warning}\n`);
+  }
+}
+
 export async function runExpose(args: string[], deps: ExposeDeps = {}): Promise<number> {
   const parsed = parseFlags(args);
   if ("error" in parsed) {
@@ -241,6 +259,8 @@ export async function runExpose(args: string[], deps: ExposeDeps = {}): Promise<
       allowExternalBind: false,
     },
   };
+
+  writeNodeRunKnobScopeWarnings(node, deps);
 
   const result = await applyExposeManifest(manifest, deps);
   if (result === null) return 1;
