@@ -109,7 +109,8 @@ describe("#522 eval perf flag refusals", () => {
     const parseAt = body.indexOf("parsePerfArgv(argv)");
     expect(parseAt).toBeGreaterThanOrEqual(0);
     expect(parseAt).toBeLessThan(body.indexOf("createHttpPerfEngineClient("));
-    expect(parseAt).toBeLessThan(body.indexOf("listModels("));
+    expect(parseAt).toBeLessThan(body.indexOf("readServedModels(client)"));
+    expect(enclosingBody(src, "async function readServedModels(")).toContain("client.listModels()");
   });
 
   test("every cited path exists and is named", () => {

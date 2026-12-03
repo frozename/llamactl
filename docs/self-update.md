@@ -250,8 +250,12 @@ environment turns this off, so engines are direct spawns inside the agent
 cgroup again. With scopes on, an engine whose scope cannot be set up (an
 environment conflict or a failed systemd check) falls back to a direct spawn
 inside the agent cgroup. `LLAMACTL_ENGINE_SCOPE=require` refuses an engine
-start that cannot get a scope instead of falling back to a direct spawn. With
-scopes on, the agent unit can run `KillMode=mixed`: the same check applies
+start that cannot get a scope instead of falling back to a direct spawn. Any
+other value is treated as on, and the agent prints a startup warning that
+quotes it; an empty value, `on`, `off` and `require` give no warning, and
+the value is not trimmed or case-folded, so `OFF` or `required` is treated
+as on. With scopes on, the agent unit can run `KillMode=mixed`: the same
+check applies
 (the updater refuses while the cgroup holds any process besides the main one,
 such as an engine that fell back to a direct spawn, with the same pid-file
 fallback), and a unit whose cgroup holds only its main process is stopped and
@@ -324,6 +328,23 @@ only that directory: drop-ins under `/etc/systemd/user`, `user.control` and
 `/run` are not read, and backslash line continuations are not joined. It
 reports nothing on non-Linux hosts, with `--skip=units`, or when neither the
 unit file nor a drop-in is installed there.
+
+The same `units` check reads `llamactl-agent.service` and its `.d/*.conf`
+drop-ins from that directory and warns when the agent unit's KillMode kills
+its cgroup while its environment sets `LLAMACTL_ENGINE_SCOPE=off`: engines
+the agent launches are then direct spawns inside its cgroup, so stopping or
+restarting it kills them. It warns on `KillMode=mixed`,
+`KillMode=control-group` and when no file sets `KillMode`; `KillMode=process`
+and `KillMode=none` stay quiet whatever the scope. It merges the
+`Environment=` settings in the same file order (an empty `Environment=`
+resets them), then reads the files that `EnvironmentFile=` settings name (a
+leading `-` marks an optional file, and an empty `EnvironmentFile=` clears
+the list), and a value from those files overrides `Environment=`. A file it
+cannot read is skipped. Only exactly `off` counts, as in `llamactl update`.
+The warning names the file that set each value, and its fix is to remove
+`LLAMACTL_ENGINE_SCOPE=off` or add the same `killmode.conf` drop-in with
+`KillMode=process`. Like any doctor warning, it makes `llamactl doctor`
+exit 1.
 
 **launchd (macOS)**: default labels `com.llamactl.controller` and
 `com.llamactl.agent` in `gui/<uid>`. The controller is stopped with
