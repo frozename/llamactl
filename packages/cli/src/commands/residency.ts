@@ -2246,6 +2246,11 @@ async function runResidencyControl(
   args: string[],
   deps: ResidencyDeps,
 ): Promise<number> {
+  // #284 (DF-11): answer help before parsing invokes global config or dispatch.
+  if (args.some((arg) => arg === "-h" || arg === "--help")) {
+    process.stdout.write(USAGE);
+    return 0;
+  }
   const parsed = controlArgs(action, args);
   if (typeof parsed === "string") {
     process.stderr.write(`residency ${action}: ${parsed}\n`);
