@@ -48,6 +48,18 @@ export function defaultUnitDir(env: NodeJS.ProcessEnv = process.env): string {
   return join(env["XDG_CONFIG_HOME"] ?? join(homedir(), ".config"), "systemd", "user");
 }
 
+/** Production probe options: the real unit dir plus the live systemd user manager environment. */
+export function defaultUnitProbeOptions(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv = process.env,
+): UnitOomProbeOptions {
+  return {
+    platform,
+    unitDir: defaultUnitDir(env),
+    managerEnvironment: readManagerEnvironment,
+  };
+}
+
 function listUnitSources(unitDir: string, unit: string): string[] {
   const sources: string[] = [];
   const unitPath = join(unitDir, unit);

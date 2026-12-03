@@ -36,8 +36,7 @@ import {
   checkAgentKillModeEngineScope,
   checkControllerKillMode,
   checkUnitOomScores,
-  defaultUnitDir,
-  readManagerEnvironment,
+  defaultUnitProbeOptions,
 } from "./doctor-units.js";
 
 export type Status = "ok" | "warn" | "fail" | "info";
@@ -155,11 +154,7 @@ export async function runDoctor(argv: string[], deps: DoctorDeps = {}): Promise<
       opts.timeoutMs,
       // eslint-disable-next-line @typescript-eslint/require-await -- Async signature mirrors the command or client interface.
       async () => {
-        const units = deps.units ?? {
-          platform: platform(),
-          unitDir: defaultUnitDir(),
-          managerEnvironment: readManagerEnvironment,
-        };
+        const units = deps.units ?? defaultUnitProbeOptions(platform());
         results.push(
           ...checkUnitOomScores(units),
           ...checkControllerKillMode(units),
@@ -591,7 +586,10 @@ Checks:
                 (and .d drop-ins) keep OOMScoreAdjust ≤ 100 (#196); the controller unit keeps KillMode=process (#806);
                 the agent unit warns when a KillMode that kills its
                 cgroup (mixed or the control-group default) meets
-                LLAMACTL_ENGINE_SCOPE=off (#806)
+                LLAMACTL_ENGINE_SCOPE=off (#806); when the unit
+                leaves that key unset, the systemd user manager
+                environment (systemctl --user show-environment) is
+                read
 
 Exit 0 when every probe is ✓ or ℹ; exit 1 on ⚠ / ✗.
 `;
