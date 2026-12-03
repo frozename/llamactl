@@ -6,6 +6,10 @@ import { join } from "node:path";
 import { type Cell, loadCells, main, renderCsv, renderMd } from "../src/matrix/diff.js";
 import { mkdtempSync, rmSync } from "../src/safe-fs.js";
 
+// #521: a stored error with a pipe, CR/LF breaks and a backslash must stay on
+// one Markdown line in the "Unavailable cells:" block.
+const MULTILINE_ERROR = "a|b\r\n  c\nd\\e";
+
 const BOOT =
   "model boot failed: model gufo-arm: engine gufo is not managed by eval and is not reachable at 127.0.0.1:1; run the server externally";
 
@@ -144,6 +148,24 @@ function seedDb(path: string): void {
     "2026-05-19T03:00:00Z",
     "test",
   );
+  ins.run(
+    "run-5",
+    0,
+    "zz-crlf",
+    "tool-call",
+    "{}",
+    0,
+    "mean_exact_match",
+    0,
+    JSON.stringify({ error: MULTILINE_ERROR }),
+    0,
+    0,
+    0,
+    0,
+    "2026-05-19T04:00:00Z",
+    "2026-05-19T04:00:00Z",
+    "test",
+  );
   db.close();
 }
 
@@ -181,7 +203,7 @@ afterEach(() => {
 describe("matrix/diff unavailable reasons", () => {
   test("loadCells attaches reasons without leaking per_class_metrics_json", () => {
     const cells = loadSeededCells();
-    expect(cells).toHaveLength(4);
+    expect(cells).toHaveLength(5);
 
     const gufo = findCell(cells, "gufo-arm", "tool-call");
     expect(cellField(gufo, "unavailable_reason")).toBe(`no rows scored (${BOOT})`);
@@ -191,6 +213,9 @@ describe("matrix/diff unavailable reasons", () => {
 
     const bare = findCell(cells, "pipe|arm", "memory-recall");
     expect(cellField(bare, "unavailable_reason")).toBe("no rows scored");
+
+    const multiline = findCell(cells, "zz-crlf", "tool-call");
+    expect(cellField(multiline, "unavailable_reason")).toBe(`no rows scored (${MULTILINE_ERROR})`);
 
     const scored = findCell(cells, "mlx-4bit", "tool-call");
     expect(Object.hasOwn(scored, "unavailable_reason")).toBe(false);
@@ -202,20 +227,22 @@ describe("matrix/diff unavailable reasons", () => {
   test("renderMd appends unavailable cell reasons after the table", () => {
     const lines = renderMd(loadSeededCells()).split("\n");
 
-    expect(lines.slice(0, 6)).toEqual([
+    expect(lines.slice(0, 7)).toEqual([
       "| Workload | Model | n | Metric | Value | tps | p50_ms | err |",
       "|---|---|---|---|---|---|---|---|",
       "| memory-recall | mlx-4bit | 0 | mean_exact_match | unavailable | unavailable | unavailable | 0 |",
       "| memory-recall | pipe\\|arm | 0 | mean_exact_match | unavailable | unavailable | unavailable | 0 |",
       "| tool-call | mlx-4bit | 50 | mean_exact_match | 0.5000 | 30.00 | 500 | 0 |",
       "| tool-call | gufo-arm | 0 | mean_exact_match | unavailable | unavailable | unavailable | 1 |",
+      "| tool-call | zz-crlf | 0 | mean_exact_match | unavailable | unavailable | unavailable | 0 |",
     ]);
-    expect(lines.slice(6)).toEqual([
+    expect(lines.slice(7)).toEqual([
       "",
       "Unavailable cells:",
       "- mlx-4bit / memory-recall: no rows scored (corpus_load_failed)",
       "- pipe\\|arm / memory-recall: no rows scored",
       `- gufo-arm / tool-call: no rows scored (${BOOT})`,
+      "- zz-crlf / tool-call: no rows scored (a\\|b c d\\\\e)",
       "",
     ]);
   });
