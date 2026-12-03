@@ -308,6 +308,23 @@ restart lives in its cgroup, its next stop or restart would kill them, and
 controller's environment. `--agent-only` drops the controller unit, so it never
 gives this warning. To clear it, set `KillMode=process` on the controller unit.
 
+`llamactl doctor` reports the controller unit's effective KillMode, so it is
+worth running before an update. On Linux its `units` check reads
+`llamactl-controller.service` and its `.d/*.conf` drop-ins (in file name
+order) from `$XDG_CONFIG_HOME/systemd/user`, or `~/.config/systemd/user`, and
+merges the `[Service]` `KillMode=` settings the way systemd does: the last
+assignment wins, an empty one resets it, and an unknown value is ignored. It
+warns on `KillMode=mixed` or `KillMode=control-group`, and when no file sets
+`KillMode`, since systemd's default `control-group` kills every model host the
+controller started when the unit stops or restarts; `process` and `none` pass.
+The fix it prints adds a `killmode.conf` drop-in with `KillMode=process` in
+`[Service]`, then `systemctl --user daemon-reload` before the next stop or
+restart, since restarting the unit first would kill the hosts. The probe reads
+only that directory: drop-ins under `/etc/systemd/user`, `user.control` and
+`/run` are not read, and backslash line continuations are not joined. It
+reports nothing on non-Linux hosts, with `--skip=units`, or when neither the
+unit file nor a drop-in is installed there.
+
 **launchd (macOS)**: default labels `com.llamactl.controller` and
 `com.llamactl.agent` in `gui/<uid>`. The controller is stopped with
 `launchctl bootout` and started with `launchctl bootstrap` from the plist
