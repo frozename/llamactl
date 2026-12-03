@@ -1300,7 +1300,7 @@ its output unchanged. Its stage is also read from this node's catalog and overri
 a workload on another node.
 
 The flag is a signal only: in both commands it never changes routing, row order, the exit code
-or any file. `get workloads --help` and `describe workload --help` describe it.
+or any file. `get workloads --help` and `describe workload <name> --help` describe it; a bare `describe workload --help` reads `--help` as the workload name and is refused (see [Arguments and refusals for get workloads and describe workload](#arguments-and-refusals-for-get-workloads-and-describe-workload)).
 Coverage: `packages/cli/test/workload-get-qualification.test.ts` and
 `packages/cli/test/workload-describe-qualification.test.ts`.
 
@@ -2101,6 +2101,63 @@ residency lease registry installed; nothing to fence`, stops nothing
 
 Never run two group members at once, given the two-process race in
 the guard.
+
+### Arguments and refusals for get workloads and describe workload
+
+Part of #522. `packages/cli/src/commands/workload.ts` implements both argument
+parsers and the output contract, `packages/remote/src/workload/store.ts` resolves
+workload names to manifest files, and `packages/cli/src/dispatcher.ts` removes the
+global flags before either command runs.
+
+`get workloads` usage is `llamactl get workloads [--json]`; `get workload` is
+accepted too. `runGet` scans every argument after the subcommand left to right
+before it checks the subcommand. `--json` selects JSON. `-h` or `--help` prints
+the usage on stdout and exits 0. Any other argument prints
+`get: unknown argument <arg>` on stderr and exits 1, and the earlier bad argument
+wins. A missing or unknown subcommand prints the usage on stderr and exits 1.
+That includes `llamactl get --help`, where `--help` is the subcommand, so
+`llamactl get --help` prints the usage on stderr and exits 1. Because arguments
+are scanned first, `llamactl get bogus --help` prints the usage on stdout and
+exits 0; it still prints help rather than rejecting the unknown subcommand.
+`get noderuns` is a separate listing. Once dispatch reaches the workload listing,
+`get workloads` exits 0 even when a row reads `Unreachable`.
+
+`describe workload` usage is `llamactl describe workload <name> [--json]`, and
+`describe workloads` is accepted too. `runDescribe` takes the first two arguments
+as kind and name, and `parseDescribeArgs` parses only what follows the name. It
+reads `--json`, prints the usage on stdout with exit 0 for `-h` or `--help`, and
+refuses anything else, including a second positional, with
+`describe: unknown argument <arg>` on stderr and exit 1. Argument parsing runs
+before the kind check. Thus `describe workload <name> --help` prints the usage
+even when `<name>` does not exist. A bare `describe workload --help` reads
+`--help` as the name and exits 1 with
+`describe: workload manifest not found: <workloads-dir>/--help.yaml`.
+`describe workload --json <name>` takes `--json` as the name and refuses `<name>`
+with `describe: unknown argument <name>`; put the flag after the name. A missing
+or unknown kind, or a missing name, prints the usage on stderr and exits 1. That
+includes `llamactl describe --help`.
+
+The manifest is `<name>.yaml` under `LLAMACTL_WORKLOADS_DIR`, or under `workloads`
+in the llamactl home when the variable is unset. ModelHosts share that directory.
+An absent file is refused as `describe: workload manifest not found: <path>`, with
+the absolute path. A name that resolves outside the directory, such as
+`describe workload sub/../../x`, is refused as
+`describe: workload path escapes workloads dir: <path> not within <dir>`. A
+manifest that fails schema parsing is refused with `describe: ` plus the parser
+message.
+
+When the live node query fails or misses its deadline, describe still exits 0 even
+when the engine state cannot be learned. The failure appears as an `"error"` object
+under `LiveStatus:` (`liveStatus` in --json), for example
+`node '<node>' did not answer within <ms> ms`. --json prints
+`{ manifest, liveStatus }` plus `qualificationStage` when flagged. A ModelHost
+whose `spec.node` is not local also carries `controllerHistory`. An exit 0
+therefore never proves the engine is down. Step 7's `LiveStatus` reading still
+applies.
+
+`extractGlobalFlags` removes `--node`, `--context` and `--cluster-config` before
+either command runs. `--node` neither filters the rows nor is refused, and each
+row is still queried on its manifest's `spec.node`.
 
 ## Download, checksum and rollback
 
@@ -3585,6 +3642,77 @@ therefore the status-only form, for example `GTT reader returned no sample
 (status: denied)`. The source clause appears only for an injected reader
 that names a source.
 
+### Reading swap observations in the supervisor journal
+
+Part of #522. `llamactl supervisor serve` and `llamactl supervisor tick`
+(the alias for `--once`) append one fleet-snapshot entry per tick to
+`$DEV_STORAGE/fleet-supervisor/journal.jsonl`. When DEV_STORAGE is unset
+the path is `~/.llamactl/fleet-supervisor/journal.jsonl`, and
+`--journal=<path>` overrides both forms. The path resolution is
+`defaultFleetJournalPath` in `packages/fleet-supervisor/src/journal.ts`;
+the CLI usage text is in `packages/cli/src/commands/supervisor.ts`.
+
+`appendFleetJournal` writes each entry as compact JSON, one entry per line,
+so the kind key appears as `"kind":"fleet-snapshot"` with no space after
+the colon. The swap readings ride on that fleet-snapshot line
+(`FleetSnapshotEntry`, `packages/fleet-supervisor/src/types.ts`): the
+sample is `swap_io` under `node_mem`, and the derived rate is `swapRate`
+at the top level. Filter the journal with:
+
+```sh
+jq -c 'select(.kind=="fleet-snapshot") | {at: .ts, swap_io: .node_mem.swap_io, swapRate}'
+```
+
+`node_mem.swap_io` (`probeNodeMem`,
+`packages/fleet-supervisor/src/node-probe.ts`) carries `status`, `source`,
+`observedAtMs`, `swapInBytes` and `swapOutBytes`. The source is
+`/proc/vmstat` on Linux and `vm_stat` on macOS. When a counter or the page
+size cannot be read, the sample is `"status":"unavailable"` with
+`observedAtMs`, `swapInBytes` and `swapOutBytes` null, and the source is
+still named. A null reading is unknown, never zero.
+
+`swapRate` is either `{"known":true,...}` or
+`{"known":false,"reason":...}` (`deriveSwapRate`,
+`packages/core/src/resources/memory.ts`). A known rate carries
+`swapInBytesPerSec`, `swapOutBytesPerSec`, `intervalMs` and `source`. The
+rates are the counter deltas in bytes per second over the `intervalMs`
+between the two samples' `observedAtMs`; `source` is the current sample's
+source.
+
+The unknown-rate reasons are:
+
+- `unknown-source`: no previous sample. Because loop state is memory-only,
+  a rate needs two consecutive ticks of one running loop; the first tick of
+  every serve loop has no previous sample. The single tick of
+  `llamactl supervisor tick` or `--once` always reads `unknown-source`
+  (`observeSwapRate`, `packages/fleet-supervisor/src/loop.ts`). It also
+  applies when either sample is not ok, has an empty source or has a null
+  counter.
+- `stale-source`: a sample is older than `2 × max(--interval, 5 s)`; the
+  5 s is the probe timeout. That is 60 s with the default --interval=30.
+- `counter-reset`: a cumulative counter went down, for example after a
+  reboot.
+- `source-changed`: the two samples name different sources.
+- `invalid-input`: a negative or non-finite counter, a future timestamp, or
+  a current sample not later than the previous one.
+
+When a probe has no swap counters at all — the `unsupported-platform`
+snapshot, on a platform that is neither darwin nor linux — the fleet
+snapshot journals no `swapRate` key at all. Do not read an unreadable
+darwin or linux probe this way: those still carry an unavailable `swap_io`
+sample and therefore an unknown rate.
+
+`llamactl supervisor status` (`readSupervisorStatus`,
+`packages/fleet-supervisor/src/status-reader.ts`) reads only
+`fleet-transition` and `fleet-pressure-status` entries, so its text and
+`--json` output never shows swap. Use the journal filter above instead.
+
+The older `node_mem.swap_in` and `swap_out` fields are raw `vm_stat` page
+counts on macOS and always 0 on Linux. They are not bytes, and `swapRate`
+never reads them.
+
+Coverage: `packages/fleet-supervisor/test/swap-telemetry.test.ts`.
+
 ### Supervisor swap observations
 
 The supervisor's fleet snapshot carries host swap-page traffic in
@@ -3722,6 +3850,12 @@ The markdown report adds a `## Unavailable cells` section, between
 `## Errors` and `## Per-workload winner`, with one `- <model> / <workload>:
 <reason>` line per unscored cell, and omits the section when every cell
 scored.
+
+The CSV report adds one `unavailable_reason,<model>,<workload>,<reason>`
+row per unscored cell after its `errors` rows, carrying the same reason as
+the `## Unavailable cells` line and quoted like any other CSV field, and
+adds none when every cell scored (verify `renderCsvReport`,
+`packages/eval/src/matrix/report.ts`).
 
 The per-workload winner skips unscored cells, and a workload where no cell
 scored reads `- <workload>: unavailable (no cell scored any rows)`.
