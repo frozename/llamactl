@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { join } from "node:path";
 
+import { launchGateRefusal } from "./matrix/launch-gate.js";
 import { runThroughput } from "./runners/throughput.js";
 import { existsSync, mkdirSync } from "./safe-fs.js";
 import { killServer, spawnServer, waitForHealth } from "./server.js";
@@ -23,6 +24,13 @@ const modelPath = join(LLAMA_CPP_MODELS, modelRel);
 if (!existsSync(modelPath)) {
   process.stderr.write(`missing model: ${modelPath}\n`);
   process.exit(3);
+}
+
+// #517: modelRel is the catalog-rel fallback.
+const refusal = launchGateRefusal(modelRel, modelPath);
+if (refusal !== null) {
+  process.stderr.write(`cli-stub: ${refusal}\n`);
+  process.exit(4);
 }
 
 const ts = new Date().toISOString().replaceAll(/[:.]/g, "-");
