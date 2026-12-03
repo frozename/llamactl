@@ -104,11 +104,66 @@ function emitBackfillLines(
   return "done";
 }
 
+/**
+ * Splits streamed log text into complete lines while holding at most
+ * `maxLineChars` of an unterminated line. Each pushed chunk is scanned once,
+ * so the cost of a poll is linear in the bytes appended (#367).
+ */
+export class ServerLogLineSplitter {
+  #tail = "";
+  #discarding = false;
+
+  constructor(private readonly maxLineChars: number = SERVER_LOG_MAX_LINE_CHARS) {}
+
+  /** Characters of the unterminated line currently held. */
+  get bufferedChars(): number {
+    return this.#tail.length;
+  }
+
+  /** True while skipping an over-long line up to its next newline. */
+  get discarding(): boolean {
+    return this.#discarding;
+  }
+
+  /** Forget any partial or discarded line, e.g. after a truncate or rotate. */
+  reset(): void {
+    this.#tail = "";
+    this.#discarding = false;
+  }
+
+  /** Feed the next chunk and return the lines it completed, dropping any over the cap. */
+  push(chunk: string): string[] {
+    const lines: string[] = [];
+    let from = 0;
+    let newline = chunk.indexOf("\n");
+    while (newline !== -1) {
+      if (this.#discarding) {
+        // This newline ends the over-long line we were skipping.
+        this.#discarding = false;
+      } else if (this.#tail.length + (newline - from) <= this.maxLineChars) {
+        lines.push(this.#tail + chunk.slice(from, newline));
+      }
+      this.#tail = "";
+      from = newline + 1;
+      newline = chunk.indexOf("\n", from);
+    }
+    if (!this.#discarding && from < chunk.length) {
+      if (this.#tail.length + (chunk.length - from) > this.maxLineChars) {
+        // An unterminated line outgrew the cap; drop what we held and skip
+        // ahead to its newline instead of growing the buffer further (#367).
+        this.#tail = "";
+        this.#discarding = true;
+      } else {
+        this.#tail += chunk.slice(from);
+      }
+    }
+    return lines;
+  }
+}
+
 interface FollowState {
   position: number;
-  tail: string;
-  /** True once the buffered line outgrew the cap and up to its next newline. */
-  discarding: boolean;
+  splitter: ServerLogLineSplitter;
 }
 
 /** Stream bytes appended since `state.position`, emitting each completed line. */
@@ -125,26 +180,9 @@ async function emitAppendedLines(
   });
   for await (const chunk of stream) {
     if (opts.signal?.aborted) return "aborted";
-    state.tail += String(chunk);
-    const parts = state.tail.split("\n");
-    state.tail = parts.pop() ?? "";
-    if (state.discarding && parts.length > 0) {
-      // The first completed part is the tail end of the over-long line.
-      parts.shift();
-      state.discarding = false;
-    }
-    for (const line of parts) {
-      if (line.length > SERVER_LOG_MAX_LINE_CHARS) {
-        continue;
-      }
+    for (const line of state.splitter.push(String(chunk))) {
       opts.onLine({ type: "line", line });
     }
-  }
-  if (state.tail.length > SERVER_LOG_MAX_LINE_CHARS) {
-    // An unterminated line outgrew the cap; drop what we held and skip ahead
-    // to its newline instead of growing the buffer further (#367).
-    state.tail = "";
-    state.discarding = true;
   }
   state.position = size;
   return "continue";
@@ -157,7 +195,7 @@ async function followLogAppends(
   interval: number,
   opts: TailOptions,
 ): Promise<void> {
-  const state: FollowState = { position: startPosition, tail: "", discarding: false };
+  const state: FollowState = { position: startPosition, splitter: new ServerLogLineSplitter() };
   while (!opts.signal?.aborted) {
     let current: Awaited<ReturnType<typeof stat>>;
     try {
@@ -170,8 +208,7 @@ async function followLogAppends(
     if (current.size < state.position) {
       // Log was truncated or rotated; reset.
       state.position = 0;
-      state.tail = "";
-      state.discarding = false;
+      state.splitter.reset();
     }
     if (current.size > state.position) {
       const status = await emitAppendedLines(file, current.size, state, opts);
