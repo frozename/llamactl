@@ -267,8 +267,15 @@ function pushManagedLines(lines: string[], managed: ResidencyRenderInput["manage
     lines.push(`  ${claim.workload}  ${claim.state}  ${claim.allocationGiB.toFixed(1)} GiB${hold}`);
   }
   for (const group of execution ?? []) {
+    // #284 (DF-11): show the owner's oldest queued wait per execution group, matching the Workloads console (Part of #284).
+    const wait =
+      typeof group.oldestQueuedWaitMs === "number" &&
+      Number.isFinite(group.oldestQueuedWaitMs) &&
+      group.oldestQueuedWaitMs >= 0
+        ? `  oldest ${formatMs(group.oldestQueuedWaitMs)}`
+        : "";
     lines.push(
-      `  ${group.group}  ${String(group.executing)} active  ${String(group.queued)} queued${group.fenced ? "  fenced" : ""}`,
+      `  ${group.group}  ${String(group.executing)} active  ${String(group.queued)} queued${wait}${group.fenced ? "  fenced" : ""}`,
     );
   }
 }
