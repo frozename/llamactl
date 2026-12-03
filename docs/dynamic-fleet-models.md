@@ -1894,6 +1894,68 @@ wet path is untouched. Ops Chat `llamactl.workload.apply` still previews only
 Covered by
 `packages/mcp/test/workload-apply-dry-run-qualification-tool.test.ts`.
 
+### Reading `llamactl apply -f` output for a z13 template
+
+Part of #522. Runbook step 5 runs
+`llamactl apply -f templates/workloads/<file>`. Each z13 template is a
+ModelHost with `enabled: false` and `node: z13`, so apply takes the
+disabled ModelHost path through `applyModelHostFromRaw`
+(`packages/cli/src/commands/workload.ts`) and `applyManifest`
+(`packages/remote/src/workload/apply.ts`). The path can also be given as
+`--file <path>`, `--file=<path>` or a bare positional argument. This
+section covers apply without `--managed`; the managed path is out of
+scope.
+
+The CLI stores the manifest as disabled through
+`preserveDisabledModelHostIntent` before it contacts any node.
+`applyManifest` then hands a disabled ModelHost to `disableModelHost`,
+which calls the z13 agent's `modelHostStop` for the template's
+`metadata.name`. Step 5 starts nothing, but it still needs the z13 agent
+to answer.
+
+When the stop call returns with no refusal, apply exits 0 and prints the
+line a started host prints:
+`modelhost/<name>: ModelHost ready at http://<host>:<port> pid=remote`.
+For `templates/workloads/gufo-glm53-exp-z13.yaml` that is
+`modelhost/gufo-glm53-exp: ModelHost ready at http://127.0.0.1:8081 pid=remote`.
+The line does not mean the engine is up: `pid=remote` stands for the null
+pid of the disabled path. With `--json`, the object has `action` set to
+`started`, `kind` `ModelHost`, `name`, `pid` null and `endpoint`, so
+`action` reads `started` here too. Read the phase from
+`llamactl get workloads` (step 3), not from this line.
+
+When the template's first `hostedModels` rel has routing stage
+`experimental` or `degraded`, a second line follows:
+`  qualification: experimental (served only on an exact model pin)` or
+`  qualification: degraded (served but ranked behind healthy routes)`.
+`--json` carries `qualificationStage` instead. The stage comes from
+`catalogQualificationStages` (`packages/core/src/workloadRuntime.ts`).
+The `gufo-glm53-exp` rel is the `glm53-flash-aj-iq2xxs` catalog row,
+whose stage is `experimental`, so this apply prints the experimental line
+unless a qualification pin or applied row changes the stage.
+
+Each refusal is on stderr with exit 1:
+
+- A flag error prints the whole usage instead of the specific error: an
+  unknown flag, no manifest path, `--evict` with no value or a second
+  positional argument. `-h` or `--help` prints the usage on stdout and
+  exits 0.
+- `apply: file not found: <absolute path>`: the path is resolved against
+  the working directory first.
+- `apply: manifest YAML is not parseable`.
+- `apply: --force is not supported for ModelHost manifests`, before
+  anything is stored.
+- `apply: ModelHost manifest rejected: <schema error>`, before anything
+  is stored.
+- `apply: modelHostStop refused: <error>` when the agent refuses the
+  stop, for example the stop-fence refusals step 3 lists, and
+  `apply: modelHostStop failed: <message>` when the stop call throws. In
+  both cases the manifest is already stored as disabled, so a retry
+  rewrites the same file. A disabled apply is never refused for its bind.
+
+Covered by
+`packages/core/test/docs/dynamic-fleet-models/522-apply-template-output-refusals.test.ts`.
+
 ## Exclusive-window runbook
 
 Manual procedure, before DF-06 / #279 automates the swap.
