@@ -114,9 +114,13 @@ translated Messages and Responses requests too.
 `LIBOSMOS_PROXY_CAPABILITIES` advertises the `generate` operation only, served
 on `/v1/chat/completions` (Anthropic Messages and OpenAI Responses are
 translated to that endpoint), with text modalities only. There are no embeddings,
-no token counting and no structured output. `tools` is true, but only
-`tool_choice: auto` works upstream, so a forced tool choice stays an upstream
-error. Sessions and cancellation are proxy-side, the same as the legacy surface.
+no token counting and no structured output. `tools` is true, but osmos-api
+accepts only an absent, null or `auto` `tool_choice`, so the proxy refuses any
+other `tool_choice` (`none`, `required` or a named function) with a 400
+`unsupported-tool-choice` before forwarding, rather than letting osmos-api answer
+it with a 400. Like the endpoint refusal below, an admitted libosmos arm on the
+unified path gets this refusal rather than falling through to another arm.
+Sessions and cancellation are proxy-side, the same as the legacy surface.
 The capability gate rejects the libosmos arm for anything outside that surface,
 so unified routing falls through to another arm of the same rel — a `llamacpp`
 arm, where one is deployed — for embeddings, token counting and structured
