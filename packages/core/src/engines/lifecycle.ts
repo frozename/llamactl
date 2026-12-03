@@ -11,7 +11,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function readProbeBodyText(
+export async function readProbeBodyText(
   response: Response,
   maxBytes: number,
   signal?: AbortSignal,

@@ -525,6 +525,21 @@ function launchExitStatus(launch: LaunchHooks | null, url: string, runId: string
   return 0;
 }
 
+type ServedModelsRead = { payload: unknown } | { error: string };
+
+async function readServedModels(client: PerfEngineClientLike): Promise<ServedModelsRead> {
+  try {
+    return { payload: await client.listModels() };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+async function resolveSlotsForRun(input: RunInput, launch: boolean): Promise<SlotResolution> {
+  if (launch) return resolveLaunchSlots(input);
+  return await resolveSlots(input);
+}
+
 export async function runEvalPerf(argv: string[]): Promise<number> {
   const parsed = parsePerfArgv(argv);
   if ("error" in parsed) return fail(parsed.error);
@@ -545,7 +560,11 @@ export async function runEvalPerf(argv: string[]): Promise<number> {
   if ("error" in launchContext) return fail(launchContext.error);
 
   if (!parsed.launch) {
-    const served = servedModelIds(await client.listModels());
+    const models = await readServedModels(client);
+    if ("error" in models) {
+      return fail(`could not list the models served at ${resolved.url}: ${models.error}`);
+    }
+    const served = servedModelIds(models.payload);
     if (!served.includes(resolved.model)) {
       return fail(
         `engine at ${resolved.url} is not serving '${resolved.model}' (serving: ${served.join(", ") || "nothing"})`,
@@ -555,9 +574,7 @@ export async function runEvalPerf(argv: string[]): Promise<number> {
 
   const runInput = provenanceRunInput(resolved, launchContext.spec);
   const provenance = await buildProvenance(values, runInput, parsed.launch);
-  const { slots, slotsReason } = parsed.launch
-    ? resolveLaunchSlots(resolved)
-    : await resolveSlots(resolved);
+  const { slots, slotsReason } = await resolveSlotsForRun(resolved, parsed.launch);
   const launchPid = pidForRun(resolved, launchContext.launch);
   const { readers: hostReadersResult, reasons: readerReasons } = hostReaders(
     resolved.url,
