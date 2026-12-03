@@ -224,7 +224,8 @@ function envFileScopeRefusalLines(): string[] {
  *  stripped only when they surround a whole whitespace-separated token, a scope
  *  token that still carries a quote (part of a quoted multi-assignment) counts
  *  as off, and EnvironmentFile= entries apply in list order after every
- *  Environment= setting. */
+ *  Environment= setting. Drop-in lines are joined across odd-backslash
+ *  continuations, and comments are dropped first, the way systemd reads them. */
 function dropInScopeBlock(): string {
   return [
     '  KM_DROPINS=""',
@@ -244,6 +245,11 @@ function dropInScopeBlock(): string {
     '  KM_FLINE=""',
     '  KM_FKEY=""',
     '  KM_FVAL=""',
+    '  KM_RAW=""',
+    '  KM_PEND=""',
+    "  KM_EOF=0",
+    "  KM_CR=$(printf '\\r')",
+    '  KM_TAIL=""',
     '  if [ "$LLAMACTL_KM_LOAD" = "loaded" ]; then',
     "    KM_DROPINS=$(printf '%s\\n' \"$LLAMACTL_KM_SHOW\" | sed -n 's/^DropInPaths=//p')",
     '    if [ -n "$KM_DROPINS" ]; then',
@@ -254,7 +260,16 @@ function dropInScopeBlock(): string {
     "          exit 1",
     "        fi",
     "        KM_IN_SVC=0",
-    '        while IFS= read -r KM_LINE || [ -n "$KM_LINE" ]; do',
+    '        KM_PEND=""; KM_EOF=0',
+    '        while IFS= read -r KM_RAW || { KM_EOF=1; [ -n "$KM_RAW" ] || [ -n "$KM_PEND" ]; }; do',
+    '          KM_RAW=${KM_RAW%"$KM_CR"}',
+    "          case \"$(printf '%s\\n' \"$KM_RAW\" | sed 's/^[[:space:]]*//')\" in \\#*|\\;*) continue ;; esac",
+    "          KM_TAIL=$KM_RAW",
+    '          while :; do case "$KM_TAIL" in *\\\\\\\\) KM_TAIL=${KM_TAIL%\\\\\\\\} ;; *) break ;; esac; done',
+    // A final unterminated line still loses its continuation backslash, the way
+    // systemd reads it; at end of file the pending text is joined right away.
+    '          case "$KM_TAIL" in *\\\\) KM_RAW=${KM_RAW%\\\\}; KM_PEND="$KM_PEND$KM_RAW "; KM_RAW=""; [ "$KM_EOF" = 1 ] || continue ;; esac',
+    '          KM_LINE=$KM_PEND$KM_RAW; KM_PEND=""',
     "          KM_LINE=$(printf '%s\\n' \"$KM_LINE\" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')",
     '          case "$KM_LINE" in',
     '            ""|\\#*|\\;*) continue ;;',

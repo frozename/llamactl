@@ -471,21 +471,22 @@ export async function runAdmitMeasure(args: string[]): Promise<number> {
     return 2;
   }
 
-  const refusal = exclusiveGroupLaunchRefusal({
-    id: config.workloadName,
-    group: config.residencyGroup,
-    storePath: defaultResidencyStorePath(),
-  });
-  if (refusal !== null) {
-    console.error(`admit measure: ${refusal}`);
-    return 1;
-  }
-
   const maxAttempts = overridePort === undefined ? MAX_ADMIT_MEASURE_ATTEMPTS : 1;
   let attempt = 0;
 
   while (attempt < maxAttempts) {
     attempt += 1;
+    // #517: every retry spawns a fresh sandbox engine and a peer may take the
+    // exclusive group between attempts, so re-check the gate before each spawn.
+    const refusal = exclusiveGroupLaunchRefusal({
+      id: config.workloadName,
+      group: config.residencyGroup,
+      storePath: defaultResidencyStorePath(),
+    });
+    if (refusal !== null) {
+      console.error(`admit measure: ${refusal}`);
+      return 1;
+    }
     const scanStart = overridePort ?? randomStartPort(18000);
     let port: number;
     try {
