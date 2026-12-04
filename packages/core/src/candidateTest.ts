@@ -122,6 +122,7 @@ async function runPresetStep(
     ...(opts.runCli !== undefined ? { runCli: opts.runCli } : {}),
     resolved,
     ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+    ...(opts.launchRefusal !== undefined ? { launchRefusal: opts.launchRefusal } : {}),
   });
   if ("error" in out) return { error: out.error };
   return { ran: true, result: out };
