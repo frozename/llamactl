@@ -476,6 +476,68 @@ describe("workloads view (#410 P5a-3b)", () => {
     expect(markup).toContain("metal · 1 active · 2 queued · oldest 185 ms · fenced");
   });
 
+  test("managed claims label exact workload rows only when the ledger is available", () => {
+    const fixture = (ledger: "available" | "unavailable"): Record<string, unknown> => ({
+      node: "local",
+      lifecycle: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [
+          { model: "qwen", state: "warming" },
+          { model: "big", state: "ready" },
+        ],
+      },
+      leases: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [],
+      },
+      store: {
+        present: true,
+        scope: "serving-process",
+        nonterminal: [],
+      },
+      managed: {
+        ownerNodeId: "local",
+        ledger,
+        profile: { kind: "selected", profile: "interactive" },
+        budgetGiB: 24,
+        claims: [
+          { workload: "qwen", kind: "ModelRun", state: "resident", allocationGiB: 8 },
+          { workload: "big", kind: "ModelRun", state: "pending", allocationGiB: 4 },
+        ],
+        execution: null,
+      },
+      omlxNative: {
+        scope: "serving-process",
+        workloads: [],
+      },
+    });
+
+    queryResults["residencyStatus"] = fixture("available");
+    const availableMarkup = renderView({ view: "workloads" });
+    const qwenRow = rowBlock(availableMarkup, "qwen");
+    const bigRow = rowBlock(availableMarkup, "big");
+    const omlxRow = rowBlock(availableMarkup, "omlx");
+
+    expect(qwenRow).toContain("Residency: Loading");
+    expect(qwenRow).toContain("Managed resident · 8.0 GiB");
+    expect(bigRow).toContain("Running");
+    expect(bigRow).toContain("Managed pending · 4.0 GiB");
+    expect(omlxRow).not.toContain("Managed");
+
+    queryResults["residencyStatus"] = fixture("unavailable");
+    const unavailableMarkup = renderView({ view: "workloads" });
+
+    expect(rowBlock(unavailableMarkup, "qwen")).not.toContain("Managed resident");
+    expect(rowBlock(unavailableMarkup, "qwen")).not.toContain("Managed pending");
+    expect(rowBlock(unavailableMarkup, "big")).not.toContain("Managed resident");
+    expect(rowBlock(unavailableMarkup, "big")).not.toContain("Managed pending");
+    expect(rowBlock(unavailableMarkup, "omlx")).not.toContain("Managed resident");
+    expect(rowBlock(unavailableMarkup, "omlx")).not.toContain("Managed pending");
+    expect(unavailableMarkup).toContain("Managed residency ledger unavailable");
+  });
+
   test("a different node’s residency snapshot cannot mark a process ready", () => {
     queryResults["residencyStatus"] = {
       node: "remote1",

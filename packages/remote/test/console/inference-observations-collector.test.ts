@@ -12,7 +12,15 @@ import { join } from "node:path";
 import type { KapitsaObservation } from "../../src/workload/kapitsa-observations.js";
 import type { ObservedModels } from "../../src/workload/observed-models.js";
 
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "../../src/safe-fs.js";
+import {
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "../../src/safe-fs.js";
 
 // mock.module patches live bindings process-wide. Copy the real exports before
 // registering seams, then restore them for any test file loaded after this one.
@@ -556,6 +564,55 @@ test("O3: a symlinked .osmos dir falls back to the HTTP slots capacity", async (
   expect(requireWorkload(observations, "osmos-dirlink").capacity).toEqual({
     slots: 4,
     context: 4096,
+  });
+});
+
+test("H1: libosmos capacity refuses a hard-linked osmos.json", async () => {
+  const root = useTempRuntime();
+  const outside = join(root, "outside-osmos.json");
+  writeFileSync(outside, osmosConfig({ max_context: 65536, parallel: 2 }));
+  const directory = join(fixture.runtimeRoot, "osmos-hardlink", ".osmos");
+  mkdirSync(directory, { recursive: true });
+  linkSync(outside, join(directory, "osmos.json"));
+  fixture.routes = [libosmosRoute("osmos-hardlink")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-hardlink").capacity).toBeNull();
+});
+
+test("H2: a hard-linked libosmos osmos.json falls back to HTTP slots", async () => {
+  const root = useTempRuntime();
+  const outside = join(root, "outside-osmos.json");
+  writeFileSync(outside, osmosConfig({ max_context: 65536, parallel: 2 }));
+  const directory = join(fixture.runtimeRoot, "osmos-hardlink-slots", ".osmos");
+  mkdirSync(directory, { recursive: true });
+  linkSync(outside, join(directory, "osmos.json"));
+  fixture.slots = { available: true, slots: slotFixture(1) };
+  fixture.routes = [libosmosRoute("osmos-hardlink-slots")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-hardlink-slots").capacity).toEqual({
+    slots: 1,
+    context: 4096,
+  });
+});
+
+test("H3: a hard link whose second name was removed is read again", async () => {
+  const root = useTempRuntime();
+  writeOsmosConfig("osmos-relinked", osmosConfig({ max_context: 65536, parallel: 2 }));
+  const config = join(fixture.runtimeRoot, "osmos-relinked", ".osmos", "osmos.json");
+  const extraLink = join(root, "extra-link.json");
+  linkSync(config, extraLink);
+  unlinkSync(extraLink);
+  fixture.routes = [libosmosRoute("osmos-relinked")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-relinked").capacity).toEqual({
+    slots: 2,
+    context: 65536,
   });
 });
 
