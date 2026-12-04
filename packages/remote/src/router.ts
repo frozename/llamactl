@@ -5238,6 +5238,7 @@ export const router = t.router({
           ...(input.mode !== undefined ? { mode: input.mode } : {}),
           signal: sig,
           onEvent: emit,
+          launchRefusal: benchLaunchRefusal,
         });
         if ("error" in result) throw new Error(result.error);
         emit({ type: "done-preset", result });
