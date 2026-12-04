@@ -1,3 +1,4 @@
+import { env as envMod, workloadRuntime } from "@llamactl/core";
 import { resolve as resolvePath } from "node:path";
 import { stringify as stringifyYaml } from "yaml";
 
@@ -11,7 +12,10 @@ Subcommands:
   apply -f <manifest.yaml> [--dry-run]
       Apply a Composite manifest. With --dry-run, prints the topological
       order + any implied edges (rag→backingService, gateway→upstream)
-      without touching runtime state.
+      without touching runtime state. A workload component whose rel's
+      routing stage (catalog stage plus qualification pin/applied
+      overrides, #518) is experimental or degraded ends with
+      'qualification=<stage>'.
   destroy <name> [--dry-run] [--purge-volumes]
       Tear down a composite in reverse-topological order. --purge-volumes
       also removes any anonymous docker volumes attached to its services
@@ -88,23 +92,58 @@ function reportParseError(error: string): number {
   return error === "help" ? 0 : 1;
 }
 
+function compositeWorkloadStages(
+  workloads: readonly { node: string; target: { kind: string; value: string } }[],
+): Map<string, "experimental" | "degraded"> {
+  const stagesByWorkload = new Map<string, "experimental" | "degraded">();
+  if (!workloads.some((w) => w.target.kind === "rel")) return stagesByWorkload;
+  const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+  for (const w of workloads) {
+    if (w.target.kind !== "rel") continue;
+    const stage = stages.get(w.target.value);
+    if (stage !== "experimental" && stage !== "degraded") continue;
+    // The composite workload ref name mirrors workloadRefName
+    // (packages/remote/src/composite/schema.ts), which returns w.node and is
+    // not re-exported from @llamactl/remote.
+    stagesByWorkload.set(w.node, stage);
+  }
+  return stagesByWorkload;
+}
+
+function workloadStage(
+  ref: { kind: string; name: string },
+  stages: ReadonlyMap<string, "experimental" | "degraded">,
+): "experimental" | "degraded" | undefined {
+  return ref.kind === "workload" ? stages.get(ref.name) : undefined;
+}
+
 function printApplyDryRun(result: unknown): number {
   const r = result as {
     dryRun: true;
-    manifest: { metadata: { name: string } };
+    manifest: {
+      metadata: { name: string };
+      spec?: {
+        workloads?: { node: string; target: { kind: string; value: string } }[];
+      };
+    };
     order: { kind: string; name: string }[];
     impliedEdges: {
       from: { kind: string; name: string };
       to: { kind: string; name: string };
     }[];
   };
+  // Part of #518, consumer signal only: the suffix never changes the
+  // request, router result, wet-apply path, or return/exit code.
+  const stages = compositeWorkloadStages(r.manifest.spec?.workloads ?? []);
   process.stdout.write(`dry-run composite/${r.manifest.metadata.name}\n`);
   process.stdout.write(`  topological order (${String(r.order.length)} components):\n`);
   if (r.order.length === 0) {
     process.stdout.write(`    (none)\n`);
   } else {
     for (const [i, ref] of r.order.entries()) {
-      process.stdout.write(`    ${String(i + 1)}. ${ref.kind}/${ref.name}\n`);
+      const qualification = workloadStage(ref, stages);
+      const suffix = qualification === undefined ? "" : ` qualification=${qualification}`;
+      process.stdout.write(`    ${String(i + 1)}. ${ref.kind}/${ref.name}${suffix}\n`);
     }
   }
   if (r.impliedEdges.length > 0) {
