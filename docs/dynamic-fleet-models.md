@@ -1315,6 +1315,101 @@ with its columns padded, and it uses the `gen=`, `prompt=` and `tuned=` field na
 A legacy-only match prints `mode=legacy ctx=legacy`. Rows with no tuned record follow a blank
 line and `missing_benchmarks:`, printed without the gen, prompt or tuned fields.
 
+### Reading `llamactl bench vision` output and refusals
+
+Part of #522. `llamactl bench vision` (`packages/cli/src/commands/bench.ts`) takes
+`[target] [--json]`, spawns `llama-mtmd-cli` once against the target's multimodal projector,
+and records what that pass cost on the node that ran it.
+
+The arguments are parsed by `parseBenchRunArgs`, which `bench preset` shares, in one
+left-to-right pass. `--json` selects JSON, `-h` or `--help` prints the whole `llamactl bench`
+usage on stdout and exits 0, and any other argument that starts with `--` prints
+`Unknown flag: <flag>` on stderr and exits 1. The pass returns on whichever of those two it
+reaches first, so the left-to-right scan stops at the first `-h` or `--help` (exit 0) or an
+unknown `--` flag (exit 1): `bench vision -h --bogus` prints the usage and
+`bench vision --bogus -h` prints `Unknown flag: --bogus`. A flag is only recognised with the
+`--` prefix, so a single-dash argument other than `-h` is positional, and only the first
+positional is the target; later positionals are ignored. The target defaults to `current` and
+resolves through `resolveTarget` (`packages/core/src/target.ts`), the resolver `bench show`
+uses, so the named presets and any rel ending in `.gguf` or containing `/` are accepted and
+anything else is unresolvable.
+
+In core, `benchVision` (`packages/core/src/bench/runner.ts`) returns the first of these
+errors, in this order: `Unknown bench target: <target>` — the wording
+differs from `bench show`, which reports `Unknown model target` with the target appended —
+`llama-mtmd-cli binary not found: <bin>`, where `<bin>` is `llama-mtmd-cli` under
+`$LLAMA_CPP_BIN`; `Model file not found: <path>`, where `<path>` is the rel under
+`$LLAMA_CPP_MODELS`; `Invalid rel: <rel>` for a resolved rel with no `/` in it, which only a
+bare `.gguf` name can produce because `resolveTarget` passes a name through verbatim only when
+it ends in `.gguf` and every preset rel contains a `/`;
+`No mmproj sibling found for <rel>; vision bench requires a multimodal projector`;
+`LOCAL_AI_BENCH_IMAGE=<path>: file not found`; `Bench vision aborted` when the run's abort
+signal has already fired before the spawn, which only the remote `benchVisionRun` path can
+produce because the local path passes `benchVision` no signal; `llama-mtmd-cli failed (code=<n>)` followed by
+the last 20 lines of the CLI's stderr; and `Failed to parse timing from llama-mtmd-cli output`
+when the prompt or the gen tokens-per-second value is missing from that stderr. For the
+projector error, `findLocalMmproj` (`packages/core/src/mmproj.ts`) walks the directory of the
+rel and returns the first entry, in directory order, whose lowercased name ends in `.gguf`
+and contains `mmproj`: `Foo-mmproj.Q6_K.gguf` matches, `mmproj.bin` does not.
+Without `--json` the text error prints on stderr, `{"error": ...}` prints on stdout under
+`--json`, and both exit 1.
+
+The gate runs before any of those checks. `runVision` consults `benchLaunchRefusal`
+(`packages/cli/src/commands/bench.ts`) first, so an occupied residency group prints
+`bench vision: residency lifecycle refused <rel> downloaded -> loading: ExclusiveGroupOccupied: ...`
+on stderr and exits 1 without spawning `llama-mtmd-cli`, and the exclusive-group refusal
+prints on stderr even under `--json`: on the local path it is the one refusal that never gains a
+JSON form, since every core error above does. The `Unknown flag: <flag>` argument error also
+prints on stderr under `--json`, and remote failures, covered below, never gain a JSON form
+either. The gate itself — which rows occupy a group, and the full refusal text — is in
+[dynamic-residency.md](dynamic-residency.md#direct-modelhost-start-and-stop).
+
+The run is one `llama-mtmd-cli` invocation: `-m <model>`, `--mmproj <mmproj>`,
+`--image <image>`, `-p` with the fixed prompt `Describe the image in one sentence.`, `-n 32`,
+`-ngl 999` and `--no-warmup`. The `$ <command>` line and every line the CLI writes, on its
+stdout or its stderr, are forwarded to the command's own stderr as a transcript, but the timings
+are parsed from the CLI's stderr alone: `parseMtmdCliStats` (`packages/core/src/bench/runner.ts`)
+reads the captured stderr and never the CLI's stdout. `load_ms` and `image_encode_ms` read `0`
+when no `load time =` or `image slice encoded in` line is present. `prompt_tps` is the first
+tokens-per-second number on a `prompt eval time =` line, and `gen_tps` is the first one on an
+`eval time =` line that does not contain `prompt`, so a `prompt eval time =` line never supplies
+the gen value. The image is `LOCAL_AI_BENCH_IMAGE` when that variable is set, and
+then the file has to exist, which is the `LOCAL_AI_BENCH_IMAGE=<path>: file not found` error
+above; otherwise it is a 1x1 PNG written once to `bench-assets/reference-1x1.png` under
+`$LOCAL_AI_RUNTIME_DIR` and reused by every later run.
+
+On success the text output is three lines on stdout: `Saved vision bench record for <rel>`,
+`machine=<machine> rel=<rel> ctx=<ctx> build=<build>` and
+`load_ms=<load_ms> image_encode_ms=<image_encode_ms> prompt_tps=<prompt_tps> gen_tps=<gen_tps>`,
+and the command exits 0. `--json` prints the whole result instead, which carries those four
+timings plus the JSON keys `mmproj` and `image`, so the projector and the image the run
+actually used are readable without re-deriving them.
+
+`writeBenchVision` (`packages/core/src/bench/runner.ts`) upserts one row into
+`bench-vision.tsv` under `$LOCAL_AI_RUNTIME_DIR` (`benchVisionFile`,
+`packages/core/src/bench/store.ts`), keyed by machine, rel and build: a matching row is dropped
+and the new one appended, so ctx is not part of it and a re-run at another ctx updates the same
+row rather than adding one. The columns, in file order, are machine, rel, ctx, build, load_ms,
+image_encode_ms, prompt_tps, gen_tps and updated_at. Unlike the tuned-profile writer, the
+vision writer touches no history log: there is no `llama-bench-history.tsv` row for a vision
+run, so `bench history` never lists one.
+
+The `vision=` continuation line in `bench compare` reads that same file. `benchCompare`
+(`packages/core/src/bench/compare.ts`) looks the row up with `findLatestVision`
+(`packages/core/src/bench/store.ts`) under this machine, the row's rel and the current build —
+the same key the upsert uses — so a record from an older build does not show in bench compare
+after a rebuild: rebuilding llama.cpp silences the `vision=` line until `bench vision` runs
+again on the new build.
+
+With `--node` pointing at a non-local node, `runVision` subscribes to the agent's
+`benchVisionRun` procedure (`packages/remote/src/router.ts`) instead of running core in this
+process. The agent runs the same gate and the same `benchVision`, throws any refusal or core
+error as a stream error, and emits `done-vision` with the result when it succeeds; the agent's
+transcript still reaches your terminal through the same event forwarding. The CLI turns any
+throw into one line, `bench vision: remote call to '<node>' failed: <message>` on stderr, and
+remote failures (refusal or core error) print on stderr and exit 1 with no JSON even under
+`--json`: the JSON form is built from a returned result, which a stream error never is.
+
 ### Reading the qualification flag in candidate test and workload.list
 
 `llamactl candidate test <hf-repo> [gguf-file] [profile]` ends its human summary with a
