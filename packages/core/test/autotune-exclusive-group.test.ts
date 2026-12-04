@@ -107,7 +107,8 @@ describe("maybeTuneAfterPull exclusive-group refusal", () => {
     const spy = refusalSpy([null]);
     const opts: TuneOptions = { rel, wasMissing: true, runCli: runCli(), launchRefusal: spy.fn };
     const report = await maybeTuneAfterPull(opts);
-    expect(spy.calls).toEqual([rel]);
+    // Once before the sweep, then once before each of the three profiles.
+    expect(spy.calls).toEqual([rel, rel, rel, rel]);
     expect(report.preset.ran).toBe(true);
     expect(bins).toHaveLength(3);
   });
@@ -130,7 +131,8 @@ describe("maybeTuneAfterPull exclusive-group refusal", () => {
     );
     writeFileSync(join(temp.modelsDir, "Demo", "mmproj-demo-F16.gguf"), "");
     writeFileSync(join(temp.devStorage, "bin", "llama-mtmd-cli"), "");
-    const spy = refusalSpy([null, REFUSAL]);
+    // Pre-sweep check plus one per preset profile clear; the fifth call gates vision.
+    const spy = refusalSpy([null, null, null, null, REFUSAL]);
     const opts: TuneOptions = { rel, wasMissing: true, runCli: runCli(), launchRefusal: spy.fn };
     const report = await maybeTuneAfterPull(opts);
     expect(report.preset.ran).toBe(true);
@@ -139,6 +141,17 @@ describe("maybeTuneAfterPull exclusive-group refusal", () => {
       reason: { kind: "exclusive-group-occupied", message: REFUSAL },
     });
     expect(bins.filter((bin) => bin.endsWith("llama-mtmd-cli"))).toEqual([]);
-    expect(spy.calls).toEqual([rel, rel]);
+    expect(spy.calls).toEqual([rel, rel, rel, rel, rel]);
+  });
+
+  // Kills: maybeTuneAfterPull checking the gate once but not forwarding
+  // launchRefusal into benchPreset — the group becomes occupied after the
+  // first llama-bench profile and profiles 2 and 3 must never spawn.
+  test("A4: a group occupied after the first preset profile stops profiles 2 and 3", async () => {
+    const launchRefusal = (): string | null => (bins.length >= 1 ? REFUSAL : null);
+    const opts: TuneOptions = { rel, wasMissing: true, runCli: runCli(), launchRefusal };
+    const report = await maybeTuneAfterPull(opts);
+    expect(report.preset).toEqual({ ran: false, reason: { kind: "error", message: REFUSAL } });
+    expect(bins).toHaveLength(1);
   });
 });
