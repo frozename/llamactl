@@ -531,6 +531,78 @@ Observable signals operators use today:
 - the guard's Running / Starting / Unknown peer states;
 - template readiness probes (e.g. `/ready` flipping to 200).
 
+### Arguments, output and refusals of enable and disable
+
+Part of #522. Both verbs are
+`llamactl enable <workload> [--managed --node <owner>]` and
+`llamactl disable <workload> [--managed --node <owner>]`
+(`packages/cli/src/commands/enable.ts`,
+`packages/cli/src/commands/disable.ts`). They share one implementation
+(`packages/cli/src/commands/setEnabled.ts`), and they are the runbook's
+levers in steps 3, 6 and 9.
+
+With no arguments the command prints its usage on stdout and exits 1;
+when the first argument is `-h` or `--help` it prints the same usage on
+stdout and exits 0. Only the first argument is checked for help and
+taken as the workload name, so `llamactl enable <name> --help` enables
+`<name>`; every later argument is ignored except `--managed`, which
+counts wherever it appears.
+
+The global `--node`/`-n`, `--context` and `--cluster-config` flags are
+removed before dispatch (`extractGlobalFlags`,
+`packages/cli/src/dispatcher.ts`), so they may come before or after the
+verb. Without `--managed`, `--node` does not choose where the toggle
+runs: the manifest's `spec.node` does.
+
+When the runtime dir (`LOCAL_AI_RUNTIME_DIR`) holds the
+`managed-residency-v1` marker (`hasManagedRuntimeMarker`,
+`packages/core/src/residency/managed-runtime.ts`; an lstat error other
+than ENOENT also counts as present), both verbs refuse before reading
+any manifest. They print
+`use --managed --node <owner> to change this managed workload` on stderr
+and exit 1. The line has no verb prefix.
+
+Otherwise the stored ModelRun named `<workload>` is tried first, then
+the ModelHost of that name. When neither loads, including a manifest
+that fails to parse, the command prints
+`enable: workload not found: <workload>` or
+`disable: workload not found: <workload>` on stderr and exits 1.
+
+`disable` stores the manifest with `spec.enabled: false` before the
+apply, so a refused stop leaves it stored disabled while the engine
+keeps serving. `enable` stores `spec.enabled: true` only after the apply
+succeeds, so a refused start leaves the stored manifest unchanged.
+
+Success prints `enabled <kind>/<workload>` or
+`disabled <kind>/<workload>` on stdout, where `<kind>` is `modelrun` or
+`modelhost`, and exits 0. A failed apply prints `<verb>: <error>` on
+stderr and exits 1. When the failure is an admission refusal, a second
+line `<verb>: admission refused: <reason>` follows, where `<reason>` is
+`BudgetExceeded`, `BudgetUnknown` or `ReservationInvalid`
+(`AdmissionRefusalReason`, `packages/remote/src/workload/apply.ts`).
+
+`enable` of a ModelRun that is not a `spec.gateway` manifest, or of a
+ModelHost, can print `enable: warning:` lines on stderr before the
+result line, even before a refusal: one for each mis-scoped NodeRun
+named by or matching the manifest's `spec.node`. When no such NodeRun
+exists it prints none. `disable` never prints `enable: warning:` lines.
+See
+[dynamic-residency.md](dynamic-residency.md#noderun-residency-policy-knobs).
+
+`--managed` sends the toggle to the owner's authenticated
+`managedWorkloadSetEnabled` procedure (`packages/remote/src/router.ts`).
+It needs a global `--node <owner>`. With none, or with `local` or `all`,
+it prints `enable: --managed requires --node <owner>` (or the `disable:`
+form) and exits 1. The current context's default node does not count.
+
+Managed success prints `<action> <workload> on <owner>` on stdout, where
+`<action>` is what the owner reports and `<workload>` is the workload
+name as the owner reports it. Any failure, for example
+`ManagedOwnerRequired` from an agent that is not a managed owner, prints
+`<verb>: <message>` on stderr and exits 1. The managed path prints no
+`enable: warning:` line and no admission line. See
+[dynamic-residency.md](dynamic-residency.md#stage-1---manual-switch).
+
 ### Recording a measured memory envelope
 
 `llamactl admit calibrate <local-evidence.json>` imports attributed samples
@@ -804,6 +876,16 @@ node fell back to a degraded rel. The audit record and the YAML are unchanged,
 and the flag is a signal only: it reports which generated nodes the demotion
 above applies to, without changing which nodes exist. Coverage is
 `packages/mcp/test/embersynth-sync-degraded-nodes.test.ts`.
+
+`llamactl composite apply --dry-run`
+(`packages/cli/src/commands/composite.ts`) ends each workload component line
+with `workload/<name> qualification=<stage>` when the line's rel target has
+the routing stage experimental or degraded. The stage is read through
+`catalogQualificationStages`, so a builtin or custom catalog stage counts and
+a pin wins over it. `<name>` is the workload's `spec.node`. Alias targets,
+other stages and non-workload components are unchanged, and the wet apply
+output is unchanged. The suffix never changes the dry-run result or the exit
+code. Coverage is `packages/cli/test/composite-apply-dry-run-qualification.test.ts`.
 
 The CLI reports the same fallback (#518): `llamactl embersynth sync` and
 `llamactl embersynth init` (`packages/cli/src/commands/embersynth.ts`) print,
@@ -1308,7 +1390,7 @@ its output unchanged. Its stage is also read from this node's catalog and overri
 a workload on another node.
 
 The flag is a signal only: in both commands it never changes routing, row order, the exit code
-or any file. `get workloads --help` and `describe workload --help` describe it.
+or any file. `get workloads --help` and `describe workload <name> --help` describe it; a bare `describe workload --help` reads `--help` as the workload name and is refused (see [Arguments and refusals for get workloads and describe workload](#arguments-and-refusals-for-get-workloads-and-describe-workload)).
 Coverage: `packages/cli/test/workload-get-qualification.test.ts` and
 `packages/cli/test/workload-describe-qualification.test.ts`.
 
@@ -1326,9 +1408,12 @@ The stage comes from this node's catalog and overrides file, even with `--node` 
 at another node. The flag is a signal only: it never changes routing or the exit code.
 MCP `llamactl.server.status` adds `qualificationStage` under the same rule, read from the
 control plane's catalog and overrides file; every other stage, and no rel, leave its result
-unchanged. Ops Chat `llamactl.server.status` returns the status unchanged and carries no flag.
-Coverage is `packages/cli/test/server-status-qualification.test.ts` and
-`packages/mcp/test/server-status-qualification-tool.test.ts`.
+unchanged. Ops Chat `llamactl.server.status` adds `qualificationStage` under the same rule,
+read from the router process's catalog and overrides file; every other stage, and no rel, leave
+the result unchanged.
+Coverage is `packages/cli/test/server-status-qualification.test.ts`,
+`packages/mcp/test/server-status-qualification-tool.test.ts` and
+`packages/remote/test/ops-chat-server-status-qualification.test.ts`.
 
 ### Demotion
 
@@ -1831,8 +1916,10 @@ cover installed+benched rows only. The `llamactl.promotions.list` step
 result is `count`, `experimental` and `degraded`. `summary.promotions`
 passes the tool rows through unchanged, with the `qualificationStage` that
 `flagPromotionStages` (`packages/core/src/presets.ts`) set. The
-`llamactl.workload.list` step result is `{ count }` only, with no stage
-counts. `summary.workloads` passes the rows through with the key that
+`llamactl.workload.list` step result is `count`, `experimental` and
+`degraded`; the two counts are taken over the tool rows' `qualificationStage`,
+narrowed by `routingFlag`, so a ModelRun that targets an alias (not flagged by
+the tool) is not counted. `summary.workloads` passes the rows through with the key that
 `withQualificationStage` (`packages/mcp/src/tools/shared.ts`, applied in
 `packages/mcp/src/tools/reads.ts`) added.
 
@@ -1901,6 +1988,75 @@ wet path is untouched. Ops Chat `llamactl.workload.apply` still previews only
 
 Covered by
 `packages/mcp/test/workload-apply-dry-run-qualification-tool.test.ts`.
+
+### Reading `llamactl apply -f` output for a z13 template
+
+Part of #522. Runbook step 5 runs
+`llamactl apply -f templates/workloads/<file>`. Each z13 template is a
+ModelHost with `enabled: false` and `node: z13`, so apply takes the
+disabled ModelHost path through `applyModelHostFromRaw`
+(`packages/cli/src/commands/workload.ts`) and `applyManifest`
+(`packages/remote/src/workload/apply.ts`). The path can also be given as
+`--file <path>`, `--file=<path>` or a bare positional argument. This
+section covers apply without `--managed`; the managed path is out of
+scope.
+
+The CLI stores the manifest as disabled through
+`preserveDisabledModelHostIntent` before it contacts any node.
+`applyManifest` then hands a disabled ModelHost to `disableModelHost`,
+which calls the z13 agent's `modelHostStop` for the template's
+`metadata.name`. Step 5 starts nothing, but it still needs the z13 agent
+to answer.
+
+When the stop call returns with no refusal, apply exits 0 and prints the
+line a started host prints:
+`modelhost/<name>: ModelHost ready at http://<host>:<port> pid=remote`.
+For `templates/workloads/gufo-glm53-exp-z13.yaml` that is
+`modelhost/gufo-glm53-exp: ModelHost ready at http://127.0.0.1:8081 pid=remote`.
+The line does not mean the engine is up: `pid=remote` stands for the null
+pid of the disabled path. With `--json`, the object has `action` set to
+`started`, `kind` `ModelHost`, `name`, `pid` null and `endpoint`, so
+`action` reads `started` here too. Read the phase from
+`llamactl get workloads` (step 3), not from this line.
+
+When the template's first `hostedModels` rel has routing stage
+`experimental` or `degraded`, a second line follows:
+`  qualification: experimental (served only on an exact model pin)` or
+`  qualification: degraded (served but ranked behind healthy routes)`.
+`--json` carries `qualificationStage` instead. The stage comes from
+`catalogQualificationStages` (`packages/core/src/workloadRuntime.ts`).
+The `gufo-glm53-exp` rel is the `glm53-flash-aj-iq2xxs` catalog row,
+whose stage is `experimental`, so this apply prints the experimental line
+unless a qualification pin or applied row changes the stage.
+
+Each refusal is on stderr with exit 1:
+
+- A flag error prints the whole usage instead of the specific error: an
+  unknown flag, no manifest path, `--evict` with no value or a second
+  positional argument. `-h` or `--help` prints the usage on stdout and
+  exits 0.
+- `apply: file not found: <absolute path>`: the path is resolved against
+  the working directory first.
+- `apply: manifest YAML is not parseable`.
+- `apply: use --managed with the owner agent for this runtime` when
+  `LOCAL_AI_RUNTIME_DIR` holds the managed-runtime marker: every ModelHost
+  apply without `--managed` is refused there, before the `--force` check
+  and before anything is stored.
+- `apply: --force is not supported for ModelHost manifests`, before
+  anything is stored.
+- `apply: ModelHost manifest rejected: <schema error>`, before anything
+  is stored.
+- `apply: modelHostStop refused: <error>` when the agent refuses the
+  stop, for example the stop-fence refusals step 3 lists, and
+  `apply: modelHostStop failed: <message>` when the stop call throws. In
+  both cases the manifest is already stored as disabled, so a retry
+  rewrites the same file. A disabled apply is never refused for its bind.
+- `apply: <message>` when resolving the node client for the template's
+  `spec.node` throws inside `applyModelHostFromRaw`. The disabled manifest
+  is already stored by then too.
+
+Covered by
+`packages/core/test/docs/dynamic-fleet-models/522-apply-template-output-refusals.test.ts`.
 
 ## Exclusive-window runbook
 
@@ -2022,6 +2178,8 @@ force-unload <workload> --reason <text> --yes --node <name>`, after
    "residency lifecycle refused <name>: profile switch in flight on
    this node; retry after it settles" (#741; see
    [dynamic-residency.md](dynamic-residency.md#direct-modelhost-start-and-stop)).
+   What `enable` and `disable` print, refuse and store is in
+   [Arguments, output and refusals of enable and disable](#arguments-output-and-refusals-of-enable-and-disable).
 7. Wait for the readiness probe, then `llamactl describe workload <name>`.
    For a ModelHost, `llamactl describe workload <name>` prints the
    manifest as `Name:`, `Kind:`, `Node:`, `Engine:`, `Binary:`,
@@ -2104,6 +2262,63 @@ residency lease registry installed; nothing to fence`, stops nothing
 
 Never run two group members at once, given the two-process race in
 the guard.
+
+### Arguments and refusals for get workloads and describe workload
+
+Part of #522. `packages/cli/src/commands/workload.ts` implements both argument
+parsers and the output contract, `packages/remote/src/workload/store.ts` resolves
+workload names to manifest files, and `packages/cli/src/dispatcher.ts` removes the
+global flags before either command runs.
+
+`get workloads` usage is `llamactl get workloads [--json]`; `get workload` is
+accepted too. `runGet` scans every argument after the subcommand left to right
+before it checks the subcommand. `--json` selects JSON. `-h` or `--help` prints
+the usage on stdout and exits 0. Any other argument prints
+`get: unknown argument <arg>` on stderr and exits 1, and the earlier bad argument
+wins. A missing or unknown subcommand prints the usage on stderr and exits 1.
+That includes `llamactl get --help`, where `--help` is the subcommand, so
+`llamactl get --help` prints the usage on stderr and exits 1. Because arguments
+are scanned first, `llamactl get bogus --help` prints the usage on stdout and
+exits 0; it still prints help rather than rejecting the unknown subcommand.
+`get noderuns` is a separate listing. Once dispatch reaches the workload listing,
+`get workloads` exits 0 even when a row reads `Unreachable`.
+
+`describe workload` usage is `llamactl describe workload <name> [--json]`, and
+`describe workloads` is accepted too. `runDescribe` takes the first two arguments
+as kind and name, and `parseDescribeArgs` parses only what follows the name. It
+reads `--json`, prints the usage on stdout with exit 0 for `-h` or `--help`, and
+refuses anything else, including a second positional, with
+`describe: unknown argument <arg>` on stderr and exit 1. Argument parsing runs
+before the kind check. Thus `describe workload <name> --help` prints the usage
+even when `<name>` does not exist. A bare `describe workload --help` reads
+`--help` as the name and exits 1 with
+`describe: workload manifest not found: <workloads-dir>/--help.yaml`.
+`describe workload --json <name>` takes `--json` as the name and refuses `<name>`
+with `describe: unknown argument <name>`; put the flag after the name. A missing
+or unknown kind, or a missing name, prints the usage on stderr and exits 1. That
+includes `llamactl describe --help`.
+
+The manifest is `<name>.yaml` under `LLAMACTL_WORKLOADS_DIR`, or under `workloads`
+in the llamactl home when the variable is unset. ModelHosts share that directory.
+An absent file is refused as `describe: workload manifest not found: <path>`, with
+the absolute path. A name that resolves outside the directory, such as
+`describe workload sub/../../x`, is refused as
+`describe: workload path escapes workloads dir: <path> not within <dir>`. A
+manifest that fails schema parsing is refused with `describe: ` plus the parser
+message.
+
+When the live node query fails or misses its deadline, describe still exits 0 even
+when the engine state cannot be learned. The failure appears as an `"error"` object
+under `LiveStatus:` (`liveStatus` in --json), for example
+`node '<node>' did not answer within <ms> ms`. --json prints
+`{ manifest, liveStatus }` plus `qualificationStage` when flagged. A ModelHost
+whose `spec.node` is not local also carries `controllerHistory`. An exit 0
+therefore never proves the engine is down. Step 7's `LiveStatus` reading still
+applies.
+
+`extractGlobalFlags` removes `--node`, `--context` and `--cluster-config` before
+either command runs. `--node` neither filters the rows nor is refused, and each
+row is still queried on its manifest's `spec.node`.
 
 ## Download, checksum and rollback
 
@@ -2239,7 +2454,19 @@ has already streamed by then. The bulk form prints nothing on stdout without
 `--json`, and with `--json` it always prints `{repo, target, code}`. With
 `--json`, a successful `pull file` or `pull candidate` prints the pull result
 plus a `tune` key — `{ ...result, tune }` — and `tune` is `null` under
-`--no-tune`.
+`--no-tune`; the JSON also carries `qualificationStage` for an experimental or
+degraded rel as described below.
+
+Part of #518: `pull file` and `pull candidate` look up the rel the pull
+reports, verbatim, through `catalogQualificationStages`
+(`packages/core/src/workloadRuntime.ts`): catalog stage, then `applied`, then
+`pin` rows. For an experimental or degraded rel, text output prints
+`qualification=<stage>` right after the `Pulled <rel>` line and before the tune
+summary, and `--json` adds `qualificationStage` next to `tune`. Other stages,
+failed pulls and candidate errors are unchanged. The stage is read from this
+machine's catalog and overrides file even with `--node`, and the signal never
+changes the pull, the auto-tune or the exit code. The bulk form is never
+flagged, since it reports no rel.
 
 Child output never lands on stdout: `forwardStream`
 (`packages/cli/src/commands/pull.ts`) writes the `$ hf download ...` start
@@ -2546,6 +2773,12 @@ the same `perf.sqlite` as `bench schedule` suites. The run prints
 `packages/cli/src/commands/eval-perf.ts`). `--run-id <id>` overrides the
 id; otherwise it is generated from the model and the run timestamp.
 
+Part of #521. Reusing that id for the same model is refused with `eval perf: run '<id>'
+already has perf rows for model '<model>' in <db>; pass a new --run-id`
+before provenance is collected or the suite runs (`existingRunRefusal`,
+`packages/cli/src/commands/eval-perf.ts`); rows other models hold under the
+same run id are kept, and the printed table lists only the `--model` rows.
+
 Because host counters are read on this machine, `--pid` needs a loopback
 `--url` (`resolveRunInput`, `packages/cli/src/commands/eval-perf.ts`). On Linux with `--pid`,
 SSD read and write bytes come from `/proc/<pid>/io` and peak RSS comes from
@@ -2593,7 +2826,18 @@ survived.
 drafted tokens records `no draft tokens proposed`. An engine that reports more
 accepted than drafted tokens records `unavailable` with
 `engine reported <accepted> accepted draft tokens of <drafted> drafted; acceptance
-cannot exceed 1`, and the ratio is never clamped to 1.
+cannot exceed 1`, and the ratio is never clamped to 1. A source whose drafted
+count is negative or not an integer, that has no accepted count, or whose
+accepted count is negative or not an integer gives no ratio, and the next
+source is read. When no later source gives a ratio, `spec_acceptance` records
+`unavailable` with the first such reason:
+`engine reported <drafted> drafted tokens; a drafted token count must be a non-negative integer`,
+`engine reported <drafted> drafted tokens but no accepted draft token count`,
+or
+`engine reported <accepted> accepted draft tokens of <drafted> drafted; an accepted draft token count must be a non-negative integer`.
+A later source that reports zero drafted tokens or a ratio above 1 still
+records that reason. A payload with no numeric drafted count in any source
+records `engine reports no draft acceptance`.
 
 `decode_tps` needs at least 2 completion tokens from the decode stream
 (`runDecodePhase`, `packages/eval/src/perf/runner.ts`). One generated token has
@@ -2685,8 +2929,12 @@ valued flags refuse an empty value with their own message. `--flags=`
 stays an explicit empty launch-flag list, recorded as `flags: []` rather
 than null.
 
-The argv is parsed first in `runEvalPerf`, so every refusal here happens
-before the engine is contacted and before a perf store is opened.
+`runEvalPerf` parses the argv first (`parsePerfArgv`) and then checks the
+parsed values (`resolveRunInput`, which owns the
+`--pid must be a positive integer` refusal), and both refusals return
+before it builds the engine client, reads `/v1/models` or opens the perf
+store. So every refusal here happens before the engine is contacted and
+before a perf store is opened.
 
 Coverage: `packages/cli/test/eval-perf-strict-flags.test.ts`. `perf-diff`
 applies the same contract with its own `perf-diff:` prefix, see
@@ -3584,6 +3832,77 @@ therefore the status-only form, for example `GTT reader returned no sample
 (status: denied)`. The source clause appears only for an injected reader
 that names a source.
 
+### Reading swap observations in the supervisor journal
+
+Part of #522. `llamactl supervisor serve` and `llamactl supervisor tick`
+(the alias for `--once`) append one fleet-snapshot entry per tick to
+`$DEV_STORAGE/fleet-supervisor/journal.jsonl`. When DEV_STORAGE is unset
+the path is `~/.llamactl/fleet-supervisor/journal.jsonl`, and
+`--journal=<path>` overrides both forms. The path resolution is
+`defaultFleetJournalPath` in `packages/fleet-supervisor/src/journal.ts`;
+the CLI usage text is in `packages/cli/src/commands/supervisor.ts`.
+
+`appendFleetJournal` writes each entry as compact JSON, one entry per line,
+so the kind key appears as `"kind":"fleet-snapshot"` with no space after
+the colon. The swap readings ride on that fleet-snapshot line
+(`FleetSnapshotEntry`, `packages/fleet-supervisor/src/types.ts`): the
+sample is `swap_io` under `node_mem`, and the derived rate is `swapRate`
+at the top level. Filter the journal with:
+
+```sh
+jq -c 'select(.kind=="fleet-snapshot") | {at: .ts, swap_io: .node_mem.swap_io, swapRate}'
+```
+
+`node_mem.swap_io` (`probeNodeMem`,
+`packages/fleet-supervisor/src/node-probe.ts`) carries `status`, `source`,
+`observedAtMs`, `swapInBytes` and `swapOutBytes`. The source is
+`/proc/vmstat` on Linux and `vm_stat` on macOS. When a counter or the page
+size cannot be read, the sample is `"status":"unavailable"` with
+`observedAtMs`, `swapInBytes` and `swapOutBytes` null, and the source is
+still named. A null reading is unknown, never zero.
+
+`swapRate` is either `{"known":true,...}` or
+`{"known":false,"reason":...}` (`deriveSwapRate`,
+`packages/core/src/resources/memory.ts`). A known rate carries
+`swapInBytesPerSec`, `swapOutBytesPerSec`, `intervalMs` and `source`. The
+rates are the counter deltas in bytes per second over the `intervalMs`
+between the two samples' `observedAtMs`; `source` is the current sample's
+source.
+
+The unknown-rate reasons are:
+
+- `unknown-source`: no previous sample. Because loop state is memory-only,
+  a rate needs two consecutive ticks of one running loop; the first tick of
+  every serve loop has no previous sample. The single tick of
+  `llamactl supervisor tick` or `--once` always reads `unknown-source`
+  (`observeSwapRate`, `packages/fleet-supervisor/src/loop.ts`). It also
+  applies when either sample is not ok, has an empty source or has a null
+  counter.
+- `stale-source`: a sample is older than `2 × max(--interval, 5 s)`; the
+  5 s is the probe timeout. That is 60 s with the default --interval=30.
+- `counter-reset`: a cumulative counter went down, for example after a
+  reboot.
+- `source-changed`: the two samples name different sources.
+- `invalid-input`: a negative or non-finite counter, a future timestamp, or
+  a current sample not later than the previous one.
+
+When a probe has no swap counters at all — the `unsupported-platform`
+snapshot, on a platform that is neither darwin nor linux — the fleet
+snapshot journals no `swapRate` key at all. Do not read an unreadable
+darwin or linux probe this way: those still carry an unavailable `swap_io`
+sample and therefore an unknown rate.
+
+`llamactl supervisor status` (`readSupervisorStatus`,
+`packages/fleet-supervisor/src/status-reader.ts`) reads only
+`fleet-transition` and `fleet-pressure-status` entries, so its text and
+`--json` output never shows swap. Use the journal filter above instead.
+
+The older `node_mem.swap_in` and `swap_out` fields are raw `vm_stat` page
+counts on macOS and always 0 on Linux. They are not bytes, and `swapRate`
+never reads them.
+
+Coverage: `packages/fleet-supervisor/test/swap-telemetry.test.ts`.
+
 ### Supervisor swap observations
 
 The supervisor's fleet snapshot carries host swap-page traffic in
@@ -3601,6 +3920,80 @@ sample, missing readings, stale readings and reset counters give an unknown
 rate with a reason. This measures host-wide swap traffic in page bytes.
 The existing pressure thresholds and routing decisions keep their existing
 inputs.
+
+### Running the eval matrix for an arm
+
+Run the matrix from the repo root with
+`bun packages/eval/src/matrix/cli.ts --models <json> --workloads <names>`. The
+optional flags are `--out-db <path>`, `--concurrency <n>`,
+`--report md|csv|both`, `--report-out <path>`, `--run-id <id>`,
+`--report-all-runs` and `--corpus-override workload=path[,...]` (`parseArgs`,
+`packages/eval/src/matrix/cli.ts`).
+
+`--out-db` defaults to `packages/eval/results/matrix.db`, and that path is
+relative to the working directory, so the same command run from another
+directory writes a different db. `--concurrency` defaults to 1, and an empty
+value also falls back to 1. Its value is read with
+`Number.parseInt(value, 10)`, which keeps the leading integer and drops the
+rest, so `2.5` runs as 2 and `3x` runs as 3; the run refuses when that leading
+integer is missing or outside 1 to 8. `--workloads` is a comma-separated list of known names
+(`getKnownWorkloads`): `code-humaneval`, `code-mbpp`, `kv-warm-bench`,
+`memory-efficacy-binary`, `memory-efficacy-4way`,
+`memory-efficacy-4way-balanced`, `memory-recall`, `project-brief-gen`,
+`reasoning-arc`, `reasoning-gsm8k`, `reasoning-mmlu-pro`,
+`task-refiner-rubric`, `tool-call-grammar`.
+`--run-id <id>` names the run; without it the id is the start time in ISO form
+plus 8 hex characters (`runMatrix`, `packages/eval/src/matrix/runner.ts`).
+
+Each refusal prints the error message on stderr and exits 1, and the order
+below is the order the checks run. `parseArgs` runs first: it refuses
+`unknown report format: <value>` for a `--report` value other than `md`, `csv`
+or `both`, then `--concurrency must be an integer between 1 and 8`, then
+`--run-id and --report-all-runs are mutually exclusive`, then the usage line
+when `--models` or `--workloads` is missing. It then parses
+`--corpus-override`, refusing
+`--corpus-override entry must be workload=path, got: <entry>` for an entry with
+no `=`, and
+`--corpus-override has duplicate entry for workload: <workload>` when one
+workload is listed twice.
+
+`loadModels` then reads the `--models` file and validates every entry before
+any other model-file check runs. A per-entry field error refuses as
+`invalid ModelSpec: ...`, so an engine outside `llamacpp`, `omlx`, `gufo` and
+`kapitsa` refuses as `invalid ModelSpec: unknown engine <engine>`, and
+`managed: true` on an engine eval never boots refuses as
+`invalid ModelSpec: engine <engine> is not managed by eval; set managed=false
+and run the server externally` (`isExternalOnlyEngine`,
+`packages/eval/src/matrix/types.ts`). So `gufo` and `kapitsa` specs cannot set
+`managed: true`. Because validation runs first, a quarantined entry with an
+invalid field refuses as `invalid ModelSpec`, not as quarantined.
+
+Only then comes `--models points to an empty list (<path>); nothing to bench`,
+and then `refusing to run quarantined models spec <path>`, which lists each
+quarantined entry with its reason.
+
+Next `resolveWorkloads` refuses `unknown workload: <name>` for a name the
+matrix does not know, then
+`--corpus-override references workload <name> which is not in --workloads`
+when an override names a workload the run did not ask for.
+
+All of this happens before the matrix db is opened, so none of the refusals
+above opens or writes the db.
+
+On success the command prints `runId=<id> cellsWritten=<n>` on stdout, followed
+by `report-mode=all-runs` when `--report-all-runs` is set. `--report md` or
+`--report csv` writes the `--report-out` path as given, and `--report both`
+writes `<path>.md` and `<path>.csv`. The exception is `--report` without
+`--report-out`: it refuses with `--report-out is required when --report is set`
+after the run's cells are already in the db, and it then prints no `runId=`
+line, so the operator reads the run id from the db or reruns with
+`--report-out`.
+
+`-h` or `--help` prints the usage on stdout and exits 0.
+
+For how a cell that scored no rows reads in a report, see Unscored matrix
+cells for an arm; for the provenance table at the end of a markdown report, see
+Provenance in a matrix report.
 
 ### Unscored matrix cells for an arm
 
@@ -3648,6 +4041,12 @@ The markdown report adds a `## Unavailable cells` section, between
 <reason>` line per unscored cell, and omits the section when every cell
 scored.
 
+The CSV report adds one `unavailable_reason,<model>,<workload>,<reason>`
+row per unscored cell after its `errors` rows, carrying the same reason as
+the `## Unavailable cells` line and quoted like any other CSV field, and
+adds none when every cell scored (verify `renderCsvReport`,
+`packages/eval/src/matrix/report.ts`).
+
 The per-workload winner skips unscored cells, and a workload where no cell
 scored reads `- <workload>: unavailable (no cell scored any rows)`.
 
@@ -3665,6 +4064,20 @@ numeric fields (verify `packages/eval/src/matrix/diff.ts`).
 
 Without `--all-runs` the diff keeps the latest cell per model and
 workload by `started_at`, scored or not.
+
+### Matrix diff flag refusals
+
+`bun packages/eval/src/matrix/diff.ts` takes `--db`, `--models`,
+`--workloads` and `--format` as `--flag value` or `--flag=value`, plus the
+bare `--all-runs` switch (`parseArgs`, `packages/eval/src/matrix/diff.ts`).
+An unknown flag exits 1 with `diff: unknown flag '<arg>'`. A bare argument
+exits 1 with `diff: unexpected argument '<arg>'`. A flag with no value, an
+empty value, or another `--` flag where its value should be exits 1 with
+`diff: missing value for <flag>`. A flag given twice exits 1 with
+`diff: <flag> given more than once`. `--all-runs=<x>` exits 1 with
+`diff: --all-runs takes no value`. So a mistyped `--model` no longer diffs
+every model, and a valueless `--db` no longer reads the default store.
+`--models ,,` still means no model filter.
 
 ### Provenance in a matrix report
 
