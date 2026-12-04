@@ -138,7 +138,7 @@ export async function reconcileNodeRunsOnce(
   // Part of #519: advisory, so a read failure must never fail the pass.
   let shadowed: ShadowedNodeRunFile[] = [];
   try {
-    shadowed = (opts.listShadowed ?? listShadowedNodeRuns)(dir);
+    shadowed = opts.listShadowed ? opts.listShadowed(dir) : listShadowedNodeRuns(dir);
   } catch {
     // The duplicate report is dropped; the reconcile itself still runs.
   }
