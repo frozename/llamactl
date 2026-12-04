@@ -15,6 +15,7 @@ import {
   subscribeRemote,
 } from "../dispatcher.js";
 import { required } from "../required.js";
+import { modelSourceFlag } from "./_model-source-flags.js";
 import { resolveWorkloadName } from "./_workload-resolve.js";
 
 const USAGE = `Usage: llamactl server <subcommand>
@@ -24,7 +25,10 @@ Subcommands:
       Launch llama-server in the background with the tuned profile
       args (when available), wait for /health=200 up to <timeout>
       seconds (default 60), and record the PID. Everything after \`--\`
-      is forwarded to llama-server as-is. A healthy, unchanged engine is
+      is forwarded to llama-server as-is, except the model-source flags
+      -m/--model, -mu/--model-url, -hf/-hfr/--hf-repo and -dr/--docker-repo
+      (inline = and _ spellings included), which are refused with exit 1
+      before anything is saved or dispatched. A healthy, unchanged engine is
       adopted instead of restarted; \`--restart\` forces a fresh launch.
       When <target> is a rel whose routing stage (catalog stage with
       qualification pin/applied overrides, #518) is experimental or
@@ -350,6 +354,14 @@ async function runStart(args: string[]): Promise<number> {
   if ("help" in parsed) {
     process.stdout.write(USAGE);
     return 0;
+  }
+
+  const override = modelSourceFlag(parsed.extra);
+  if (override !== null) {
+    process.stderr.write(
+      `server start: extra args cannot carry ${override}; llama-server takes its model from <target> (${parsed.target}), the rel the #517 exclusive residency-group gate checks\n`,
+    );
+    return 1;
   }
 
   const resolved = envMod.resolveEnv();

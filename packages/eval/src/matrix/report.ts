@@ -276,6 +276,28 @@ export function renderMarkdownReport(cells: CellRow[], opts: ReportOpts = {}): s
   return sections.join("\n");
 }
 
+// #521: unscored cells in grid order, as [model, workload, reason] triples.
+function csvUnavailableRows(
+  models: string[],
+  workloads: string[],
+  lookup: Map<string, CellRow>,
+): [model: string, workload: string, reason: string][] {
+  const rows: [model: string, workload: string, reason: string][] = [];
+  for (const model of models) {
+    for (const workload of workloads) {
+      const cell = lookup.get(cellKey(model, workload));
+      const reason = cell ? cellUnavailableReason(cell) : null;
+      if (reason !== null) rows.push([model, workload, reason]);
+    }
+  }
+  return rows;
+}
+
+/**
+ * #521: besides the five metric sections, the CSV gives one `unavailable_reason`
+ * row per unscored cell, after the errors rows, with the same reason the
+ * markdown `## Unavailable cells` line carries.
+ */
 export function renderCsvReport(cells: CellRow[], opts: ReportOpts = {}): string {
   const filtered = filteredCells(cells, opts);
   const { models, workloads, lookup } = buildGrid(filtered);
@@ -326,6 +348,9 @@ export function renderCsvReport(cells: CellRow[], opts: ReportOpts = {}): string
         lines.push([section, model, workload, formatter(cell)].map(csvField).join(","));
       }
     }
+  }
+  for (const [model, workload, reason] of csvUnavailableRows(models, workloads, lookup)) {
+    lines.push(["unavailable_reason", model, workload, reason].map(csvField).join(","));
   }
   return lines.join("\n");
 }
