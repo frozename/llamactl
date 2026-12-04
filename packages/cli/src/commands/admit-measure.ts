@@ -101,6 +101,49 @@ function sampleRssMb(pid: number): number | null {
   return Number.isFinite(kb) && kb > 0 ? kb / 1024 : null;
 }
 
+const ADMIT_MEASURE_MODEL_SOURCE_FLAGS: readonly string[] = [
+  "-m",
+  "--model",
+  "-mu",
+  "--model-url",
+  "-hf",
+  "-hfr",
+  "--hf-repo",
+  "-dr",
+  "--docker-repo",
+];
+const ADMIT_MEASURE_MODEL_SOURCE_FLAG_SET = new Set(ADMIT_MEASURE_MODEL_SOURCE_FLAGS);
+
+function modelSourceFlagName(token: string): string {
+  if (!token.startsWith("--")) return token;
+  const equalsIndex = token.indexOf("=");
+  const name = equalsIndex === -1 ? token : token.slice(0, equalsIndex);
+  return name.replaceAll("_", "-");
+}
+
+function modelSourceFlag(args: string[]): string | null {
+  for (const token of args) {
+    const name = modelSourceFlagName(token);
+    if (ADMIT_MEASURE_MODEL_SOURCE_FLAG_SET.has(name)) return name;
+  }
+  return null;
+}
+
+// #517: llama.cpp keeps the last model-source flag, so a ModelRun extraArgs
+// override would launch an artifact the exclusive-group gate never resolved
+// and file its RSS under the wrong model key.
+function modelRunModelSourceRefusal(
+  kind: string | undefined,
+  spec: Record<string, unknown>,
+): string | null {
+  if (kind !== "ModelRun") return null;
+  const override = modelSourceFlag(
+    stripPortHost((spec["extraArgs"] as string[] | undefined) ?? []),
+  );
+  if (override === null) return null;
+  return `admit measure: ModelRun spec.extraArgs cannot carry ${override}; the sandbox llama-server takes its model from spec.target, the artifact the #517 exclusive residency-group gate checks and the measured-memory key names`;
+}
+
 /** Remove --port / -p / --host and their values from an extraArgs list. */
 function stripPortHost(args: string[]): string[] {
   const PAIR_FLAGS = new Set(["--port", "-p", "--host"]);
@@ -213,6 +256,9 @@ function readLaunchConfig(target: string, manifestPath: string): LaunchConfig | 
   let timeoutSecs: number;
   let residencyGroup: string | undefined;
   const modelsDir = process.env["LLAMA_CPP_MODELS"] ?? "";
+
+  const modelSourceRefusal = modelRunModelSourceRefusal(kind, spec);
+  if (modelSourceRefusal !== null) return { error: modelSourceRefusal };
 
   if (kind === "ModelRun") {
     engineKind = "llama.cpp";
