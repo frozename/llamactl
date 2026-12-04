@@ -1633,10 +1633,13 @@ export function buildResidencyPlan(input: {
 }): ResidencyPlan {
   const store = storeWithScope(input.store);
   const applies = input.servingNode !== null && input.servingNode === input.node;
+  const scopeWarnings = nodeRunKnobScopeWarnings(input.node, input.nodeRuns ?? []);
+  const scope = scopeWarnings.length > 0 ? { knobScopeWarnings: scopeWarnings } : {};
 
   if (applies && store.present && "error" in store) {
     const withStore: ResidencyPlan = {
       ...refusal("StoreUnreadable", `residency store unreadable: ${store.error}`, []),
+      ...scope,
       store,
     };
     return withStore;
@@ -1665,17 +1668,23 @@ export function buildResidencyPlan(input: {
     ...(lastSwitchAtMs !== undefined ? { lastSwitchAtMs } : {}),
   });
   if (!built.ok)
-    return refusal(built.reason, `residency plan refused: ${built.reason}`, built.workloads);
+    return {
+      ...refusal(built.reason, `residency plan refused: ${built.reason}`, built.workloads),
+      ...scope,
+    };
   const counted = (w: PlannerWorkload): boolean =>
     isOccupyingResidencyState(w.state) ||
     (w.state === "downloaded" && w.disabled !== true && w.profiles.includes(input.to));
   const unknownMemoryWorkloads = unknownMemoryWorkloadsOf(built.request.workloads, counted);
   if (unknownMemoryWorkloads.length > 0)
-    return refusal(
-      "UnknownMemory",
-      `${String(unknownMemoryWorkloads.length)} counted workload(s) have unknown memory`,
-      unknownMemoryWorkloads,
-    );
+    return {
+      ...refusal(
+        "UnknownMemory",
+        `${String(unknownMemoryWorkloads.length)} counted workload(s) have unknown memory`,
+        unknownMemoryWorkloads,
+      ),
+      ...scope,
+    };
   // The planner's checkInvalidMemory validates all workloads, so an uncounted
   // workload with unknown memory is charged 0 rather than refused: it is
   // neither retained nor loaded by this switch. An occupying workload with no
@@ -1696,19 +1705,19 @@ export function buildResidencyPlan(input: {
     resolvedPolicy.minResidencySeconds,
     plan,
   );
-  if (lifecycleRefusal !== null) return { ...lifecycleRefusal, store };
+  if (lifecycleRefusal !== null) return { ...lifecycleRefusal, ...scope, store };
 
   // Part of #519: router.ts residencyPlanFor selects the NodeRun by
   // metadata.name === node and passes its declared memoryGiB as budgetGiB
   // with source "noderun", so the text equals nodeRunInertKnobWarnings(nodeRun).
-  // The warning travels with `budget`, so refusal() paths carry neither.
+  // Only inert warnings need the budget; knob-scope warnings accompany every
+  // result, as in residencyEvictIdle.
   const inertWarnings = inertKnobWarningsForPlan(
     input.node,
     input.budgetSource,
     input.budgetGiB,
     input.residency,
   );
-  const scopeWarnings = nodeRunKnobScopeWarnings(input.node, input.nodeRuns ?? []);
   return {
     ...plan,
     dryRun: true,
@@ -1716,7 +1725,7 @@ export function buildResidencyPlan(input: {
     storeAppliesToNode: applies,
     servingNode: input.servingNode,
     budget: { memoryGiB: input.budgetGiB, source: input.budgetSource },
-    ...(scopeWarnings.length > 0 ? { knobScopeWarnings: scopeWarnings } : {}),
+    ...scope,
     ...(inertWarnings.length > 0 ? { inertKnobWarnings: inertWarnings } : {}),
     store,
   };
