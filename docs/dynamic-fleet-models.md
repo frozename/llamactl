@@ -217,6 +217,14 @@ On success `writeCuratedEntry` appends one row to
 prints `Added curated entry to <file>`, `  id=<id>` and `  model=<rel>` on
 stdout, and the command exits 0.
 
+When the added rel's routing stage (`catalogQualificationStages`: the
+catalog stage with qualification pin/applied overrides, #518) is
+experimental or degraded, a fourth line `  qualification=<stage>`
+follows. An experimental rel is served only on an exact model pin, and a
+degraded one is served but ranked behind healthy routes. The line is a
+signal only and never changes routing, the written row or the exit code.
+A refused add prints nothing on stdout.
+
 ### Reading candidate rows with `catalog list` and `catalog status`
 
 `llamactl catalog list [all|builtin|custom] [--json|--tsv]` (the USAGE in
