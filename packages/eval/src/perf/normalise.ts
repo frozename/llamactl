@@ -33,6 +33,10 @@ function positiveRate(value: number | null): number | null {
   return value !== null && value > 0 ? value : null;
 }
 
+function isTokenCount(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
 export function normaliseAcceptance(payload: unknown): MetricValue {
   const root = asRecord(payload);
   const timings = asRecord(root?.["timings"]);
@@ -47,24 +51,41 @@ export function normaliseAcceptance(payload: unknown): MetricValue {
   // (usage.kapitsa.draft_tokens / draft_tokens_accepted) is assumed to
   // mirror the Gufo shape — also undocumented. Unknown shapes count as
   // unavailable. ASSUMPTION: an engine-reported ratio above 1 is impossible
-  // and is recorded as unavailable, never clamped to 1.
+  // and is recorded as unavailable, never clamped to 1. A partial or
+  // malformed source is skipped for later sources; when none yields a ratio,
+  // the first such problem is the reason. A later source that reports zero
+  // drafted tokens or a ratio above 1 still returns at once.
   const sources: readonly (readonly [number | null, number | null])[] = [
     [finiteNumber(timings?.["draft_n"]), finiteNumber(timings?.["draft_n_accepted"])],
     [finiteNumber(usage?.["draft_tokens"]), finiteNumber(usage?.["draft_tokens_accepted"])],
     [finiteNumber(gufo?.["draft_tokens"]), finiteNumber(gufo?.["draft_tokens_accepted"])],
     [finiteNumber(kapitsa?.["draft_tokens"]), finiteNumber(kapitsa?.["draft_tokens_accepted"])],
   ];
-  for (const [draft, accepted] of sources) {
-    if (draft === null) continue;
+  const reported = sources.filter(
+    (source): source is readonly [number, number | null] => source[0] !== null,
+  );
+  let firstProblem: string | undefined;
+  for (const [draft, accepted] of reported) {
     if (draft === 0) return unavailableMetric("no draft tokens proposed");
-    if (accepted === null || draft < 0 || accepted < 0) continue;
+    if (!isTokenCount(draft)) {
+      firstProblem ??= `engine reported ${String(draft)} drafted tokens; a drafted token count must be a non-negative integer`;
+      continue;
+    }
+    if (accepted === null) {
+      firstProblem ??= `engine reported ${String(draft)} drafted tokens but no accepted draft token count`;
+      continue;
+    }
+    if (!isTokenCount(accepted)) {
+      firstProblem ??= `engine reported ${String(accepted)} accepted draft tokens of ${String(draft)} drafted; an accepted draft token count must be a non-negative integer`;
+      continue;
+    }
     if (accepted > draft)
       return unavailableMetric(
         `engine reported ${String(accepted)} accepted draft tokens of ${String(draft)} drafted; acceptance cannot exceed 1`,
       );
     return okMetric(accepted / draft);
   }
-  return unavailableMetric("engine reports no draft acceptance");
+  return unavailableMetric(firstProblem ?? "engine reports no draft acceptance");
 }
 
 export function normaliseDecodeTps(payload: unknown): MetricValue {

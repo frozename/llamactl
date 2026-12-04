@@ -1911,6 +1911,16 @@ async function runGetNodeRuns(json: boolean): Promise<number> {
       `${pad(r.name, nameW)}  ${pad(r.node, nodeW)}  ${pad(r.phase, phaseW)}  ${r.infra}\n`,
     );
   }
+  // Part of #519: advisory only, never refuses; --json stays the raw manifest array.
+  for (const m of manifests) {
+    const scope = noderunSchema.nodeRunKnobScopeMismatch(m);
+    if (scope !== null) {
+      process.stdout.write(`warning: ${scope}\n`);
+    }
+    for (const w of noderunSchema.nodeRunInertKnobWarnings(m)) {
+      process.stdout.write(`warning: ${w}\n`);
+    }
+  }
   return 0;
 }
 
