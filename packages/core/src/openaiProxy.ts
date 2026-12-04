@@ -18,6 +18,7 @@ import { translateOpenAIResponse } from "./anthropic/translateResponse.js";
 import { translateOpenAIStreamToAnthropic } from "./anthropic/translateStream.js";
 import { boundaryNaiveBytePrefixSha, canonicalRequestSha } from "./cache-identity/canonical.js";
 import { listCatalog } from "./catalog.js";
+import { defaultConfigPath } from "./config/kubeconfig.js";
 import { listPeers, type PeerNode } from "./config/peers.js";
 import { LOCAL_NODE_NAME } from "./config/schema.js";
 import { ctxForModel } from "./ctx.js";
@@ -267,16 +268,76 @@ function createdAtForRoute(route: workloadRuntime.ClusterRoute, resolved: Resolv
   return 0;
 }
 
+type RouteDiscoveryReason =
+  | "local_runtime_unreadable"
+  | "peer_config_unreadable"
+  | "peer_snapshots_unavailable";
+
+export class RouteDiscoveryUnavailable extends Error {
+  constructor(readonly reason: RouteDiscoveryReason) {
+    super("Route discovery unavailable");
+  }
+}
+
+function proxyPeerSnapshots(): ReadonlyMap<string, workloadRuntime.PeerSnapshot> {
+  return clusterRoutingOverrideForTests?.peerSnapshots ?? productionPeerSnapshots;
+}
+
+let knownPeerConfigPath: string | undefined;
+
+function configuredProxyPeers(): PeerNode[] {
+  if (clusterRoutingOverrideForTests?.clusterPeers !== undefined) {
+    return clusterRoutingOverrideForTests.clusterPeers;
+  }
+  const path = defaultConfigPath();
+  try {
+    const peers = listPeers({ requireConfig: true });
+    if (peers.length > 0) knownPeerConfigPath = path;
+    else if (knownPeerConfigPath === path) knownPeerConfigPath = undefined;
+    return peers;
+  } catch (error) {
+    // A standalone agent does not require kubeconfig. Published snapshots
+    // alone do not establish that this process read from this config path.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" && knownPeerConfigPath !== path) {
+      return [];
+    }
+    throw new RouteDiscoveryUnavailable("peer_config_unreadable");
+  }
+}
+
 function listRoutesForProxy(resolved: ResolvedEnv): workloadRuntime.ClusterRoute[] {
-  const localRoutes = workloadRuntime.listLocalRoutes(resolved);
-  const peers = clusterRoutingOverrideForTests?.clusterPeers ?? listPeers();
-  const clusterConfig = {
-    peers,
-  };
-  const peerSnapshots = clusterRoutingOverrideForTests?.peerSnapshots ?? productionPeerSnapshots;
-  return workloadRuntime.listClusterRoutes(localRoutes, peerSnapshots, clusterConfig, Date.now(), {
-    stageByModel: workloadRuntime.catalogQualificationStages(resolved),
-  });
+  let localRoutes: workloadRuntime.LocalRoute[];
+  try {
+    localRoutes = workloadRuntime.listLocalRoutes(resolved);
+  } catch {
+    throw new RouteDiscoveryUnavailable("local_runtime_unreadable");
+  }
+  return workloadRuntime.listClusterRoutes(
+    localRoutes,
+    proxyPeerSnapshots(),
+    { peers: configuredProxyPeers() },
+    Date.now(),
+    { stageByModel: workloadRuntime.catalogQualificationStages(resolved) },
+  );
+}
+
+/** Called only when the serving catalog is empty. */
+export function checkEmptyServingCatalog(): void {
+  const peers = configuredProxyPeers();
+  if (peers.length === 0) return;
+  const snapshots = proxyPeerSnapshots();
+  const now = Date.now();
+  if (
+    peers.every((peer) => {
+      const snapshot = snapshots.get(peer.id);
+      return (
+        snapshot?.pressure !== "NORMAL" ||
+        now - snapshot.fetchedAt > workloadRuntime.PEER_ROUTE_STALE_MS
+      );
+    })
+  ) {
+    throw new RouteDiscoveryUnavailable("peer_snapshots_unavailable");
+  }
 }
 
 /**
@@ -527,8 +588,11 @@ function workloadRuntimeCacheSignature(resolved: ResolvedEnv): string {
       parts.push(entry.name, statMtimeNs(dir));
       for (const file of WORKLOAD_STATE_FILES) parts.push(statMtimeNs(join(dir, file)));
     }
-  } catch {
-    // workloads root missing/unreadable — signature is just the root stat.
+  } catch (error) {
+    // A cached route cannot vouch for an inventory we can no longer read.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw new RouteDiscoveryUnavailable("local_runtime_unreadable");
+    }
   }
   // #518: catalog qualification join — editing the custom catalog must
   // invalidate the route/models caches without a workload restart.
@@ -537,21 +601,35 @@ function workloadRuntimeCacheSignature(resolved: ResolvedEnv): string {
   // invalidate the route/models caches without a workload restart. Same
   // resolver catalogQualificationStages reads, so the stat tracks that file.
   parts.push(statMtimeNs(qualificationOverridesFileFor(resolved)));
+  const peerConfig = defaultConfigPath();
+  parts.push(peerConfig, statMtimeNs(peerConfig));
   return parts.join("|");
 }
 
-let modelsResponseCache: { sig: string; response: OpenAIModelListResponse } | null = null;
+function nextPeerExpiry(now: number): number {
+  let expiresAt = Number.POSITIVE_INFINITY;
+  for (const snapshot of proxyPeerSnapshots().values()) {
+    const expiry = snapshot.fetchedAt + workloadRuntime.PEER_ROUTE_STALE_MS + 1;
+    if (expiry > now) expiresAt = Math.min(expiresAt, expiry);
+  }
+  return expiresAt;
+}
+
+let modelsResponseCache: {
+  sig: string;
+  expiresAt: number;
+  response: OpenAIModelListResponse;
+} | null = null;
 
 function getCachedModelsResponse(resolved: ResolvedEnv): OpenAIModelListResponse {
-  try {
-    const sig = workloadRuntimeCacheSignature(resolved);
-    if (modelsResponseCache?.sig === sig) return modelsResponseCache.response;
-    const response = buildListOpenAIModels(resolved);
-    modelsResponseCache = { sig, response };
-    return response;
-  } catch {
-    return buildListOpenAIModels(resolved);
+  const sig = workloadRuntimeCacheSignature(resolved);
+  const now = Date.now();
+  if (modelsResponseCache?.sig === sig && now < modelsResponseCache.expiresAt) {
+    return modelsResponseCache.response;
   }
+  const response = buildListOpenAIModels(resolved);
+  modelsResponseCache = { sig, response, expiresAt: nextPeerExpiry(now) };
+  return response;
 }
 
 function isJsonContentType(contentType: string | null): boolean {
@@ -763,7 +841,7 @@ type ProxyContext = {
   sessionAffinity?: (workload: string) => boolean;
 };
 
-let routeMapCache: { sig: string; map: RouteMap } | null = null;
+let routeMapCache: { sig: string; expiresAt: number; map: RouteMap } | null = null;
 let routeMapBuildCount = 0;
 // #280 DF-07: serving-readiness verdict cache for chat routing. Keyed
 // `${workload}\0${host}\0${port}\0${pid}\0${path}` so a restart (new pid)
@@ -1219,15 +1297,12 @@ function buildRouteMap(resolved: ResolvedEnv): RouteMap {
 }
 
 function getRouteMap(resolved: ResolvedEnv): RouteMap {
-  try {
-    const sig = workloadRuntimeCacheSignature(resolved);
-    if (routeMapCache?.sig === sig) return routeMapCache.map;
-    const map = buildRouteMap(resolved);
-    routeMapCache = { sig, map };
-    return map;
-  } catch {
-    return buildRouteMap(resolved);
-  }
+  const sig = workloadRuntimeCacheSignature(resolved);
+  const now = Date.now();
+  if (routeMapCache?.sig === sig && now < routeMapCache.expiresAt) return routeMapCache.map;
+  const map = buildRouteMap(resolved);
+  routeMapCache = { sig, map, expiresAt: nextPeerExpiry(now) };
+  return map;
 }
 
 export function __resetOpenAIProxyRouteMapCacheForTests(): void {
@@ -1235,6 +1310,7 @@ export function __resetOpenAIProxyRouteMapCacheForTests(): void {
   modelsResponseCache = null;
   routeMapBuildCount = 0;
   clusterRoutingOverrideForTests = null;
+  knownPeerConfigPath = undefined;
   declaredModelSource = null;
   declaredModelSourceSignature = null;
   declaredBindingCache = null;
@@ -3040,6 +3116,18 @@ export function declaredModelBinding(
   return byId.get(model);
 }
 
+function peerDenialEntry(model: string, ownerNodeId: string, known: boolean): DeclaredModelEntryV1 {
+  return {
+    id: model,
+    workload: "peer-declaration-history",
+    kind: "ModelRun",
+    ownerNodeId,
+    state: known ? "cold" : "unavailable",
+    autoLoadEligible: false,
+    reason: known ? "peer-owner-unverified" : "peer-owner-history-overflow",
+  };
+}
+
 /** Historic peer evidence fences fallback only after selection finds no serving route. */
 export function retainedPeerDeclaration(
   model: string,
@@ -3050,17 +3138,33 @@ export function retainedPeerDeclaration(
     if (ownerNodeId === nodeId || ownerNodeId === LOCAL_NODE_NAME || declaredDenials === undefined)
       continue;
     const known = declaredDenials.aliases.has(model);
-    if (known || declaredDenials.saturated) {
-      return {
-        id: model,
-        workload: "peer-declaration-history",
-        kind: "ModelRun",
-        ownerNodeId,
-        state: known ? "cold" : "unavailable",
-        autoLoadEligible: false,
-        reason: known ? "peer-owner-unverified" : "peer-owner-history-overflow",
-      };
+    if (known || declaredDenials.saturated) return peerDenialEntry(model, ownerNodeId, known);
+  }
+  return undefined;
+}
+
+function expiredLegacyPeerAlias(
+  model: string,
+  resolved: ResolvedEnv,
+): DeclaredModelEntryV1 | undefined {
+  const now = Date.now();
+  for (const [ownerNodeId, snapshot] of proxyPeerSnapshots()) {
+    if (
+      ownerNodeId === LOCAL_NODE_NAME ||
+      now - snapshot.fetchedAt <= workloadRuntime.PEER_ROUTE_STALE_MS
+    ) {
+      continue;
     }
+    const advertised = snapshot.workloads.find((row) => row.modelId === model);
+    if (advertised === undefined) continue;
+    if (
+      defaultTargetModelIds(resolved).has(model) &&
+      (isExperimentalRoute(advertised) ||
+        workloadRuntime.catalogQualificationStages(resolved).get(model) === "experimental")
+    ) {
+      continue;
+    }
+    return peerDenialEntry(model, ownerNodeId, true);
   }
   return undefined;
 }
@@ -3305,7 +3409,8 @@ async function applyBodyModelRoute(
     clearServingWarming(model);
     return context;
   }
-  const peerDenial = retainedPeerDeclaration(model);
+  const peerDenial =
+    retainedPeerDeclaration(model) ?? expiredLegacyPeerAlias(model, context.resolved);
   if (peerDenial !== undefined) return declaredNotLoadedResponse(model, peerDenial, bodyText);
   if (outcome === null) return routeMissResponse(context, model);
   // A withdrawn default ModelRun may itself be the engine behind the fallback.
