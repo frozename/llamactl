@@ -21,6 +21,7 @@ import { Database, type SQLQueryBindings } from "bun:sqlite";
 import type { MetricValue } from "./types.js";
 
 import { existsSync } from "../safe-fs.js";
+import { unscoredCellReason } from "./cell-unavailable-reason.js";
 import { mdCell } from "./md-cell.js";
 
 export interface DiffArgs {
@@ -42,6 +43,8 @@ export interface Cell {
   latency_p50_ms: number;
   errors: number;
   started_at: string;
+  // #521: set by loadCells only for an unscored cell (n_rows <= 0)
+  unavailable_reason?: string;
 }
 
 const MATRIX_DIFF_VALUED_FLAGS = new Set(["--db", "--models", "--workloads", "--format"]);
@@ -132,12 +135,24 @@ export function parseArgs(argv: string[]): DiffArgs {
   };
 }
 
+// #521: per_class_metrics_json is read to explain an unscored cell; it stays a
+// query column and never reaches Cell.
+function toDiffCell(row: Cell & { per_class_metrics_json: string }): Cell {
+  const { per_class_metrics_json, ...cell } = row;
+  const reason = unscoredCellReason({
+    n_rows: row.n_rows,
+    per_class_metrics_json,
+  });
+  return { ...cell, ...(reason !== null ? { unavailable_reason: reason } : {}) };
+}
+
 export function loadCells(
   db: Database,
   args: Pick<DiffArgs, "models" | "workloads" | "allRuns">,
 ): Cell[] {
   let sql = `SELECT run_id, model_name, workload_name, n_rows, primary_metric_name,
-                    primary_metric_value, throughput_tps, latency_p50_ms, errors, started_at
+                    primary_metric_value, throughput_tps, latency_p50_ms, errors, started_at,
+                    per_class_metrics_json
              FROM matrix_runs`;
   const conditions: string[] = [];
   const params: SQLQueryBindings[] = [];
@@ -151,7 +166,9 @@ export function loadCells(
   }
   if (conditions.length > 0) sql += " WHERE " + conditions.join(" AND ");
   sql += " ORDER BY started_at DESC";
-  const all = db.query(sql).all(...params) as Cell[];
+  const all = (db.query(sql).all(...params) as (Cell & { per_class_metrics_json: string })[]).map(
+    toDiffCell,
+  );
 
   if (args.allRuns) return all;
 
@@ -209,7 +226,8 @@ export function formatMetric(metric: MetricValue, digits: number): string {
   return fmt(metric.value, digits);
 }
 
-// #521: cells with n_rows <= 0 render "unavailable" after the scored row.
+// #521: unscored cells render "unavailable" after the scored rows of their
+// workload and are listed with their reason after the table.
 export function renderMd(cells: Cell[]): string {
   const sorted = [...cells].sort((a, b) => {
     const wl = a.workload_name.localeCompare(b.workload_name);
@@ -244,6 +262,15 @@ export function renderMd(cells: Cell[]): string {
         String(c.errors),
       ].join(" | ")} |`,
     );
+  }
+  const unscored = sorted.filter((c) => c.n_rows <= 0);
+  if (unscored.length > 0) {
+    lines.push("", "Unavailable cells:");
+    for (const c of unscored) {
+      lines.push(
+        `- ${mdCell(c.model_name)} / ${mdCell(c.workload_name)}: ${mdCell(c.unavailable_reason ?? "no rows scored")}`,
+      );
+    }
   }
   return lines.join("\n") + "\n";
 }
