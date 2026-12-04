@@ -2377,7 +2377,19 @@ has already streamed by then. The bulk form prints nothing on stdout without
 `--json`, and with `--json` it always prints `{repo, target, code}`. With
 `--json`, a successful `pull file` or `pull candidate` prints the pull result
 plus a `tune` key — `{ ...result, tune }` — and `tune` is `null` under
-`--no-tune`.
+`--no-tune`; the JSON also carries `qualificationStage` for an experimental or
+degraded rel as described below.
+
+Part of #518: `pull file` and `pull candidate` look up the rel the pull
+reports, verbatim, through `catalogQualificationStages`
+(`packages/core/src/workloadRuntime.ts`): catalog stage, then `applied`, then
+`pin` rows. For an experimental or degraded rel, text output prints
+`qualification=<stage>` right after the `Pulled <rel>` line and before the tune
+summary, and `--json` adds `qualificationStage` next to `tune`. Other stages,
+failed pulls and candidate errors are unchanged. The stage is read from this
+machine's catalog and overrides file even with `--node`, and the signal never
+changes the pull, the auto-tune or the exit code. The bulk form is never
+flagged, since it reports no rel.
 
 Child output never lands on stdout: `forwardStream`
 (`packages/cli/src/commands/pull.ts`) writes the `$ hf download ...` start
