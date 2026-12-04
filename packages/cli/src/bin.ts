@@ -147,11 +147,25 @@ Declarative workloads (Kubernetes-style):
   llamactl residency status --node <name>     Read-only residency status
       [--json]                                (policy, budget, store; never wakes a model)
   llamactl residency plan --node <name>       Read-only dry-run profile switch
-  llamactl residency load <workload> --node <name>     Preview a managed load
-  llamactl residency unload <workload> --node <name>   Preview a managed unload
       --to <profile> [--from <profile>] [--json]  (victims, replacements, budget; never mutates)
   llamactl residency profiles --node <name>   Read-only declared residency profiles
       [--json]                                (--to targets, members; never mutates)
+  llamactl residency apply-profile --node <name> --to <profile>  Profile switch (dry-run by default)
+      [--from <profile>] [--managed] [--execute --yes] [--json]
+  llamactl residency load <workload> --node <name>     Preview a managed load
+      [--execute --yes] [--json]              (--execute --yes runs it on the owner)
+  llamactl residency unload <workload> --node <name>   Preview a managed unload
+      [--wait-seconds <1-60>] [--execute --yes] [--json]
+  llamactl residency cancel-operation <operationId>    Abort an in-flight profile switch
+      --yes|--dry-run [--node <name>] [--json]
+  llamactl residency force-unload <workload>  Revoke leases, then stop (operator override)
+      --reason <text> --yes|--dry-run [--node <name>] [--json]
+  llamactl residency evict-idle --node <name> Idle eviction (dry by default)
+      [--yes] [--json]
+  llamactl residency release-idle <workload>  Clear a durable idle hold
+      [--json]
+  llamactl residency release-session <sessionId>   Release one session binding
+      --yes|--dry-run [--force] [--node <name>] [--json]
   llamactl qualification <list|status|propose|apply|unapply|pin|unpin|freeze|unfreeze>  Node-local qualification overrides and proposals
   llamactl enable <workload>                  Flip spec.enabled=true and
                                               re-apply the manifest.
