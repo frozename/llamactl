@@ -4157,6 +4157,18 @@ numeric fields (verify `packages/eval/src/matrix/diff.ts`).
 Without `--all-runs` the diff keeps the latest cell per model and
 workload by `started_at`, scored or not.
 
+The markdown diff also says why each cell is unavailable: after the
+table it adds an `Unavailable cells:` block with one `- <model> /
+<workload>: <reason>` line per unscored cell, in table order, and omits
+the block when every cell scored. The reason uses the same text as the
+report's `cellUnavailableReason`, computed by `unscoredCellReason`
+(verify `packages/eval/src/matrix/cell-unavailable-reason.ts`), for
+example `no rows scored (model boot failed: <first line of the boot
+error>)` (verify `loadCells` and `renderMd`,
+`packages/eval/src/matrix/diff.ts`). `--format json` carries the same
+text as `unavailable_reason` on an unscored cell and omits the key on a
+scored one. The diff CSV has no reason column.
+
 ### Matrix diff flag refusals
 
 `bun packages/eval/src/matrix/diff.ts` takes `--db`, `--models`,
