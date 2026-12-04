@@ -14,6 +14,23 @@ const DRAFT_MODEL_PATH_FLAGS: ReadonlySet<string> = new Set([
   "--dspark",
 ]);
 
+// Part of #517. The exclusive residency-group gate admits a ModelHost on
+// hostedModels[0].rel, and llama.cpp keeps the last model source it is handed, so one of
+// these flags in extraArgs would load an artifact the gate never resolved under that
+// group's lease. Draft-model flags (-md/--model-draft/--spec-draft-model/--dspark,
+// -hfd/--hf-repo-draft), -hff, --mmproj and --lora stay legal.
+const LLAMACPP_MODEL_SOURCE_FLAGS: ReadonlySet<string> = new Set([
+  "-m",
+  "--model",
+  "-mu",
+  "--model-url",
+  "-hf",
+  "-hfr",
+  "--hf-repo",
+  "-dr",
+  "--docker-repo",
+]);
+
 const IDLE_SLEEP_FLAG = "--sleep-idle-seconds";
 
 export function hasUnmanagedLlamacppIdleSleep(args: readonly string[]): boolean {
@@ -33,6 +50,18 @@ export function hasDraftModelPathArg(args: readonly string[]): boolean {
     const [flag = ""] = token.split("=", 1);
     return DRAFT_MODEL_PATH_FLAGS.has(flag);
   });
+}
+
+// Exact names only, never a prefix, so the draft flags above cannot match. Any token may
+// carry its value inline (`-m=x`), and llama.cpp folds `_` into `-` for long options.
+function llamacppModelSourceFlag(args: readonly string[]): string | null {
+  for (const token of args) {
+    const eq = token.indexOf("=");
+    const raw = eq === -1 ? token : token.slice(0, eq);
+    const name = raw.startsWith("--") ? raw.replaceAll("_", "-") : raw;
+    if (LLAMACPP_MODEL_SOURCE_FLAGS.has(name)) return name;
+  }
+  return null;
 }
 
 // Absolute draft paths pass through on purpose, matching the issue's "relative" wording.
@@ -107,6 +136,13 @@ export const llamacppEngine: EngineAdapter = {
     }
     if (!Array.isArray(spec.hostedModels) || spec.hostedModels.length !== 1) {
       return { ok: false, error: "hostedModels must have exactly one entry" };
+    }
+    const override = llamacppModelSourceFlag(spec.extraArgs);
+    if (override !== null) {
+      return {
+        ok: false,
+        error: `llamacpp extraArgs cannot carry ${override}; llama-server takes its model from hostedModels[0].rel, the rel the #517 exclusive residency-group gate checks`,
+      };
     }
     return { ok: true };
   },
