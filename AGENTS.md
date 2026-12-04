@@ -333,7 +333,8 @@ bun run build:agent         # current platform
 bun run build:agent:all     # all four supported platforms
 ```
 
-Both call `llamactl artifacts build-agent` under the hood. The
+Both call `llamactl artifacts build-agent` under the hood, which
+refuses a Bun older than 1.4.3 (the CI pin; see `docs/releases.md`). The
 binary lands at
 `$DEV_STORAGE/artifacts/agent/<platform>/llamactl-agent` (or
 `$LLAMACTL_ARTIFACTS_DIR` / `~/.llamactl/artifacts` depending on
