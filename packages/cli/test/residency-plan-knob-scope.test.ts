@@ -51,6 +51,15 @@ const COOLDOWN_PLAN = {
   store: STORE,
 };
 
+const NOT_OPTED_IN_PLAN = {
+  ok: false,
+  reason: "NotOptedIn",
+  detail: "residency plan refused: NotOptedIn",
+  workloads: [],
+  retryAfterMs: null,
+  steps: [],
+};
+
 function row(label: string, value: string): string {
   return label.padEnd(14) + value;
 }
@@ -96,8 +105,32 @@ describe("residency plan knob-scope warnings (#519)", () => {
     expect(lines[budgetIndex + 1]).toBe(row("Warning:", "scope-a"));
   });
 
+  test("C3: a pre-sizing refusal renders knob-scope warnings directly after Mode", () => {
+    const lines = renderPlan(
+      planWithWarnings(NOT_OPTED_IN_PLAN, { knobScopeWarnings: ["scope-a", "scope-b"] }),
+    );
+    const modeIndex = lines.indexOf(
+      row("Mode:", "dry-run (no starts, stops, loads or store writes)"),
+    );
+    const resultIndex = lines.indexOf(row("Result:", "refused (NotOptedIn)"));
+
+    expect(modeIndex).toBeGreaterThanOrEqual(0);
+    expect(resultIndex).toBeGreaterThan(modeIndex);
+    expect(lines.slice(modeIndex + 1, resultIndex)).toEqual([
+      row("Warning:", "scope-a"),
+      row("Warning:", "scope-b"),
+    ]);
+    expect(lines.some((line) => line.startsWith("Budget:"))).toBe(false);
+  });
+
   test("G: a plan without knobScopeWarnings renders no Warning rows", () => {
     const lines = renderPlan(OK_PLAN as unknown as PlanPayload);
+
+    expect(lines.some((line) => line.startsWith("Warning:"))).toBe(false);
+  });
+
+  test("G2: a pre-sizing refusal without knobScopeWarnings renders no Warning rows", () => {
+    const lines = renderPlan(NOT_OPTED_IN_PLAN as unknown as PlanPayload);
 
     expect(lines.some((line) => line.startsWith("Warning:"))).toBe(false);
   });

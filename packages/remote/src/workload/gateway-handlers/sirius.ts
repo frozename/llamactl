@@ -12,6 +12,7 @@ import {
   readGatewayCatalog,
   updateGatewayCatalog,
 } from "../gateway-catalog/index.js";
+import { readReloadErrorPreview, releaseReloadReply } from "./reload-reply.js";
 
 /**
  * Sirius gateway handler.
@@ -26,7 +27,8 @@ import {
  *      needs to `llamactl sirius add-provider` first).
  *   2. POST <node.cloud.baseUrl>/providers/reload with bearer auth.
  *      2xx → Running, endpoint=<baseUrl>, Applied=True.
- *      non-2xx → Failed + SiriusReloadFailed with response preview.
+ *      non-2xx → Failed + SiriusReloadFailed with a preview read from at
+ *      most the first 4 KiB of the reply.
  *      Network error → Failed + SiriusReloadFailed with the error text.
  *
  * llamactl does not rewrite sirius-providers.yaml here — sirius's
@@ -238,7 +240,7 @@ async function performSiriusReload(
       body: JSON.stringify({ source: "llamactl-workload", name: opts.manifest.metadata.name }),
     });
     if (!res.ok) {
-      const body = (await res.text().catch(() => "")).slice(0, 500);
+      const body = await readReloadErrorPreview(res);
       return failure(
         opts,
         "SiriusReloadFailed",
@@ -246,6 +248,7 @@ async function performSiriusReload(
         now,
       );
     }
+    await releaseReloadReply(res);
   } catch (err) {
     return failure(
       opts,
