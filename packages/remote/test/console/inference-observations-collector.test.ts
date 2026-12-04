@@ -1002,3 +1002,73 @@ test("passes the observed-models override or runtime-root default to the reader"
     { override, defaultFile },
   ]);
 });
+
+// Part of #557
+test("W1: libosmos capacity refuses a workload dir symlinked to another workload's dir", async () => {
+  useTempRuntime();
+  writeOsmosConfig("osmos-dir-owner", osmosConfig({ max_context: 32768, parallel: 3 }));
+  symlinkSync(
+    join(fixture.runtimeRoot, "osmos-dir-owner"),
+    join(fixture.runtimeRoot, "osmos-dir-borrower"),
+  );
+  fixture.routes = [libosmosRoute("osmos-dir-owner"), libosmosRoute("osmos-dir-borrower")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-dir-borrower").capacity).toBeNull();
+  expect(requireWorkload(observations, "osmos-dir-owner").capacity).toEqual({
+    slots: 3,
+    context: 32768,
+  });
+});
+
+test("W2: libosmos capacity refuses a workload dir symlinked into a subdirectory of another workload", async () => {
+  useTempRuntime();
+  const nestedHome = join(fixture.runtimeRoot, "osmos-nest-host", "nested", ".osmos");
+  mkdirSync(nestedHome, { recursive: true });
+  writeFileSync(join(nestedHome, "osmos.json"), osmosConfig({ max_context: 65536, parallel: 2 }));
+  symlinkSync(
+    join(fixture.runtimeRoot, "osmos-nest-host", "nested"),
+    join(fixture.runtimeRoot, "osmos-nest-link"),
+  );
+  fixture.routes = [libosmosRoute("osmos-nest-link")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-nest-link").capacity).toBeNull();
+});
+
+test("W3: a symlinked workload dir falls back to the HTTP slots capacity", async () => {
+  useTempRuntime();
+  writeOsmosConfig("osmos-dir-owner", osmosConfig({ max_context: 65536, parallel: 2 }));
+  symlinkSync(
+    join(fixture.runtimeRoot, "osmos-dir-owner"),
+    join(fixture.runtimeRoot, "osmos-dir-borrower"),
+  );
+  fixture.slots = { available: true, slots: slotFixture(4) };
+  fixture.routes = [libosmosRoute("osmos-dir-borrower")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-dir-borrower").capacity).toEqual({
+    slots: 4,
+    context: 4096,
+  });
+});
+
+test("W4: a workloads root that is itself a symlink still reads a real workload's osmos.json", async () => {
+  const root = useTempRuntime();
+  const realRoot = join(root, "real-workloads");
+  mkdirSync(realRoot, { recursive: true });
+  symlinkSync(realRoot, join(root, "linked-workloads"));
+  fixture.runtimeRoot = join(root, "linked-workloads");
+  writeOsmosConfig("osmos-rooted", osmosConfig({ max_context: 65536, parallel: 2 }));
+  fixture.routes = [libosmosRoute("osmos-rooted")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-rooted").capacity).toEqual({
+    slots: 2,
+    context: 65536,
+  });
+});
