@@ -461,7 +461,7 @@ export function createCompletionTelemetryAccumulator(
 ): CompletionTelemetryAccumulator {
   const context: CompletionTelemetryContext = {
     ...ctx,
-    reasoning: ctx.reasoning === undefined ? undefined : { ...ctx.reasoning },
+    ...(ctx.reasoning === undefined ? {} : { reasoning: { ...ctx.reasoning } }),
   };
   let usage: Record<string, unknown> | null = null;
   let timings: Record<string, unknown> | null = null;
@@ -486,9 +486,10 @@ export function createCompletionTelemetryAccumulator(
       if (usage !== null) payload["usage"] = usage;
       if (timings !== null) payload["timings"] = timings;
       if (finishReason !== null) payload["choices"] = [{ finish_reason: finishReason }];
+      const effectiveAbort = abort ?? context.aborted;
       return normaliseCompletionTelemetry(payload, {
         ...context,
-        aborted: abort ?? context.aborted,
+        ...(effectiveAbort === undefined ? {} : { aborted: effectiveAbort }),
       });
     },
   };
