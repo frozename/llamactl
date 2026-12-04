@@ -231,11 +231,17 @@ function budgetError(value: string | undefined): string | null {
     : '--budget value must be a positive decimal number of GiB (e.g. 80 or 80.5) or "auto"';
 }
 
+// normalize keeps a trailing separator, so "sub/../" is "./": the models dir
+// itself, which resolveAssetPath refuses at launch once the prior host is reaped.
 function assetFlagError(flag: string, value: string | undefined): string | null {
   if (value === undefined) return null;
   if (value.trim() === "") return `${flag} must not be empty`;
   if (isAbsolute(value)) return null;
-  const lexical = normalize(value);
+  const normalized = normalize(value);
+  const lexical =
+    normalized.length > 1 && normalized.endsWith(sep)
+      ? normalized.slice(0, -sep.length)
+      : normalized;
   if (lexical === "." || lexical === ".." || lexical.startsWith(`..${sep}`)) {
     return `${flag} path escapes models dir: ${value}`;
   }
@@ -580,6 +586,22 @@ export function sanitizeLibosmosGreedyBody(body: Record<string, unknown>): strin
   return rewritten;
 }
 
+// #557: the model file is resolved under the boot-env models root before
+// startModelHost saves the manifest or reaps a prior host. Asset flags are not
+// checked here; prepareLaunch keeps its own checks.
+function launchPreflightError(spec: ModelHostSpecForEngine, env: EngineBootEnv): string | null {
+  const modelsDir = env.LLAMACTL_MODELS_DIR ?? env.LLAMA_CPP_MODELS;
+  if (!modelsDir) return "libosmos requires LLAMACTL_MODELS_DIR or LLAMA_CPP_MODELS";
+  const model = spec.hostedModels[0];
+  if (model === undefined) return "hostedModels must have exactly one entry";
+  try {
+    resolveModelFile(modelsDir, model.rel);
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+  return null;
+}
+
 export const libosmosEngine: EngineAdapter = {
   name: "libosmos",
 
@@ -630,6 +652,11 @@ export const libosmosEngine: EngineAdapter = {
     const binaryError = hostBinaryError(spec.binary);
     if (binaryError !== null) return { ok: false, error: binaryError };
     return { ok: true };
+  },
+
+  preflightLaunch(spec, env) {
+    const error = launchPreflightError(spec, env);
+    return error === null ? { ok: true } : { ok: false, error };
   },
 
   prepareLaunch(spec, env) {
