@@ -226,7 +226,7 @@ test("module resolves through the core package subpath export", async () => {
 
   const specifier = "@llamactl/core/residency/session-phases";
   const throughPackage = (await import(specifier)) as Record<string, unknown>;
-  expect(throughPackage.SESSION_PHASES).toEqual(SESSION_PHASES);
+  expect(throughPackage["SESSION_PHASES"]).toEqual(SESSION_PHASES);
 });
 
 test("module stays pure and takes idle time as an input", async () => {
