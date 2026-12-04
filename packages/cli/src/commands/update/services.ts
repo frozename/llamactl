@@ -113,24 +113,200 @@ export function parseExecStartArgv(value: string): string[] {
   return (end < 0 ? rest : rest.slice(0, end)).split(/\s+/).filter((s) => s !== "");
 }
 
-function unquote(value: string): string {
-  const v = value.trim();
-  if (v.length >= 2 && (v.startsWith('"') || v.startsWith("'")) && v.endsWith(v.charAt(0))) {
-    return v.slice(1, -1);
-  }
-  return v;
+enum EnvFileState {
+  PreKey,
+  Key,
+  PreValue,
+  Value,
+  ValueEscape,
+  SingleQuote,
+  DoubleQuote,
+  DoubleQuoteEscape,
+  Comment,
 }
 
-/** `KEY=value` lines of an EnvironmentFile (comments and blanks skipped, quotes stripped). */
-export function parseEnvFile(text: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const raw of text.split("\n")) {
-    const line = raw.trim().replace(/^export\s+/, "");
-    if (line === "" || line.startsWith("#") || line.startsWith(";")) continue;
-    const eq = line.indexOf("=");
-    if (eq > 0) out[line.slice(0, eq).trim()] = unquote(line.slice(eq + 1));
+interface EnvFileParser {
+  state: EnvFileState;
+  key: string;
+  value: string;
+  lastValueWhitespace: number | null;
+  out: Record<string, string>;
+}
+
+const DOUBLE_QUOTE_ESCAPES = new Set(['"', "\\", "`", "$"]);
+const VALUE_STATES = new Set<EnvFileState>([
+  EnvFileState.PreValue,
+  EnvFileState.Value,
+  EnvFileState.ValueEscape,
+  EnvFileState.SingleQuote,
+  EnvFileState.DoubleQuote,
+  EnvFileState.DoubleQuoteEscape,
+]);
+
+function isEnvNewline(c: string): boolean {
+  return c === "\n" || c === "\r";
+}
+
+function isEnvWhitespace(c: string): boolean {
+  return c === " " || c === "\t" || isEnvNewline(c);
+}
+
+function appendUnquotedValue(parser: EnvFileParser, c: string): void {
+  if (!isEnvWhitespace(c)) {
+    parser.lastValueWhitespace = null;
+  } else {
+    parser.lastValueWhitespace ??= parser.value.length;
   }
-  return out;
+  parser.value += c;
+}
+
+function pushEnvAssignment(parser: EnvFileParser, stripTrailingWhitespace: boolean): void {
+  const key = parser.key.trim().replace(/^export\s+/, "");
+  const value =
+    stripTrailingWhitespace && parser.lastValueWhitespace !== null
+      ? parser.value.slice(0, parser.lastValueWhitespace)
+      : parser.value;
+  if (key !== "") parser.out[key] = value;
+  parser.key = "";
+  parser.value = "";
+  parser.lastValueWhitespace = null;
+}
+
+function parseEnvPreKey(parser: EnvFileParser, c: string): void {
+  if (c === "#" || c === ";") {
+    parser.state = EnvFileState.Comment;
+  } else if (!isEnvWhitespace(c)) {
+    parser.state = EnvFileState.Key;
+    parser.key = c;
+  }
+}
+
+function parseEnvKey(parser: EnvFileParser, c: string): void {
+  if (isEnvNewline(c)) {
+    parser.state = EnvFileState.PreKey;
+    parser.key = "";
+  } else if (c === "=") {
+    parser.state = EnvFileState.PreValue;
+    parser.value = "";
+    parser.lastValueWhitespace = null;
+  } else {
+    parser.key += c;
+  }
+}
+
+function parseEnvPreValue(parser: EnvFileParser, c: string): void {
+  if (isEnvNewline(c)) {
+    parser.state = EnvFileState.PreKey;
+    pushEnvAssignment(parser, false);
+  } else if (c === "'") {
+    parser.state = EnvFileState.SingleQuote;
+  } else if (c === '"') {
+    parser.state = EnvFileState.DoubleQuote;
+  } else if (c === "\\") {
+    parser.state = EnvFileState.ValueEscape;
+  } else if (!isEnvWhitespace(c)) {
+    parser.state = EnvFileState.Value;
+    appendUnquotedValue(parser, c);
+  }
+}
+
+function parseEnvValue(parser: EnvFileParser, c: string): void {
+  if (isEnvNewline(c)) {
+    parser.state = EnvFileState.PreKey;
+    pushEnvAssignment(parser, true);
+  } else if (c === "\\") {
+    parser.state = EnvFileState.ValueEscape;
+    parser.lastValueWhitespace = null;
+  } else {
+    appendUnquotedValue(parser, c);
+  }
+}
+
+function parseEnvValueEscape(parser: EnvFileParser, c: string): void {
+  parser.state = EnvFileState.Value;
+  if (!isEnvNewline(c)) parser.value += c;
+}
+
+function parseEnvSingleQuote(parser: EnvFileParser, c: string): void {
+  if (c === "'") {
+    parser.state = EnvFileState.PreValue;
+  } else {
+    parser.value += c;
+  }
+}
+
+function parseEnvDoubleQuote(parser: EnvFileParser, c: string): void {
+  if (c === '"') {
+    parser.state = EnvFileState.PreValue;
+  } else if (c === "\\") {
+    parser.state = EnvFileState.DoubleQuoteEscape;
+  } else {
+    parser.value += c;
+  }
+}
+
+function parseEnvDoubleQuoteEscape(parser: EnvFileParser, c: string): void {
+  parser.state = EnvFileState.DoubleQuote;
+  if (DOUBLE_QUOTE_ESCAPES.has(c)) {
+    parser.value += c;
+  } else if (c !== "\n") {
+    parser.value += `\\${c}`;
+  }
+}
+
+function parseEnvComment(parser: EnvFileParser, c: string): void {
+  if (isEnvNewline(c)) parser.state = EnvFileState.PreKey;
+}
+
+function consumeEnvFileChar(parser: EnvFileParser, c: string): void {
+  switch (parser.state) {
+    case EnvFileState.PreKey:
+      parseEnvPreKey(parser, c);
+      break;
+    case EnvFileState.Key:
+      parseEnvKey(parser, c);
+      break;
+    case EnvFileState.PreValue:
+      parseEnvPreValue(parser, c);
+      break;
+    case EnvFileState.Value:
+      parseEnvValue(parser, c);
+      break;
+    case EnvFileState.ValueEscape:
+      parseEnvValueEscape(parser, c);
+      break;
+    case EnvFileState.SingleQuote:
+      parseEnvSingleQuote(parser, c);
+      break;
+    case EnvFileState.DoubleQuote:
+      parseEnvDoubleQuote(parser, c);
+      break;
+    case EnvFileState.DoubleQuoteEscape:
+      parseEnvDoubleQuoteEscape(parser, c);
+      break;
+    case EnvFileState.Comment:
+      parseEnvComment(parser, c);
+      break;
+  }
+}
+
+/**
+ * Parses systemd EnvironmentFile syntax: continuations, quoting and escapes;
+ * comments are recognized only at line start.
+ */
+export function parseEnvFile(text: string): Record<string, string> {
+  const parser: EnvFileParser = {
+    state: EnvFileState.PreKey,
+    key: "",
+    value: "",
+    lastValueWhitespace: null,
+    out: {},
+  };
+  for (const c of text) consumeEnvFileChar(parser, c);
+  if (VALUE_STATES.has(parser.state)) {
+    pushEnvAssignment(parser, parser.state === EnvFileState.Value);
+  }
+  return parser.out;
 }
 
 /** One `Environment=` value: space-separated assignments, each optionally quoted. */
