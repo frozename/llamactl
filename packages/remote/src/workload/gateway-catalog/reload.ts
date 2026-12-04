@@ -4,6 +4,8 @@ import type { ClusterNode } from "@llamactl/core/config/schema";
 import { loadConfig, resolveToken } from "@llamactl/core/config/kubeconfig";
 import { resolveNodeKind } from "@llamactl/core/config/schema";
 
+import { releaseReloadReply } from "../gateway-handlers/reload-reply.js";
+
 type GatewayKind = "sirius" | "embersynth";
 
 /** POST the kind-specific reload endpoint on one gateway node; best-effort. */
@@ -16,10 +18,11 @@ async function reloadGatewayNode(node: ClusterNode, kind: GatewayKind): Promise<
     ? resolveToken({ name: node.cloud.apiKeyRef, tokenRef: node.cloud.apiKeyRef })
     : undefined;
   try {
-    await fetch(url, {
+    const res = await fetch(url, {
       method: "POST",
       headers: bearer ? { Authorization: `Bearer ${bearer}` } : {},
     });
+    await releaseReloadReply(res);
   } catch {
     // swallow — destroy cleanup is best-effort
   }
