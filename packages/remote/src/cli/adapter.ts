@@ -92,6 +92,8 @@ export type SpawnFn = (
 
 export interface SpawnResult {
   stdout: string;
+  /** The child's stderr, capped at `CLI_STDERR_MAX_BYTES` — every
+   *  consumer reads only the head. */
   stderr: string;
   exitCode: number;
   /** `true` when the subprocess was killed by the AbortSignal
@@ -103,7 +105,8 @@ export interface SpawnResult {
 /**
  * Streaming spawn contract. `stdout` yields lines as they arrive
  * (without the trailing newline); `stderrPromise` resolves to the
- * full captured stderr after the child exits; `exitedPromise`
+ * first `CLI_STDERR_MAX_BYTES` bytes of the child's stderr once it
+ * has drained to EOF; `exitedPromise`
  * resolves to the child's final state. Adapters consuming this
  * must iterate `stdout` to completion OR cancel via the caller's
  * AbortSignal — partial consumption leaks the child.
@@ -991,9 +994,10 @@ function wrapCliError(
  * decodes incrementally, and yields complete lines as they arrive.
  * A trailing fragment (no terminating `\n`) is yielded at close.
  *
- * stderr is buffered in full + surfaced via `stderrPromise` so the
- * adapter can include it in error messages without blocking the
- * streaming stdout path.
+ * stderr is drained to EOF (so the child never blocks on a full
+ * pipe) but only its first `CLI_STDERR_MAX_BYTES` bytes are kept +
+ * surfaced via `stderrPromise`, which is all the adapter's error
+ * messages ever read.
  */
 /**
  * Grace window between the abort's SIGTERM and the SIGKILL
@@ -1003,6 +1007,57 @@ function wrapCliError(
  * Overridable per-spawn via `opts.killGraceMs` for tests.
  */
 export const CLI_KILL_GRACE_MS = 250;
+
+/** Upper bound on retained stderr per spawn. Every consumer
+ *  (`truncate` at 400 / 240 chars) reads only the head, so keeping a
+ *  whole multi-megabyte diagnostic dump alive per child bought
+ *  nothing but resident memory on the agent. */
+export const CLI_STDERR_MAX_BYTES = 64 * 1024;
+
+/**
+ * Read a child's stderr to EOF while retaining at most `maxBytes`.
+ * The stream must be consumed all the way out or a chatty child
+ * stalls on a full pipe; only the head is copied into the retained
+ * buffer and the remainder is counted + dropped. A read error
+ * resolves with whatever was retained rather than rejecting, so a
+ * killed child's partial stderr still surfaces (and an unawaited
+ * `stderrPromise` can never go unhandled).
+ */
+export async function readStderrHead(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number,
+): Promise<string> {
+  const reader = stream.getReader();
+  const parts: Uint8Array[] = [];
+  let seen = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (seen >= maxBytes) continue;
+      const remaining = maxBytes - seen;
+      parts.push(value.length > remaining ? value.slice(0, remaining) : value);
+      seen += value.length;
+    }
+  } catch {
+    /* partial reads still earn the leniency `.text()` gave us */
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* ignore */
+    }
+  }
+  const retained = new Uint8Array(Math.min(seen, maxBytes));
+  let offset = 0;
+  for (const part of parts) {
+    retained.set(part, offset);
+    offset += part.length;
+  }
+  // One non-fatal decode: a cap that lands mid-codepoint yields the
+  // replacement char, same as any other truncated UTF-8 diagnostic.
+  return new TextDecoder().decode(retained);
+}
 
 function killWithEscalation(proc: BunChildProcess, graceMs: number): void {
   try {
@@ -1058,7 +1113,7 @@ export const defaultBunSpawnStream: SpawnStreamFn = (argv, opts) => {
   // 'abort' event — kill the just-spawned child immediately.
   if (opts.signal.aborted) onAbort();
 
-  const stderrPromise = new Response(proc.stderr).text();
+  const stderrPromise = readStderrHead(proc.stderr, CLI_STDERR_MAX_BYTES);
   const exitedPromise = proc.exited.then((exitCode: number) => {
     opts.signal.removeEventListener("abort", onAbort);
     return { exitCode, aborted };
@@ -1141,7 +1196,7 @@ export const defaultBunSpawn: SpawnFn = async (argv, opts) => {
   try {
     const [stdout, stderr, exitCode] = await Promise.all([
       new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
+      readStderrHead(proc.stderr, CLI_STDERR_MAX_BYTES),
       proc.exited,
     ]);
     return { stdout, stderr, exitCode, aborted };
