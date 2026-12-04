@@ -346,6 +346,12 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
         "function printPerfTable(",
       ],
       [
+        "existingRunRefusal",
+        "packages/cli/src/commands/eval-perf.ts",
+        evalPerfSrc,
+        "function existingRunRefusal(",
+      ],
+      [
         "resolveRunInput",
         "packages/cli/src/commands/eval-perf.ts",
         evalPerfSrc,
@@ -525,6 +531,18 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
             path: "packages/cli/src/commands/eval-perf.ts",
             declaration: "function printPerfTable(",
             credits: ["| metric | status | value | reason |"],
+          },
+        ],
+      },
+      {
+        phrase:
+          "Reusing that id for the same model is refused with `eval perf: run '<id>' already has perf rows for model '<model>' in <db>; pass a new --run-id` before provenance is collected or the suite runs (`existingRunRefusal`, `packages/cli/src/commands/eval-perf.ts`); rows other models hold under the same run id are kept, and the printed table lists only the `--model` rows.",
+        cited: [
+          {
+            symbol: "existingRunRefusal",
+            path: "packages/cli/src/commands/eval-perf.ts",
+            declaration: "function existingRunRefusal(",
+            credits: ["already has perf rows for model"],
           },
         ],
       },

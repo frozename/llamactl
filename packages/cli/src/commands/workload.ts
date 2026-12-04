@@ -83,6 +83,13 @@ For a ModelHost with node: local while the controller service holds the
 workloads lock, apply only validates the manifest and hands the start off
 to the controller's next reconcile pass, so the engine runs under the
 controller's limits rather than this shell's.
+
+After a successful ModelRun or ModelHost apply whose rel's routing stage (the
+catalog stage with qualification pin/applied overrides, #518) is experimental or
+degraded, text output prints a 'qualification: <stage> (<detail>)' line and --json
+carries qualificationStage. A ModelRun is keyed by spec.target.value and a
+ModelHost by its first hostedModels rel. The stage is read from this node's
+catalog and qualification overrides file.
 `;
 
 const GET_USAGE = `Usage: llamactl get workloads [--json]
@@ -569,11 +576,26 @@ async function applyModelRunFromRaw(
   return renderModelRunApply(manifest, result, savedPath, json);
 }
 
+// #518: the detail behind an apply 'qualification:' line, worded the same as
+// writeQualificationLine in get/describe output but kept separate so that
+// function stays byte-stable.
+function qualificationDetail(stage: "experimental" | "degraded"): string {
+  return stage === "experimental"
+    ? "served only on an exact model pin"
+    : "served but ranked behind healthy routes";
+}
+
+function writeApplyQualificationLine(stage: "experimental" | "degraded" | undefined): void {
+  if (stage === undefined) return;
+  process.stdout.write(`  qualification: ${stage} (${qualificationDetail(stage)})\n`);
+}
+
 function renderModelRunApplyHuman(
   manifest: workloadSchema.ModelRun,
   result: workloadApply.ApplyResult,
   savedPath: string,
   gatewayIncomplete: boolean,
+  stage: "experimental" | "degraded" | undefined,
 ): void {
   const phase = result.statusSection.phase;
   const conditionMessage = result.statusSection.conditions[0]?.message ?? "";
@@ -589,6 +611,7 @@ function renderModelRunApplyHuman(
   if (result.statusSection.serverPid) {
     process.stdout.write(`  pid:      ${String(result.statusSection.serverPid)}\n`);
   }
+  writeApplyQualificationLine(stage);
   if (gatewayIncomplete) {
     process.stderr.write(
       `apply: gateway workload did not reach Running (phase=${phase}, reason=${conditionReason}): ${conditionMessage}\n`,
@@ -609,12 +632,21 @@ function renderModelRunApply(
   json: boolean,
 ): number {
   const gatewayIncomplete = manifest.spec.gateway && result.statusSection.phase !== "Running";
+  // #518: consumer signal only, keyed exactly as `describe workload` keys the
+  // same run — it never touches routing, persistence, files or the exit code.
+  const flag = stageFlag(catalogQualificationStages(resolveEnv()), manifest.spec.target.value);
   if (json) {
     process.stdout.write(
-      `${JSON.stringify({ action: result.action, path: savedPath, status: result.statusSection }, null, 2)}\n`,
+      `${JSON.stringify({ action: result.action, path: savedPath, status: result.statusSection, ...flag }, null, 2)}\n`,
     );
   } else {
-    renderModelRunApplyHuman(manifest, result, savedPath, gatewayIncomplete);
+    renderModelRunApplyHuman(
+      manifest,
+      result,
+      savedPath,
+      gatewayIncomplete,
+      flag.qualificationStage,
+    );
   }
   return gatewayIncomplete ? 1 : 0;
 }
@@ -832,6 +864,7 @@ function parseModelHostApplyInput(
 function writeModelHostStarted(
   outcome: { manifest: ModelHostManifest; pid: number | null; endpoint: string },
   json: boolean,
+  flag: { qualificationStage?: "experimental" | "degraded" },
 ): void {
   if (json) {
     process.stdout.write(
@@ -842,6 +875,7 @@ function writeModelHostStarted(
           name: outcome.manifest.metadata.name,
           pid: outcome.pid,
           endpoint: outcome.endpoint,
+          ...flag,
         },
         null,
         2,
@@ -852,6 +886,7 @@ function writeModelHostStarted(
   process.stdout.write(
     `modelhost/${outcome.manifest.metadata.name}: ModelHost ready at ${outcome.endpoint}${typeof outcome.pid === "number" ? ` pid=${String(outcome.pid)}` : " pid=remote"}\n`,
   );
+  writeApplyQualificationLine(flag.qualificationStage);
 }
 
 async function applyModelHostFromRaw(
@@ -902,7 +937,13 @@ async function applyModelHostFromRaw(
       return 1;
     }
     saveModelHost(outcome.manifest);
-    writeModelHostStarted(outcome, json);
+    // #518: keyed by the first hosted model rel, exactly as get/describe key a
+    // ModelHost. Signal only: routing, state and the exit code are untouched.
+    const flag = stageFlag(
+      catalogQualificationStages(resolveEnv()),
+      outcome.manifest.spec.hostedModels[0]?.rel ?? "",
+    );
+    writeModelHostStarted(outcome, json, flag);
     return 0;
   } catch (err) {
     process.stderr.write(`apply: ${(err as Error).message}\n`);
