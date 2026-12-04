@@ -7,7 +7,9 @@
  * and merges assignments the way systemd does (last wins, empty
  * resets, the key must match exactly, and invalid values are ignored
  * so the previous value stays). It does NOT read /etc/systemd/user,
- * ~/.config/systemd/user.control or /run drop-ins. Backslash line
+ * ~/.config/systemd/user.control or /run drop-ins. EnvironmentFile=
+ * paths in the agent check have %h, %u, %U, %t, %i/%I and %% expanded,
+ * and a path with any other specifier is skipped. Backslash line
  * continuations are not joined, since llamactl units never use them.
  */
 import { homedir } from "node:os";
@@ -16,11 +18,20 @@ import { join } from "node:path";
 import type { CheckResult } from "./doctor.js";
 
 import { existsSync, readdirSync, readFileSync } from "../safe-fs.js";
-import { DEFAULT_UNITS, parseEnvFile, parseEnvironmentAssignments } from "./update/services.js";
+import {
+  DEFAULT_UNITS,
+  expandSpecifiers,
+  parseEnvFile,
+  parseEnvironmentAssignments,
+} from "./update/services.js";
 
 export interface UnitOomProbeOptions {
   platform: NodeJS.Platform;
   unitDir: string;
+  /** Env used to expand specifiers in agent EnvironmentFile= paths; defaults to process.env. */
+  env?: NodeJS.ProcessEnv;
+  /** uid behind the %U specifier; defaults to process.getuid?.(). */
+  uid?: number;
 }
 
 export function defaultUnitDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -218,11 +229,29 @@ function environmentFileList(text: string, initial: string[]): string[] {
   return files;
 }
 
-function environmentFileScope(file: string): FileAssignment | undefined {
-  if (file.includes("%")) return undefined;
+/** Specifiers for the agent unit (never a template); `%%` is handled by expandSpecifiers. */
+function unitSpecifiers(opts: UnitOomProbeOptions): Record<string, string> {
+  const env = opts.env ?? process.env;
+  const uid = opts.uid ?? process.getuid?.();
+  const spec: Record<string, string> = { i: "", I: "" };
+  if (env["HOME"] !== undefined) spec["h"] = env["HOME"];
+  if (env["USER"] !== undefined) spec["u"] = env["USER"];
+  if (env["XDG_RUNTIME_DIR"] !== undefined) spec["t"] = env["XDG_RUNTIME_DIR"];
+  if (uid !== undefined) spec["U"] = String(uid);
+  return spec;
+}
+
+function environmentFileScope(
+  file: string,
+  specifiers: Record<string, string>,
+): FileAssignment | undefined {
+  // An unresolvable specifier is the same quiet skip as a missing file:
+  // doctor is advisory, and the install guards are the fail-closed ones.
+  const path = expandSpecifiers(file, specifiers);
+  if (path === null) return undefined;
   try {
-    const value = parseEnvFile(readFileSync(file, "utf8"))[ENGINE_SCOPE_KEY];
-    return value === undefined ? undefined : { raw: value, source: file };
+    const value = parseEnvFile(readFileSync(path, "utf8"))[ENGINE_SCOPE_KEY];
+    return value === undefined ? undefined : { raw: value, source: path };
   } catch {
     return undefined;
   }
@@ -231,16 +260,21 @@ function environmentFileScope(file: string): FileAssignment | undefined {
 function applyEnvironmentFiles(
   initial: FileAssignment | undefined,
   files: string[],
+  specifiers: Record<string, string>,
 ): FileAssignment | undefined {
   let scope = initial;
   for (const file of files) {
-    const fileScope = environmentFileScope(file);
+    const fileScope = environmentFileScope(file, specifiers);
     if (fileScope !== undefined) scope = fileScope;
   }
   return scope;
 }
 
-function effectiveEngineScope(unitDir: string, sources: string[]): FileAssignment | undefined {
+function effectiveEngineScope(
+  unitDir: string,
+  sources: string[],
+  specifiers: Record<string, string>,
+): FileAssignment | undefined {
   let scope: FileAssignment | undefined;
   let environmentFiles: string[] = [];
   for (const source of sources) {
@@ -248,7 +282,7 @@ function effectiveEngineScope(unitDir: string, sources: string[]): FileAssignmen
     scope = inlineEnvironmentScope(text, scope, source);
     environmentFiles = environmentFileList(text, environmentFiles);
   }
-  return applyEnvironmentFiles(scope, environmentFiles);
+  return applyEnvironmentFiles(scope, environmentFiles, specifiers);
 }
 
 function agentKillModeEngineScopeCheckResult(
@@ -334,7 +368,7 @@ export function checkAgentKillModeEngineScope(opts: UnitOomProbeOptions): CheckR
   if (sources.length === 0) return [];
   const killMode = effectiveKillMode(unitDir, sources);
   if (killMode !== undefined && (killMode.raw === "process" || killMode.raw === "none")) return [];
-  const scope = effectiveEngineScope(unitDir, sources);
+  const scope = effectiveEngineScope(unitDir, sources, unitSpecifiers(opts));
   if (scope?.raw !== "off") return [];
   return [agentKillModeEngineScopeCheckResult(unit, killMode, scope, unitDir)];
 }

@@ -414,6 +414,12 @@ export interface BenchPresetOptions {
   runCli?: RunCli;
   resolved?: ResolvedEnv;
   signal?: AbortSignal;
+  /**
+   * Read-only exclusive-group launch gate (#517), injected by callers because
+   * core cannot read the residency store. Returns a refusal string when the
+   * rel's declared-exclusive residency group is occupied, or null to launch.
+   */
+  launchRefusal?: (rel: string) => string | null;
 }
 
 export interface BenchPresetAttempt {
@@ -484,9 +490,7 @@ export async function benchPreset(
   }
 
   const modeArg = opts.mode ?? "auto";
-  let mode: BenchMode;
-  if (modeArg === "auto") mode = defaultModeForRel(rel, resolved);
-  else mode = modeArg;
+  const mode: BenchMode = modeArg === "auto" ? defaultModeForRel(rel, resolved) : modeArg;
 
   const ctx = ctxForModel(rel, resolved);
   const build = resolveBuildId(resolved);
@@ -516,6 +520,12 @@ export async function benchPreset(
     if (opts.signal?.aborted) {
       return { error: "Bench preset aborted" };
     }
+    // #517: each profile is a separate llama-bench process that loads the full
+    // model and a sandbox bench writes no residency_states row, so a group peer
+    // admitted during an earlier profile must refuse the later ones. A refused
+    // sweep writes no tuned record.
+    const refusal = opts.launchRefusal?.(rel) ?? null;
+    if (refusal !== null) return { error: refusal };
     const result = await run(bin, args, opts.onEvent, opts.signal);
     if (result.code !== 0) {
       attempts.push({ profile, gen_ts: "-1", prompt_ts: "-1", code: result.code, success: false });

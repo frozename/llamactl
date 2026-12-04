@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 
 import {
   DEFAULT_UNITS,
+  expandSpecifiers,
   parseEnvFile,
   parseEnvironmentAssignments,
   parseSystemctlShow,
@@ -689,6 +690,44 @@ type KillModeEnvironmentFile =
   | { kind: "env-file"; path: string }
   | { kind: "drop-in"; path: string; dropInPath: string };
 
+type SpecifierExpandedEnvironmentFiles =
+  | { ok: true; files: KillModeEnvironmentFile[] }
+  | { ok: false; raw: string; dropInPath: string };
+
+function dropInSpecifiers(deps: InstallLaunchdDeps): Record<string, string> {
+  const specifiers: Record<string, string> = { U: String(deps.getuid()), i: "", I: "" };
+  if (deps.env["HOME"] !== undefined) specifiers["h"] = deps.env["HOME"];
+  if (deps.env["USER"] !== undefined) specifiers["u"] = deps.env["USER"];
+  if (deps.env["XDG_RUNTIME_DIR"] !== undefined) specifiers["t"] = deps.env["XDG_RUNTIME_DIR"];
+  return specifiers;
+}
+
+function expandDropInEnvironmentFiles(
+  files: KillModeEnvironmentFile[],
+  specifiers: Record<string, string>,
+): SpecifierExpandedEnvironmentFiles {
+  const expanded: KillModeEnvironmentFile[] = [];
+  for (const entry of files) {
+    if (entry.kind === "env-file") {
+      expanded.push(entry);
+      continue;
+    }
+    const path = expandSpecifiers(entry.path, specifiers);
+    if (path === null) {
+      return { ok: false, raw: entry.path, dropInPath: entry.dropInPath };
+    }
+    expanded.push({ kind: "drop-in", path, dropInPath: entry.dropInPath });
+  }
+  return { ok: true, files: expanded };
+}
+
+function unresolvedEnvironmentFileRefusal(raw: string, dropInPath: string): string {
+  return (
+    `refusing --kill-mode=mixed: cannot resolve the systemd specifiers in EnvironmentFile ${raw} ` +
+    `from drop-in ${dropInPath}; keep --kill-mode=process`
+  );
+}
+
 function engineScopeRefusal(source: EngineScopeSource): string | null {
   const suffix =
     "engines fall back to a direct spawn inside the agent cgroup, and the unit's stop would kill them";
@@ -813,10 +852,15 @@ function checkKillModeEnvFiles(
     path: dropIn.path,
     settings: parseDropInServiceSettings(dropIn.text),
   }));
+  const files = expandDropInEnvironmentFiles(
+    resolveEnvironmentFiles(parsed, parsedDropIns),
+    dropInSpecifiers(deps),
+  );
+  if (!files.ok) return unresolvedEnvironmentFileRefusal(files.raw, files.dropInPath);
   const scope = applyEnvironmentFiles(
     deps,
     resolveEnvironmentScope(parsed, parsedDropIns),
-    resolveEnvironmentFiles(parsed, parsedDropIns),
+    files.files,
   );
   if (scope?.value !== "off" || scope.source.kind === "env-flag") return null;
   return engineScopeRefusal(scope.source);

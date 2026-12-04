@@ -1,6 +1,7 @@
 import { buildCompletionRequest, completeChat } from "../client.js";
 import haystackBase from "../fixtures/haystack-base.txt" with { type: "text" };
 import promptsRaw from "../fixtures/prompts-context.json" with { type: "json" };
+import { launchGateRefusal } from "../matrix/launch-gate.js";
 import { killServer, spawnServer, waitForHealth } from "../server.js";
 
 // Simpler v1: pin ctx-size to 17408 for the whole sub-bench so all depths use
@@ -100,6 +101,13 @@ export async function runContextRetrievalWithServer(
   modelPath: string,
   port: number,
 ): Promise<ContextRetrievalResult> {
+  // #517: this standalone boot records no residency_states row, so it takes the
+  // same pre-spawn exclusive-group gate as the matrix runner and eval perf
+  // --launch; the gguf is mapped to its catalog rel under the resolved
+  // LLAMA_CPP_MODELS, with the path itself as the name fallback; on refusal
+  // nothing is spawned and no log file is opened.
+  const refusal = launchGateRefusal(modelPath, modelPath);
+  if (refusal !== null) throw new Error(refusal);
   const server = spawnServer(
     binary,
     { modelPath, port, ub: 512, ctxSize: 17408 },
