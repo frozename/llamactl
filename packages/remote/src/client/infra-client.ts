@@ -6,8 +6,15 @@ import { createTRPCClient, type TRPCClient } from "@trpc/client";
 
 import type { AppRouter } from "../router.js";
 
+import { readBoundedJson } from "../workload/bounded-json.js";
 import { buildPinnedLinks, makePinnedFetch } from "./links.js";
 import { createNodeClient } from "./node-client.js";
+
+// #367 mirrors PEER_SNAPSHOT_MAX_BODY_BYTES in server/peer-snapshot-poller.ts and
+// PEER_FETCH_MAX_BODY_BYTES in fleet-supervisor; declared locally so the CLI infra
+// client never imports the server poller's module graph. The rollout health poll
+// parses the peer snapshot on every tick, so its decode allocation is bounded by bytes.
+export const INFRA_HEALTH_SNAPSHOT_MAX_BODY_BYTES = 2 * 1024 * 1024;
 
 export interface InfraClient {
   install(args: {
@@ -65,6 +72,17 @@ function isLocalPeer(peer: PeerNode): boolean {
   return peer.endpoint === LOCAL_NODE_ENDPOINT || peer.endpoint.startsWith("inproc://");
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function snapshotIsHealthy(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  const workloads = value["workloads"];
+  if (!Array.isArray(workloads) || workloads.length === 0) return false;
+  return workloads.every((workload) => isPlainObject(workload) && workload["reachable"] === true);
+}
+
 function snapshotFetch(
   peer: PeerNode,
 ): () => Promise<Awaited<ReturnType<InfraClient["pollHealth"]>>> {
@@ -84,17 +102,19 @@ function snapshotFetch(
       target,
       Object.keys(headers).length ? { method: "GET", headers } : { method: "GET" },
     );
-    if (res.status === 204) return "timeout";
-    if (!res.ok) throw new Error(`peer ${peer.id} returned ${String(res.status)}`);
-    const snapshot = (await res.json()) as { workloads: { reachable: boolean }[] } | null;
-    if (
-      snapshot &&
-      snapshot.workloads.length > 0 &&
-      snapshot.workloads.every((workload) => workload.reachable)
-    ) {
-      return "healthy";
+    if (res.status === 204) {
+      await res.body?.cancel().catch(() => undefined);
+      return "timeout";
     }
-    return "timeout";
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new Error(`peer ${peer.id} returned ${String(res.status)}`);
+    }
+    // An over-cap or undecodable snapshot is simply not healthy on this tick: the
+    // poll keeps going until the deadline instead of buffering the whole body.
+    const read = await readBoundedJson(res, INFRA_HEALTH_SNAPSHOT_MAX_BODY_BYTES);
+    if (!read.ok) return "timeout";
+    return snapshotIsHealthy(read.value) ? "healthy" : "timeout";
   };
 }
 
