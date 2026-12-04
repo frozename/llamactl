@@ -740,8 +740,9 @@ function renderPlanDeadlineLines(plan: ResidencyPlanView): string[] {
   return [];
 }
 
-// Part of #519: both advisory lists print as `Warning:` lines under `Budget:`,
-// knob-scope first so the mis-scoped knob reads before the knob it makes inert.
+// Part of #519: both advisory lists print as `Warning:` lines directly after
+// `Budget:` when the plan carries one and directly after `Mode:` when it does
+// not, knob-scope first so the mis-scoped knob reads before the knob it makes inert.
 function renderPlanWarningLines(plan: ResidencyPlanView): string[] {
   const warnings = [...(plan.knobScopeWarnings ?? []), ...(plan.inertKnobWarnings ?? [])];
   return warnings.map((w) => renderResidencyPlanLabel("Warning:", w));
@@ -764,8 +765,8 @@ export function renderResidencyPlan(
         `${plan.budget.memoryGiB.toFixed(1)} GiB (source: ${plan.budget.source})`,
       ),
     );
-    lines.push(...renderPlanWarningLines(plan));
   }
+  lines.push(...renderPlanWarningLines(plan));
   lines.push(...renderPlanInFlightLines(plan));
   lines.push(...renderPlanReservationLines(plan));
   if (plan.ok) {
@@ -1092,7 +1093,8 @@ export function renderResidencyApplyProfile(
   );
   lines.push(renderResidencyPlanLabel("Outcome:", r.outcome));
   // Part of #519: advisory only; the switch result is unchanged.
-  for (const w of r.inertKnobWarnings ?? []) {
+  const warnings = [...(r.knobScopeWarnings ?? []), ...(r.inertKnobWarnings ?? [])];
+  for (const w of warnings) {
     lines.push(renderResidencyPlanLabel("Warning:", w));
   }
   if (r.operationId !== undefined && r.operationId !== null) {
@@ -1246,6 +1248,15 @@ function reportManagedApplyProfileRefusal(
   return 1;
 }
 
+function buildApplyProfileInput(
+  node: string,
+  parsed: ApplyProfileMutableFlags,
+): ResidencyApplyProfileInput {
+  const from = parsed.from;
+  const base = { node, to: parsed.to, ...(from !== undefined ? { from } : {}) };
+  return parsed.execute ? { ...base, dryRun: false, confirm: true } : { ...base, dryRun: true };
+}
+
 async function runResidencyApplyProfile(args: string[], deps: ResidencyDeps): Promise<number> {
   const parsed = parseApplyProfileArgs(args);
   if ("exit" in parsed) return parsed.exit;
@@ -1257,10 +1268,7 @@ async function runResidencyApplyProfile(args: string[], deps: ResidencyDeps): Pr
   }
   const node = target.node;
   const from = parsed.from;
-  const base = { node, to: parsed.to, ...(from !== undefined ? { from } : {}) };
-  const input: ResidencyApplyProfileInput = parsed.execute
-    ? { ...base, dryRun: false, confirm: true }
-    : { ...base, dryRun: true };
+  const input = buildApplyProfileInput(node, parsed);
 
   try {
     const result = await callResidencyApplyProfile(node, parsed.managed, input, deps);
@@ -1271,11 +1279,9 @@ async function runResidencyApplyProfile(args: string[], deps: ResidencyDeps): Pr
     if (!result.ok) {
       process.stderr.write(applyProfileFailureLine(result));
       // Part of #519: advisory only; the refusal or failure result is unchanged.
-      process.stderr.write(
-        (result.inertKnobWarnings ?? [])
-          .map((w) => `residency apply-profile: warning: ${w}\n`)
-          .join(""),
-      );
+      for (const w of [...(result.knobScopeWarnings ?? []), ...(result.inertKnobWarnings ?? [])]) {
+        process.stderr.write(`residency apply-profile: warning: ${w}\n`);
+      }
       return 1;
     }
     process.stdout.write(
