@@ -308,7 +308,8 @@ function requireString(obj: Record<string, unknown>, key: string): string {
  * yield `{}` and leave the row byte-identical. The key is a consumer signal
  * only; it never changes resolution. Parity targets: MCP `promotions.list`
  * (#1057), `bench.history` (#1064), `catalog.promote`/`catalog.promoteDelete`
- * (#1107), `workload.list` (#1081) and `catalog.list` (#1133).
+ * (#1107), `workload.list` (#1081), `catalog.list` (#1133) and MCP
+ * `server.status` (#1266).
  */
 function stageFlag(
   stages: ReadonlyMap<string, string>,
@@ -367,8 +368,15 @@ async function executeReadTool(
   switch (name) {
     case "llamactl.env":
       return await caller.env();
-    case "llamactl.server.status":
-      return await caller.serverStatus({ workload: requireString(args, "workload") });
+    case "llamactl.server.status": {
+      // #518: same signal as MCP server.status (#1266); the stage is read only for a running rel.
+      const status = await caller.serverStatus({ workload: requireString(args, "workload") });
+      if (status.rel === null) return status;
+      return {
+        ...status,
+        ...stageFlag(workloadRuntime.catalogQualificationStages(envMod.resolveEnv()), status.rel),
+      };
+    }
     case "llamactl.node.ls":
       return await caller.nodeList();
     case "llamactl.node.facts":

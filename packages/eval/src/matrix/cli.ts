@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 
 import { defaultProvenanceReaders, HF_COMMIT_RE } from "../perf/provenance.js";
-import { matrixLaunchRefusal } from "./launch-gate.js";
+import { matrixExclusiveGroup, matrixLaunchRefusal } from "./launch-gate.js";
 import { renderCsvReport, renderMarkdownReport } from "./report.js";
 import { runMatrix } from "./runner.js";
 import { listCellRows, listMatrixProvenance } from "./store.js";
@@ -360,6 +360,7 @@ async function main(): Promise<void> {
     concurrency,
     provenanceReaders: defaultProvenanceReaders(),
     launchRefusal: matrixLaunchRefusal,
+    exclusiveGroupOf: matrixExclusiveGroup,
     ...(runId !== undefined ? { runId } : {}),
     ...(corpusOverrides !== undefined ? { corpusOverrides } : {}),
   });
