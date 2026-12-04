@@ -1118,6 +1118,98 @@ a node named anything else whose endpoint is `LOCAL_NODE_ENDPOINT` stays on the 
 `current`, the fallback, the presets and the HF lookup then resolve on that node, so the rows
 describe that machine rather than the one the command was typed on.
 
+### Running the promote-fastest-vision-model runbook
+
+Part of #522. `llamactl runbook` (`packages/cli/src/commands/runbook.ts`) runs a named,
+parameterized operator script that chains MCP tools end to end. The harness
+(`packages/agents/src/harness.ts`) mounts `@llamactl/mcp` in-process, so what a runbook calls is
+the same tool surface an MCP client sees. A bare `llamactl runbook`, `help`, `-h` or `--help`
+prints the usage on stdout and exits 0.
+
+`llamactl runbook list` prints one line per runbook — `<name>`, a tab and `<description>` — in
+registry order (`packages/agents/src/runbooks/index.ts`): `promote-fastest-vision-model`,
+`audit-fleet`, `cost-snapshot`, `drain-node` and `onboard-new-gpu-node`. Any other subcommand
+prints `unknown runbook subcommand: <subcommand>`, a blank line and the usage on stderr, and
+exits 1.
+
+`llamactl runbook run <name> [--dry-run] [--params <json>]` refuses malformed arguments on stderr
+and exits 1. A missing name, or one starting with `--`, gives `runbook run: name is required`
+followed by the usage; `-h` in name position is taken as a name, so it gives
+`runbook: unknown runbook: -h`. `--params` with no value, or with an empty value, gives
+`--params requires a JSON value`. A value that is valid JSON but not an object — `null`, an array,
+a number — gives `--params must be a JSON object`, and unparseable JSON gives
+`--params: invalid JSON (<message>)`. `--params` always consumes the next token, even one starting
+with `--`, so `--params --dry-run` is a JSON refusal rather than a dry run. The written-together
+form `--params=<json>` and any other flag give `unknown flag: <flag>`, a blank line and the usage,
+where `<flag>` is the whole argument as typed. Repeating the flag is allowed and the last
+`--params` wins. `llamactl runbook run <name> --help` prints the usage on stdout and exits 1:
+help in argument position is informational, so it never runs the runbook.
+
+Two further refusals come from `runRunbook` (`packages/agents/src/harness.ts`), which checks them
+before any MCP tool is mounted, so neither one ever reaches a tool. An unknown name gives
+`runbook: unknown runbook: <name>`; a params schema refusal gives
+`runbook: runbook promote-fastest-vision-model: invalid params — <issues>`. Both are written to
+stderr and both exit 1.
+
+The params schema of `promote-fastest-vision-model`
+(`packages/agents/src/runbooks/promote-fastest-vision-model.ts`) has one key, `profile`, one of
+`mac-mini-16g`, `balanced`, `macbook-pro-48g` and `large-128g` — a hand-copied mirror of
+`MACHINE_PROFILES` (`packages/core/src/types.ts`), because `packages/agents` does not depend on
+`@llamactl/core`. Without it the runbook promotes on all four profiles, in that order; with
+`--params '{"profile":"<profile>"}'` it promotes on that one only. The schema is not strict, so
+unknown keys in `--params` are dropped rather than refused: a misspelled `profile` key fans out to
+all four profiles, so `--params '{"profle":"balanced"}'` promotes everywhere.
+
+Because the MCP server runs in-process, every step acts on the machine that ran the command: the
+bench rows come from this node's bench TSVs through `llamactl.bench.compare`
+(`packages/mcp/src/tools/reads.ts`), the preset overrides file is the one
+`llamactl.catalog.promote` writes (`packages/mcp/src/tools/mutations.ts`), and the YAML is the
+embersynth.yaml `llamactl.embersynth.sync` writes (`packages/mcp/src/tools/embersynth.ts`).
+`runbook` takes no `--node` and never dispatches to an agent.
+
+Step 1 calls `llamactl.bench.compare` with `classFilter: "multimodal"` and `scopeFilter: "all"`.
+A row is eligible when it is installed, tuned, and its `gen_tps` parses as a finite number, so a
+recorded `gen_tps` of 0 is eligible and a row whose `gen_tps` is not numeric is not. Experimental
+rels are excluded rather than ranked. Candidates are then ordered by tier, healthy before
+degraded, and by `gen_tps` descending inside each tier, so a degraded rel is picked only when
+every eligible rel is degraded, as the #518 paragraphs above describe. The step records
+`dryRun: false` even under `--dry-run`, because reading the bench TSVs mutates nothing. Its result
+carries `inspected`, `candidates`, `top` (the winning rel, `null` when there is none) and, when
+non-empty, `excludedExperimental`. With no candidate the runbook fails: it returns the
+all-experimental error described above when every benched installed multimodal rel was excluded as
+experimental, and otherwise
+`no installed multimodal models with a recorded bench run — pull + bench one first`. When a
+candidate exists it logs `promote-fastest-vision-model: top candidate <rel>` on stderr.
+
+Step 2 calls `llamactl.catalog.promote` once per profile with `preset: "vision"` and the winning
+rel, and records the tool's payload verbatim as that step's result. A dry-run payload
+(`packages/mcp/src/tools/mutations.ts`) carries `dryRun`, `file`, `prior`, `next` and `message`,
+plus `refused` when the promotion would be refused; `prior` is the row being replaced, or `null`.
+A wet payload is `ok: true` with `promotions`, the override rows after the write, or `ok: false`
+with `error`. A wet `ok: false`, or a string `refused` on a dry run, fails the runbook with
+`llamactl.catalog.promote refused <rel> for profile <profile>: <reason>` before
+`llamactl.embersynth.sync` runs. The reason is the `refused` text on a dry run and the `error` text
+on a wet one. There is no rollback, so in a wet run the profiles promoted before the refusal keep their
+new rows.
+
+Step 3 calls `llamactl.embersynth.sync` with `dryRun` taken from `--dry-run`, and records its
+payload the same way. A dry-run result carries `dryRun`, `path`, `priorExists`, `nodes`,
+`profiles` — an array of profile ids — and `syntheticModels`. A wet result carries `ok`, `path`,
+`nodes`, `profiles` — a count — and `syntheticModels`. Both add `degradedNodes` when it is
+non-empty.
+
+The whole result — `{ ok, steps: [{ tool, dryRun, result }], error? }` — is printed as
+pretty-printed JSON on stdout, and the command exits 0 only when `ok` is true. An exception thrown
+while a step runs is caught by `runRunbook`, which reports `ok: false` with the message as `error`,
+and because that handler builds a fresh result the `steps` array is empty: the steps that already
+ran are discarded, so such a failure says nothing about what was already written. A tool reply
+that is not JSON is the usual cause, and its message reads `tool returned non-JSON: <text>`.
+
+Covered by `packages/agents/test/promote-fastest-vision-model.test.ts`,
+`packages/agents/test/promote-fastest-vision-model-degraded.test.ts`,
+`packages/agents/test/promote-fastest-vision-model-experimental.test.ts` and
+`packages/core/test/docs/dynamic-fleet-models/522-promote-fastest-vision-runbook.test.ts`.
+
 ### Reading the qualification flag in bench show, history and compare
 
 `llamactl bench show <target>` reads the target rel's effective stage through
