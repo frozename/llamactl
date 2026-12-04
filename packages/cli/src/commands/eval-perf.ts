@@ -32,6 +32,7 @@ import { Database } from "bun:sqlite";
 
 import type { EvalPerfLaunchDeps } from "./eval-perf-launch.js";
 
+import { existsSync } from "../safe-fs.js";
 import { defaultPerfDbPath, HF_COMMIT_RE, servedModelIds } from "./bench-schedule.js";
 import {
   createLaunchLoadHooks,
@@ -535,6 +536,30 @@ async function readServedModels(client: PerfEngineClientLike): Promise<ServedMod
   }
 }
 
+// #521: a run id + model pair that is already stored must not be measured
+// again into the same rows, so the guard refuses before provenance is
+// collected and before the suite (or a --launch boot) runs. It reads through a
+// read-only handle, which is why it queries sqlite_master and perf_runs
+// directly: listPerfRuns and ensureMatrixSchema both write the schema, and a
+// read-only handle refuses that write.
+function existingRunRefusal(dbPath: string, runId: string, model: string): string | null {
+  if (!existsSync(dbPath)) return null;
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    const table = db
+      .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'perf_runs'")
+      .get();
+    if (table === null) return null;
+    const hit = db
+      .query("SELECT 1 FROM perf_runs WHERE run_id = ? AND model_name = ? LIMIT 1")
+      .get(runId, model);
+    if (hit === null) return null;
+    return `run '${runId}' already has perf rows for model '${model}' in ${dbPath}; pass a new --run-id`;
+  } finally {
+    db.close();
+  }
+}
+
 async function resolveSlotsForRun(input: RunInput, launch: boolean): Promise<SlotResolution> {
   if (launch) return resolveLaunchSlots(input);
   return await resolveSlots(input);
@@ -555,6 +580,7 @@ export async function runEvalPerf(argv: string[]): Promise<number> {
     ...(seams.fetchImpl !== undefined ? { fetchImpl: seams.fetchImpl } : {}),
   });
   const runId = values["--run-id"] ?? `perf-${resolved.model}-${new Date().toISOString()}`;
+  const dbPath = values["--db"] ?? defaultPerfDbPath();
 
   const launchContext = await prepareRequestedLaunch(parsed.launch, values, resolved);
   if ("error" in launchContext) return fail(launchContext.error);
@@ -572,6 +598,11 @@ export async function runEvalPerf(argv: string[]): Promise<number> {
     }
   }
 
+  // No launch has booted yet: the launch hooks only run inside the suite, so
+  // this refusal needs no teardown.
+  const reuse = existingRunRefusal(dbPath, runId, resolved.model);
+  if (reuse !== null) return fail(reuse);
+
   const runInput = provenanceRunInput(resolved, launchContext.spec);
   const provenance = await buildProvenance(values, runInput, parsed.launch);
   const { slots, slotsReason } = await resolveSlotsForRun(resolved, parsed.launch);
@@ -587,7 +618,7 @@ export async function runEvalPerf(argv: string[]): Promise<number> {
     launchContext.launch,
   );
 
-  const db = new Database(values["--db"] ?? defaultPerfDbPath());
+  const db = new Database(dbPath);
   try {
     const runner = seams.runPerfSuite ?? runPerfSuite;
     await runner(
@@ -606,7 +637,7 @@ export async function runEvalPerf(argv: string[]): Promise<number> {
       }),
     );
     process.stdout.write(`run_id: ${runId}\n`);
-    printPerfTable(listPerfRuns(db, { run_id: runId }));
+    printPerfTable(listPerfRuns(db, { run_id: runId, model_name: resolved.model }));
     return launchExitStatus(launchContext.launch, resolved.url, runId);
   } finally {
     await launchContext.launch?.teardown();

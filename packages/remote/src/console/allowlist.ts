@@ -187,7 +187,24 @@ function maskLineSecrets(value: unknown): unknown {
 }
 
 const residencyDisplayId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
+// Eviction operation ids are `evict:<victim>:<replacement>:<uuid>` (eviction-operation.ts).
+const residencyOperationId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
 const residencyTimestampMs = z.number().nonnegative().optional().catch(undefined);
+
+// A row whose id is not display-safe, or whose state is unknown, is dropped on its own,
+// so one keep-alive rel-keyed lifecycle row or one bad operation row no longer blanks
+// the console's whole residency status (#284).
+function displayRows<T extends z.ZodType>(
+  row: T,
+): z.ZodPipe<z.ZodArray<z.ZodUnknown>, z.ZodTransform<z.output<T>[], unknown[]>> {
+  return z.array(z.unknown()).transform((rows) =>
+    rows.flatMap((r): z.output<T>[] => {
+      const p = row.safeParse(r);
+      return p.success ? [p.data] : [];
+    }),
+  );
+}
+
 const servingProcess = z.literal("serving-process");
 const consoleResidencyStatus = z.object({
   node: residencyDisplayId,
@@ -197,7 +214,7 @@ const consoleResidencyStatus = z.object({
       z.object({
         scope: servingProcess,
         status: z.literal("available"),
-        workloads: z.array(
+        workloads: displayRows(
           z.object({ model: residencyDisplayId, state: z.enum(RESIDENCY_STATES) }),
         ),
       }),
@@ -253,16 +270,14 @@ const consoleResidencyStatus = z.object({
     .object({
       scope: servingProcess,
       present: z.boolean(),
-      nonterminal: z
-        .array(
-          z.object({
-            operationId: residencyDisplayId,
-            phase: z.enum(["pending", "committed"]),
-            createdAtMs: residencyTimestampMs,
-            updatedAtMs: residencyTimestampMs,
-          }),
-        )
-        .optional(),
+      nonterminal: displayRows(
+        z.object({
+          operationId: residencyOperationId,
+          phase: z.enum(["pending", "committed"]),
+          createdAtMs: residencyTimestampMs,
+          updatedAtMs: residencyTimestampMs,
+        }),
+      ).optional(),
     })
     .optional(),
   omlxNative: z

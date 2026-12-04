@@ -5,7 +5,21 @@ const USAGE = `Usage: llamactl enable <workload> [--managed --node <owner>]
 
 Set spec.enabled = true on the workload manifest and re-apply so the
 server starts.
+
+After a successful enable whose rel's routing stage (the catalog stage with
+qualification pin/applied overrides, #518) is experimental or degraded, it
+prints a 'qualification: <stage> (<detail>)' line. A ModelRun is keyed by
+spec.target.value and a ModelHost by its first hostedModels rel. --managed
+enable prints no such line.
 `;
+
+// Part of #518: the operator-facing gloss on the routing stage. Kept local —
+// workload.ts is owned by #1303.
+function qualificationDetail(stage: "experimental" | "degraded"): string {
+  return stage === "experimental"
+    ? "served only on an exact model pin"
+    : "served but ranked behind healthy routes";
+}
 
 export async function runEnable(
   args: string[],
@@ -27,6 +41,11 @@ export async function runEnable(
   }
   if (result.message) {
     (result.code === 0 ? process.stdout : process.stderr).write(result.message);
+  }
+  if (result.code === 0 && result.qualificationStage !== undefined) {
+    process.stdout.write(
+      `  qualification: ${result.qualificationStage} (${qualificationDetail(result.qualificationStage)})\n`,
+    );
   }
   return result.code;
 }
