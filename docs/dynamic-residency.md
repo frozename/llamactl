@@ -696,6 +696,24 @@ The owner issues a short-lived, single-use receipt scoped to the gateway, reques
 
 **Rollback.** Remove the canary from new request routing, then drain queued and active requests, leases and accepted launches under the current build. Resolve all resulting claims and verify available capacity before reverting canary settings or restarting the agent. Restore previous values or remove only the keys added for this canary (`plutil -remove EnvironmentVariables.<key> "$PLIST"` for the LaunchAgent). Verify contract behavior and ready routes against the baseline before returning the node to service. Carry any unknown transition forward using the Stage 1 hold.
 
+#### Claim-bound sequence observations
+
+A programmatic managed-profile gateway can supply `sequenceShadow` with a pinned
+Ed25519 public key, an exact request audience, a configured binding-to-seat map
+and an authenticated current-claim reader. The gateway verifies the receipt
+against the exact POST body and destination, model, seat, owner and logical ID.
+It does not infer independence from a sequence receipt. A verifier without a
+claim reader must stay disabled.
+
+The gateway strips the receipt and logical ID headers before serving or
+falling back. Delayed or failed readback never changes the serving result.
+Successful verification emits only opaque sequence and logical-request IDs,
+profile and owner, and time. A repeat proof for the same logical request does
+not create another observation during the short local deduplication window.
+No request contents, authorization, receipt, or handoff identifiers reach the
+observation sink. The option is not enabled by default and neither admission
+nor queue ordering consumes these observations.
+
 ### Stage 3 - native unload/wake
 
 **Enable gate.** BLOCKED pending an approved production caller. Require an owner-mounted capability tied to the executable digest, effective launch configuration, model artifact and cache identity. Prove that only the owner can reach a load- or wake-capable endpoint, including from the same host. Demonstrate absence of probe-induced wake during health and inventory polls, an exact serving-readiness check, and a conservative measured residual-memory bound. Run the lease and capacity contention cases on each qualified build. Whole-process control is available until these requirements are met.
