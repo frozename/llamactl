@@ -523,6 +523,78 @@ Observable signals operators use today:
 - the guard's Running / Starting / Unknown peer states;
 - template readiness probes (e.g. `/ready` flipping to 200).
 
+### Arguments, output and refusals of enable and disable
+
+Part of #522. Both verbs are
+`llamactl enable <workload> [--managed --node <owner>]` and
+`llamactl disable <workload> [--managed --node <owner>]`
+(`packages/cli/src/commands/enable.ts`,
+`packages/cli/src/commands/disable.ts`). They share one implementation
+(`packages/cli/src/commands/setEnabled.ts`), and they are the runbook's
+levers in steps 3, 6 and 9.
+
+With no arguments the command prints its usage on stdout and exits 1;
+when the first argument is `-h` or `--help` it prints the same usage on
+stdout and exits 0. Only the first argument is checked for help and
+taken as the workload name, so `llamactl enable <name> --help` enables
+`<name>`; every later argument is ignored except `--managed`, which
+counts wherever it appears.
+
+The global `--node`/`-n`, `--context` and `--cluster-config` flags are
+removed before dispatch (`extractGlobalFlags`,
+`packages/cli/src/dispatcher.ts`), so they may come before or after the
+verb. Without `--managed`, `--node` does not choose where the toggle
+runs: the manifest's `spec.node` does.
+
+When the runtime dir (`LOCAL_AI_RUNTIME_DIR`) holds the
+`managed-residency-v1` marker (`hasManagedRuntimeMarker`,
+`packages/core/src/residency/managed-runtime.ts`; an lstat error other
+than ENOENT also counts as present), both verbs refuse before reading
+any manifest. They print
+`use --managed --node <owner> to change this managed workload` on stderr
+and exit 1. The line has no verb prefix.
+
+Otherwise the stored ModelRun named `<workload>` is tried first, then
+the ModelHost of that name. When neither loads, including a manifest
+that fails to parse, the command prints
+`enable: workload not found: <workload>` or
+`disable: workload not found: <workload>` on stderr and exits 1.
+
+`disable` stores the manifest with `spec.enabled: false` before the
+apply, so a refused stop leaves it stored disabled while the engine
+keeps serving. `enable` stores `spec.enabled: true` only after the apply
+succeeds, so a refused start leaves the stored manifest unchanged.
+
+Success prints `enabled <kind>/<workload>` or
+`disabled <kind>/<workload>` on stdout, where `<kind>` is `modelrun` or
+`modelhost`, and exits 0. A failed apply prints `<verb>: <error>` on
+stderr and exits 1. When the failure is an admission refusal, a second
+line `<verb>: admission refused: <reason>` follows, where `<reason>` is
+`BudgetExceeded`, `BudgetUnknown` or `ReservationInvalid`
+(`AdmissionRefusalReason`, `packages/remote/src/workload/apply.ts`).
+
+`enable` of a ModelRun that is not a `spec.gateway` manifest, or of a
+ModelHost, can print `enable: warning:` lines on stderr before the
+result line, even before a refusal: one for each mis-scoped NodeRun
+named by or matching the manifest's `spec.node`. When no such NodeRun
+exists it prints none. `disable` never prints `enable: warning:` lines.
+See
+[dynamic-residency.md](dynamic-residency.md#noderun-residency-policy-knobs).
+
+`--managed` sends the toggle to the owner's authenticated
+`managedWorkloadSetEnabled` procedure (`packages/remote/src/router.ts`).
+It needs a global `--node <owner>`. With none, or with `local` or `all`,
+it prints `enable: --managed requires --node <owner>` (or the `disable:`
+form) and exits 1. The current context's default node does not count.
+
+Managed success prints `<action> <workload> on <owner>` on stdout, where
+`<action>` is what the owner reports and `<workload>` is the workload
+name as the owner reports it. Any failure, for example
+`ManagedOwnerRequired` from an agent that is not a managed owner, prints
+`<verb>: <message>` on stderr and exits 1. The managed path prints no
+`enable: warning:` line and no admission line. See
+[dynamic-residency.md](dynamic-residency.md#stage-1---manual-switch).
+
 ### Recording a measured memory envelope
 
 `llamactl admit calibrate <local-evidence.json>` imports attributed samples
@@ -2029,6 +2101,8 @@ force-unload <workload> --reason <text> --yes --node <name>`, after
    "residency lifecycle refused <name>: profile switch in flight on
    this node; retry after it settles" (#741; see
    [dynamic-residency.md](dynamic-residency.md#direct-modelhost-start-and-stop)).
+   What `enable` and `disable` print, refuse and store is in
+   [Arguments, output and refusals of enable and disable](#arguments-output-and-refusals-of-enable-and-disable).
 7. Wait for the readiness probe, then `llamactl describe workload <name>`.
    For a ModelHost, `llamactl describe workload <name>` prints the
    manifest as `Name:`, `Kind:`, `Node:`, `Engine:`, `Binary:`,
