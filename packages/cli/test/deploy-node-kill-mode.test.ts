@@ -3,7 +3,10 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { handleInstallScript } from "../../remote/src/server/install-script.js";
+import {
+  generateInstallScript,
+  handleInstallScript,
+} from "../../remote/src/server/install-script.js";
 import { runDeployNode } from "../src/commands/deploy.js";
 import { mkdtempSync, rmSync } from "../src/safe-fs.js";
 
@@ -68,6 +71,10 @@ function deployWithKillMode(killMode: string): Promise<{
   );
 }
 
+function flat(s: string): string {
+  return s.replaceAll(/\s+/g, " ");
+}
+
 function expectNoTokenMinted(): void {
   expect(bootstrapTokens.listBootstrapTokens(join(agentDir, "bootstrap-tokens"))).toHaveLength(0);
 }
@@ -118,6 +125,52 @@ describe("deploy-node — --kill-mode", () => {
 
     expect(result).toBe(0);
     expect(stdout).toContain("--kill-mode=process|mixed");
+  });
+
+  test("mixed note names the cgroup-unreadable refusal", async () => {
+    const { result, stdout } = await deployWithKillMode("mixed");
+
+    expect(result).toBe(0);
+    expect(flat(stdout)).toContain("or that cgroup cannot be read");
+  });
+
+  test("mixed note names the drop-in LLAMACTL_ENGINE_SCOPE=off refusal", async () => {
+    const { result, stdout } = await deployWithKillMode("mixed");
+
+    expect(result).toBe(0);
+    expect(flat(stdout)).toContain(
+      "drop-ins (their Environment= settings or the EnvironmentFile= files they name) leave LLAMACTL_ENGINE_SCOPE=off",
+    );
+  });
+
+  test("mixed note names the unreadable drop-in refusal", async () => {
+    const { result, stdout } = await deployWithKillMode("mixed");
+
+    expect(result).toBe(0);
+    expect(flat(stdout)).toContain("a drop-in systemd lists cannot be read");
+  });
+
+  test("mixed note names the fail-closed re-check before the unit write", async () => {
+    const { result, stdout } = await deployWithKillMode("mixed");
+
+    expect(result).toBe(0);
+    expect(flat(stdout)).toContain(
+      "a unit loaded at its first check cannot be re-read right before the unit write",
+    );
+  });
+
+  test("mixed note no longer claims the cgroup is the only refusal", async () => {
+    const { result, stdout } = await deployWithKillMode("mixed");
+
+    expect(result).toBe(0);
+    expect(stdout).not.toContain("refuses only while");
+  });
+
+  test("--help names the drop-in refusal for --kill-mode", async () => {
+    const { result, stdout } = await captureStreams(() => runDeployNode(["--help"]));
+
+    expect(result).toBe(0);
+    expect(flat(stdout)).toContain("leave LLAMACTL_ENGINE_SCOPE=off");
   });
 
   test("install script round-trips mixed and default process kill modes", async () => {
@@ -186,9 +239,31 @@ describe("deploy-node — --kill-mode", () => {
         `\n` +
         `  (KillMode=mixed: an agent restart kills every process in the agent's cgroup, so engines survive only if each runs in its own systemd scope;\n` +
         `   an engine spawned inside the agent cgroup (no user bus, LLAMACTL_ENGINE_SCOPE=off, or a failed scope setup) is still killed. The install script\n` +
-        `   refuses only while other processes already share an existing unit's cgroup. systemd (Linux) installs only; no effect on macOS launchd.)\n` +
+        `   refuses while other processes already share an existing unit's cgroup or that cgroup cannot be read, while the unit's drop-ins (their Environment=\n` +
+        `   settings or the EnvironmentFile= files they name) leave LLAMACTL_ENGINE_SCOPE=off or a drop-in systemd lists cannot be read, and when a unit\n` +
+        `   loaded at its first check cannot be re-read right before the unit write. systemd (Linux) installs only; no effect on macOS launchd.)\n` +
         `The token is single-use and never redisplayed — re-run this command if the install is delayed.\n`,
     );
+  });
+
+  test("every refusal the mixed note names is in the rendered install script", () => {
+    const script = generateInstallScript({
+      token: "t",
+      centralUrl: "https://c.lan",
+      nodeName: "n1",
+      killMode: "mixed",
+    });
+
+    for (const expected of [
+      "refusing KillMode=mixed: cannot read drop-in",
+      "LLAMACTL_ENGINE_SCOPE=off (set by drop-in",
+      "LLAMACTL_ENGINE_SCOPE=off (set by EnvironmentFile",
+      "cgroup.procs",
+      "other process(es) in its cgroup",
+      "could not re-read",
+    ]) {
+      expect(script).toContain(expected);
+    }
   });
 
   test("--help aligns the --kill-mode description with the other flags", async () => {
