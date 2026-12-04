@@ -201,7 +201,11 @@ const OsmosConfig = z.object({
 // (tools/api/config.c).
 // The .osmos home must be a real directory inside the workload dir: a symlinked
 // .osmos yields no observation, so the HTTP slots fallback applies instead of a
-// foreign config. Part of #557.
+// foreign config. The adapter always replaces osmos.json through a same-dir temp
+// file and a rename, so the config it wrote has exactly one link. A hard-linked
+// osmos.json takes its contents from a file outside this workload's .osmos, so
+// like a symlinked one it yields no observation and the HTTP slots fallback
+// applies. Part of #557.
 async function readLibosmosCapacity(
   runtimeRoot: string,
   directory: string,
@@ -220,7 +224,9 @@ async function readLibosmosCapacity(
     );
     try {
       const stat = await file.stat();
-      if (!stat.isFile() || stat.size >= MAX_OSMOS_CONFIG_BYTES) return null;
+      if (!stat.isFile() || stat.size >= MAX_OSMOS_CONFIG_BYTES || stat.nlink !== 1) {
+        return null;
+      }
       const buffer = Buffer.alloc(stat.size);
       const { bytesRead } = await file.read(buffer, 0, stat.size, 0);
       const parsed = OsmosConfig.safeParse(JSON.parse(buffer.toString("utf8", 0, bytesRead)));

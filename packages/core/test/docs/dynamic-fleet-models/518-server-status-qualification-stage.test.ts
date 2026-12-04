@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 
-import { flat, readOrEmpty, REPO, sectionBody } from "./helpers.js";
+import { enclosingBody, flat, readOrEmpty, REPO, sectionBody } from "./helpers.js";
 
 function serverSource(): string {
   return readOrEmpty(join(REPO, "packages/cli/src/commands/server.ts"));
@@ -23,8 +23,10 @@ describe("#518 server status qualification stage", () => {
     ]) {
       expect(body, needle).toContain(needle);
     }
-    expect(body).toMatch(/Ops Chat `llamactl\.server\.status`[^.]*carries no flag\./);
+    expect(body).toContain("Ops Chat `llamactl.server.status` adds `qualificationStage`");
+    expect(body).not.toContain("carries no flag");
     expect(body).toContain("packages/mcp/test/server-status-qualification-tool.test.ts");
+    expect(body).toContain("packages/remote/test/ops-chat-server-status-qualification.test.ts");
   });
 
   test("D2 documents both output forms in the server status usage block", () => {
@@ -49,5 +51,15 @@ describe("#518 server status qualification stage", () => {
     const block = end === -1 ? src.slice(start) : src.slice(start, end);
     expect(block).toContain("catalogQualificationStages(");
     expect(block).toContain("qualificationStage");
+  });
+
+  test("D5 Ops Chat server status resolves the catalog qualification stages", () => {
+    const src = readOrEmpty(join(REPO, "packages/remote/src/ops-chat/dispatch.ts"));
+    const body = enclosingBody(src, "async function executeReadTool(");
+    const start = body.indexOf('case "llamactl.server.status"');
+    const end = body.indexOf('case "', start + 1);
+    const block = end === -1 ? body.slice(start) : body.slice(start, end);
+    expect(block).toContain("catalogQualificationStages(");
+    expect(block).toContain("stageFlag(");
   });
 });

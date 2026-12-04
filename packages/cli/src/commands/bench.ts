@@ -519,6 +519,7 @@ async function runPreset(args: string[]): Promise<number> {
       target,
       mode: modeRaw,
       onEvent: forwardBenchEvent,
+      launchRefusal: benchLaunchRefusal,
     });
   } else {
     const remote = await runPresetRemote(target, modeRaw);
