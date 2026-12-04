@@ -299,7 +299,16 @@ async function runStart(args: string[]): Promise<number> {
   const resolvedRel = targetMod.resolveTarget(target);
   const groupRefusal = resolvedRel === null ? null : keepAliveLaunchRefusal(resolvedRel, target);
   if (groupRefusal !== null) {
-    process.stderr.write(`keep-alive start: ${groupRefusal}\n`);
+    const error = `keep-alive start: ${groupRefusal}`;
+    // #517: with --json the refusal mirrors the agent's keepAliveStart
+    // `{ ok, pid, error }` reply, so local and remote dispatch print one payload.
+    if (json) {
+      process.stdout.write(`${JSON.stringify({ ok: false, pid: null, error }, null, 2)}\n`);
+    } else {
+      // Spelled out rather than reusing `error`: the #522 enforcement summary
+      // doc test pins this exact stderr write.
+      process.stderr.write(`keep-alive start: ${groupRefusal}\n`);
+    }
     return 1;
   }
 
