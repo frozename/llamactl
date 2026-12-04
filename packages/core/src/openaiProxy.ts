@@ -4204,6 +4204,26 @@ function nativeRequestBody(context: ProxyContext): Record<string, unknown> {
 const LIBOSMOS_CHAT_PATH = "/v1/chat/completions";
 
 /**
+ * #557: osmos-api decodes `tool_choice: auto` only (tools/api/request.c:77
+ * 'tool_choice: auto only'), so a body that carries any other `tool_choice`
+ * yields a refusal message. Reads the translated chat body that is about to be
+ * forwarded, which is also what the greedy rewrite rewrites; an absent or null
+ * `tool_choice` yields undefined.
+ */
+function nonAutoToolChoiceMessage(
+  workload: string,
+  bodyText: string | undefined,
+): string | undefined {
+  const body: unknown = parseJsonRecordOrNull(bodyText);
+  if (!isRecord(body) || !Object.prototype.hasOwnProperty.call(body, "tool_choice")) {
+    return undefined;
+  }
+  const value = body["tool_choice"];
+  if (value === null || value === "auto") return undefined;
+  return `libosmos route ${workload} does not support tool_choice ${JSON.stringify(value)}: osmos-api accepts only tool_choice auto`;
+}
+
+/**
  * #557: the legacy (non-unified) path enforces the same
  * LIBOSMOS_PROXY_CAPABILITIES surface the unified gate filters on, because a
  * residency-exclusive libosmos arm has no other arm to fall through to: an
@@ -4215,7 +4235,8 @@ const LIBOSMOS_CHAT_PATH = "/v1/chat/completions";
  * (legacy-local-executor) delegates local arms to proxyOpenAI, the endpoint
  * refusal also applies to an admitted libosmos arm on the unified path; route
  * capabilities do not model endpoints, so it is a refusal rather than a
- * fall-through.
+ * fall-through. It also refuses a non-auto `tool_choice`, which osmos-api would
+ * answer with a 400.
  */
 function libosmosCapabilityRefusal(context: ProxyContext): Response | undefined {
   const { route } = context;
@@ -4232,12 +4253,27 @@ function libosmosCapabilityRefusal(context: ProxyContext): Response | undefined 
     proxyCapabilitiesForEngine("libosmos"),
   );
   if (rejection === null) {
-    if (context.pathname === LIBOSMOS_CHAT_PATH) return undefined;
-    const message = `libosmos route ${route.workload} does not serve ${context.pathname}: osmos-api serves only POST /v1/chat/completions`;
+    if (context.pathname !== LIBOSMOS_CHAT_PATH) {
+      const message = `libosmos route ${route.workload} does not serve ${context.pathname}: osmos-api serves only POST /v1/chat/completions`;
+      return Response.json(
+        context.isAnthropic === true
+          ? { type: "error", error: { type: "invalid_request_error", message } }
+          : { error: { type: "invalid_request_error", code: "unsupported-endpoint", message } },
+        { status: 400 },
+      );
+    }
+    const toolChoice = nonAutoToolChoiceMessage(route.workload, context.bodyText);
+    if (toolChoice === undefined) return undefined;
     return Response.json(
       context.isAnthropic === true
-        ? { type: "error", error: { type: "invalid_request_error", message } }
-        : { error: { type: "invalid_request_error", code: "unsupported-endpoint", message } },
+        ? { type: "error", error: { type: "invalid_request_error", message: toolChoice } }
+        : {
+            error: {
+              type: "invalid_request_error",
+              code: "unsupported-tool-choice",
+              message: toolChoice,
+            },
+          },
       { status: 400 },
     );
   }
