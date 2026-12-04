@@ -2570,6 +2570,31 @@ export function modelHostCalibrationLaunch(pinned: PinnedModelHostStartup):
   };
 }
 
+// #557: the engine's launch-input preflight, skipped for an unchanged-spec
+// adopt candidate; prepareLaunch still guards a fall-through spawn.
+function launchPreflightRefusal(
+  manifest: ModelHostManifest,
+  opts: StartModelHostOptions,
+  ctx: {
+    env: NodeJS.ProcessEnv;
+    resolved: ReturnType<typeof resolveEnv>;
+    engine: (typeof ENGINES)[keyof typeof ENGINES];
+    spec: ModelHostSpecForEngine;
+  },
+): StartModelHostResult | undefined {
+  if (ctx.engine.preflightLaunch === undefined) return undefined;
+  if (opts.restart !== true) {
+    const currentHash = computeModelHostSpecHash(specForHash(manifest.spec));
+    const stateHash = readModelHostState(opts.key, ctx.resolved)?.specHash;
+    const startingHash = readModelHostStarting(opts.key, ctx.resolved)?.specHash;
+    if (stateHash === currentHash || startingHash === currentHash) return undefined;
+  }
+  const boot = modelHostBootEnv(ctx.env, ctx.resolved, ctx.spec, manifest.metadata.name);
+  const check = ctx.engine.preflightLaunch(ctx.spec, boot);
+  return check.ok ? undefined : { ok: false, pid: null, error: check.error };
+}
+
+// eslint-disable-next-line sonarjs/cognitive-complexity -- #557: the refusal stays beside the other refusals, ahead of the save and the reap
 export async function startModelHost(opts: StartModelHostOptions): Promise<StartModelHostResult> {
   const env = toRuntimeEnv(opts.env);
   const runtimeEnv = withRuntimeDir(env, opts.runtimeDir);
@@ -2651,6 +2676,17 @@ export async function startModelHost(opts: StartModelHostOptions): Promise<Start
     const result = { ok: false, pid: null, error: "ManagedRestartUnavailable" };
     opts.onEvent?.({ type: "done", result });
     return result;
+  }
+
+  // #557: the check runs after every existing refusal, so their precedence and
+  // the residencyConflict shape are unchanged, and before the save and
+  // reapOrAdoptPriorHost, so a relaunch onto a missing model file neither kills
+  // the running host nor replaces its saved manifest; an unchanged-spec adopt
+  // is not gated.
+  const preflight = launchPreflightRefusal(manifest, opts, { env, resolved, engine, spec });
+  if (preflight !== undefined) {
+    opts.onEvent?.({ type: "done", result: preflight });
+    return preflight;
   }
 
   // Persist the accepted inline manifest only once validation and the bind

@@ -1,4 +1,4 @@
-import { autotune, type bench, pull } from "@llamactl/core";
+import { autotune, type bench, env as envMod, pull, workloadRuntime } from "@llamactl/core";
 
 import {
   getGlobals,
@@ -26,6 +26,13 @@ Subcommands:
       Resolve the best GGUF for the machine profile (via HF model-info
       + profile quant ladder) and pull it. Same auto-tune behaviour as
       \`pull file\`.
+
+      When the pulled rel's routing stage (catalog stage with
+      qualification pin/applied overrides, #518) is experimental or
+      degraded, a successful pull prints a \`qualification=<stage>\` line
+      after the Pulled line, and --json carries \`qualificationStage\`.
+      This is a signal only, read from this machine's catalog and
+      overrides file even with --node.
 
 All forms stream \`hf download\` / \`llama-bench\` stderr to this
 process's stderr so the user sees progress. With --json, child output
@@ -118,6 +125,13 @@ function printTuneSummary(report: autotune.MaybeTuneAfterPullResult): void {
   }
 }
 
+/** Part of #518, consumer signal only. */
+function pulledStageFlag(rel: string): { qualificationStage?: "experimental" | "degraded" } {
+  const stage = workloadRuntime.catalogQualificationStages(envMod.resolveEnv()).get(rel);
+  if (stage !== "experimental" && stage !== "degraded") return {};
+  return { qualificationStage: stage };
+}
+
 function parseArgsOrExit(args: string[]): ParsedArgs | { exitCode: number } {
   const parsed = parseArgs(args);
   if (!("error" in parsed)) return parsed;
@@ -185,10 +199,14 @@ async function runAutotuneAfterPull(
 function renderPullFileSuccess(
   result: pull.PullFileResult,
   tune: autotune.MaybeTuneAfterPullResult | null,
+  flag: ReturnType<typeof pulledStageFlag>,
 ): void {
   process.stdout.write(
     `Pulled ${result.rel} (wasMissing=${String(result.wasMissing)}${result.mmproj ? `, mmproj=${result.mmproj}` : ""})\n`,
   );
+  if (flag.qualificationStage !== undefined) {
+    process.stdout.write(`qualification=${flag.qualificationStage}\n`);
+  }
   if (tune) printTuneSummary(tune);
 }
 
@@ -209,15 +227,16 @@ async function runPullFile(args: string[]): Promise<number> {
     return 1;
   }
 
+  const flag = pulledStageFlag(result.rel);
   let tune: autotune.MaybeTuneAfterPullResult | null = null;
   if (!parsed.noTune) {
     tune = await runAutotuneAfterPull(localDispatch, result.rel, result.wasMissing);
   }
 
   if (parsed.json) {
-    process.stdout.write(`${JSON.stringify({ ...result, tune }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ ...result, tune, ...flag }, null, 2)}\n`);
   } else {
-    renderPullFileSuccess(result, tune);
+    renderPullFileSuccess(result, tune, flag);
   }
   return 0;
 }
@@ -264,10 +283,14 @@ function renderCandidateError(error: string, json: boolean): void {
 function renderPullCandidateSuccess(
   result: pull.PullCandidateResult,
   tune: autotune.MaybeTuneAfterPullResult | null,
+  flag: ReturnType<typeof pulledStageFlag>,
 ): void {
   process.stdout.write(
     `Pulled ${result.rel} (source=${result.picked.source}, profile=${result.picked.profile}, wasMissing=${String(result.wasMissing)}${result.mmproj ? `, mmproj=${result.mmproj}` : ""})\n`,
   );
+  if (flag.qualificationStage !== undefined) {
+    process.stdout.write(`qualification=${flag.qualificationStage}\n`);
+  }
   if (tune) printTuneSummary(tune);
 }
 
@@ -294,15 +317,16 @@ async function runPullCandidate(args: string[]): Promise<number> {
     return 1;
   }
 
+  const flag = pulledStageFlag(result.rel);
   let tune: autotune.MaybeTuneAfterPullResult | null = null;
   if (!parsed.noTune) {
     tune = await runAutotuneAfterPull(localDispatch, result.rel, result.wasMissing);
   }
 
   if (parsed.json) {
-    process.stdout.write(`${JSON.stringify({ ...result, tune }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ ...result, tune, ...flag }, null, 2)}\n`);
   } else {
-    renderPullCandidateSuccess(result, tune);
+    renderPullCandidateSuccess(result, tune, flag);
   }
   return 0;
 }
