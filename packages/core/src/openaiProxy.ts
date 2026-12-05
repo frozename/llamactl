@@ -21,6 +21,7 @@ import { listCatalog } from "./catalog.js";
 import { listPeers, type PeerNode } from "./config/peers.js";
 import { LOCAL_NODE_NAME } from "./config/schema.js";
 import { ctxForModel } from "./ctx.js";
+import { clampLibosmosTokenCaps } from "./engines/libosmos-token-cap.js";
 import { sanitizeLibosmosGreedyBody } from "./engines/libosmos.js";
 import { checkServingReadiness } from "./engines/lifecycle.js";
 import { readModelHostState } from "./engines/state.js";
@@ -4132,7 +4133,9 @@ function stripVendorFieldsFromBody(routed: ProxyContext): void {
  * dropped before the body feeds the response-cache key and the upstream
  * fetch. Runs after stripVendorFieldsFromBody so both rewrites land on the
  * same parsed record; already-greedy bodies and every other engine stay
- * byte-identical.
+ * byte-identical. An integer max_completion_tokens or max_tokens above
+ * LIBOSMOS_MAX_TOKEN_CAP is clamped to it, since osmos-api only accepts a
+ * cap of at most nine digits.
  */
 function sanitizeLibosmosGreedyFromBody(routed: ProxyContext): void {
   if (routed.route?.engine !== "libosmos") return;
@@ -4144,7 +4147,7 @@ function sanitizeLibosmosGreedyFromBody(routed: ProxyContext): void {
     return;
   }
   if (!isRecord(parsedBody)) return;
-  const fields = sanitizeLibosmosGreedyBody(parsedBody);
+  const fields = [...sanitizeLibosmosGreedyBody(parsedBody), ...clampLibosmosTokenCaps(parsedBody)];
   if (fields.length === 0) return;
   const bodyText = JSON.stringify(parsedBody);
   routed.bodyText = bodyText;
