@@ -1669,6 +1669,66 @@ and an experimental rel is reported routable.
 
 Coverage is `packages/cli/test/embersynth-cli.test.ts`.
 
+### Arguments, output and refusals of embersynth init, sync and show
+
+Part of #522. `llamactl embersynth init [--path <file>]`,
+`llamactl embersynth sync [--path <file>]` and `llamactl embersynth show [--path <file>]`
+(`packages/cli/src/commands/embersynth.ts`) share one argument parser, `parseCommonOpts`. `--path`
+chooses the embersynth YAML; it defaults to `defaultEmbersynthConfigPath`
+(`packages/remote/src/config/embersynth.ts`). `--path` with no value or an empty value refuses
+with `--path requires a value` and exits 1. `--path` takes the next token as its value even when
+it starts with `--`, so `--path --help` uses a file named `--help` in the current directory, and
+`init` and `sync` write it. `-h` or `--help` prints the usage on stdout and exits 0 before any
+file is read or written. Every other token is ignored, including positionals, `--json` and
+`--path=<file>`, so `llamactl embersynth sync --path=<file>` rewrites the default file, not
+`<file>`.
+
+Top-level dispatch runs before the parser: no subcommand, `--help` or `-h` prints the usage on
+stdout and exits 0. Any other unknown subcommand, `help` included, prints
+`unknown embersynth subcommand: <subcommand>`, a blank line and the usage on stderr and exits 1,
+so `llamactl embersynth help` exits 1.
+
+`init` refuses an existing file first: it prints
+``<path> already exists. Use `llamactl embersynth sync` to refresh nodes while preserving profiles.``
+on stderr and exits 1, writing nothing. Otherwise it generates the config, creating parent
+directories as needed, saves it, and prints to stdout `wrote <path>`, then the indented lines
+`nodes: <n>`, `profiles: <n>` and `synthetic models: <ids>` — the synthetic model ids joined by
+", ", or `(none)` when there are none — and a final line telling you to start embersynth with
+`--config <path>`.
+
+`sync` never refuses a missing file: it writes a new one with the default profiles and still
+prints `profiles: <n> (preserved)`. Its output is `synced <path>`, then the indented lines
+`nodes: <n>` and `profiles: <n> (preserved)`. `sync` keeps `profiles:` only when the file's list
+is non-empty, `syntheticModels:` only when its map is non-empty, and `server:` and `policy:` when
+present. The `nodes:` block is regenerated whole, so hand edits to nodes are lost. This limits the
+promote-private "seed defaults" and "re-seed with `sync`" hints: a non-empty list is kept as it is,
+so `sync` never adds a missing `private-first` profile to a non-empty `profiles:` list, and never
+adds the `private` preferred tag to a kept `private-first` profile. The fix is to edit the file by
+hand, or to empty `profiles:` and sync again.
+
+Node generation lives in `generateEmbersynthConfig` and `collectAgentEmbersynthNodes`
+(`packages/remote/src/config/embersynth.ts`). It makes one `agent-<name>` node per agent node of
+the current context's cluster, tagged llamactl, agent, local and private, and skips the
+`inproc://local` endpoint (`LOCAL_NODE_ENDPOINT` in `packages/core/src/config/schema.ts`), a
+context with no user, and a user whose token does not resolve. It then makes one `provider-<name>`
+node per sirius provider with a non-empty baseUrl, tagged cloud and the provider's kind, so a
+kubeconfig whose only agent is the fresh `local` node gets no agent node, and re-running `sync`
+never clears the promote-private refusal about no `private`-tagged node. `init` and `sync` add the
+final `qualification=degraded` line described in Qualification and promotion after the summary.
+
+`show` refuses a missing file, printing
+``<path> does not exist. Run `llamactl embersynth init` first.`` on stderr and exiting 1.
+Otherwise `show` prints the parsed config as two-space-indented JSON, not the YAML text, with
+schema defaults filled in.
+
+`--node` (or `-n`) is a global flag that `extractGlobalFlags` (`packages/cli/src/dispatcher.ts`)
+removes before the command runs, and there is no remote path, so `init`, `sync` and `show` always
+read and write this machine's files: the kubeconfig, the sirius providers, the local bench history
+and the YAML. `--context` and `--cluster-config` are also removed and ignored: generation calls
+`loadConfig()` with no path and uses the kubeconfig's `currentContext`.
+
+Coverage is `packages/cli/test/embersynth-cli.test.ts`.
+
 ### Demotion
 
 The optional `demotion` block on the promotion policy carries the floors
