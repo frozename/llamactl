@@ -179,3 +179,33 @@ test("G4: load preview success keeps the concise stdout rendering", async () => 
   expect(run.stdoutText).toBe("residency load model on gpu1: preview\n");
   expect(run.stderrText).toBe("");
 });
+
+test("G5: unload refusal with a non-integer active count keeps the plain reason", async () => {
+  const run = await runControl(["unload", "model", "--node", "gpu1", "--execute", "--yes"], {
+    ok: false,
+    action: "unload",
+    node: "gpu1",
+    workload: "model",
+    reason: "LeasesActive",
+    activeCount: 2.5,
+  });
+
+  expect(run.exitCode).toBe(1);
+  expect(run.stderrText).toBe("residency unload: LeasesActive\n");
+  expect(run.stdoutText).toBe("");
+});
+
+test("R5: unload refusal for a drain in progress appends the generic active count", async () => {
+  const run = await runControl(["unload", "model", "--node", "gpu1", "--execute", "--yes"], {
+    ok: false,
+    action: "unload",
+    node: "gpu1",
+    workload: "model",
+    reason: "DrainInProgress",
+    activeCount: 4,
+  });
+
+  expect(run.exitCode).toBe(1);
+  expect(run.stderrText).toBe("residency unload: DrainInProgress (4 active)\n");
+  expect(run.stdoutText).toBe("");
+});
