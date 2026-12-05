@@ -584,8 +584,12 @@ line `<verb>: admission refused: <reason>` follows, where `<reason>` is
 `enable` of a ModelRun that is not a `spec.gateway` manifest, or of a
 ModelHost, can print `enable: warning:` lines on stderr before the
 result line, even before a refusal: one for each mis-scoped NodeRun
-named by or matching the manifest's `spec.node`. When no such NodeRun
-exists it prints none. `disable` never prints `enable: warning:` lines.
+named by or matching the manifest's `spec.node`. It also prints one
+with the `nodeRunInertKnobWarnings` text, after those, when the NodeRun
+whose `metadata.name` equals `spec.node` sets
+`spec.budget.memoryGiB` next to `spec.residency.safetyMarginRatio`. When
+neither applies it prints none. `disable` never prints `enable: warning:`
+lines.
 See
 [dynamic-residency.md](dynamic-residency.md#noderun-residency-policy-knobs).
 
