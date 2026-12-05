@@ -155,6 +155,43 @@ function streamedJsonResponse(source: BodySource, status = 200): Response {
   });
 }
 
+type ErroringSource = {
+  stream: ReadableStream<Uint8Array>;
+  readonly pulls: number;
+};
+
+// A 200 body that delivers a partial JSON chunk, then fails the stream the way a
+// connection reset (or the request timeout aborting the body) does mid-read.
+function makeErroringSource(partial: string): ErroringSource {
+  const state = { pulls: 0 };
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      pull(controller): void {
+        state.pulls += 1;
+        if (state.pulls === 1) {
+          controller.enqueue(utf8Bytes(partial));
+          return;
+        }
+        controller.error(new Error("socket reset"));
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return {
+    stream,
+    get pulls(): number {
+      return state.pulls;
+    },
+  };
+}
+
+function erroringJsonResponse(source: ErroringSource): Response {
+  return new Response(source.stream, {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}
+
 function requestUrl(input: unknown): URL {
   return new URL(input instanceof Request ? input.url : String(input));
 }
@@ -404,5 +441,110 @@ describe("#367 oMLX native control body cap", () => {
     });
 
     expect(capability).toStrictEqual({ mode: "native", reason: null, httpStatus: 200 });
+  });
+});
+
+describe("#367 oMLX native control body stream errors", () => {
+  test("models-status body that errors mid-read is malformed", async () => {
+    const source = makeErroringSource('{"models":[{"id":"');
+    const client = nativeClient(
+      fakeOmlxFetch({
+        modelsStatus: () => erroringJsonResponse(source),
+      }),
+    );
+
+    expect(await client.status()).toStrictEqual({ state: "failed", reason: "MalformedStatus" });
+    expect(source.pulls).toBeGreaterThanOrEqual(2);
+  });
+
+  test("activity body that errors mid-read makes activity unknown", async () => {
+    const source = makeErroringSource('{"status":"ok","active_requests":');
+    const client = nativeClient(
+      fakeOmlxFetch({
+        modelsStatus: () => jsonResponse(modelsStatusBody(true)),
+        activity: () => erroringJsonResponse(source),
+      }),
+    );
+
+    expect(await client.status()).toStrictEqual({
+      state: "ready",
+      modelId: ID,
+      actualSize: 4800000000,
+      residentEstimatedSize: 5000000000,
+      activity: "unknown",
+    });
+    expect(source.pulls).toBeGreaterThanOrEqual(2);
+  });
+
+  test("load receipt that errors mid-read is ambiguous", async () => {
+    const source = makeErroringSource('{"status":"ok","model_');
+    const client = nativeClient(
+      fakeOmlxFetch({
+        modelsStatus: () => jsonResponse(modelsStatusBody(false)),
+        activity: () => jsonResponse(JSON.stringify(activityFixtureV1({ active: 0, waiting: 0 }))),
+        load: () => erroringJsonResponse(source),
+      }),
+    );
+
+    expect(await client.load()).toStrictEqual({
+      kind: "ambiguous",
+      reason: "MalformedResponse",
+      reservation: "uncertain",
+    });
+    expect(source.pulls).toBeGreaterThanOrEqual(2);
+  });
+
+  test("unload receipt that errors mid-read is ambiguous", async () => {
+    const source = makeErroringSource('{"status":"ok","model_');
+    const client = nativeClient(
+      fakeOmlxFetch({
+        modelsStatus: () => jsonResponse(modelsStatusBody(true)),
+        activity: () => jsonResponse(JSON.stringify(activityFixtureV1({ active: 0, waiting: 0 }))),
+        unload: () => erroringJsonResponse(source),
+      }),
+    );
+
+    expect(await client.unload()).toStrictEqual({
+      kind: "ambiguous",
+      reason: "MalformedResponse",
+      reservation: "uncertain",
+    });
+    expect(source.pulls).toBeGreaterThanOrEqual(2);
+  });
+
+  test("capability probe body that errors mid-read is malformed", async () => {
+    const source = makeErroringSource('{"models":[');
+
+    const capability = await probeOmlxNativeCapability({
+      endpoint: ENDPOINT,
+      fetch: fakeOmlxFetch({
+        modelsStatus: () => erroringJsonResponse(source),
+      }),
+    });
+
+    expect(capability).toStrictEqual({
+      mode: "unknown",
+      reason: "MalformedResponse",
+      httpStatus: null,
+    });
+    expect(source.pulls).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe("#367 oMLX native models-status refusals release their body", () => {
+  test.each([
+    [401, { state: "failed", reason: "Unauthorized", httpStatus: 401 }],
+    [403, { state: "failed", reason: "Unauthorized", httpStatus: 403 }],
+    [404, { state: "failed", reason: "NativeStatusUnsupported", httpStatus: 404 }],
+  ] as const)("models-status %i cancels its body", async (status, expected) => {
+    const source = makeBodySource(utf8Bytes(JSON.stringify({ detail: "refused" })));
+    const client = nativeClient(
+      fakeOmlxFetch({
+        modelsStatus: () => streamedJsonResponse(source, status),
+      }),
+    );
+
+    expect(await client.status()).toStrictEqual(expected);
+    expect(source.cancelled).toBe(true);
   });
 });

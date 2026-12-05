@@ -52,6 +52,22 @@ import { readBoundedJson } from "../workload/bounded-json.js";
 // Bounds every oMLX native control reply the agent decodes (Part of #367).
 export const OMLX_CONTROL_MAX_BODY_BYTES = 2 * 1024 * 1024;
 
+/**
+ * Reads one oMLX native control reply under the body cap. A body stream that
+ * errors mid-read (connection reset, or the request timeout aborting the body)
+ * is a malformed reply, as a rejected `response.json()` was before the cap, so
+ * callers keep returning their typed malformed outcome instead of rejecting.
+ */
+export async function readOmlxControlJson(
+  response: Response,
+): Promise<Awaited<ReturnType<typeof readBoundedJson>>> {
+  try {
+    return await readBoundedJson(response, OMLX_CONTROL_MAX_BODY_BYTES);
+  } catch {
+    return { ok: false };
+  }
+}
+
 const OBSERVABLE_ENGINES = new Set(["batched"]);
 
 function engineIsObservable(engineType: string | undefined): boolean {
@@ -399,7 +415,7 @@ async function fetchActivity(
   if (!sent.ok) {
     return "unknown";
   }
-  const read = await readBoundedJson(sent.response, OMLX_CONTROL_MAX_BODY_BYTES);
+  const read = await readOmlxControlJson(sent.response);
   if (!read.ok) {
     return "unknown";
   }
@@ -471,7 +487,7 @@ async function observeNativeModel(ctx: ClientCtx): Promise<NativeObservation> {
     return { state: "failed", reason: "StatusHttpError", httpStatus: response.status };
   }
 
-  const read = await readBoundedJson(response, OMLX_CONTROL_MAX_BODY_BYTES);
+  const read = await readOmlxControlJson(response);
   if (!read.ok) {
     return { state: "failed", reason: "MalformedStatus" };
   }
@@ -581,7 +597,7 @@ async function verifyLoadReceipt(
   response: Response,
   modelId: string,
 ): Promise<NativeLoadResult> {
-  const read = await readBoundedJson(response, OMLX_CONTROL_MAX_BODY_BYTES);
+  const read = await readOmlxControlJson(response);
   if (!read.ok) {
     return { kind: "ambiguous", reason: "MalformedResponse", reservation: "uncertain" };
   }
@@ -779,7 +795,7 @@ async function verifyUnloadReceipt(
   response: Response,
   modelId: string,
 ): Promise<NativeUnloadResult> {
-  const read = await readBoundedJson(response, OMLX_CONTROL_MAX_BODY_BYTES);
+  const read = await readOmlxControlJson(response);
   if (!read.ok) {
     return { kind: "ambiguous", reason: "MalformedResponse", reservation: "uncertain" };
   }
