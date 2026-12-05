@@ -261,6 +261,7 @@ describe("#517 bench exclusive-group realpath targets", () => {
 
   test("G2: a real path that escapes the models root is ignored", () => {
     seedReady("peer-qwen");
+    writeCustomCatalog([["escaped-row", "../elsewhere/Out-GGUF/out.gguf"]]);
     expect(benchLaunchRefusal("out-link/out.gguf")).toBeNull();
   }, 20_000);
 
