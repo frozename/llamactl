@@ -216,6 +216,24 @@ describe("#521 perf model-context unknown reasons name their cause", () => {
     expectAllPrefill(result.rows, unavailable(NO_DATA_ARRAY));
   });
 
+  test("U9: the no-match count names object entries only, not non-object data items", async () => {
+    const result = await runWithModelsPayload(db, "run-ctx-unknown-no-match-mixed", {
+      object: "list",
+      data: [{ id: "a" }, { id: "b" }, "x", null],
+    });
+
+    expectAllPrefill(result.rows, unavailable(NO_MATCH_U1));
+  });
+
+  test("U10: a single entry without an id names it as 'undefined'", async () => {
+    const result = await runWithModelsPayload(db, "run-ctx-unknown-entry-no-id", {
+      object: "list",
+      data: [{ object: "model" }],
+    });
+
+    expectAllPrefill(result.rows, entryReason("undefined"));
+  });
+
   test("G1: non-object entries do not hide a matching entry with a positive context", async () => {
     const result = await runWithModelsPayload(db, "run-ctx-known-after-non-object", {
       object: "list",
