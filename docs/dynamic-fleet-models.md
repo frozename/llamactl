@@ -3683,11 +3683,13 @@ columns are:
 `--every` takes a positive integer with an optional lowercase `s`, `m`, `h` or
 `d` suffix; with no suffix it is seconds. Anything else, including `0`, a
 decimal, an uppercase suffix or `6hr`, refuses with
-`bench schedule add: invalid --every: <value>`. The store schema then bounds
-the interval to 60 seconds through 30 days (`2592000` seconds). A value
-outside that range passes the CLI parse, but the control plane refuses it with
-`bench schedule add: ` followed by the schema's message, a Zod `Too small`
-message naming 60 or a `Too big` message above the cap, and nothing is saved.
+`bench schedule add: invalid --every: <value>`. The router's
+`benchScheduleAdd` input schema then bounds the interval to 60 seconds through
+30 days (`2592000` seconds), before the store is touched; the store schema
+carries the same bounds. A value outside that range passes the CLI parse, but
+the control plane refuses it with `bench schedule add: ` followed by the
+schema's message, a Zod `Too small` message naming 60 or a `Too big` message
+above the cap, and nothing is saved.
 
 ### Argument refusals for bench schedule add
 
