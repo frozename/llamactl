@@ -584,8 +584,12 @@ line `<verb>: admission refused: <reason>` follows, where `<reason>` is
 `enable` of a ModelRun that is not a `spec.gateway` manifest, or of a
 ModelHost, can print `enable: warning:` lines on stderr before the
 result line, even before a refusal: one for each mis-scoped NodeRun
-named by or matching the manifest's `spec.node`. When no such NodeRun
-exists it prints none. `disable` never prints `enable: warning:` lines.
+named by or matching the manifest's `spec.node`. It also prints one
+with the `nodeRunInertKnobWarnings` text, after those, when the NodeRun
+whose `metadata.name` equals `spec.node` sets
+`spec.budget.memoryGiB` next to `spec.residency.safetyMarginRatio`. When
+neither applies it prints none. `disable` never prints `enable: warning:`
+lines.
 See
 [dynamic-residency.md](dynamic-residency.md#noderun-residency-policy-knobs).
 
@@ -1602,6 +1606,129 @@ Coverage is `packages/cli/test/server-status-qualification.test.ts`,
 `packages/mcp/test/server-status-qualification-tool.test.ts` and
 `packages/remote/test/ops-chat-server-status-qualification.test.ts`.
 
+### Arguments, output and refusals of embersynth promote-private
+
+Part of #522. `llamactl embersynth promote-private <rel> [--path <file>]` (`runPromotePrivate`,
+`packages/cli/src/commands/embersynth.ts`) checks that a rel is routable under the
+`fusion-private-first` synthetic model. It is read-only: it writes neither `embersynth.yaml` nor
+the kubeconfig, and it changes no catalog, override or promotion row. `--path` defaults to
+`defaultEmbersynthConfigPath` (`packages/remote/src/config/embersynth.ts`), which is
+`LLAMACTL_EMBERSYNTH_CONFIG` when set, otherwise `embersynth.yaml` under `DEV_STORAGE` or
+`~/.llamactl`.
+
+The first argument after `promote-private` is the rel. A missing first argument, or one that
+starts with `--`, refuses with `embersynth promote-private: <rel> is required`, then a blank line
+and the usage, on stderr, and exits 1, so `llamactl embersynth promote-private --help` exits 1.
+Only the `--` prefix is checked, so `-h` as the first argument is taken as the rel. After the rel,
+`--path <file>` sets the file. `--path` with no value or an empty value refuses with
+`--path requires a value` and exits 1. `-h` or `--help` after the rel prints the usage on stdout
+and exits 0 before any other check, even for an experimental rel. Every other token is ignored,
+including a second positional, `--json` and `--path=<file>`, so `--path=<file>` leaves the default
+path in effect. `--node` is a global flag that `extractGlobalFlags`
+(`packages/cli/src/dispatcher.ts`) removes before the command runs, and the command has no remote
+path, so it always reads this machine's files.
+
+Every refusal goes to stderr and exits 1, in this order:
+
+1. the missing-rel refusal (`embersynth promote-private: <rel> is required`) and the `--path`
+   value refusal (`--path requires a value`) above;
+2. `embersynth promote-private: model '<rel>' is experimental (#518): experimental models are served only on an exact model pin and never under fusion-private-first`. The stage check runs before the YAML is read, so an experimental rel is refused even when the file does not exist.
+3. ``<path> does not exist. Run `llamactl embersynth init` first.``
+4. ``private-first profile not found in <path>. Run `llamactl embersynth sync` to seed defaults.``
+5. ``private-first profile is missing the "private" preferred tag. Edit <path> or re-seed with `sync`.``
+6. ``no agent nodes registered. Run `llamactl agent init` on a host, then `llamactl node add` to register.``
+7. ``no nodes in <path> carry the "private" tag. Re-run `llamactl embersynth sync` — agent nodes are tagged private by default.``
+
+The agent-node check reads the kubeconfig through `loadConfig`
+(`packages/core/src/config/kubeconfig.ts`), which is `LLAMACTL_CONFIG` or `config` under the same
+home. It counts the current context's cluster nodes whose `resolveNodeKind`
+(`packages/core/src/config/schema.ts`) is `agent`. With no kubeconfig file `loadConfig` returns
+`freshConfig`, whose cluster holds the `local` node, an agent, so that refusal fires only when a
+kubeconfig exists and its current cluster has no agent node.
+
+On success the command prints to stdout and exits 0:
+
+```text
+model '<rel>' is routable under fusion-private-first.
+  private-first profile: <label> (<tags>)
+  eligible private-tagged nodes (<n>):
+    - <id> → <endpoint>
+  request the model via: POST /v1/chat/completions { "model": "fusion-private-first", ... }
+  embersynth routes to a private-tagged node first; falls back to others only when no private node is healthy.
+```
+
+`<tags>` is the profile's preferred tags joined by commas. The listed nodes are the
+`embersynth.yaml` nodes whose tags include `private`, one line each, not the kubeconfig agents.
+The list is not filtered by rel: the command never checks that a listed node serves `<rel>`, or
+that `<rel>` is in the catalog or on disk, so a rel with no stage passes every check. A degraded
+rel adds the final `qualification=degraded` line described in Qualification and promotion.
+
+`embersynthQualificationStages` returns an empty map when `catalogQualificationStages` throws, so
+when the stage map cannot be built neither the experimental refusal nor the degraded line applies,
+and an experimental rel is reported routable.
+
+Coverage is `packages/cli/test/embersynth-cli.test.ts`.
+
+### Arguments, output and refusals of embersynth init, sync and show
+
+Part of #522. `llamactl embersynth init [--path <file>]`,
+`llamactl embersynth sync [--path <file>]` and `llamactl embersynth show [--path <file>]`
+(`packages/cli/src/commands/embersynth.ts`) share one argument parser, `parseCommonOpts`. `--path`
+chooses the embersynth YAML; it defaults to `defaultEmbersynthConfigPath`
+(`packages/remote/src/config/embersynth.ts`). `--path` with no value or an empty value refuses
+with `--path requires a value` and exits 1. `--path` takes the next token as its value even when
+it starts with `--`, so `--path --help` uses a file named `--help` in the current directory, and
+`init` and `sync` write it. `-h` or `--help` prints the usage on stdout and exits 0 before any
+file is read or written. Every other token is ignored, including positionals, `--json` and
+`--path=<file>`, so `llamactl embersynth sync --path=<file>` rewrites the default file, not
+`<file>`.
+
+Top-level dispatch runs before the parser: no subcommand, `--help` or `-h` prints the usage on
+stdout and exits 0. Any other unknown subcommand, `help` included, prints
+`unknown embersynth subcommand: <subcommand>`, a blank line and the usage on stderr and exits 1,
+so `llamactl embersynth help` exits 1.
+
+`init` refuses an existing file first: it prints
+``<path> already exists. Use `llamactl embersynth sync` to refresh nodes while preserving profiles.``
+on stderr and exits 1, writing nothing. Otherwise it generates the config, creating parent
+directories as needed, saves it, and prints to stdout `wrote <path>`, then the indented lines
+`nodes: <n>`, `profiles: <n>` and `synthetic models: <ids>` — the synthetic model ids joined by
+", ", or `(none)` when there are none — and a final line telling you to start embersynth with
+`--config <path>`.
+
+`sync` never refuses a missing file: it writes a new one with the default profiles and still
+prints `profiles: <n> (preserved)`. Its output is `synced <path>`, then the indented lines
+`nodes: <n>` and `profiles: <n> (preserved)`. `sync` keeps `profiles:` only when the file's list
+is non-empty, `syntheticModels:` only when its map is non-empty, and `server:` and `policy:` when
+present. The `nodes:` block is regenerated whole, so hand edits to nodes are lost. This limits the
+promote-private "seed defaults" and "re-seed with `sync`" hints: a non-empty list is kept as it is,
+so `sync` never adds a missing `private-first` profile to a non-empty `profiles:` list, and never
+adds the `private` preferred tag to a kept `private-first` profile. The fix is to edit the file by
+hand, or to empty `profiles:` and sync again.
+
+Node generation lives in `generateEmbersynthConfig` and `collectAgentEmbersynthNodes`
+(`packages/remote/src/config/embersynth.ts`). It makes one `agent-<name>` node per agent node of
+the current context's cluster, tagged llamactl, agent, local and private, and skips the
+`inproc://local` endpoint (`LOCAL_NODE_ENDPOINT` in `packages/core/src/config/schema.ts`), a
+context with no user, and a user whose token does not resolve. It then makes one `provider-<name>`
+node per sirius provider with a non-empty baseUrl, tagged cloud and the provider's kind, so a
+kubeconfig whose only agent is the fresh `local` node gets no agent node, and re-running `sync`
+never clears the promote-private refusal about no `private`-tagged node. `init` and `sync` add the
+final `qualification=degraded` line described in Qualification and promotion after the summary.
+
+`show` refuses a missing file, printing
+``<path> does not exist. Run `llamactl embersynth init` first.`` on stderr and exiting 1.
+Otherwise `show` prints the parsed config as two-space-indented JSON, not the YAML text, with
+schema defaults filled in.
+
+`--node` (or `-n`) is a global flag that `extractGlobalFlags` (`packages/cli/src/dispatcher.ts`)
+removes before the command runs, and there is no remote path, so `init`, `sync` and `show` always
+read and write this machine's files: the kubeconfig, the sirius providers, the local bench history
+and the YAML. `--context` and `--cluster-config` are also removed and ignored: generation calls
+`loadConfig()` with no path and uses the kubeconfig's `currentContext`.
+
+Coverage is `packages/cli/test/embersynth-cli.test.ts`.
+
 ### Demotion
 
 The optional `demotion` block on the promotion policy carries the floors
@@ -2170,11 +2297,38 @@ still the same `invalid workload manifest` tool error with no preview.
 An `experimental` rel is served only on an exact model pin, and a `degraded`
 one is served but ranked behind healthy routes. The key is a signal for the
 consumer only: it never changes routing or what the wet apply does, and the
-wet path is untouched. Ops Chat `llamactl.workload.apply` still previews only
-`wouldApply.bytes` and carries no flag.
+wet path is untouched. Ops Chat `llamactl.workload.apply` carries the same
+flag on its `wouldApply` preview; see the next section.
 
 Covered by
 `packages/mcp/test/workload-apply-dry-run-qualification-tool.test.ts`.
+
+### Qualification flag in the Ops Chat workload.apply dry-run preview
+
+`llamactl.workload.apply` (`packages/remote/src/ops-chat/dispatch.ts`, Part of
+#518) maps the Ops Chat apply tool onto the router's `workloadApply`
+procedure. With `dryRun` set the preview is `{ dryRun: true, wouldApply:
+{ bytes } }`, the manifest's byte length; it applies nothing.
+
+On the dry-run path the preview also keys the qualification stage off the rel
+the manifest itself names: a ModelRun's `spec.target.value`, or a ModelHost's
+first `hostedModels` rel. That rel is matched exactly against the stage map,
+so a ModelRun that targets an alias carries the alias string, which matches no
+catalog rel, so it is not flagged, the same as the MCP tool. The stage comes
+from `catalogQualificationStages` (`packages/core/src/workloadRuntime.ts`),
+built from `envMod.resolveEnv()`: the catalog row's stage first, then every
+`applied` row, then every `pin` row, so `pin` rows win.
+
+`qualificationStage` is added to `wouldApply` only when that stage is
+`experimental` or `degraded`. A YAML that cannot be parsed, or that names no
+rel, keeps the plain `bytes` preview. The wet path is untouched.
+
+An `experimental` rel is served only on an exact model pin, and a `degraded`
+one is served but ranked behind healthy routes. The key is a signal for the
+consumer only: it never changes routing or what the wet apply does.
+
+Covered by
+`packages/remote/test/ops-chat-workload-apply-dry-run-qualification.test.ts`.
 
 ### Reading `llamactl apply -f` output for a z13 template
 
@@ -3033,6 +3187,8 @@ When the stream's completion-token count is below 2 or not finite,
 `decode_tps` records `unavailable` as `decode_tps needs at least 2 completion
 tokens; the decode stream produced <n>`, and the engine's rate is not stored.
 `ttft_ms` and `spec_acceptance` are still read from the same stream.
+
+`decode_tps` is read by `normaliseDecodeTps` (`packages/eval/src/perf/normalise.ts`) from llama.cpp `timings.predicted_per_second`, then `usage.completion_tokens_per_second`, then `usage.completion_tokens` divided by `usage.gufo.decode_ms`. The first source that gives a positive rate is stored. A rate field that is present but is not a positive number gives no rate, and the next source is read. A present `usage.gufo.decode_ms` whose value or `usage.completion_tokens` is missing or not a positive number gives no rate either. When no source gives a rate, `decode_tps` records `unavailable` with the first such reason: `engine reported <field> <value>; a decode rate must be a positive number` or `engine reported usage.gufo.decode_ms <ms> and usage.completion_tokens <tokens>; deriving a decode rate needs both to be positive numbers`, where a missing value reads `absent`. A payload with no rate field and no `usage.gufo.decode_ms` records `engine reports no decode rate`; a field whose value is null counts as missing.
 
 `--binary` gives the engine version, the engine commit and the `binary_sha256`.
 A `--version` line of `version: 0 (unknown)`, which llama.cpp prints for a build without git metadata, records `engine_version` null with the reason "engine --version reported version 0, the placeholder llama.cpp prints for a build without git metadata" instead of the placeholder `0`.
