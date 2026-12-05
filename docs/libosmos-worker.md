@@ -108,10 +108,19 @@ request before the body feeds the response-cache key and the upstream fetch:
 generation runs past client stop strings — a semantic change accepted for a
 benchmark arm, and never a silent one: every rewrite logs a `libosmos_greedy_rewrite`
 line naming the workload and the rewritten fields.
-An already-greedy body stays byte-identical, absent keys are never added, and
+An already-greedy body whose token caps are at most 999,999,999 stays
+byte-identical, absent keys are never added, and
 null values, an empty `stop` list and a non-integer `n` are left alone because
 osmos-api accepts them. The rewrite runs on the routed body, so it applies to
 translated Messages and Responses requests too.
+
+osmos-api reads the token cap — `max_completion_tokens`, or `max_tokens` when
+that is absent or null — only as a non-negative JSON integer of at most nine
+digits and answers 400 on a longer one, though it trims the cap to the context
+that is left anyway. So on a libosmos route the proxy clamps an integer
+`max_completion_tokens` or `max_tokens` above 999,999,999 to 999,999,999 and
+names it in the same `libosmos_greedy_rewrite` line; an in-range, null,
+negative or fractional cap is left for osmos-api to judge.
 
 ## Capabilities
 
