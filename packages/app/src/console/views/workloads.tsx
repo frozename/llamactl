@@ -25,7 +25,8 @@ import {
   openWorkloadName,
   phaseTone,
   residencyForNode,
-  residencyOperationProgress,
+  residencyOperationLine,
+  residencyStoreNotice,
   workloadCardKey,
   workloadEngineModeOf,
   workloadLocation,
@@ -199,6 +200,7 @@ export function WorkloadsView({
   );
   const store = residency?.store;
   const operations = store?.present === true && "nonterminal" in store ? store.nonterminal : [];
+  const storeNotice = residencyStoreNotice(store);
   const rows = normaliseRows(listQuery.data);
   const scope = workloadsForTab(rows, tabNode);
   const workload = route.workload;
@@ -256,12 +258,17 @@ export function WorkloadsView({
         {residency?.managed === undefined ? null : (
           <ManagedResidencyOverview managed={residency.managed} />
         )}
+        {storeNotice !== null ? (
+          <p className="console-caption" data-testid="console-residency-store-notice">
+            {storeNotice}
+          </p>
+        ) : null}
         {operations.length > 0 ? (
           <ul className="console-caption" aria-label="Active residency operations">
             {operations.map((operation) => (
               <li key={operation.operationId}>
                 {/* eslint-disable-next-line react-hooks/purity -- operation ages are wall-clock relative; the residency poll drives the refresh. */}
-                {`${operation.phase === "committed" ? "In progress" : "Pending"} · ${operation.operationId}${residencyOperationProgress(operation, Date.now())}`}
+                {residencyOperationLine(operation, Date.now())}
               </li>
             ))}
           </ul>

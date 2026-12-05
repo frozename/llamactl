@@ -2,10 +2,13 @@
 // `benchPresetRun` subscription. The procedure checks benchLaunchRefusal once
 // before the sweep; it must also hand that gate to benchPreset so a group that
 // becomes occupied after the first llama-bench profile stops profiles 2 and 3.
-// Hermetic: temp dirs, a real seeded residency store, and a llama-bench marker
-// script that, on its first run, writes the custom-catalog row that puts the
-// rel into the occupied group. The pre-sweep check therefore passes, and only a
-// per-profile check can see the group change.
+// Hermetic: temp dirs, a real seeded residency store, and a fake llama-bench
+// runCli (installed via __setBenchRunCliForTests) that, on its first run,
+// writes the custom-catalog row that puts the rel into the occupied group. The
+// pre-sweep check therefore passes, and only a per-profile check can see the
+// group change. The fake runs in-process: this file exercises the gate, not
+// process spawning, which flaked on macOS when Bun lost a child's exit event.
+import type { bench } from "@llamactl/core";
 import type { ResidencyState } from "@llamactl/core/residency/lifecycle";
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -14,8 +17,9 @@ import { dirname, join } from "node:path";
 
 import { RESIDENCY_APPLY_PROFILE_FENCE_OWNER } from "../../src/residency/apply-profile.js";
 import { openResidencyOperationStore } from "../../src/residency/store.js";
-import { router } from "../../src/router.js";
+import { __setBenchRunCliForTests, router } from "../../src/router.js";
 import {
+  appendFileSync,
   chmodSync,
   existsSync,
   mkdirSync,
@@ -94,19 +98,20 @@ beforeEach(() => {
   // Uncatalogued until the first llama-bench run appends its group row.
   writeFileSync(catalogFile, "");
   const row = `mid\tmid\tcustom\tcustom\tcustom\t${REL}\tlocal/mid\tgguf\t{"residencyGroup":"${GROUP}"}`;
+  // benchPreset resolves llama-bench under LLAMA_CPP_BIN, so the binary must
+  // exist. It is never executed: a spawn would exit 97 and leave no marker.
   const binPath = join(binDir, "llama-bench");
-  writeFileSync(
-    binPath,
-    [
-      "#!/bin/sh",
-      `echo ran >> '${benchMarker}'`,
-      `printf '%s\\n' '${row}' >> '${catalogFile}'`,
-      `echo '{"n_gen":64,"n_prompt":0,"avg_ts":25.0}'`,
-      "exit 0",
-      "",
-    ].join("\n"),
-  );
+  writeFileSync(binPath, "#!/bin/sh\nexit 97\n");
   chmodSync(binPath, 0o755);
+  const fakeRunCli: bench.RunCli = (_bin, _args, onEvent) => {
+    appendFileSync(benchMarker, "ran\n");
+    appendFileSync(catalogFile, `${row}\n`);
+    const stdout = `{"n_gen":64,"n_prompt":0,"avg_ts":25.0}\n`;
+    onEvent?.({ type: "stdout", line: stdout.trimEnd() });
+    onEvent?.({ type: "exit", code: 0 });
+    return Promise.resolve({ code: 0, stdout, stderr: "" });
+  };
+  __setBenchRunCliForTests(fakeRunCli);
   Object.assign(process.env, {
     DEV_STORAGE: join(root, "dev"),
     LLAMACTL_RESIDENCY_STORE: storePath,
@@ -126,6 +131,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  __setBenchRunCliForTests(null);
   for (const key of Object.keys(process.env)) Reflect.deleteProperty(process.env, key);
   Object.assign(process.env, originalEnv);
   if (root !== "") {
