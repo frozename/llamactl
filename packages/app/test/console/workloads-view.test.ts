@@ -567,6 +567,46 @@ describe("workloads view (#410 P5a-3b)", () => {
     expect(row).not.toContain("Residency: Ready");
   });
 
+  test("WV-U1: unknown oMLX engine mode renders explicit unknown wording", () => {
+    queryResults["residencyStatus"] = {
+      node: "local",
+      omlxNative: {
+        scope: "serving-process",
+        workloads: [{ workload: "omlx", mode: "unknown", modelState: "unknown" }],
+      },
+    };
+
+    const row = rowBlock(renderView({ view: "workloads" }), "omlx");
+    expect(row).toContain("Native/process mode unknown");
+    expect(row).not.toContain("Native mode");
+    expect(row).not.toContain("Whole-process mode");
+    expect(row).toContain("Engine inventory unknown");
+    expect(row).not.toContain("Residency: Ready");
+  });
+
+  test("WV-U2: unknown engine wording matches exactly and never bleeds onto non-oMLX rows", () => {
+    queryResults["residencyStatus"] = {
+      node: "local",
+      omlxNative: {
+        scope: "serving-process",
+        workloads: [{ workload: "omlx-2", mode: "unknown", modelState: "unknown" }],
+      },
+    };
+    const prefixedMarkup = renderView({ view: "workloads" });
+    expect(rowBlock(prefixedMarkup, "omlx")).not.toContain("mode unknown");
+
+    // GUARD: passes at base by design; the RED half of this pin is WV-U1.
+    queryResults["residencyStatus"] = {
+      node: "local",
+      omlxNative: {
+        scope: "serving-process",
+        workloads: [{ workload: "omlx", mode: "unknown", modelState: "unknown" }],
+      },
+    };
+    const exactMarkup = renderView({ view: "workloads" });
+    expect(rowBlock(exactMarkup, "qwen")).not.toContain("mode unknown");
+  });
+
   test("phaseTone maps each phase bucket to its status tone", () => {
     expect(phaseTone("Running")).toBe("ok");
     expect(phaseTone("Mismatch")).toBe("warn");

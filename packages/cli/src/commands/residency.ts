@@ -33,6 +33,8 @@
 // drops one session binding by id through residencyReleaseSession — never
 // draining, revoking leases or stopping the workload — so the DF-05 leases of
 // in-flight requests stay held and LeasesActive still fences their stop.
+// Non-JSON load/unload refusals name the blocking lease/session counts when
+// the agent reports them (controlRefusalLine).
 
 import type { NodeClient, noderunSchema } from "@llamactl/remote";
 
@@ -2254,6 +2256,29 @@ function controlTransportReason(error: unknown): string {
   return isMissingProcedure(error) ? "ManagedControlUnavailable" : "ControlTransportError";
 }
 
+// #284 (DF-11): render a non-JSON load/unload refusal. Only a safe-integer
+// count > 0 adds a parenthetical; otherwise the line stays byte-identical to
+// the plain reason. The wait hint only appears for leases when no drain wait
+// was requested, so it never suggests a flag whose wait was already spent.
+function controlRefusalLine(
+  action: ResidencyControlAction,
+  result: { reason: string; activeCount?: number },
+  waited: boolean,
+): string {
+  const count = result.activeCount;
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count <= 0) {
+    return `residency ${action}: ${result.reason}`;
+  }
+  if (result.reason === "LeasesActive") {
+    const hint = waited ? "" : "; add --wait-seconds <1-60> to drain them first";
+    return `residency ${action}: ${result.reason} (${String(count)} active lease${count === 1 ? "" : "s"}${hint})`;
+  }
+  if (result.reason === "SessionsActive") {
+    return `residency ${action}: ${result.reason} (${String(count)} active session${count === 1 ? "" : "s"})`;
+  }
+  return `residency ${action}: ${result.reason} (${String(count)} active)`;
+}
+
 async function runResidencyControl(
   action: ResidencyControlAction,
   args: string[],
@@ -2282,7 +2307,10 @@ async function runResidencyControl(
       process.stdout.write(
         `residency ${action} ${result.workload} on ${result.node}: ${result.outcome}\n`,
       );
-    } else process.stderr.write(`residency ${action}: ${result.reason}\n`);
+    } else
+      process.stderr.write(
+        controlRefusalLine(action, result, input.drainTimeoutMs !== undefined) + "\n",
+      );
     return result.ok ? 0 : 1;
   } catch (error) {
     const reason = controlTransportReason(error);
