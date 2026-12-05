@@ -54,7 +54,7 @@ export function hasDraftModelPathArg(args: readonly string[]): boolean {
 
 // Exact names only, never a prefix, so the draft flags above cannot match. Any token may
 // carry its value inline (`-m=x`), and llama.cpp folds `_` into `-` for long options.
-function llamacppModelSourceFlag(args: readonly string[]): string | null {
+export function llamacppModelSourceFlag(args: readonly string[]): string | null {
   for (const token of args) {
     const eq = token.indexOf("=");
     const raw = eq === -1 ? token : token.slice(0, eq);
