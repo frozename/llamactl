@@ -289,4 +289,30 @@ describe("#557 libosmos launch preflight", () => {
     expect(prepareMessage).toBe("libosmos requires an existing --picks path: absent.picks");
     expect(result).toEqual({ ok: false, error: prepareMessage });
   });
+
+  test("P16: refuses invalid extraArgs with the same message as prepareLaunch", async () => {
+    resetModelsDir();
+    writeModel(modelsDir, REL);
+    const runtimeDir = join(tmp, "rt-p16");
+    rmSync(runtimeDir, { recursive: true, force: true });
+    const badArgsSpec = spec(REL, []);
+    const env: EngineBootEnv = {
+      LLAMACTL_MODELS_DIR: modelsDir,
+      LLAMACTL_RUNTIME_DIR: runtimeDir,
+      workloadName: "pf-p16",
+    };
+
+    const result = run(badArgsSpec, env);
+    let prepareMessage: string | null = null;
+    try {
+      await libosmosEngine.prepareLaunch!(badArgsSpec, env);
+    } catch (error) {
+      prepareMessage = error instanceof Error ? error.message : String(error);
+    }
+    if (prepareMessage === null) throw new Error("prepareLaunch accepted a missing --max-context");
+
+    expect(prepareMessage).toBe("libosmos: --max-context is required");
+    expect(result).toEqual({ ok: false, error: "libosmos: --max-context is required" });
+    expect(existsSync(runtimeDir)).toBe(false);
+  });
 });
