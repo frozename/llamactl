@@ -286,6 +286,15 @@ describe("#522 bench preset output and refusals", () => {
       JSON.stringify({ n_prompt: 0, n_gen: 64, avg_ts: 20 }),
     ].join("\n");
     expect(parseBenchJsonlStats(twoRows)).toEqual({ gen_ts: "10", prompt_ts: "100" });
+
+    // `-pg 256,64` also emits a combined row (n_prompt and n_gen both set); when it comes
+    // first, prompt_ts must still come from the pure prompt row, not the combined one.
+    const combinedFirst = [
+      JSON.stringify({ n_prompt: 256, n_gen: 64, avg_ts: 50 }),
+      JSON.stringify({ n_prompt: 512, n_gen: 0, avg_ts: 100 }),
+      JSON.stringify({ n_prompt: 0, n_gen: 128, avg_ts: 10 }),
+    ].join("\n");
+    expect(parseBenchJsonlStats(combinedFirst).prompt_ts).toBe("100");
   });
 
   test("(5) winner rule", async () => {
@@ -447,6 +456,25 @@ describe("#522 bench preset output and refusals", () => {
       expect(aborted.error).toBe("Bench preset aborted");
     }
     expect(abortedSweep.calls).toHaveLength(0);
+
+    expect(S).toContain("abort signal has already fired at the check before each profile's spawn");
+    const midController = new AbortController();
+    const midCalls: string[][] = [];
+    const abortAfterFirst: RunCli = (_bin, args) => {
+      midCalls.push([...args]);
+      midController.abort();
+      return Promise.resolve({ code: 0, stdout: benchJsonl(100, 10), stderr: "" });
+    };
+    const midAborted = await benchPreset({
+      target: TARGET_REL,
+      mode: "text",
+      runCli: abortAfterFirst,
+      resolved: fixture.resolved,
+      signal: midController.signal,
+    });
+    expect(midAborted).toEqual({ error: "Bench preset aborted" });
+    expect(midCalls).toHaveLength(1);
+    expect(existsSync(join(temp.runtimeDir, "llama-bench-profiles.tsv"))).toBe(false);
 
     const preset = enclosingBody(BENCH, "async function runPreset(");
     expect(preset, "runPreset body").not.toBe("");

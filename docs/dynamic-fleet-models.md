@@ -1335,9 +1335,9 @@ In core, `benchPreset` (`packages/core/src/bench/runner.ts`) returns the first o
 errors, in this order: `Unknown bench target: <target>`; `Model file not found: <path>`;
 `llama-bench binary not found: <bin>`, where `<bin>` is `llama-bench` under `$LLAMA_CPP_BIN` —
 here the model file is checked before the binary, the reverse of `bench vision`; and
-`Bench preset aborted` when the run's abort signal has already fired before the spawn, which
-only the remote `benchPresetRun` path can produce because the local path passes `benchPreset`
-no signal. The injected launch gate is then re-checked before every profile: a group peer
+`Bench preset aborted` when the run's abort signal has already fired at the check before each
+profile's spawn, which only the remote `benchPresetRun` path can produce because the local path
+passes `benchPreset` no signal. The injected launch gate is then re-checked before every profile: a group peer
 admitted mid-sweep refuses the later profiles, and a refused sweep writes no tuned record and
 no history row even if earlier profiles succeeded. That in-sweep refusal comes back as a core
 error, so it prints without the `bench preset: ` prefix and gains the `{"error": ...}` JSON
