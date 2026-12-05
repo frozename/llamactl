@@ -533,6 +533,8 @@ export async function serverStatus(
       signal: AbortSignal.timeout(1500),
     });
     httpCode = res.status;
+    // #367: release the unread /health body
+    await res.body?.cancel().catch(() => undefined);
   } catch {
     httpCode = null;
   }
@@ -741,6 +743,8 @@ async function detectPortConflict(endpointUrl: string): Promise<string | null> {
       method: "GET",
       signal: AbortSignal.timeout(500),
     });
+    // #367: release the unread /health body
+    await res.body?.cancel().catch(() => undefined);
     // Anything that answers means the port is taken. 200 = a stale
     // llama-server somehow survived our stopServer; everything else
     // = a foreign listener (Docker forwards, etc.).
@@ -912,6 +916,8 @@ async function probeHealthOnce(
       signal: AbortSignal.timeout(1000),
     });
     const httpCode = String(res.status);
+    // #367: release the unread /health body
+    await res.body?.cancel().catch(() => undefined);
     if (res.status === 200) return { kind: "ready", httpCode };
     // 503 is the documented "loading" code llama-server emits
     // while loading the model. Any other non-200 (401/403/404)
