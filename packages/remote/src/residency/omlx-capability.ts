@@ -22,12 +22,14 @@ import type {
   OmlxNativePin,
 } from "./engine-client.js";
 
+import { readBoundedJson } from "../workload/bounded-json.js";
 import {
   applyAuth,
   buildBaseUrl,
   classifyFetchError,
   createAgentOmlxNativeClient,
   nativeBindingCurrent,
+  OMLX_CONTROL_MAX_BODY_BYTES,
 } from "./engine-client.js";
 
 export type OmlxNativeCapability =
@@ -138,12 +140,11 @@ async function probeOnce(
     await drainBody(response);
     return { mode: "unknown", reason: "HttpError", httpStatus: response.status };
   }
-  let body: unknown;
-  try {
-    body = await response.json();
-  } catch {
+  const read = await readBoundedJson(response, OMLX_CONTROL_MAX_BODY_BYTES);
+  if (!read.ok) {
     return { mode: "unknown", reason: "MalformedResponse", httpStatus: null };
   }
+  const body = read.value;
   if (!isModelsStatusBody(body)) {
     return { mode: "unknown", reason: "MalformedResponse", httpStatus: null };
   }

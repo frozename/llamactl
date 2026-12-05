@@ -47,6 +47,11 @@ import { isIP } from "node:net";
 import { basename, isAbsolute, normalize } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
+import { readBoundedJson } from "../workload/bounded-json.js";
+
+// Bounds every oMLX native control reply the agent decodes (Part of #367).
+export const OMLX_CONTROL_MAX_BODY_BYTES = 2 * 1024 * 1024;
+
 const OBSERVABLE_ENGINES = new Set(["batched"]);
 
 function engineIsObservable(engineType: string | undefined): boolean {
@@ -391,11 +396,15 @@ async function fetchActivity(
     return "unknown";
   }
   const sent = await send(ctx, OMLX_ACTIVITY_PATH, "GET", ctx.statusTimeoutMs);
-  if (!sent.ok || !sent.response.ok) {
+  if (!sent.ok) {
+    return "unknown";
+  }
+  const read = await readBoundedJson(sent.response, OMLX_CONTROL_MAX_BODY_BYTES);
+  if (!read.ok) {
     return "unknown";
   }
   try {
-    const parsed = parseOmlxActivity(await sent.response.json());
+    const parsed = parseOmlxActivity(read.value);
     return parsed ?? "unknown";
   } catch {
     return "unknown";
@@ -450,24 +459,25 @@ async function observeNativeModel(ctx: ClientCtx): Promise<NativeObservation> {
   }
   const response = sent.response;
   if (response.status === 401 || response.status === 403) {
+    void response.body?.cancel().catch(() => undefined);
     return { state: "failed", reason: "Unauthorized", httpStatus: response.status };
   }
   if (response.status === 404) {
+    void response.body?.cancel().catch(() => undefined);
     return { state: "failed", reason: "NativeStatusUnsupported", httpStatus: response.status };
   }
   if (!response.ok) {
+    void response.body?.cancel().catch(() => undefined);
     return { state: "failed", reason: "StatusHttpError", httpStatus: response.status };
   }
 
-  let body: unknown;
-  try {
-    body = await response.json();
-  } catch {
+  const read = await readBoundedJson(response, OMLX_CONTROL_MAX_BODY_BYTES);
+  if (!read.ok) {
     return { state: "failed", reason: "MalformedStatus" };
   }
 
   if (!identityCurrent(ctx)) return identityFailure();
-  return parseOmlxModelsStatus(body, ctx.hostedRel, ctx.binding);
+  return parseOmlxModelsStatus(read.value, ctx.hostedRel, ctx.binding);
 }
 
 async function statusInner(ctx: ClientCtx): Promise<NativeStatus> {
@@ -571,12 +581,11 @@ async function verifyLoadReceipt(
   response: Response,
   modelId: string,
 ): Promise<NativeLoadResult> {
-  let receipt: NativeLoadResult;
-  try {
-    receipt = classifyLoadResponse(await response.json(), modelId, ctx.binding !== undefined);
-  } catch {
+  const read = await readBoundedJson(response, OMLX_CONTROL_MAX_BODY_BYTES);
+  if (!read.ok) {
     return { kind: "ambiguous", reason: "MalformedResponse", reservation: "uncertain" };
   }
+  const receipt = classifyLoadResponse(read.value, modelId, ctx.binding !== undefined);
   if (receipt.kind !== "loaded" && receipt.kind !== "already-loaded") return receipt;
   const status = await statusInner(ctx);
   return (await confirmedNativeLoad(ctx, status, modelId)) ? receipt : unconfirmedLoad();
@@ -770,12 +779,11 @@ async function verifyUnloadReceipt(
   response: Response,
   modelId: string,
 ): Promise<NativeUnloadResult> {
-  let body: unknown;
-  try {
-    body = await response.json();
-  } catch {
+  const read = await readBoundedJson(response, OMLX_CONTROL_MAX_BODY_BYTES);
+  if (!read.ok) {
     return { kind: "ambiguous", reason: "MalformedResponse", reservation: "uncertain" };
   }
+  const body = read.value;
   if (
     typeof body !== "object" ||
     body === null ||
