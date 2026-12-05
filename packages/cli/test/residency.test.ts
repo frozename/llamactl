@@ -580,6 +580,21 @@ describe("llamactl residency status", () => {
     });
   });
 
+  test("renderResidencyStatus reports the Darwin availability mode", async () => {
+    const residency = await loadResidency();
+    const explicit = residency.renderResidencyStatus({
+      ...OK_STATUS,
+      darwinAvailability: { mode: "reclaimable", defaulted: false },
+    });
+    expect(explicit).toContain("Darwin availability: reclaimable");
+    expect(explicit).not.toContain("Darwin availability: reclaimable (default)");
+    const defaulted = residency.renderResidencyStatus({
+      ...OK_STATUS,
+      darwinAvailability: { mode: "free", defaulted: true },
+    });
+    expect(defaulted).toContain("Darwin availability: free (default)");
+  });
+
   test("renderResidencyStatus covers absent policy and store error states", async () => {
     const residency = await loadResidency();
 

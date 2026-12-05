@@ -166,11 +166,17 @@ type EffectivePolicySection = {
   knobs: { name: EffectivePolicyKnob; value: number; defaulted: boolean }[];
 };
 
+type DarwinAvailabilitySection = {
+  mode: "free" | "reclaimable";
+  defaulted: boolean;
+};
+
 type ResidencyStatus = {
   node: string;
   nodeRun: { present: boolean };
   policy: { present: false } | { present: true; residency: unknown };
   effectivePolicy?: EffectivePolicySection;
+  darwinAvailability?: DarwinAvailabilitySection;
   budget: { memoryGiB: number; source: "noderun" | "computed" };
   store: StoreProbe & { scope: "serving-process" };
   lifecycle?: LifecycleSection;
@@ -589,6 +595,7 @@ describe("buildResidencyStatus", () => {
           { name: "coldLoadPenaltyMs", value: 0, defaulted: true },
         ],
       },
+      darwinAvailability: { mode: "free", defaulted: true },
       budget: { memoryGiB: 10, source: "computed" },
       store: { path: "/p", present: false, scope: "serving-process" },
       lifecycle: {

@@ -251,6 +251,7 @@ describe("docs/dynamic-residency.md (#285)", () => {
       safetyMarginRatio: "enforced",
       maxQuietSwapMiB: "enforced",
       maxQuietDarwinSwapMiB: "enforced",
+      darwinAvailability: "enforced",
       minResidencySeconds: "enforced",
       switchCooldownSeconds: "enforced",
       idleEvictSeconds: "operator-only",
@@ -285,6 +286,10 @@ describe("docs/dynamic-residency.md (#285)", () => {
     expect(statusSentence).toContain("operator-only");
     expect(section).not.toContain("no runtime effect until");
     expect(section).toContain("createSharedUnifiedProxy");
+    expect(section).toContain("Pages speculative");
+    expect(section).toContain("Pages purgeable");
+    expect(section).toContain("File-backed pages");
+    expect(section).toContain("free-only");
     expect(section).toContain("LLAMACTL_NODE_NAME");
     expect(section).toContain("#690");
     expect(section).toContain("last succeeded profile switch");
