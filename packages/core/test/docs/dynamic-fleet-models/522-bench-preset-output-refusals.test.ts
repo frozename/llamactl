@@ -274,6 +274,18 @@ describe("#522 bench preset output and refusals", () => {
       }),
     );
     expect(textSweep.calls).toEqual(visionSweep.calls);
+
+    expect(S).toContain(
+      "`parseBenchJsonlStats` reads `gen_ts` from the first JSONL row with n_gen > 0",
+    );
+    expect(S).toContain("`prompt_ts` from the first row with n_prompt > 0 and n_gen 0");
+    const twoRows = [
+      JSON.stringify({ n_prompt: 512, n_gen: 0, avg_ts: 100 }),
+      JSON.stringify({ n_prompt: 0, n_gen: 128, avg_ts: 10 }),
+      JSON.stringify({ n_prompt: 256, n_gen: 0, avg_ts: 200 }),
+      JSON.stringify({ n_prompt: 0, n_gen: 64, avg_ts: 20 }),
+    ].join("\n");
+    expect(parseBenchJsonlStats(twoRows)).toEqual({ gen_ts: "10", prompt_ts: "100" });
   });
 
   test("(5) winner rule", async () => {
@@ -318,6 +330,39 @@ describe("#522 bench preset output and refusals", () => {
       }),
     );
     expect(conservativeResult.bestProfile).toBe("conservative");
+
+    // gen_ts 10.2 and 10.4 both round to 10, so the later profile's higher prompt_ts wins.
+    expect(S).toContain("ties on gen_ts break on prompt_ts (also rounded)");
+    const promptBreakSweep = scriptedRunCli([
+      { code: 0, stdout: benchJsonl(80, 10.2) },
+      { code: 0, stdout: benchJsonl(90, 10.4) },
+      { code: 0, stdout: benchJsonl(70, 9) },
+    ]);
+    const promptBreakResult = unwrapPreset(
+      await benchPreset({
+        target: TARGET_REL,
+        mode: "text",
+        runCli: promptBreakSweep.runCli,
+        resolved: fixture.resolved,
+      }),
+    );
+    expect(promptBreakResult.bestProfile).toBe("throughput");
+
+    // prompt_ts 90.2 and 90.4 both round to 90, so the tie stays with the earlier profile.
+    const promptRoundedSweep = scriptedRunCli([
+      { code: 0, stdout: benchJsonl(90.2, 10.2) },
+      { code: 0, stdout: benchJsonl(90.4, 10.4) },
+      { code: 0, stdout: benchJsonl(70, 9) },
+    ]);
+    const promptRoundedResult = unwrapPreset(
+      await benchPreset({
+        target: TARGET_REL,
+        mode: "text",
+        runCli: promptRoundedSweep.runCli,
+        resolved: fixture.resolved,
+      }),
+    );
+    expect(promptRoundedResult.bestProfile).toBe("default");
 
     const emptySweep = scriptedRunCli(PROFILES.map(() => ({ code: 0, stdout: "" })));
     const emptyResult = unwrapPreset(
@@ -433,6 +478,8 @@ describe("#522 bench preset output and refusals", () => {
       "`llama-bench-profiles.tsv`",
       "`llama-bench-history.tsv`",
       "machine, rel, mode, ctx and build",
+      "keyed by machine, rel, mode, ctx and build, with nine columns:",
+      "a ten-column row to `llama-bench-history.tsv`",
       "ctx is part of the key",
       "`-- profile=<profile> failed (code=<n>) --`",
     ]);
