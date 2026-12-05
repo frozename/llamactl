@@ -20,7 +20,11 @@ import {
 import { resolveBuildId } from "./build.js";
 import { ctxForModel } from "./ctx.js";
 import { ENGINE_PROBE_MAX_BODY_BYTES, readProbeBodyText } from "./engines/lifecycle.js";
-import { hasDraftModelPathArg, resolveDraftModelPathArgs } from "./engines/llamacpp.js";
+import {
+  hasDraftModelPathArg,
+  llamacppModelSourceFlag,
+  resolveDraftModelPathArgs,
+} from "./engines/llamacpp.js";
 import {
   awaitScopeExec,
   buildScopeArgv,
@@ -1119,6 +1123,21 @@ function resolveAndValidateTarget(
         null,
         false,
         `llama-server binary not found: ${bin}`,
+      ),
+    };
+  }
+  // Part of #517: llama-server keeps the last model source it is handed, so an
+  // override here would load an artifact the exclusive residency-group gate never
+  // resolved under the group's lease.
+  const modelSource = llamacppModelSourceFlag(opts.extraArgs ?? []);
+  if (modelSource !== null) {
+    return {
+      result: startServerError(
+        resolved,
+        launchEndpoint,
+        null,
+        false,
+        `extraArgs model-source flag ${modelSource} is refused: the start target selects the model`,
       ),
     };
   }
@@ -2301,7 +2320,7 @@ export function prepareManagedServerStart(
   };
   const launchHost = opts.endpoint?.host ?? resolved.LLAMA_CPP_HOST;
   const launchPort = opts.endpoint?.port ?? resolved.LLAMA_CPP_PORT;
-  if (hasFlag(opts.extraArgs ?? [], "-m", "--model")) {
+  if (llamacppModelSourceFlag(opts.extraArgs ?? []) !== null) {
     return {
       result: startServerError(
         resolved,
