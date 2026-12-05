@@ -375,6 +375,17 @@ redirects that id to the custom rel. `listCatalog` still lists every row.
 (`packages/core/src/catalogWriter.ts`), so such a row has to be hand-written in
 the custom catalog file. The next request or `/v1/models` call sees the edit.
 
+ModelHost served ids. A running ModelHost is routable under its first
+`hostedModels` rel and that rel's basename. For `engine: llamacpp` — including
+a Gufo fork launched through its llama-server shim — `spec.extraArgs` can
+declare additional exact served ids with `--alias <id>`, `-a <id>` or the
+repeatable `--served-model-name <id>`; both the separate-token and
+`--flag=<id>` forms are recognized. Those ids are advertised in `/v1/models`,
+routed by the chat and embeddings endpoints, and counted in duplicate-id
+collision detection. They add aliases: they do not replace the canonical rel
+or basename, and the upstream request keeps the client's model string
+unchanged.
+
 `/v1/models`. Plain `/v1/models` returns only `object` and `data`.
 `/v1/models?include=declared` adds the `declared` and `unavailable` arrays
 (`projectModelsResponseBody`). A repeated or comma-separated `include` works
