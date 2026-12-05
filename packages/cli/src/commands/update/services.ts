@@ -320,6 +320,39 @@ export function parseEnvironmentAssignments(value: string): Record<string, strin
   return out;
 }
 
+/** systemd.syntax(7): blank lines and `#`/`;` comments are ignored. */
+export function isIgnoredUnitLine(line: string): boolean {
+  return line === "" || line.startsWith("#") || line.startsWith(";");
+}
+
+function endsWithContinuation(line: string): boolean {
+  let slashes = 0;
+  while (line.charAt(line.length - 1 - slashes) === "\\") slashes += 1;
+  return slashes % 2 === 1;
+}
+
+// systemd.syntax(7): a line ending in an odd number of backslashes continues on the next
+// physical line, and comment lines drop out even mid-continuation (#806). CR is stripped
+// per physical line; the trailing backslash becomes a space, an empty line ends a
+// continuation, and a pending tail at EOF is emitted.
+export function unitFileLogicalLines(text: string): string[] {
+  const lines: string[] = [];
+  let pending = "";
+  for (const raw of text.split("\n")) {
+    const physical = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    const trimmed = physical.trim();
+    if (trimmed !== "" && isIgnoredUnitLine(trimmed)) continue;
+    if (endsWithContinuation(physical)) {
+      pending += `${physical.slice(0, -1)} `;
+      continue;
+    }
+    lines.push(pending + physical);
+    pending = "";
+  }
+  if (pending !== "") lines.push(pending);
+  return lines;
+}
+
 /**
  * The effective StandardOutput= in `systemctl cat` output (unit file plus
  * drop-ins in override order): the last assignment wins, an empty one resets.

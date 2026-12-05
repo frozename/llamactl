@@ -61,7 +61,8 @@ describe("docs/self-update.md doctor controller KillMode check", () => {
     expect(section).toContain(
       "drop-ins under `/etc/systemd/user`, `user.control` and `/run` are not read",
     );
-    expect(section).toContain("backslash line continuations are not joined");
+    expect(section).toContain("joins backslash line continuations the way systemd does");
+    expect(section).not.toContain("backslash line continuations are not joined");
     expect(section).toContain("reports nothing on non-Linux hosts");
     expect(section).toContain("with `--skip=units`");
     expect(section).toContain("when neither the unit file nor a drop-in is installed");
