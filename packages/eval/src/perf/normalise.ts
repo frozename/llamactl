@@ -88,24 +88,47 @@ export function normaliseAcceptance(payload: unknown): MetricValue {
   return unavailableMetric(firstProblem ?? "engine reports no draft acceptance");
 }
 
+function shown(v: unknown): string {
+  if (v === undefined || v === null) return "absent";
+  if (typeof v === "number") return String(v);
+  return JSON.stringify(v);
+}
+
 export function normaliseDecodeTps(payload: unknown): MetricValue {
   const root = asRecord(payload);
   const timings = asRecord(root?.["timings"]);
   const usage = asRecord(root?.["usage"]);
   const gufo = asRecord(usage?.["gufo"]);
 
-  const predicted = positiveRate(finiteNumber(timings?.["predicted_per_second"]));
+  // A present rate field that is not a positive number never blocks a later
+  // valid source; the first such problem is the recorded reason (#521).
+  let firstProblem: string | undefined;
+
+  const predictedRaw = timings?.["predicted_per_second"];
+  const predicted = positiveRate(finiteNumber(predictedRaw));
   if (predicted !== null) return okMetric(predicted);
+  if (predictedRaw !== undefined && predictedRaw !== null) {
+    firstProblem ??= `engine reported timings.predicted_per_second ${shown(predictedRaw)}; a decode rate must be a positive number`;
+  }
 
-  const perSecond = positiveRate(finiteNumber(usage?.["completion_tokens_per_second"]));
+  const perSecondRaw = usage?.["completion_tokens_per_second"];
+  const perSecond = positiveRate(finiteNumber(perSecondRaw));
   if (perSecond !== null) return okMetric(perSecond);
+  if (perSecondRaw !== undefined && perSecondRaw !== null) {
+    firstProblem ??= `engine reported usage.completion_tokens_per_second ${shown(perSecondRaw)}; a decode rate must be a positive number`;
+  }
 
-  const completionTokens = finiteNumber(usage?.["completion_tokens"]);
-  const decodeMs = finiteNumber(gufo?.["decode_ms"]);
+  const completionTokensRaw = usage?.["completion_tokens"];
+  const completionTokens = finiteNumber(completionTokensRaw);
+  const decodeMsRaw = gufo?.["decode_ms"];
+  const decodeMs = finiteNumber(decodeMsRaw);
   if (completionTokens !== null && completionTokens > 0 && decodeMs !== null && decodeMs > 0) {
     return okMetric(completionTokens / (decodeMs / 1000));
   }
-  return unavailableMetric("engine reports no decode rate");
+  if (gufo !== null && decodeMsRaw !== undefined && decodeMsRaw !== null) {
+    firstProblem ??= `engine reported usage.gufo.decode_ms ${shown(decodeMsRaw)} and usage.completion_tokens ${shown(completionTokensRaw)}; deriving a decode rate needs both to be positive numbers`;
+  }
+  return unavailableMetric(firstProblem ?? "engine reports no decode rate");
 }
 
 export function normalisePrefillTps(payload: unknown, fallback?: PrefillRateFallback): MetricValue {
