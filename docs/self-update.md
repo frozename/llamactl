@@ -350,7 +350,10 @@ The fix it prints adds a `killmode.conf` drop-in with `KillMode=process` in
 `[Service]`, then `systemctl --user daemon-reload` before the next stop or
 restart, since restarting the unit first would kill the hosts. The probe reads
 only that directory: drop-ins under `/etc/systemd/user`, `user.control` and
-`/run` are not read, and backslash line continuations are not joined. It
+`/run` are not read. The probe joins backslash line continuations the way
+systemd does: a line ending in an odd number of backslashes continues on the
+next, and comment lines inside a continuation are dropped. This applies to
+the agent check as well. It
 reports nothing on non-Linux hosts, with `--skip=units`, or when neither the
 unit file nor a drop-in is installed there.
 
