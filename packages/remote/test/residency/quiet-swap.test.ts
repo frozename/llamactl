@@ -120,6 +120,15 @@ test("a wall-clock gap past the ceiling restarts the window even when monotonic 
   ).toBeUndefined();
 });
 
+test("an equal wall clock with strictly later monotonic time keeps the window continuous", () => {
+  // A coarse wall clock can repeat a reading while monotonic time advances; that
+  // is not a regression, so the window neither goes unknown nor restarts.
+  const quiet = new QuietSwapWindow();
+  expect(quiet.check(flat(BASE_MS, BASE_MS), BASE_MS)).toBe(QUIET_SWAP_PENDING);
+  expect(quiet.check(flat(BASE_MS + 500, BASE_MS), BASE_MS)).toBe(QUIET_SWAP_PENDING);
+  expect(quiet.check(flat(BASE_MS + QUIET_SWAP_WINDOW_MS, BASE_MS), BASE_MS)).toBeUndefined();
+});
+
 test("an observation exactly at the max age is valid; one millisecond older or in the future is unknown", () => {
   // Each case gets a fresh window so only the age rule can decide the result.
   expect(
@@ -156,7 +165,14 @@ test("a sample without swap io is unknown and never opens a window", () => {
 
 test("null, negative, fractional or non-finite counters and monotonic time are unknown", () => {
   const badShapes: [string, SampleOptions][] = [];
-  for (const bad of [-1, 1.5, Number.NaN]) {
+  for (const bad of [
+    -1,
+    1.5,
+    Number.NaN,
+    Number.MAX_SAFE_INTEGER + 1,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+  ]) {
     badShapes.push(
       [`inPages ${String(bad)}`, { inPages: bad }],
       [`outPages ${String(bad)}`, { outPages: bad }],
