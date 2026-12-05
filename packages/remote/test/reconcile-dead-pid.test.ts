@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { guardJs } from "../../core/test/fake-lifetime-guard.js";
 import { reapFakeProcesses } from "../../core/test/fake-process-reaper.js";
 import { router } from "../src/router.js";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "../src/safe-fs.js";
@@ -29,7 +30,8 @@ const FAKE_LLAMA_SERVER = [
   "  esac",
   "done",
   "export FAKE_HOST=$HOST FAKE_PORT=$PORT",
-  'exec -a llama-server bun -e "',
+  // #335: exit once this runner is gone or after the lifetime bound.
+  `exec -a llama-server bun -e "${guardJs()}`,
   "  const s = Bun.serve({",
   "    port: Number(process.env.FAKE_PORT),",
   "    hostname: process.env.FAKE_HOST,",

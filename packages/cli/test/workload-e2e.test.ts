@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { guardJs } from "../../core/test/fake-lifetime-guard.js";
 import { reapFakeProcesses } from "../../core/test/fake-process-reaper.js";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "../src/safe-fs.js";
 
@@ -69,7 +70,7 @@ while [ "$#" -gt 0 ]; do
     *) shift ;;
   esac
 done
-exec -a llama-server bun -e "const s=Bun.serve({port:Number(process.env.FAKE_PORT),hostname:process.env.FAKE_HOST,fetch(){return new Response('ok',{status:200});}});process.on('SIGTERM',()=>{s.stop(true);process.exit(0);});process.on('SIGINT',()=>{s.stop(true);process.exit(0);});await new Promise(()=>{});" "$FAKE_MODEL"
+exec -a llama-server bun -e "${guardJs()}const s=Bun.serve({port:Number(process.env.FAKE_PORT),hostname:process.env.FAKE_HOST,fetch(){return new Response('ok',{status:200});}});process.on('SIGTERM',()=>{s.stop(true);process.exit(0);});process.on('SIGINT',()=>{s.stop(true);process.exit(0);});await new Promise(()=>{});" "$FAKE_MODEL"
 `;
 
 let tmp = "";

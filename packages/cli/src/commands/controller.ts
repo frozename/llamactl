@@ -13,6 +13,7 @@ import { resolveEnv } from "@llamactl/core/env";
 import {
   modelHostStore,
   noderunReconciler,
+  noderunStore,
   workloadLock,
   workloadReconciler,
   workloadStore,
@@ -688,6 +689,19 @@ export function nodeRunReportLines(
   ];
 }
 
+/** Part of #519: one `[iso] noderun file <file>: warning: <text>` line per shadowed
+ *  NodeRun file, and none when the pass reported no duplicates. There is no dedupe:
+ *  like the knob warning lines, these repeat on every pass while the duplicate file
+ *  stays on disk. */
+export function shadowedNodeRunLines(
+  shadowed: readonly noderunStore.ShadowedNodeRunFile[] | undefined,
+  iso: string,
+): string[] {
+  return (shadowed ?? []).map(
+    (s) => `[${iso}] noderun file ${s.file}: warning: ${noderunStore.shadowedNodeRunWarning(s)}`,
+  );
+}
+
 export async function runReconcilePass(
   workloadsDir: string,
   resolveNodeIdentity: (n: string) => string | null,
@@ -722,6 +736,12 @@ export async function runReconcilePass(
       }
     },
   });
+  // Part of #519: shadowed-file warnings go out right after the NodeRun reports and
+  // before the idle line, so a directory full of duplicates never looks clean.
+  const shadowedIso = new Date().toISOString();
+  for (const line of shadowedNodeRunLines(noderunResult.shadowed, shadowedIso)) {
+    process.stdout.write(`${line}\n`);
+  }
   const nowMs = Date.now();
   const oom = observeOomKills(workloadsDir, state, modelrunResult.reports, nowMs);
   if (modelrunResult.reports.length === 0 && noderunResult.reports.length === 0) {
