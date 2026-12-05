@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
+import { env as envMod, workloadRuntime } from "@llamactl/core";
 import {
   nodeRunKnobScopeWarnings,
   noderunStore,
@@ -56,6 +57,29 @@ function compositeKnobScopeWarnings(spec: {
   return [...byName].sort(([a], [b]) => compareStrings(a, b)).map(([, warning]) => warning);
 }
 
+// Part of #518: catalog qualification stages (with qualification pin/applied
+// overrides) for the manifest's rel targets, in manifest order.
+function compositeWorkloadQualificationStages(
+  workloads: readonly { node: string; target: { kind: string; value: string } }[],
+): { name: string; rel: string; qualificationStage: "experimental" | "degraded" }[] {
+  if (!workloads.some((w) => w.target.kind === "rel")) return [];
+  const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+  const flagged: {
+    name: string;
+    rel: string;
+    qualificationStage: "experimental" | "degraded";
+  }[] = [];
+  for (const w of workloads) {
+    if (w.target.kind !== "rel") continue;
+    const stage = stages.get(w.target.value);
+    if (stage !== "experimental" && stage !== "degraded") continue;
+    // The composite workload ref name mirrors workloadRefName
+    // (packages/remote/src/composite/schema.ts), which returns w.node.
+    flagged.push({ name: w.node, rel: w.target.value, qualificationStage: stage });
+  }
+  return flagged;
+}
+
 function compareStrings(a: string, b: string): number {
   if (a < b) return -1;
   if (a > b) return 1;
@@ -68,7 +92,7 @@ export function registerCompositeTools(server: McpServer): void {
     {
       title: "Apply a Composite manifest",
       description:
-        "Apply a multi-component Composite manifest (services + workloads + ragNodes + gateways, ordered by an explicit dependency DAG). `dryRun: true` returns the topological order + implied edges without spawning anything. Wet-run drives the Docker runtime backend, rolls back on failure when `onFailure: rollback`. For each enabled, non-gateway workload whose spec.node is not auto, the `dryRun: true` result also carries a top-level `knobScopeWarnings` list: the `nodeRunKnobScopeMismatch` text for each mis-scoped NodeRun in the local NodeRun store named that node or with spec.node equal to it, once per NodeRun, sorted by `metadata.name`; it is omitted when there are none or the store cannot be read, the order and impliedEdges preview is unchanged, the wet run carries no such field, and nothing is refused.",
+        "Apply a multi-component Composite manifest (services + workloads + ragNodes + gateways, ordered by an explicit dependency DAG). `dryRun: true` returns the topological order + implied edges without spawning anything. Wet-run drives the Docker runtime backend, rolls back on failure when `onFailure: rollback`. For each enabled, non-gateway workload whose spec.node is not auto, the `dryRun: true` result also carries a top-level `knobScopeWarnings` list: the `nodeRunKnobScopeMismatch` text for each mis-scoped NodeRun in the local NodeRun store named that node or with spec.node equal to it, once per NodeRun, sorted by `metadata.name`; it is omitted when there are none or the store cannot be read, the order and impliedEdges preview is unchanged, the wet run carries no such field, and nothing is refused. For each workload whose target is a rel (not an alias) at routing stage experimental or degraded (catalog stage with qualification pin/applied overrides, #518), the `dryRun: true` result also carries a top-level `workloadQualificationStages` list of `{ name, rel, qualificationStage }` in manifest order, where name is the workload's node. It is omitted when no workload is flagged, and the wet run carries no such field. An experimental rel is served only on an exact model pin and a degraded one is ranked behind healthy routes. The list is a signal only and never changes routing or what the wet apply does.",
       inputSchema: {
         manifestYaml: z.string().min(1).describe("Raw YAML body of the Composite manifest."),
         dryRun: z.boolean().default(false),
@@ -92,9 +116,11 @@ export function registerCompositeTools(server: McpServer): void {
       // only: the preview itself, and the wet run, are unchanged.
       if ("dryRun" in result && result.dryRun) {
         const warnings = compositeKnobScopeWarnings(result.manifest.spec);
+        const flags = compositeWorkloadQualificationStages(result.manifest.spec.workloads);
         return toTextContent({
           ...result,
           ...(warnings.length > 0 ? { knobScopeWarnings: warnings } : {}),
+          ...(flags.length > 0 ? { workloadQualificationStages: flags } : {}),
         });
       }
       return toTextContent(result);
