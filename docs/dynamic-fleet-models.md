@@ -2170,11 +2170,38 @@ still the same `invalid workload manifest` tool error with no preview.
 An `experimental` rel is served only on an exact model pin, and a `degraded`
 one is served but ranked behind healthy routes. The key is a signal for the
 consumer only: it never changes routing or what the wet apply does, and the
-wet path is untouched. Ops Chat `llamactl.workload.apply` still previews only
-`wouldApply.bytes` and carries no flag.
+wet path is untouched. Ops Chat `llamactl.workload.apply` carries the same
+flag on its `wouldApply` preview; see the next section.
 
 Covered by
 `packages/mcp/test/workload-apply-dry-run-qualification-tool.test.ts`.
+
+### Qualification flag in the Ops Chat workload.apply dry-run preview
+
+`llamactl.workload.apply` (`packages/remote/src/ops-chat/dispatch.ts`, Part of
+#518) maps the Ops Chat apply tool onto the router's `workloadApply`
+procedure. With `dryRun` set the preview is `{ dryRun: true, wouldApply:
+{ bytes } }`, the manifest's byte length; it applies nothing.
+
+On the dry-run path the preview also keys the qualification stage off the rel
+the manifest itself names: a ModelRun's `spec.target.value`, or a ModelHost's
+first `hostedModels` rel. That rel is matched exactly against the stage map,
+so a ModelRun that targets an alias carries the alias string, which matches no
+catalog rel, so it is not flagged, the same as the MCP tool. The stage comes
+from `catalogQualificationStages` (`packages/core/src/workloadRuntime.ts`),
+built from `envMod.resolveEnv()`: the catalog row's stage first, then every
+`applied` row, then every `pin` row, so `pin` rows win.
+
+`qualificationStage` is added to `wouldApply` only when that stage is
+`experimental` or `degraded`. A YAML that cannot be parsed, or that names no
+rel, keeps the plain `bytes` preview. The wet path is untouched.
+
+An `experimental` rel is served only on an exact model pin, and a `degraded`
+one is served but ranked behind healthy routes. The key is a signal for the
+consumer only: it never changes routing or what the wet apply does.
+
+Covered by
+`packages/remote/test/ops-chat-workload-apply-dry-run-qualification.test.ts`.
 
 ### Reading `llamactl apply -f` output for a z13 template
 
