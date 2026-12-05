@@ -262,4 +262,30 @@ describe("Ops Chat composite.apply dry-run workloadQualificationStages", () => {
     expect(res.result).toEqual(reply);
     expectCompositeApplyCall(calls, true);
   });
+
+  test("G5: a wet run never flags rels even when the reply looks like a dry run", async () => {
+    const reply = dryRunResult([compositeWorkload("gpu1", EXP_REL)]);
+
+    const { res, calls } = await dispatchCompositeApply(reply, false);
+
+    expect(res.ok).toBe(true);
+    expect(res.result).toEqual(reply);
+    expect(
+      Object.hasOwn(res.result as Record<string, unknown>, "workloadQualificationStages"),
+    ).toBe(false);
+    expectCompositeApplyCall(calls, false);
+  });
+
+  test("G6: a dry run whose reply is not marked dryRun passes through unchanged", async () => {
+    const reply = { ...dryRunResult([compositeWorkload("gpu1", EXP_REL)]), dryRun: false };
+
+    const { res, calls } = await dispatchCompositeApply(reply);
+
+    expect(res.ok).toBe(true);
+    expect(res.result).toEqual(reply);
+    expect(
+      Object.hasOwn(res.result as Record<string, unknown>, "workloadQualificationStages"),
+    ).toBe(false);
+    expectCompositeApplyCall(calls, true);
+  });
 });
