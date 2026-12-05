@@ -229,7 +229,12 @@ beforeEach(() => {
   const devStorage = join(tmp, "dev-storage");
   const runtimeDir = join(tmp, "runtime");
   const binDir = join(tmp, "bin");
+  // The models root is itself a symlink so every realpath test needs the root
+  // resolved too, independent of whether the OS temp dir sits behind one.
+  const realModelsDir = join(tmp, "models-store");
+  mkdirSync(realModelsDir, { recursive: true });
   modelsDir = join(tmp, "models");
+  symlinkSync(realModelsDir, modelsDir, "dir");
   storePath = join(tmp, "residency", "operations.sqlite");
   markerPath = join(tmp, "marker");
   mkdirSync(devStorage, { recursive: true });
@@ -390,6 +395,25 @@ describe("#517 keep-alive realpath resolution", () => {
     useCustomCatalog([customRow("lexical-alias", FILE_ALIAS, "{}")]);
     seedReady("qwen-prod");
     await expectBinPathFallthrough(FILE_ALIAS);
+  }, 20_000);
+
+  // Guard: the recorded start takes its group from the first spelling with a
+  // catalog row; a group-less row on the alias spelling must not be bypassed
+  // for the grouped builtin row on the real spelling.
+  test("G5: a group-less lexical row on the alias spelling keeps the recorded row ungrouped", async () => {
+    linkGlmDirectory();
+    useCustomCatalog([customRow("glm-alias", DIR_ALIAS, "{}")]);
+    seedState("other", "downloaded");
+    let duringRow: ResidencyStateRecord | null = null;
+    const run = await driveWorker(DIR_ALIAS, ["start-failed"], () => {
+      duringRow = readRow(DIR_ALIAS);
+    });
+
+    expect(run.exitError).toBeUndefined();
+    expect(run.exitCode).toBe(0);
+    expect(stateName(run.state)).toBe("start-failed");
+    expect(duringRow).toMatchObject({ model: DIR_ALIAS, state: "failed", group: null });
+    expect(existsSync(markerPath)).toBe(false);
   }, 20_000);
 
   // Guard: the start gate still ignores the caller's own raw-target row after
