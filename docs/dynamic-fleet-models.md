@@ -671,7 +671,7 @@ A refusal prints `admit calibrate: <reason>` and exits 1 (`packages/core/src/res
 
 `invalid-key`: a blank (after trimming) `artifactRevision`, `engine`, `engineBuild` or `kvType`; a `draft` speculative mode with a blank `artifactRevision`; a non-positive or non-integer `ctx`, `prefillBatch` or `concurrency`; or a malformed digest.
 
-`invalid-input`: any of these. `minSamples` is not a safe integer of at least 1, or `overheadFraction` is not finite and >= 0. A usable sample has a negative or non-finite reading. An explicit `disjoint` or `included` sample has null `processBytes`. An `included` sample's device bytes exceed `processBytes`. A usable `ok` sample lacks an epoch-ms `observedAtMs` or carries a future one.
+`invalid-input`: any of these. `minSamples` is not a safe integer of at least 1, or `overheadFraction` is not finite and >= 0. Any `ok` sample with a non-blank `source` has a negative or non-finite `processBytes`, `processDeviceBytes`, `sharedDeviceBytes` or `observedAtMs`; this check covers every such sample, including one that would otherwise be skipped for null `processBytes`. An explicit `disjoint` or `included` sample has null `processBytes`. An `included` sample's device bytes exceed `processBytes`. A disjoint sample's `processBytes` plus `processDeviceBytes` is not finite. The envelope (peak plus overhead) is not finite. A usable `ok` sample lacks an epoch-ms `observedAtMs` or carries a future one.
 
 `unknown-device`: a usable sample declares `unknown` accounting, or a disjoint sample (including a sample that omits `deviceAccounting`) has null `processDeviceBytes`.
 

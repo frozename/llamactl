@@ -2,8 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 
-import type { MeasuredEnvelope } from "../../../src/resources/memory.js";
-
+import { calibrateMeasuredEnvelope, type MeasuredEnvelope } from "../../../src/resources/memory.js";
 import { existsSync } from "../../../src/safe-fs.js";
 import { doc, flat, readOrEmpty, REPO, sectionBody } from "./helpers.js";
 
@@ -57,11 +56,14 @@ describe("#522 admit calibrate and calibration-key arguments, output and refusal
       "`llamactl admit` with no arguments prints its usage on stdout and exits 2; `-h` or `--help` prints it and exits 0.",
       "`llamactl admit calibrate <local-evidence.json>` takes exactly one argument.",
       "When that argument is `-h` or `--help` it prints its usage on stdout and exits 0; no argument, or more than one, prints the same usage on stderr and exits 2.",
-      "`admit calibrate: unable to read evidence (<error>)`",
-      "`admit calibrate: invalid evidence (<details>)`",
+      "An unreadable file or invalid JSON prints `admit calibrate: unable to read evidence (<error>)` and exits 2.",
+      "A report that fails the schema prints `admit calibrate: invalid evidence (<details>)` and exits 2.",
       "an unknown field in the report, `key`, `samples`, a sample or `options` is refused",
-      "`admit calibrate: <reason>`",
-      "`admit calibrate: unable to record evidence (<error>)`",
+      "A refusal prints `admit calibrate: <reason>` and exits 1 (",
+      "A store write failure prints `admit calibrate: unable to record evidence (<error>)` and exits 1.",
+      "Any `ok` sample with a non-blank `source` has a negative or non-finite `processBytes`, `processDeviceBytes`, `sharedDeviceBytes` or `observedAtMs`; this check covers every such sample, including one that would otherwise be skipped for null `processBytes`.",
+      "A disjoint sample's `processBytes` plus `processDeviceBytes` is not finite.",
+      "The envelope (peak plus overhead) is not finite.",
       "`Recorded <bytes> bytes in <path>`",
       "`Kept existing calibration in <path>`",
       "the stored row for the same key has a later measurement time (the latest usable sample's `observedAtMs`), or the same time with an equal or larger envelope",
@@ -69,10 +71,9 @@ describe("#522 admit calibrate and calibration-key arguments, output and refusal
       "a `draft` speculative mode with a blank `artifactRevision`",
       "(including a sample that omits `deviceAccounting`)",
       "`--node` does not redirect `admit calibrate`: it always writes `measured-calibrations.sqlite` on the host that runs the command.",
-      "`Usage: llamactl --node <owner> admit calibration-key <workload>`",
+      "Otherwise it prints `Usage: llamactl --node <owner> admit calibration-key <workload>` on stderr and exits 2.",
       "the current context's default node does not count",
-      "`admit calibration-key: <message>`",
-      "`node '<node>' did not answer within <ms> ms`",
+      "Any failure prints `admit calibration-key: <message>` and exits 1, including the deadline `node '<node>' did not answer within <ms> ms`.",
       "prints the owner's result as one line of JSON on stdout and exits 0",
     ]) {
       expect(section, sentence.slice(0, 100)).toContain(sentence);
@@ -118,6 +119,20 @@ describe("#522 admit calibrate and calibration-key arguments, output and refusal
     ]) {
       expect(admitCalibrateSrc, needle).toContain(needle);
     }
+    for (const [label, pattern] of [
+      ["read failure exits 2", /unable to read evidence \(\$\{String\(error\)\}\)`\);\s*return 2;/],
+      [
+        "invalid evidence exits 2",
+        /invalid evidence \(\$\{z\.prettifyError\(report\.error\)\}\)`\);\s*return 2;/,
+      ],
+      ["refusal exits 1", /`admit calibrate: \$\{result\.reason\}`\);\s*return 1;/],
+      [
+        "store write failure exits 1",
+        /unable to record evidence \(\$\{String\(error\)\}\)`\);\s*return 1;/,
+      ],
+    ] as const) {
+      expect(pattern.test(admitCalibrateSrc), label).toBe(true);
+    }
     expect(admitCalibrateSrc, "calibrate does not consult global flags").not.toContain(
       "getGlobals",
     );
@@ -130,16 +145,59 @@ describe("#522 admit calibrate and calibration-key arguments, output and refusal
     ]) {
       expect(admitSrc, needle).toContain(needle);
     }
+    expect(
+      /admit calibration-key <workload>\\n"\);\s*return 2;/.test(admitSrc),
+      "calibration-key usage exits 2",
+    ).toBe(true);
+    expect(
+      /"admit calibration-key: " \+ \(error as Error\)\.message \+ "\\n"\);\s*return 1;/.test(
+        admitSrc,
+      ),
+      "calibration-key failure exits 1",
+    ).toBe(true);
 
     for (const needle of [
       '"measured-calibrations.sqlite"',
       "WHERE excluded.measured_at_ms > measured_calibrations.measured_at_ms",
       "AND excluded.envelope_bytes > measured_calibrations.envelope_bytes",
+      "!Number.isFinite(envelope.envelopeBytes)",
     ]) {
       expect(measuredMemorySrc, needle).toContain(needle);
     }
 
     expect(memorySrc).toContain('return draftRev === "" ? null : ["draft", draftRev];');
     expect(memorySrc).toContain('deviceAccounting: accounting ?? "disjoint"');
+    expect(memorySrc).toContain('return Number.isFinite(total) ? total : "invalid-input";');
+  });
+
+  test("B1: an otherwise skipped ok sample with a negative reading refuses as invalid-input", () => {
+    const key = { managedLaunchDigest: "a".repeat(64) };
+    const options = { minSamples: 1, overheadFraction: 0 };
+    const usable = {
+      status: "ok" as const,
+      source: "s",
+      observedAtMs: 1,
+      processBytes: 100,
+      processDeviceBytes: 0,
+      sharedDeviceBytes: null,
+    };
+    const skipped = {
+      status: "ok" as const,
+      source: "s",
+      observedAtMs: 1,
+      processBytes: null,
+      processDeviceBytes: null,
+      sharedDeviceBytes: null,
+    };
+    expect(calibrateMeasuredEnvelope({ key, samples: [usable, skipped], options }).known).toBe(
+      true,
+    );
+    expect(
+      calibrateMeasuredEnvelope({
+        key,
+        samples: [usable, { ...skipped, processDeviceBytes: -5 }],
+        options,
+      }),
+    ).toEqual({ known: false, reason: "invalid-input" });
   });
 });
