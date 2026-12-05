@@ -121,6 +121,20 @@ describe("#521 normaliseDecodeTps decode-rate reasons", () => {
       "engine reports no decode rate",
     );
   });
+
+  test("G6 null timings.predicted_per_second counts as absent", () => {
+    expectDecodeUnavailable(
+      { timings: { predicted_per_second: null } },
+      "engine reports no decode rate",
+    );
+  });
+
+  test("G7 null usage.completion_tokens_per_second counts as absent", () => {
+    expectDecodeUnavailable(
+      { usage: { completion_tokens_per_second: null } },
+      "engine reports no decode rate",
+    );
+  });
 });
 
 describe("#521 runPerfSuite records decode-rate reasons", () => {
