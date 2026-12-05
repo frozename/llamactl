@@ -118,6 +118,22 @@ describe("#521 normalisePrefillTps prefill-rate reasons", () => {
     );
   });
 
+  test("P7b a zero TTFT fallback prompt-token count names both fallback inputs", () => {
+    expectPrefillUnavailableWithFallback(
+      {},
+      { promptTokens: 0, ttftMs: 500 },
+      fallbackPrefillReason("500", "0"),
+    );
+  });
+
+  test("P7c a negative TTFT fallback prompt-token count names both fallback inputs", () => {
+    expectPrefillUnavailableWithFallback(
+      {},
+      { promptTokens: -450, ttftMs: 500 },
+      fallbackPrefillReason("500", "-450"),
+    );
+  });
+
   test("P8 an invalid engine field beats an invalid TTFT fallback", () => {
     expectPrefillUnavailableWithFallback(
       { timings: { prompt_per_second: 0 } },
