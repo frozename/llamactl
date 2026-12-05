@@ -1072,3 +1072,158 @@ test("W4: a workloads root that is itself a symlink still reads a real workload'
     context: 65536,
   });
 });
+
+// Part of #557
+test("C1: libosmos capacity refuses osmos.json with a key osmos-api does not know", async () => {
+  useTempRuntime();
+  writeOsmosConfig(
+    "osmos-c1-unknown-key",
+    osmosConfig({ max_context: 65536, parallel: 2, max_ctx: 4096 }),
+  );
+  fixture.routes = [libosmosRoute("osmos-c1-unknown-key")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-c1-unknown-key").capacity).toBeNull();
+});
+
+test("C2: libosmos capacity refuses osmos.json without a pack", async () => {
+  useTempRuntime();
+  writeOsmosConfig(
+    "osmos-c2-missing-pack",
+    JSON.stringify({ model: "/m/p.gguf", max_context: 65536, parallel: 2 }),
+  );
+  fixture.routes = [libosmosRoute("osmos-c2-missing-pack")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-c2-missing-pack").capacity).toBeNull();
+});
+
+test("C3: libosmos capacity refuses osmos.json without a model", async () => {
+  useTempRuntime();
+  writeOsmosConfig(
+    "osmos-c3-missing-model",
+    JSON.stringify({ pack: "p", max_context: 65536, parallel: 2 }),
+  );
+  fixture.routes = [libosmosRoute("osmos-c3-missing-model")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-c3-missing-model").capacity).toBeNull();
+});
+
+test("C4: libosmos capacity refuses an empty pack or model", async () => {
+  useTempRuntime();
+  const variants = [
+    [
+      "empty-pack",
+      JSON.stringify({ pack: "", model: "/m/p.gguf", max_context: 65536, parallel: 2 }),
+    ],
+    ["empty-model", JSON.stringify({ pack: "p", model: "", max_context: 65536, parallel: 2 })],
+  ] as const;
+  for (const [suffix, content] of variants) {
+    writeOsmosConfig(`osmos-c4-${suffix}`, content);
+    fixture.routes.push(libosmosRoute(`osmos-c4-${suffix}`));
+  }
+
+  const observations = await inferenceObservations();
+
+  for (const [suffix] of variants) {
+    expect(requireWorkload(observations, `osmos-c4-${suffix}`).capacity).toBeNull();
+  }
+});
+
+test("C5: libosmos capacity refuses a pack at osmos-api's 64 byte limit", async () => {
+  useTempRuntime();
+  writeOsmosConfig(
+    "osmos-c5-long-pack",
+    JSON.stringify({
+      pack: "a".repeat(64),
+      model: "/m/p.gguf",
+      max_context: 65536,
+      parallel: 2,
+    }),
+  );
+  fixture.routes = [libosmosRoute("osmos-c5-long-pack")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-c5-long-pack").capacity).toBeNull();
+});
+
+test("C6: libosmos capacity refuses known osmos-api keys with invalid values", async () => {
+  useTempRuntime();
+  const variants = [
+    ["no-guess-string", { no_guess: "true" }],
+    ["zero-budget", { budget_gib: 0 }],
+    ["negative-drafted-budget", { drafted_budget_gib: -1 }],
+    ["string-budget", { budget_gib: "80" }],
+    ["fractional-max-tokens", { max_tokens: 1.5 }],
+    ["zero-max-tokens", { max_tokens: 0 }],
+    ["oversized-max-tokens", { max_tokens: 10_000_001 }],
+    ["empty-picks", { picks: "" }],
+    ["numeric-drafter", { drafter: 42 }],
+    ["empty-overlay", { overlay: "" }],
+    ["numeric-title", { title: 7 }],
+  ] as const;
+  for (const [suffix, fields] of variants) {
+    writeOsmosConfig(
+      `osmos-c6-${suffix}`,
+      osmosConfig({ max_context: 65536, parallel: 2, ...fields }),
+    );
+    fixture.routes.push(libosmosRoute(`osmos-c6-${suffix}`));
+  }
+
+  const observations = await inferenceObservations();
+
+  for (const [suffix] of variants) {
+    expect(requireWorkload(observations, `osmos-c6-${suffix}`).capacity).toBeNull();
+  }
+});
+
+test("C7: osmos.json with an unknown key falls back to the HTTP slots capacity", async () => {
+  useTempRuntime();
+  writeOsmosConfig(
+    "osmos-c7-unknown-key",
+    osmosConfig({ max_context: 65536, parallel: 2, max_ctx: 4096 }),
+  );
+  fixture.slots = { available: true, slots: slotFixture(1) };
+  fixture.routes = [libosmosRoute("osmos-c7-unknown-key")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-c7-unknown-key").capacity).toEqual({
+    slots: 1,
+    context: 4096,
+  });
+});
+
+test("C8: a complete valid osmos.json yields its configured capacity (guard, passes at base)", async () => {
+  useTempRuntime();
+  writeOsmosConfig(
+    "osmos-c8-complete-valid",
+    JSON.stringify({
+      pack: "a".repeat(63),
+      title: "t",
+      model: "/m/p.gguf",
+      picks: "/m/picks.bin",
+      drafter: "/m/dspark",
+      overlay: "/m/overlay",
+      budget_gib: 80.5,
+      drafted_budget_gib: 100,
+      no_guess: true,
+      max_context: 65536,
+      parallel: 2,
+      max_tokens: 4096,
+    }),
+  );
+  fixture.routes = [libosmosRoute("osmos-c8-complete-valid")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-c8-complete-valid").capacity).toEqual({
+    slots: 2,
+    context: 65536,
+  });
+});
