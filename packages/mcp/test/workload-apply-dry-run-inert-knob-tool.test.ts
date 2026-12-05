@@ -210,6 +210,24 @@ describe("llamactl.workload.apply dry-run inertKnobWarnings", () => {
     expect(pinned["knobScopeWarnings"]).toEqual([expect.stringContaining("NodeRun 'gpu1-pinned'")]);
   });
 
+  test("G4: a lone non-canonical NodeRun for spec.node is never selected", async () => {
+    // The selection rule is metadata.name === spec.node: a NodeRun that only
+    // points at gpu1 through its spec.node is not the gpu1 NodeRun.
+    writeNodeRun("gpu1-pinned", "gpu1-pinned", "gpu1", { memoryGiB: 24, ratio: 0.6 });
+
+    const parsed = await applyDryRun(modelRunYaml());
+
+    expectNoInertKnobWarnings(parsed);
+    expect(parsed["knobScopeWarnings"]).toEqual([expect.stringContaining("NodeRun 'gpu1-pinned'")]);
+  });
+
+  test("G5: an unrelated NodeRun sorting before spec.node is never selected", async () => {
+    writeNodeRun("gpu0", "gpu0", "gpu0", { memoryGiB: 24, ratio: 0.6 });
+    writeNodeRun("gpu1", "gpu1", "gpu1");
+
+    expectNoInertKnobWarnings(await applyDryRun(modelRunYaml()));
+  });
+
   test("G3: an unreadable workloads dir leaves the plain preview intact", async () => {
     const regularFile = join(runtimeDir, "workloads-file");
     writeFileSync(regularFile, "not a directory", "utf8");
