@@ -181,7 +181,8 @@ export async function runDeployNode(argv: string[]): Promise<number> {
       ? `  (KillMode=mixed: an agent restart kills every process in the agent's cgroup, so engines survive only if each runs in its own systemd scope;\n` +
         `   an engine spawned inside the agent cgroup (no user bus, LLAMACTL_ENGINE_SCOPE=off, or a failed scope setup) is still killed. The install script\n` +
         `   refuses while other processes already share an existing unit's cgroup or that cgroup cannot be read, while the unit's drop-ins (their Environment=\n` +
-        `   settings or the EnvironmentFile= files they name) leave LLAMACTL_ENGINE_SCOPE=off or a drop-in systemd lists cannot be read, and when a unit\n` +
+        `   settings or the EnvironmentFile= files they name) leave LLAMACTL_ENGINE_SCOPE=off, while the systemd user manager\n` +
+        `   environment sets LLAMACTL_ENGINE_SCOPE=off, while a drop-in systemd lists cannot be read, and when a unit\n` +
         `   loaded at its first check cannot be re-read right before the unit write. systemd (Linux) installs only; no effect on macOS launchd.)\n`
       : "";
   process.stdout.write(
