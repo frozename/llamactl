@@ -228,6 +228,24 @@ describe("owner request bounds max_tokens normalisation", () => {
     });
   });
 
+  test("admits completion tokens exactly at the completion cap and refuses one over", () => {
+    const exactBody = '{"model":"m","prompt":"hello","max_tokens":8}';
+    const exact = makeRequest(`${BASE}/v1/completions`, exactBody);
+    expect(boundOwnerRequest(exact, { maxQueuedBytes: 1024, maxCompletionTokens: 8 })).toEqual({
+      bytes: 45,
+      promptTokens: 0,
+      completionTokens: 8,
+      body: exactBody,
+    });
+    const over = makeRequest(
+      `${BASE}/v1/completions`,
+      '{"model":"m","prompt":"hello","max_tokens":9}',
+    );
+    expect(boundOwnerRequest(over, { maxQueuedBytes: 1024, maxCompletionTokens: 8 })).toEqual({
+      code: "ContextLimitExceeded",
+    });
+  });
+
   test("admits prompt plus completion exactly at the context cap and refuses one over", () => {
     const body = '{"model":"m","prompt":[3,1,4,1,5],"max_tokens":10}';
     const exact = makeRequest(`${BASE}/v1/completions`, body, true);
@@ -300,9 +318,10 @@ describe("owner request bounds counted chat", () => {
   });
 
   test("rejects a counted chat kind on the completions path", () => {
+    // A valid text-chat body, so only the path guard can refuse it.
     const request = makeRequest(
       `${BASE}/v1/completions`,
-      '{"model":"m","prompt":"hi","max_tokens":2}',
+      '{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":2}',
     );
     expect(
       boundOwnerRequest(
