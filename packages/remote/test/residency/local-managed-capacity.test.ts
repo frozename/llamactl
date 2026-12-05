@@ -14,6 +14,74 @@ const PROC_MEMINFO =
   "MemTotal: 67108864 kB\nMemAvailable: 58720256 kB\nSwapTotal: 4194304 kB\nSwapFree: 4194304 kB\n";
 const MOUNT = "36 25 0:32 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw\n";
 const CGROUP = "/sys/fs/cgroup";
+const MACBOOK_VM_STAT = `Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                  1812820.
+Pages active:                                 900000.
+Pages inactive:                               677719.
+Pages speculative:                                 185.
+Pages throttled:                                     0.
+Pages wired down:                               400000.
+Pages purgeable:                                   785.
+"Translation faults":                     100000000.
+Pages copy-on-write:                       10000000.
+Pages zero filled:                         20000000.
+Pages reactivated:                         30000000.
+Pages purged:                                400000.
+File-backed pages:                          575187.
+Anonymous pages:                            900000.
+Pages stored in compressor:                 800000.
+Pages occupied by compressor:               700000.
+Decompressions:                           1000000.
+Compressions:                             2000000.
+Pageins:                                  3000000.
+Pageouts:                                     4000.
+Swapins:                                        19.
+Swapouts:                                       27.
+`;
+const DARWIN_FREE_BYTES = 1_812_820 * 16_384;
+const DARWIN_RECLAIMABLE_BYTES = 2_388_977 * 16_384;
+
+function darwinFixture(
+  vmStat: string,
+  darwinAvailability?: "free" | "reclaimable",
+): LocalManagedCapacityDeps {
+  const outputs: Record<string, string> = {
+    "hw.memsize": String(64 * GiB),
+    "kern.memorystatus_vm_pressure_level": "1\n",
+    "vm.swapusage": "total = 1024.00M  used = 0.00M  free = 1024.00M  (encrypted)\n",
+    vm_stat: vmStat,
+  };
+  return {
+    platform: "darwin",
+    nowMs: () => NOW,
+    ...(darwinAvailability === undefined ? {} : { darwinAvailability }),
+    exec: (_file, args) => outputs[args.at(-1) ?? "vm_stat"] ?? "",
+  };
+}
+
+function expectDarwinBreakdown(
+  sample: ReturnType<typeof readLocalManagedCapacity>,
+  expected: {
+    mode: "free" | "reclaimable";
+    complete: boolean;
+    pageSizeBytes: number | null;
+    observedPages: {
+      free: number | null;
+      speculative: number | null;
+      purgeable: number | null;
+      inactive: number | null;
+      fileBacked: number | null;
+    };
+    countedPages: {
+      free: number | null;
+      speculative: number | null;
+      purgeable: number | null;
+      fileBackedInactive: number | null;
+    };
+  },
+): void {
+  expect(sample.darwinAvailability).toEqual(expected);
+}
 
 function linuxFixture(overrides: Record<string, string> = {}): LocalManagedCapacityDeps {
   const files: Record<string, string> = {
@@ -255,6 +323,134 @@ test("Darwin uses exact page units and pressure flags without assuming swap or r
   expect(readLocalManagedCapacity(deps).swapUsedBytes).toBeNull();
   outputs["vm_stat"] = "Pages free: 1048576.\n";
   expect(readLocalManagedCapacity(deps).availableBytes).toBeNull();
+});
+
+test("Darwin availability defaults to free-only and reports the exact page evidence", () => {
+  for (const deps of [darwinFixture(MACBOOK_VM_STAT), darwinFixture(MACBOOK_VM_STAT, "free")]) {
+    const sample = readLocalManagedCapacity(deps);
+    expect(sample.availableBytes).toBe(DARWIN_FREE_BYTES);
+    expectDarwinBreakdown(sample, {
+      mode: "free",
+      complete: true,
+      pageSizeBytes: 16_384,
+      observedPages: {
+        free: 1_812_820,
+        speculative: 185,
+        purgeable: 785,
+        inactive: 677_719,
+        fileBacked: 575_187,
+      },
+      countedPages: {
+        free: 1_812_820,
+        speculative: null,
+        purgeable: null,
+        fileBackedInactive: null,
+      },
+    });
+    expect(projectManagedCapacity(sample, { nowMs: NOW })).toMatchObject({ ok: true });
+  }
+});
+
+test("Darwin reclaimable availability counts only free, speculative, purgeable and file-backed inactive pages", () => {
+  const sample = readLocalManagedCapacity(darwinFixture(MACBOOK_VM_STAT, "reclaimable"));
+  expect(sample.availableBytes).toBe(DARWIN_RECLAIMABLE_BYTES);
+  expectDarwinBreakdown(sample, {
+    mode: "reclaimable",
+    complete: true,
+    pageSizeBytes: 16_384,
+    observedPages: {
+      free: 1_812_820,
+      speculative: 185,
+      purgeable: 785,
+      inactive: 677_719,
+      fileBacked: 575_187,
+    },
+    countedPages: {
+      free: 1_812_820,
+      speculative: 185,
+      purgeable: 785,
+      fileBackedInactive: 575_187,
+    },
+  });
+});
+
+test.each(["Pages speculative:", "Pages purgeable:", "Pages inactive:", "File-backed pages:"])(
+  "Darwin reclaimable availability falls back to free-only when %s is missing",
+  (label) => {
+    const incomplete = MACBOOK_VM_STAT.split("\n")
+      .filter((line) => !line.startsWith(label))
+      .join("\n");
+    const sample = readLocalManagedCapacity(darwinFixture(incomplete, "reclaimable"));
+    expect(sample.availableBytes).toBe(DARWIN_FREE_BYTES);
+    const observed: {
+      free: number | null;
+      speculative: number | null;
+      purgeable: number | null;
+      inactive: number | null;
+      fileBacked: number | null;
+    } = {
+      free: 1_812_820,
+      speculative: 185,
+      purgeable: 785,
+      inactive: 677_719,
+      fileBacked: 575_187,
+    };
+    const missing = {
+      "Pages speculative:": "speculative",
+      "Pages purgeable:": "purgeable",
+      "Pages inactive:": "inactive",
+      "File-backed pages:": "fileBacked",
+    }[label] as keyof typeof observed;
+    observed[missing] = null;
+    expectDarwinBreakdown(sample, {
+      mode: "reclaimable",
+      complete: false,
+      pageSizeBytes: 16_384,
+      observedPages: observed,
+      countedPages: {
+        free: 1_812_820,
+        speculative: null,
+        purgeable: null,
+        fileBackedInactive: null,
+      },
+    });
+  },
+);
+
+test("Darwin availability never guesses missing free pages or the page size", () => {
+  const withoutFree = MACBOOK_VM_STAT.split("\n")
+    .filter((line) => !line.startsWith("Pages free:"))
+    .join("\n");
+  const withoutPageSize = MACBOOK_VM_STAT.split("\n").slice(1).join("\n");
+  for (const vmStat of [withoutFree, withoutPageSize]) {
+    for (const mode of ["free", "reclaimable"] as const) {
+      const sample = readLocalManagedCapacity(darwinFixture(vmStat, mode));
+      expect(sample.availableBytes).toBeNull();
+      expect(sample.darwinAvailability?.complete).toBe(false);
+      expect(sample.darwinAvailability?.countedPages.free).toBeNull();
+    }
+  }
+});
+
+test("Darwin free availability does not require reclaimable-only fields", () => {
+  const freeOnly = MACBOOK_VM_STAT.split("\n")
+    .filter(
+      (line) =>
+        !line.startsWith("Pages speculative:") &&
+        !line.startsWith("Pages purgeable:") &&
+        !line.startsWith("Pages inactive:") &&
+        !line.startsWith("File-backed pages:"),
+    )
+    .join("\n");
+  const sample = readLocalManagedCapacity(darwinFixture(freeOnly, "free"));
+  expect(sample.availableBytes).toBe(DARWIN_FREE_BYTES);
+  expect(sample.darwinAvailability?.complete).toBe(true);
+  expect(sample.darwinAvailability?.countedPages).toEqual({
+    free: 1_812_820,
+    speculative: null,
+    purgeable: null,
+    fileBackedInactive: null,
+  });
 });
 
 test("Darwin quiet proof uses raw occupied bytes and boot-bound vm_stat counters", () => {

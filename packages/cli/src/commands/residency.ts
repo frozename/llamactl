@@ -222,6 +222,11 @@ export function renderResidencyStatus(s: ResidencyRenderInput, nowMs: number = D
   lines.push(`NodeRun:    ${s.nodeRun.present ? "present" : "absent"}`);
   lines.push(`Policy:     ${s.policy.present ? JSON.stringify(s.policy.residency) : "none"}`);
   pushEffectivePolicyLine(lines, s.effectivePolicy);
+  if (s.darwinAvailability !== undefined) {
+    lines.push(
+      `Darwin availability: ${s.darwinAvailability.mode}${s.darwinAvailability.defaulted ? " (default)" : ""}`,
+    );
+  }
   pushWarningLines(lines, s.knobScopeWarnings);
   pushWarningLines(lines, s.invalidNodeRunWarnings);
   pushWarningLines(lines, s.inertKnobWarnings);

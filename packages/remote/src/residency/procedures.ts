@@ -83,6 +83,7 @@ import type { ResidencyAuditEntry, ResidencyLeases } from "@llamactl/core/reside
 import type { ResidencyState } from "@llamactl/core/residency/lifecycle";
 import type { PlannerWorkload, ProfileSwitchPlan } from "@llamactl/core/residency/planner";
 import type { SessionRefcounts, SessionUnloadCheck } from "@llamactl/core/residency/sessions";
+import type { DarwinAvailabilityMode } from "@llamactl/core/resources/managed-capacity";
 
 import { resolveResidencyPolicy } from "@llamactl/core/residency/admission";
 import {
@@ -121,6 +122,11 @@ export type ResidencyPolicyKnob = (typeof RESIDENCY_POLICY_KNOBS)[number];
 
 export type ResidencyStatusEffectivePolicy = {
   knobs: { name: ResidencyPolicyKnob; value: number; defaulted: boolean }[];
+};
+
+export type ResidencyStatusDarwinAvailability = {
+  mode: DarwinAvailabilityMode;
+  defaulted: boolean;
 };
 
 // Pure projection: each NodeRun whose metadata.name equals `node` or whose
@@ -188,6 +194,15 @@ export function effectiveResidencyPolicy(
       value: resolved[name],
       defaulted: residency?.[name] === undefined || resolved[name] !== residency[name],
     })),
+  };
+}
+
+export function darwinAvailabilityStatus(
+  residency: ResidencyPolicy | null | undefined,
+): ResidencyStatusDarwinAvailability {
+  return {
+    mode: residency?.darwinAvailability ?? "free",
+    defaulted: residency?.darwinAvailability === undefined,
   };
 }
 
@@ -584,6 +599,7 @@ export type ResidencyStatus = {
   // Optional like ranking so older payloads and fixtures still type;
   // buildResidencyStatus always sets it (Part of #519).
   effectivePolicy?: ResidencyStatusEffectivePolicy;
+  darwinAvailability?: ResidencyStatusDarwinAvailability;
   // Omitted when no NodeRun selected by or targeting `node` is mis-scoped,
   // so older payloads and fixtures still type (Part of #519).
   knobScopeWarnings?: string[];
@@ -641,6 +657,7 @@ export function buildResidencyStatus(input: {
     nodeRun: { present: input.nodeRun !== undefined },
     policy: residency !== undefined ? { present: true, residency } : { present: false },
     effectivePolicy: effectiveResidencyPolicy(residency),
+    darwinAvailability: darwinAvailabilityStatus(residency),
     budget: { memoryGiB: input.budgetGiB, source: input.budgetSource },
     store: storeWithScope(input.store),
     lifecycle: buildResidencyLifecycleSnapshot(input.store),
