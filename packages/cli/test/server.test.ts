@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { runServer } from "../src/commands/server.js";
 import { __resetTestSeams, __setTestSeams, resetGlobals, setGlobals } from "../src/dispatcher.js";
-import { mkdtempSync, rmSync } from "../src/safe-fs.js";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "../src/safe-fs.js";
 
 const origStderrWrite = process.stderr.write.bind(process.stderr);
 const origStdoutWrite = process.stdout.write.bind(process.stdout);
@@ -213,5 +213,69 @@ describe("#520 server stop reports stop-fence refusals", () => {
     expect(code).toBe(0);
     expect(stdoutChunks.join("")).toBe("stopped pid=42\n");
     expect(stderrChunks.join("")).toBe("");
+  });
+});
+
+describe("server status ModelRun endpoint resolution", () => {
+  test("local status probes and renders the manifest endpoint, not a foreign default listener", async () => {
+    const squatter = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response("ok"),
+    });
+    const defaultPort = squatter.port;
+    if (defaultPort === undefined) throw new Error("squatter did not bind a port");
+    let desiredPort = 0;
+    for (;;) {
+      const probe = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: () => new Response("ok"),
+      });
+      desiredPort = probe.port ?? 0;
+      await probe.stop(true);
+      if (desiredPort !== 0 && desiredPort !== defaultPort) break;
+    }
+
+    const keys = ["LLAMACTL_WORKLOADS_DIR", "LLAMA_CPP_HOST", "LLAMA_CPP_PORT"];
+    const saved = keys.map((key) => [key, process.env[key]] as const);
+    const workloadsDir = join(tmpRuntimeDir, "workloads");
+    try {
+      mkdirSync(workloadsDir, { recursive: true });
+      writeFileSync(
+        join(workloadsDir, "custom-endpoint.yaml"),
+        `apiVersion: llamactl/v1
+kind: ModelRun
+metadata:
+  name: custom-endpoint
+spec:
+  node: local
+  target:
+    kind: rel
+    value: acme/model.gguf
+  endpoint:
+    host: 127.0.0.1
+    port: ${String(desiredPort)}
+`,
+      );
+      process.env["LLAMACTL_WORKLOADS_DIR"] = workloadsDir;
+      process.env["LLAMA_CPP_HOST"] = "127.0.0.1";
+      process.env["LLAMA_CPP_PORT"] = String(defaultPort);
+
+      const code = await runServer(["status", "--name", "custom-endpoint"]);
+
+      expect(code).toBe(1);
+      const out = stdoutChunks.join("");
+      expect(out).toContain("state=down");
+      expect(out).toContain(`endpoint=http://127.0.0.1:${String(desiredPort)}`);
+      expect(out).not.toContain(`endpoint=http://127.0.0.1:${String(defaultPort)}`);
+      expect(out).not.toContain("foreign=");
+    } finally {
+      for (const [key, value] of saved) {
+        if (value === undefined) Reflect.deleteProperty(process.env, key);
+        else process.env[key] = value;
+      }
+      await squatter.stop(true);
+    }
   });
 });

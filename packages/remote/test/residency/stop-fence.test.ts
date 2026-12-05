@@ -1492,10 +1492,19 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
     const script = readFileSync(runBinary, "utf8").trimEnd();
     writeFileSync(runBinary, script + ' -- "$@"\n', { mode: 0o755 });
     writeFakeServer(hostBinary, "127.0.0.1", hostPort);
+    const defaultSquatter = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response("ok"),
+    });
+    const defaultPort = defaultSquatter.port;
+    assert(defaultPort !== undefined);
     Object.assign(process.env, {
       LLAMA_CPP_MODELS: models,
       LLAMA_CPP_LOGS: join(tmp, "logs"),
       LLAMA_CPP_USE_TUNED_ARGS: "false",
+      LLAMA_CPP_HOST: "127.0.0.1",
+      LLAMA_CPP_PORT: String(defaultPort),
       LLAMACTL_NODE_NAME: "local",
     });
 
@@ -1836,6 +1845,7 @@ spec:
       if (newHostPid !== undefined) spawnedServerPids.delete(newHostPid);
     } finally {
       runtime.authority.close();
+      await defaultSquatter.stop(true);
     }
   },
   20_000,
