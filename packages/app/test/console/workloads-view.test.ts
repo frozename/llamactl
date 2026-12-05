@@ -690,6 +690,70 @@ describe("workloads view (#410 P5a-3b)", () => {
     expect(oldItem ?? "").not.toContain("last progress");
   });
 
+  test("V2: active operations render model, target and reservation", () => {
+    queryResults["residencyStatus"] = {
+      node: "local",
+      lifecycle: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [],
+      },
+      leases: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [],
+      },
+      store: {
+        present: true,
+        scope: "serving-process",
+        nonterminal: [
+          {
+            operationId: "op-load",
+            phase: "pending",
+            model: "qwen",
+            targetState: "ready",
+            reservationGiB: 8,
+          },
+        ],
+      },
+    };
+
+    const markup = renderView({ view: "workloads" });
+    const items = [...markup.matchAll(/<li>([^<]*)<\/li>/g)].map((match) =>
+      (match[1] ?? "").replaceAll("&gt;", ">").replaceAll("&lt;", "<").replaceAll("&amp;", "&"),
+    );
+
+    expect(items).toContain("Pending · op-load · qwen -> ready · reserves 8.0 GiB");
+  });
+
+  test("V3: an unreadable store renders the error notice without the path or operations list", () => {
+    queryResults["residencyStatus"] = {
+      node: "local",
+      lifecycle: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [],
+      },
+      leases: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [],
+      },
+      store: {
+        path: "/tmp/r.db",
+        present: true,
+        scope: "serving-process",
+        error: "database is locked",
+      },
+    };
+
+    const markup = renderView({ view: "workloads" });
+
+    expect(markup).toContain("Residency store unreadable: database is locked");
+    expect(markup).not.toContain("/tmp/r.db");
+    expect(markup).not.toContain("Active residency operations");
+  });
+
   test("the view touches only the allowed procedures and renders no Delete or Apply actions", () => {
     const WorkloadsView = mod.WorkloadsView;
     expect(typeof WorkloadsView).toBe("function");
