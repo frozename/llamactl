@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { checkAgentKillModeEngineScope } from "../src/commands/doctor-units.js";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "../src/safe-fs.js";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "../src/safe-fs.js";
 
 const REPO = resolve(import.meta.dir, "../../..");
 const doc = readFileSync(resolve(REPO, "docs/self-update.md"), "utf8");
@@ -179,11 +179,18 @@ describe("systemd user manager environment source tie-in", () => {
 
   test("T7: doctor skips an EnvironmentFile path with an unsupported specifier", () => {
     const home = freshUnitDir();
+    // A scope-setting file sits wherever %h%N/scope.env would land if %N were
+    // dropped (<home>/scope.env) or kept literally (<home>%N/scope.env), so
+    // only skipping the whole path keeps the check silent.
     writeFileSync(join(home, "scope.env"), "LLAMACTL_ENGINE_SCOPE=off\n");
+    const literalDir = `${home}%N`;
+    unitDirs.push(literalDir);
+    mkdirSync(literalDir);
+    writeFileSync(join(literalDir, "scope.env"), "LLAMACTL_ENGINE_SCOPE=off\n");
     const unitDir = freshUnitDir();
     writeAgentUnit(
       unitDir,
-      "[Service]\nExecStart=/bin/true\nKillMode=mixed\nEnvironmentFile=%N/scope.env\n",
+      "[Service]\nExecStart=/bin/true\nKillMode=mixed\nEnvironmentFile=%h%N/scope.env\n",
     );
 
     expect(
