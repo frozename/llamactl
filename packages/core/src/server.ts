@@ -309,6 +309,11 @@ export interface ServerState {
   scopeUnit?: string;
 }
 
+export interface ServerEndpointOverride {
+  host?: string;
+  port?: number;
+}
+
 export interface ServerStatus {
   state: "up" | "down";
   /** URL the local process uses to poll /health. Always derived from
@@ -517,6 +522,7 @@ export async function serverStatus(
   key: WorkloadKey,
   resolved: ResolvedEnv = resolveEnv(),
   identity?: PidIdentityDeps,
+  workloadEndpoint?: ServerEndpointOverride,
 ): Promise<ServerStatus> {
   const { pid, identityUnknown } = resolveTrackedServerPid(resolved, key, identity);
   const sidecar = readServerState(key, resolved);
@@ -524,7 +530,9 @@ export async function serverStatus(
   // PIDs diverge, the state file is from a previous launch that
   // exited uncleanly. Clean up in that case.
   const validSidecar = sidecar?.pid === pid;
-  const endpointOverride = validSidecar ? { host: sidecar.host, port: sidecar.port } : undefined;
+  const endpointOverride = validSidecar
+    ? { host: sidecar.host, port: sidecar.port }
+    : workloadEndpoint;
   const healthUrl = `${endpoint(resolved, endpointOverride)}/health`;
   let httpCode: number | null = null;
   try {
@@ -554,7 +562,7 @@ export async function serverStatus(
   const answered = await resolveAnsweredEndpoint({
     reachable,
     probedHost: endpointOverride?.host ?? resolved.LLAMA_CPP_HOST,
-    probedPort: Number.parseInt(endpointOverride?.port ?? resolved.LLAMA_CPP_PORT, 10),
+    probedPort: Number.parseInt(String(endpointOverride?.port ?? resolved.LLAMA_CPP_PORT), 10),
     sidecar,
   });
   const listenerPid = answered ? await findTcpListenerPid(answered.host, answered.port) : null;
@@ -598,7 +606,7 @@ export interface StartServerOptions {
   extraArgs?: string[];
   allowExternalBind?: boolean;
   /** Optional endpoint override from the workload manifest. */
-  endpoint?: { host?: string; port?: number };
+  endpoint?: ServerEndpointOverride;
   /** Optional absolute path to the llama-server binary. */
   binary?: string;
   /** How long to wait for /health to return 200 before giving up. */

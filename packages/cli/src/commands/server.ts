@@ -4,6 +4,7 @@ import {
   serverLogs as serverLogsMod,
   workloadRuntime,
 } from "@llamactl/core";
+import { omitUndefined } from "@llamactl/core/object";
 import { type workloadSchema, workloadStore } from "@llamactl/remote";
 
 import {
@@ -536,14 +537,35 @@ function consumeStatusArg(
   return { exit: 1 };
 }
 
+function storedStatusEndpoint(workload: string): workloadSchema.ModelRun["spec"]["endpoint"] {
+  try {
+    return workloadStore.loadWorkloadByName(workload).spec.endpoint;
+  } catch {
+    return undefined;
+  }
+}
+
 async function fetchServerStatus(
   workload: string,
 ): Promise<Awaited<ReturnType<typeof server.serverStatus>> | null> {
+  const endpoint = storedStatusEndpoint(workload);
+  const endpointOverride =
+    endpoint === undefined
+      ? undefined
+      : omitUndefined({ host: endpoint.host, port: endpoint.port });
   if (isLocalDispatch()) {
-    return await server.serverStatus({ name: workload }, envMod.resolveEnv());
+    return await server.serverStatus(
+      { name: workload },
+      envMod.resolveEnv(),
+      undefined,
+      endpointOverride,
+    );
   }
   try {
-    return await getNodeClient().serverStatus.query({ workload });
+    return await getNodeClient().serverStatus.query({
+      workload,
+      ...(endpoint !== undefined ? { endpoint: endpointOverride } : {}),
+    });
   } catch (err) {
     process.stderr.write(
       `server status: remote call to '${getGlobals().nodeName ?? ""}' failed: ${(err as Error).message}\n`,
