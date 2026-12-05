@@ -85,8 +85,8 @@ anything:
   inside the models dir, and it must exist at launch. `--picks` must name a
   regular file (osmos-serve reads a ranking file); `--dspark` must name a
   directory (the drafter's directory, as the shipped DSpark assets are). Both
-  are checked at launch with symlinks followed, before `osmos.json` is
-  replaced.
+  are checked with symlinks followed before the manifest is saved or a prior
+  host is reaped, and again at launch before `osmos.json` is replaced.
 
 ## Readiness
 

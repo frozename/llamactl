@@ -28,13 +28,16 @@ afterAll(() => {
 const REL =
   "DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ1_M/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00001-of-00005.gguf";
 
-function spec(rel: string): ModelHostSpecForEngine {
+function spec(
+  rel: string,
+  extraArgs: string[] = ["--max-context", "65536"],
+): ModelHostSpecForEngine {
   return {
     engine: "libosmos",
     binary: "/nonexistent/osmos-api",
     endpoint: { host: "127.0.0.1", port: 8085 },
     hostedModels: [{ rel }],
-    extraArgs: ["--max-context", "65536"],
+    extraArgs,
     timeoutSeconds: 60,
   };
 }
@@ -142,6 +145,7 @@ describe("#557 libosmos launch preflight", () => {
   test("P8: preflight writes no runtime or models-dir state", () => {
     resetModelsDir();
     writeModel(modelsDir, REL);
+    writeModel(modelsDir, "present.picks");
     const runtimeDir = join(tmp, "rt");
     rmSync(runtimeDir, { recursive: true, force: true });
     const env: EngineBootEnv = {
@@ -153,10 +157,136 @@ describe("#557 libosmos launch preflight", () => {
 
     const refused = run(spec("absent/absent.gguf"), env);
     const accepted = run(spec(REL), env);
+    const refusedPicks = run(spec(REL, ["--max-context", "65536", "--picks", "absent.picks"]), env);
+    const acceptedPicks = run(
+      spec(REL, ["--max-context", "65536", "--picks", "present.picks"]),
+      env,
+    );
 
     expect(existsSync(runtimeDir)).toBe(false);
     expect(readdirSync(modelsDir)).toEqual(before);
     expect(refused).toEqual(missingModelResult("absent/absent.gguf"));
     expect(accepted).toEqual({ ok: true });
+    expect(refusedPicks).toEqual({
+      ok: false,
+      error: "libosmos requires an existing --picks path: absent.picks",
+    });
+    expect(acceptedPicks).toEqual({ ok: true });
+  });
+
+  test("P9: refuses a missing relative --picks file", () => {
+    resetModelsDir();
+    writeModel(modelsDir, REL);
+    const result = run(spec(REL, ["--max-context", "65536", "--picks", "absent.picks"]), {
+      LLAMACTL_MODELS_DIR: modelsDir,
+    });
+    expect(result).toEqual({
+      ok: false,
+      error: "libosmos requires an existing --picks path: absent.picks",
+    });
+  });
+
+  test("P10: refuses a relative --picks directory", () => {
+    resetModelsDir();
+    writeModel(modelsDir, REL);
+    mkdirSync(join(modelsDir, "ranking-dir"), { recursive: true });
+    const result = run(spec(REL, ["--max-context", "65536", "--picks", "ranking-dir"]), {
+      LLAMACTL_MODELS_DIR: modelsDir,
+    });
+    expect(result).toEqual({
+      ok: false,
+      error:
+        "libosmos requires --picks to be a regular file (osmos-serve reads it as a ranking file): ranking-dir",
+    });
+  });
+
+  test("P11: refuses a missing absolute --dspark path", () => {
+    resetModelsDir();
+    writeModel(modelsDir, REL);
+    const absentDspark = join(tmp, "absent-dspark-p11");
+    rmSync(absentDspark, { recursive: true, force: true });
+    const result = run(spec(REL, ["--max-context", "65536", "--dspark", absentDspark]), {
+      LLAMACTL_MODELS_DIR: modelsDir,
+    });
+    expect(result).toEqual({
+      ok: false,
+      error: `libosmos requires an existing --dspark path: ${absentDspark}`,
+    });
+  });
+
+  test("P12: refuses a regular file at --dspark", () => {
+    resetModelsDir();
+    writeModel(modelsDir, REL);
+    writeModel(modelsDir, "dspark-file");
+    const result = run(spec(REL, ["--max-context", "65536", "--dspark", "dspark-file"]), {
+      LLAMACTL_MODELS_DIR: modelsDir,
+    });
+    expect(result).toEqual({
+      ok: false,
+      error:
+        "libosmos requires --dspark to be a directory (osmos-serve loads the drafter from a directory): dspark-file",
+    });
+  });
+
+  test("P13: follows a --picks symlink and refuses a directory target", () => {
+    resetModelsDir();
+    writeModel(modelsDir, REL);
+    mkdirSync(join(modelsDir, "picks-target"), { recursive: true });
+    symlinkSync(join(modelsDir, "picks-target"), join(modelsDir, "link"));
+    const result = run(spec(REL, ["--max-context", "65536", "--picks=link"]), {
+      LLAMACTL_MODELS_DIR: modelsDir,
+    });
+    expect(result).toEqual({
+      ok: false,
+      error:
+        "libosmos requires --picks to be a regular file (osmos-serve reads it as a ranking file): link",
+    });
+  });
+
+  test("P14: accepts existing file and directory assets", () => {
+    resetModelsDir();
+    writeModel(modelsDir, REL);
+    writeModel(modelsDir, "ranking.picks");
+    mkdirSync(join(modelsDir, "dspark-dir"), { recursive: true });
+    writeModel(tmp, "absolute-ranking.picks");
+    const absolutePicks = join(tmp, "absolute-ranking.picks");
+    const env: EngineBootEnv = { LLAMACTL_MODELS_DIR: modelsDir };
+
+    const relativeAssets = run(
+      spec(REL, ["--max-context", "65536", "--picks", "ranking.picks", "--dspark", "dspark-dir"]),
+      env,
+    );
+    const absolutePicksResult = run(
+      spec(REL, ["--max-context", "65536", `--picks=${absolutePicks}`]),
+      env,
+    );
+
+    expect(relativeAssets).toEqual({ ok: true });
+    expect(absolutePicksResult).toEqual({ ok: true });
+  });
+
+  test("P15: preflight reports the same asset error as prepareLaunch", async () => {
+    resetModelsDir();
+    writeModel(modelsDir, REL);
+    const runtimeDir = join(tmp, "rt-p15");
+    rmSync(runtimeDir, { recursive: true, force: true });
+    const assetSpec = spec(REL, ["--max-context", "65536", "--picks", "absent.picks"]);
+    const env: EngineBootEnv = {
+      LLAMACTL_MODELS_DIR: modelsDir,
+      LLAMACTL_RUNTIME_DIR: runtimeDir,
+      workloadName: "pf-p15",
+    };
+
+    const result = run(assetSpec, env);
+    let prepareMessage: string | null = null;
+    try {
+      await libosmosEngine.prepareLaunch!(assetSpec, env);
+    } catch (error) {
+      prepareMessage = error instanceof Error ? error.message : String(error);
+    }
+    if (prepareMessage === null) throw new Error("prepareLaunch accepted a missing --picks asset");
+
+    expect(prepareMessage).toBe("libosmos requires an existing --picks path: absent.picks");
+    expect(result).toEqual({ ok: false, error: prepareMessage });
   });
 });
