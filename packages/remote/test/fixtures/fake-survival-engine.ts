@@ -18,10 +18,17 @@
  * NOT run under `bun test`. It is spawned detached through the real launch
  * paths via a bash wrapper that does `exec -a llama-server <bun> <this file>`,
  * so `ps` and the pid-identity argv0 check see `llama-server`.
+ *
+ * #335: the wrapper bakes in FAKE_ENGINE_OWNER_PID (the bun test runner) and
+ * FAKE_ENGINE_MAX_LIFETIME_MS. The engine shuts down once that owner is gone
+ * or the bound passes, so a runner killed from outside (its afterAll never
+ * runs) no longer orphans it. The owner is never the launching parent: that
+ * one is killed on purpose and the engine must outlive it.
  */
 
 import { join } from "node:path";
 
+import { installLifetimeWatchdog } from "../../../core/test/fake-lifetime-guard.js";
 import { readFileSync, unlinkSync, writeFileSync } from "../../src/safe-fs.js";
 
 function argValue(flag: string): string | undefined {
@@ -94,3 +101,4 @@ function shutdown(): void {
 
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
+installLifetimeWatchdog(shutdown);

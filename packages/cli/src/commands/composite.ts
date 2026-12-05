@@ -1,8 +1,9 @@
 import { env as envMod, workloadRuntime } from "@llamactl/core";
+import { nodeRunKnobScopeWarnings, noderunStore, workloadSchema } from "@llamactl/remote";
 import { resolve as resolvePath } from "node:path";
-import { stringify as stringifyYaml } from "yaml";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
-import { getNodeClient } from "../dispatcher.js";
+import { getNodeClient, isLocalDispatch } from "../dispatcher.js";
 import { required } from "../required.js";
 import { existsSync, readFileSync } from "../safe-fs.js";
 
@@ -157,6 +158,62 @@ function printApplyDryRun(result: unknown): number {
   return 0;
 }
 
+function compositeWorkloadEntries(manifestYaml: string): unknown[] {
+  let manifest: unknown;
+  try {
+    manifest = parseYaml(manifestYaml);
+  } catch {
+    return [];
+  }
+  if (typeof manifest !== "object" || manifest === null) return [];
+  const spec = (manifest as { spec?: unknown }).spec;
+  if (typeof spec !== "object" || spec === null) return [];
+  const workloads = (spec as { workloads?: unknown }).workloads;
+  return Array.isArray(workloads) ? workloads : [];
+}
+
+function compositeWarningNodes(manifestYaml: string): Set<string> {
+  const nodes = new Set<string>();
+  for (const entry of compositeWorkloadEntries(manifestYaml)) {
+    const parsed = workloadSchema.ModelRunSpecSchema.safeParse(entry);
+    if (
+      parsed.success &&
+      parsed.data.enabled &&
+      !parsed.data.gateway &&
+      parsed.data.node !== "auto"
+    ) {
+      nodes.add(parsed.data.node);
+    }
+  }
+  return nodes;
+}
+
+function compositeKnobScopeWarnings(manifestYaml: string): string[] {
+  let local = false;
+  try {
+    local = isLocalDispatch();
+  } catch {
+    return [];
+  }
+  if (!local) return [];
+  const nodes = compositeWarningNodes(manifestYaml);
+  if (nodes.size === 0) return [];
+  let nodeRuns: ReturnType<typeof noderunStore.listNodeRuns>;
+  try {
+    nodeRuns = noderunStore.listNodeRuns();
+  } catch {
+    return [];
+  }
+  const warnings = new Set<string>();
+  for (const node of nodes) {
+    for (const warning of nodeRunKnobScopeWarnings(node, nodeRuns)) {
+      warnings.add(warning);
+    }
+  }
+  // Each text begins with `NodeRun '<name>'`; `'` sorts below every name character, so this is metadata.name order.
+  return [...warnings].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
 function printApplyResult(result: unknown): number {
   const r = result as {
     dryRun: false;
@@ -200,6 +257,11 @@ async function runApply(args: string[]): Promise<number> {
     return 1;
   }
   const manifestYaml = readFileSync(manifestPath, "utf8");
+
+  // Part of #519: advisory only; local dispatch only (remote agents charge their own NodeRun store)
+  for (const warning of compositeKnobScopeWarnings(manifestYaml)) {
+    process.stderr.write(`composite apply: warning: ${warning}\n`);
+  }
 
   const client = getNodeClient();
   let result: unknown;

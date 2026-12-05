@@ -34,6 +34,7 @@ import {
   stopServer,
 } from "../../../core/src/server.js";
 import { workloadRuntimeDir } from "../../../core/src/workloadRuntime.js";
+import { guardSh } from "../../../core/test/fake-lifetime-guard.js";
 import { reapFakeProcesses } from "../../../core/test/fake-process-reaper.js";
 import {
   existsSync,
@@ -152,7 +153,8 @@ function spawnPlainSleeper(): ChildProcess {
 
 function spawnEngineCommandSleeper(): ChildProcess {
   return trackSpawned(
-    nodeSpawn("/bin/bash", ["-c", "while :; do sleep 0.2; done", TARGET_REL], {
+    // #335: the loop ends once this runner is gone or after the lifetime bound.
+    nodeSpawn("/bin/bash", ["-c", `${guardSh()} sleep 0.2; done`, TARGET_REL], {
       stdio: "ignore",
       argv0: "llama-server",
       detached: true,
