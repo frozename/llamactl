@@ -295,6 +295,60 @@ describe("ModelHost unchanged-spec adopt (#806 phase 2)", () => {
     }
   });
 
+  test("an unchanged adopt refreshes a legacy sidecar with its served-model ids", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "llamactl-adopt-served-ids-"));
+    const spawn = mock((_command: string): ChildProcess => fakeChild(4321));
+    const impostor = spawnImpostor("/bin/sleep", ["60"], {
+      stdio: "ignore",
+      argv0: "gufo-impostor",
+    });
+    try {
+      if (impostor.pid === undefined) throw new Error("impostor spawn failed");
+      const fx = llamacppFixture(tmp, ["gufo-impostor"]);
+      fx.manifest.spec.extraArgs = ["--served-model-name=gufo-served"];
+      seedLiveHost(
+        fx.hostDir,
+        impostor.pid,
+        JSON.stringify({
+          kind: "ModelHost",
+          engine: "llamacpp",
+          pid: impostor.pid,
+          host: "127.0.0.1",
+          port: 8080,
+          modelAliases: ["fork/model.gguf", "model.gguf"],
+          startedAt: new Date().toISOString(),
+          slotSavePath: null,
+          specHash: hashOf(fx.manifest),
+          binaryNames: ["gufo-impostor"],
+        }),
+      );
+
+      const result = await startModelHost({
+        key: { name: NAME },
+        manifest: fx.manifest,
+        workloadsDir: fx.workloadsDir,
+        runtimeDir: fx.runtimeDir,
+        env: fx.env,
+        spawn: spawn as typeof nodeSpawn,
+        probeReady: () => Promise.resolve({ ready: true, modelIds: ["gufo-served"] }),
+      });
+
+      expect(result).toEqual({ ok: true, pid: impostor.pid, adopted: true });
+      expect(spawn).not.toHaveBeenCalled();
+      const state = JSON.parse(readFileSync(join(fx.hostDir, "modelhost.state"), "utf8")) as {
+        modelAliases: string[];
+      };
+      expect(state.modelAliases).toEqual(["fork/model.gguf", "model.gguf", "gufo-served"]);
+    } finally {
+      try {
+        impostor.kill("SIGKILL");
+      } catch {
+        // already gone
+      }
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   test("adopts and refreshes the sidecar readiness when the declared probe changed", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "llamactl-adopt-readiness-"));
     const spawn = mock((_command: string): ChildProcess => fakeChild(4321));
