@@ -393,6 +393,8 @@ test("G1: accepted and upstream-refused non-integer token caps forward byte-iden
       chatBody(LIBOSMOS_ALIAS, { max_tokens: null }),
       chatBody(LIBOSMOS_ALIAS, { max_tokens: -1 }),
       chatBody(LIBOSMOS_ALIAS, { max_tokens: 4096.5 }),
+      chatBody(LIBOSMOS_ALIAS, { max_tokens: 1_000_000_000.5 }),
+      chatBody(LIBOSMOS_ALIAS, { max_completion_tokens: 1_000_000_000.5 }),
       chatBody(LIBOSMOS_ALIAS, { max_tokens: "2000000000" }),
       chatBody(LIBOSMOS_ALIAS, {}),
     ];
