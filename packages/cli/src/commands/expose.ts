@@ -2,6 +2,7 @@ import { env as envMod, workloadRuntime } from "@llamactl/core";
 import {
   config as kubecfg,
   nodeRunKnobScopeWarnings,
+  noderunSchema,
   noderunStore,
   workloadApply,
   type workloadSchema,
@@ -10,6 +11,7 @@ import {
 
 import { getNodeClientByName, resolveEffectiveNodeName } from "../dispatcher.js";
 import { required } from "../required.js";
+import { modelSourceFlag } from "./_model-source-flags.js";
 import { nodeRunBudgetLookup, nodeRunResidencyLookup } from "./noderun-helpers.js";
 
 const USAGE = `Usage: llamactl expose <target> [--node <name>]
@@ -32,7 +34,11 @@ defaultNode.
 Flags:
   --node <n>         node to deploy on
   --name <w>         workload manifest name; defaults to a slug of target
-  --extra-args="..." forwarded to llama-server verbatim
+  --extra-args="..." forwarded to llama-server verbatim, except the
+                     model-source flags -m/--model, -mu/--model-url,
+                     -hf/-hfr/--hf-repo and -dr/--docker-repo (inline =
+                     and _ spellings included), which are refused with
+                     exit 1 before the manifest is written
   --timeout=<s>      startServer timeout (default 60)
   --json             machine-readable output
 
@@ -211,15 +217,20 @@ function exposeStageFlag(
   return stage === "experimental" || stage === "degraded" ? { qualificationStage: stage } : {};
 }
 
-// Part of #519: advisory only. The same nodeRunKnobScopeMismatch texts that
-// `llamactl apply -f` prints reach stderr as `expose: warning:` lines, before
-// admission and in human and --json mode alike. A listing failure is not an
-// outcome change: it warns about nothing.
+// Part of #519: advisory only, and it also covers the inert-knob advisory. The
+// same nodeRunKnobScopeMismatch and nodeRunInertKnobWarnings texts that
+// `llamactl apply -f` prints reach stderr as `expose: warning:` lines, scope
+// first, before admission and in human and --json mode alike. A listing failure
+// is not an outcome change: it warns about nothing.
 function writeNodeRunKnobScopeWarnings(node: string, deps: ExposeDeps): void {
   let warnings: string[];
   try {
-    const listNodeRuns = deps.listNodeRuns ?? noderunStore.listNodeRuns;
-    warnings = nodeRunKnobScopeWarnings(node, listNodeRuns());
+    const nodeRuns = (deps.listNodeRuns ?? noderunStore.listNodeRuns)();
+    const selected = nodeRuns.find((run) => run.metadata.name === node);
+    warnings = [
+      ...nodeRunKnobScopeWarnings(node, nodeRuns),
+      ...(selected === undefined ? [] : noderunSchema.nodeRunInertKnobWarnings(selected)),
+    ];
   } catch {
     return;
   }
@@ -237,6 +248,14 @@ export async function runExpose(args: string[], deps: ExposeDeps = {}): Promise<
   }
 
   const { target, node, workloadName, extraArgs, timeoutSeconds, json } = parsed;
+
+  const override = modelSourceFlag(extraArgs);
+  if (override !== null) {
+    process.stderr.write(
+      `expose: --extra-args cannot carry ${override}; llama-server takes its model from <target> (${target}), the rel the #517 exclusive residency-group gate checks\n`,
+    );
+    return 1;
+  }
 
   // A rel looks like "<repo-dir>/<file>.gguf"; anything else is treated
   // as a preset alias that the target node resolves locally.

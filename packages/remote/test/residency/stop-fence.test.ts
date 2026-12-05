@@ -29,6 +29,7 @@ import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { guardJs } from "../../../core/test/fake-lifetime-guard.js";
 import { openAdmissionAuthority } from "../../src/residency/admission-authority.js";
 import { createManagedLaunchAdmission } from "../../src/residency/managed-launch-admission.js";
 import {
@@ -644,7 +645,9 @@ const HOST_REOPEN = "reopen-host";
 // start subscriptions spawn it exactly like the real binaries, so a start
 // resolves `ok` and `reopenWorkloadAfterLoad(..., true)` fires for real.
 function writeFakeServer(path: string, host: string, port: number): void {
+  // #335: guardJs exits the fake once this runner is gone or after a bound.
   const js =
+    guardJs() +
     "const s=Bun.serve({hostname:" +
     JSON.stringify(host) +
     ",port:" +
