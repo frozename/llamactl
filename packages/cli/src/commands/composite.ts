@@ -1,5 +1,10 @@
 import { env as envMod, workloadRuntime } from "@llamactl/core";
-import { nodeRunKnobScopeWarnings, noderunStore, workloadSchema } from "@llamactl/remote";
+import {
+  nodeRunKnobScopeWarnings,
+  noderunSchema,
+  noderunStore,
+  workloadSchema,
+} from "@llamactl/remote";
 import { resolve as resolvePath } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
@@ -188,7 +193,7 @@ function compositeWarningNodes(manifestYaml: string): Set<string> {
   return nodes;
 }
 
-function compositeKnobScopeWarnings(manifestYaml: string): string[] {
+function compositeNodeRunKnobWarnings(manifestYaml: string): string[] {
   let local = false;
   try {
     local = isLocalDispatch();
@@ -204,14 +209,22 @@ function compositeKnobScopeWarnings(manifestYaml: string): string[] {
   } catch {
     return [];
   }
-  const warnings = new Set<string>();
+  const scopeWarnings = new Set<string>();
   for (const node of nodes) {
     for (const warning of nodeRunKnobScopeWarnings(node, nodeRuns)) {
-      warnings.add(warning);
+      scopeWarnings.add(warning);
     }
   }
   // Each text begins with `NodeRun '<name>'`; `'` sorts below every name character, so this is metadata.name order.
-  return [...warnings].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const byCodeUnit = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+  const inertWarnings = new Set<string>();
+  for (const run of nodeRuns) {
+    if (!nodes.has(run.metadata.name)) continue;
+    for (const warning of noderunSchema.nodeRunInertKnobWarnings(run)) {
+      inertWarnings.add(warning);
+    }
+  }
+  return [...[...scopeWarnings].sort(byCodeUnit), ...[...inertWarnings].sort(byCodeUnit)];
 }
 
 function printApplyResult(result: unknown): number {
@@ -258,8 +271,9 @@ async function runApply(args: string[]): Promise<number> {
   }
   const manifestYaml = readFileSync(manifestPath, "utf8");
 
-  // Part of #519: advisory only; local dispatch only (remote agents charge their own NodeRun store)
-  for (const warning of compositeKnobScopeWarnings(manifestYaml)) {
+  // Part of #519: advisory knob-scope and inert-knob warnings only; local
+  // dispatch only (remote agents charge their own NodeRun store)
+  for (const warning of compositeNodeRunKnobWarnings(manifestYaml)) {
     process.stderr.write(`composite apply: warning: ${warning}\n`);
   }
 
