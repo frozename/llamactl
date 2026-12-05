@@ -19,6 +19,7 @@ import {
   matchDoneEvent,
   subscribeRemote,
 } from "../dispatcher.js";
+import { realpathSync } from "../safe-fs.js";
 import { runBenchSchedule } from "./bench-schedule.js";
 
 export { __resetBenchScheduleTestSeams, __setBenchScheduleTestSeams } from "./bench-schedule.js";
@@ -415,9 +416,12 @@ function parseBenchRunArgs(args: string[]): BenchRunArgs | { exit: number } {
 
 /**
  * Canonical rel under the models root for a resolved target, the same lexical
- * rule as `evalSandboxLaunchRel` (#1087). Deliberately lexical with no realpath:
- * `./`, `//` and interior `..` spellings that stay inside the root collapse to
- * the canonical rel; a spelling that escapes the root keeps its raw form.
+ * rule as `evalSandboxLaunchRel` (#1087). Deliberately lexical with no
+ * realpath: `./`, `//` and interior `..` spellings that stay inside the root
+ * collapse to the canonical rel; a spelling that escapes the root keeps its
+ * raw form. The gate falls back to the real path under the real models root
+ * after both lexical candidates miss, and a real path that escapes the root
+ * is ignored, as in eval run (#1338).
  */
 function benchLaunchGateRel(rel: string): string {
   const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
@@ -429,24 +433,59 @@ function benchLaunchGateRel(rel: string): string {
 }
 
 /**
+ * Real rel under the real models root for a resolved target, the same rule as
+ * `evalSandboxLaunchRealRel` (#1338). Null when the root is unset, either
+ * path fails to resolve, or the real path escapes the root.
+ */
+function benchLaunchRealRel(rel: string): string | null {
+  const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
+  if (!root) return null;
+  try {
+    const realRoot = realpathSync(resolve(root));
+    // The same path core benchPreset/benchVision launch (join(LLAMA_CPP_MODELS, rel)).
+    const real = realpathSync(resolve(join(root, rel)));
+    const out = relative(realRoot, real);
+    return out !== "" && out !== ".." && !out.startsWith(`..${sep}`) && !isAbsolute(out)
+      ? out
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Read-only exclusive-group gate for a bench launch (#517). Resolves `<target>`
  * with `resolveTarget`, canonicalizes that rel under `LLAMA_CPP_MODELS` before
  * the catalog lookup and delegates to `exclusiveGroupLaunchRefusal` with the
  * local store, so the refusal names the canonicalized rel. A canonical spelling
  * that misses still falls back to the raw spelling, so a custom catalog row
- * keyed on the raw form matches. An unresolvable target or a rel with no
- * catalog row returns null, so the bench launches as before; a node with no
- * store file launches as before.
+ * keyed on the raw form matches. The gate falls back to the real path under the
+ * real models root after both lexical candidates miss, and a real path that
+ * escapes the root is ignored, as in eval run (#1338). An unresolvable target
+ * or a rel with no catalog row returns null, so the bench launches as before;
+ * a node with no store file launches as before.
  */
 export function benchLaunchRefusal(target: string): string | null {
   const rel = targetMod.resolveTarget(target);
   if (rel === null) return null;
   const gateRel = benchLaunchGateRel(rel);
-  for (const candidate of gateRel === rel ? [rel] : [gateRel, rel]) {
+  const lexicalCandidates = gateRel === rel ? [rel] : [gateRel, rel];
+  for (const candidate of lexicalCandidates) {
     const entry = catalog.findByRel(candidate);
     if (entry) {
       return exclusiveGroupLaunchRefusal({
         id: candidate,
+        group: entry.residencyGroup,
+        storePath: defaultResidencyStorePath(),
+      });
+    }
+  }
+  const real = benchLaunchRealRel(rel);
+  if (real !== null && !lexicalCandidates.includes(real)) {
+    const entry = catalog.findByRel(real);
+    if (entry) {
+      return exclusiveGroupLaunchRefusal({
+        id: real,
         group: entry.residencyGroup,
         storePath: defaultResidencyStorePath(),
       });
