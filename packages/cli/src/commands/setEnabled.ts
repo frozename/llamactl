@@ -6,6 +6,7 @@ import { catalogQualificationStages } from "@llamactl/core/workloadRuntime";
 import {
   config as kubecfg,
   nodeRunKnobScopeWarnings,
+  noderunSchema,
   noderunStore,
   workloadApply,
   type workloadSchema,
@@ -31,8 +32,9 @@ export interface SetEnabledResult {
   /** #274: set when the apply failed on an admission refusal. */
   reason?: AdmissionRefusalReason;
   /**
-   * Part of #519: the advisory `nodeRunKnobScopeMismatch` texts for the
-   * manifest's `spec.node`. Advisory only — admission, the exit code and the
+   * Part of #519: the advisory knob texts for the manifest's `spec.node`: the
+   * `nodeRunKnobScopeMismatch` texts first, then the `nodeRunInertKnobWarnings`
+   * text for the NodeRun selected by `metadata.name` equal to `spec.node`. Advisory only — admission, the exit code and the
    * message are untouched. Computed on first read of the key (or an `in` check
    * or key enumeration), so a caller that never reads it (the supervisor
    * executor) costs no NodeRun listing, and absent as a key entirely when
@@ -86,11 +88,14 @@ function loadManifest(
 }
 
 // Part of #519: an enabled ModelRun (not a `spec.gateway` manifest) or an
-// enabled ModelHost is the only shape that can carry a mis-scoped NodeRun knob,
-// and it reports the knob-scope projection over the NodeRuns on disk for
-// `spec.node`. The projection is advisory, so it is handed over as a thunk that
-// reads nothing until something asks: the budget and residency lookups stay the
-// only listings an enable performs. A listing failure warns about nothing.
+// enabled ModelHost is the only shape that can carry a mis-scoped or inert
+// NodeRun knob pair, and it reports the knob-scope projection over the
+// NodeRuns on disk for `spec.node`, followed by the `nodeRunInertKnobWarnings`
+// text of the NodeRun selected by `metadata.name` equal to `spec.node` (the
+// same selection the admission lookups read). The list is advisory, so it is
+// handed over as a thunk that reads nothing until something asks: the budget
+// and residency lookups stay the only listings an enable performs. A listing
+// failure warns about nothing.
 function knobScopeWarnings(
   manifest: workloadSchema.ModelRun | ModelHostManifest,
   enabled: boolean,
@@ -100,7 +105,12 @@ function knobScopeWarnings(
   return (): string[] => {
     try {
       const listNodeRuns = deps.listNodeRuns ?? noderunStore.listNodeRuns;
-      return nodeRunKnobScopeWarnings(manifest.spec.node, listNodeRuns());
+      const nodeRuns = listNodeRuns();
+      const selected = nodeRuns.find((run) => run.metadata.name === manifest.spec.node);
+      return [
+        ...nodeRunKnobScopeWarnings(manifest.spec.node, nodeRuns),
+        ...(selected === undefined ? [] : noderunSchema.nodeRunInertKnobWarnings(selected)),
+      ];
     } catch {
       return [];
     }
