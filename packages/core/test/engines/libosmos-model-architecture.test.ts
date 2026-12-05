@@ -79,6 +79,20 @@ function u32ArrayKv(key: string, items: number[]): Buffer {
   ]);
 }
 
+function scalarKv(key: string, type: number, value: Buffer): Buffer {
+  return Buffer.concat([kvKey(key), u32(type), value]);
+}
+
+function u64ArrayKv(key: string, items: number[]): Buffer {
+  return Buffer.concat([
+    kvKey(key),
+    u32(9),
+    u32(10),
+    u64(items.length),
+    ...items.map((item) => u64(item)),
+  ]);
+}
+
 function ggufHeader(version: number, kvs: Buffer[]): Buffer {
   const header = Buffer.alloc(24);
   header.writeUInt32LE(0x46554747, 0);
@@ -133,6 +147,28 @@ describe("#557 libosmos model architecture", () => {
       ]),
     );
     expect(preflight(REL)).toEqual({ ok: false, error: refusal(REL, "mimo2") });
+  });
+
+  test("A3b: skips every scalar width and a u64 array before the architecture", () => {
+    writeModelBytes(
+      REL,
+      ggufHeader(3, [
+        scalarKv("s.u8", 0, Buffer.from([0xff])),
+        scalarKv("s.i8", 1, Buffer.from([0xff])),
+        scalarKv("s.u16", 2, Buffer.alloc(2, 0xff)),
+        scalarKv("s.i16", 3, Buffer.alloc(2, 0xff)),
+        scalarKv("s.u32", 4, Buffer.alloc(4, 0xff)),
+        scalarKv("s.i32", 5, Buffer.alloc(4, 0xff)),
+        scalarKv("s.f32", 6, Buffer.alloc(4, 0xff)),
+        scalarKv("s.bool", 7, Buffer.from([1])),
+        scalarKv("s.u64", 10, Buffer.alloc(8, 0xff)),
+        scalarKv("s.i64", 11, Buffer.alloc(8, 0xff)),
+        scalarKv("s.f64", 12, Buffer.alloc(8, 0xff)),
+        u64ArrayKv("s.u64s", [1, 2, 3]),
+        strKv("general.architecture", "glm4moe"),
+      ]),
+    );
+    expect(preflight(REL)).toEqual({ ok: false, error: refusal(REL, "glm4moe") });
   });
 
   test("A4: matches architectures exactly and case-sensitively", () => {
@@ -213,6 +249,25 @@ describe("#557 libosmos model architecture", () => {
       Buffer.from("dee", "utf8"),
     ]);
     writeModelBytes(REL, ggufHeader(3, [truncatedKv]));
+    expect(preflight(REL)).toEqual({ ok: true });
+  });
+
+  test("G9: accepts a non-string general.architecture as unknown", () => {
+    const name = Buffer.from("glm4moe", "utf8");
+    // Type u32, then bytes that would read as the string "glm4moe" if the type were ignored.
+    const kv = Buffer.concat([kvKey("general.architecture"), u32(4), u64(name.length), name]);
+    writeModelBytes(REL, ggufHeader(3, [kv]));
+    expect(preflight(REL)).toEqual({ ok: true });
+  });
+
+  test("G10: stops scanning at 1 MiB and accepts an architecture past it", () => {
+    writeModelBytes(
+      REL,
+      ggufHeader(3, [
+        strKv("general.padding", "x".repeat(1 << 20)),
+        strKv("general.architecture", "glm4moe"),
+      ]),
+    );
     expect(preflight(REL)).toEqual({ ok: true });
   });
 
