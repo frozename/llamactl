@@ -2,6 +2,7 @@ import { env as envMod, workloadRuntime } from "@llamactl/core";
 import {
   config as kubecfg,
   nodeRunKnobScopeWarnings,
+  noderunSchema,
   noderunStore,
   workloadApply,
   type workloadSchema,
@@ -216,15 +217,20 @@ function exposeStageFlag(
   return stage === "experimental" || stage === "degraded" ? { qualificationStage: stage } : {};
 }
 
-// Part of #519: advisory only. The same nodeRunKnobScopeMismatch texts that
-// `llamactl apply -f` prints reach stderr as `expose: warning:` lines, before
-// admission and in human and --json mode alike. A listing failure is not an
-// outcome change: it warns about nothing.
+// Part of #519: advisory only, and it also covers the inert-knob advisory. The
+// same nodeRunKnobScopeMismatch and nodeRunInertKnobWarnings texts that
+// `llamactl apply -f` prints reach stderr as `expose: warning:` lines, scope
+// first, before admission and in human and --json mode alike. A listing failure
+// is not an outcome change: it warns about nothing.
 function writeNodeRunKnobScopeWarnings(node: string, deps: ExposeDeps): void {
   let warnings: string[];
   try {
-    const listNodeRuns = deps.listNodeRuns ?? noderunStore.listNodeRuns;
-    warnings = nodeRunKnobScopeWarnings(node, listNodeRuns());
+    const nodeRuns = (deps.listNodeRuns ?? noderunStore.listNodeRuns)();
+    const selected = nodeRuns.find((run) => run.metadata.name === node);
+    warnings = [
+      ...nodeRunKnobScopeWarnings(node, nodeRuns),
+      ...(selected === undefined ? [] : noderunSchema.nodeRunInertKnobWarnings(selected)),
+    ];
   } catch {
     return;
   }
