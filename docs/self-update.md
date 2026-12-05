@@ -270,6 +270,20 @@ for a loaded unit and refuses when their `Environment=` and `EnvironmentFile=`
 settings, applied in drop-in order, leave `LLAMACTL_ENGINE_SCOPE=off`, or when
 a drop-in that systemd lists cannot be read. `--dry-run` skips the drop-in and
 cgroup checks.
+Every user unit also inherits the systemd user manager environment
+(`systemctl --user set-environment`), so a live `--kill-mode=mixed` install
+reads `systemctl --user show-environment` before it copies the binary or
+probes the cgroup, and starts from its `LLAMACTL_ENGINE_SCOPE`. `--env`,
+`--env-file` and the drop-ins' `Environment=` and `EnvironmentFile=` settings
+override that value, and an empty drop-in `Environment=` falls back to it. The
+install refuses when the manager environment leaves `LLAMACTL_ENGINE_SCOPE=off`,
+and the refusal names the manager environment and
+`systemctl --user unset-environment LLAMACTL_ENGINE_SCOPE` as the fix; it
+refuses when `systemctl --user show-environment` fails, recommending
+`--kill-mode=process`. `--dry-run` skips this read too. In drop-in
+`EnvironmentFile=` paths it expands `%h`, `%u`, `%U`, `%t`, `%i`/`%I` and `%%`,
+and refuses a path with any other specifier or one it cannot resolve, such as
+`%t` without `XDG_RUNTIME_DIR`.
 It checks the cgroup again right before it writes the unit, and
 refuses when a unit that was loaded at the first check can no longer be read
 from systemd. On hosts set up with the install script, use
@@ -302,6 +316,17 @@ reads the agent unit, including `--agent-only`. It matches only exactly `off`
 `LLAMACTL_ENGINE_SCOPE` is ignored. To clear it, drop
 `LLAMACTL_ENGINE_SCOPE=off` from the unit, drop-in or environment file, or set
 `KillMode=process` on the agent unit.
+
+When the agent unit sets no `LLAMACTL_ENGINE_SCOPE` itself, `--check` and
+`--apply` read `systemctl --user show-environment` and give the same warning
+when the systemd user manager environment sets `LLAMACTL_ENGINE_SCOPE=off`,
+which the unit inherits; the last value wins, and only exactly `off` counts. A
+value set in the unit, either way, wins over the manager's and skips the read,
+and when the manager environment cannot be read the warning is skipped (the
+cgroup check still refuses at stop time). To clear it, run
+`systemctl --user unset-environment LLAMACTL_ENGINE_SCOPE`, set
+`LLAMACTL_ENGINE_SCOPE` in the unit, or set `KillMode=process` on the agent
+unit.
 
 `--check` and `--apply` also warn, without refusing, when the controller unit
 has `KillMode=mixed` or `KillMode=control-group`, even when its cgroup holds
@@ -340,10 +365,20 @@ and `KillMode=none` stay quiet whatever the scope. It merges the
 resets them), then reads the files that `EnvironmentFile=` settings name (a
 leading `-` marks an optional file, and an empty `EnvironmentFile=` clears
 the list), and a value from those files overrides `Environment=`. A file it
-cannot read is skipped. Only exactly `off` counts, as in `llamactl update`.
+cannot read is skipped. `EnvironmentFile=` paths have `%h`, `%u`, `%U`, `%t`,
+`%i`/`%I` and `%%` expanded, and a path with any other specifier, or one it
+cannot resolve, is skipped the same way. When the unit, its drop-ins and its
+environment files leave `LLAMACTL_ENGINE_SCOPE` unset, the check reads
+`systemctl --user show-environment` and uses the systemd user manager
+environment's value, which the unit inherits (the last line wins); when that
+read fails, it stays quiet. Only exactly `off` counts, as in `llamactl update`.
 The warning names the file that set each value, and its fix is to remove
 `LLAMACTL_ENGINE_SCOPE=off` or add the same `killmode.conf` drop-in with
-`KillMode=process`. Like any doctor warning, it makes `llamactl doctor`
+`KillMode=process`. For a value from the manager environment, the warning
+names the `systemd user manager environment` instead, and the fix is
+`systemctl --user unset-environment LLAMACTL_ENGINE_SCOPE` or setting
+`LLAMACTL_ENGINE_SCOPE` in the unit, alongside the same `killmode.conf`
+drop-in. Like any doctor warning, it makes `llamactl doctor`
 exit 1.
 
 **launchd (macOS)**: default labels `com.llamactl.controller` and
