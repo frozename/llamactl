@@ -2330,6 +2330,32 @@ consumer only: it never changes routing or what the wet apply does.
 Covered by
 `packages/remote/test/ops-chat-workload-apply-dry-run-qualification.test.ts`.
 
+### Qualification flag in the Ops Chat composite.apply dry-run preview
+
+`llamactl.composite.apply` (`packages/remote/src/ops-chat/dispatch.ts`, Part of
+#518) forwards `dryRun` to the router's `compositeApply` procedure, which
+returns the parsed manifest plus the order and implied edges — no synthesized
+preview at the dispatch layer.
+
+On the dry-run result the dispatch adds a top-level
+`workloadQualificationStages` list of `{ name, rel, qualificationStage }`, in
+manifest order, one entry per workload whose target is a rel at stage
+`experimental` or `degraded`. `name` is the workload's `spec.node`. The stage
+comes from `catalogQualificationStages`: the catalog row's stage first, then
+every `applied` row, then every `pin` row, so `pin` rows win.
+
+An alias target is not flagged, and neither are workloads at other stages or
+unmapped rels; when nothing is flagged the key is omitted and the reply is
+returned unchanged. The wet run is untouched — the procedure result is passed
+through verbatim.
+
+The flag is a signal for the consumer only: it never changes routing or what
+the wet apply does. It mirrors `llamactl composite apply --dry-run` and the
+MCP tool.
+
+Covered by
+`packages/remote/test/ops-chat-composite-apply-dry-run-qualification.test.ts`.
+
 ### Reading `llamactl apply -f` output for a z13 template
 
 Part of #522. Runbook step 5 runs
@@ -3992,13 +4018,20 @@ never borrowed.
 With `--launch`, the suite `ctx` is the launch flags' context size instead of
 `--ctx` (see Measured load with --launch).
 With no context, each of `prefill_4k_tps`, `prefill_16k_tps`,
-`prefill_32k_tps` and `prefill_64k_tps` is recorded `unavailable` with
-`model context unknown`. When the `/v1/models` request itself fails, each
+`prefill_32k_tps` and `prefill_64k_tps` is recorded `unavailable` with a
+reason naming the cause. When the `/v1/models` request itself fails, each
 size instead records `model context unknown: /v1/models failed: <message>`
 with the request's error, for example
-`model context unknown: /v1/models failed: listModels HTTP 503: <body>`, so a
-failed request is not reported the same way as an entry with no context
-field; the prefill reason from a scheduled suite still wins over either
+`model context unknown: /v1/models failed: listModels HTTP 503: <body>`. When
+`/v1/models` answers but yields no context, the reason names that cause:
+`model context unknown: /v1/models returned no data array` when there is no
+data array, `model context unknown: /v1/models lists no models` when the
+array is empty, `model context unknown: /v1/models lists <n> models and none
+has id '<model>'` when several entries match none, and `model context
+unknown: the /v1/models entry '<id>' has no positive context_length,
+max_model_len, meta.n_ctx or meta.n_ctx_train` for an entry with no usable
+context field. Bare `model context unknown` remains only as the fallback.
+Either way the prefill reason from a scheduled suite still wins
 (`resolveModelCtx`, `packages/eval/src/perf/runner.ts`). Otherwise each size
 builds a token-exact prompt
 through the engine's `/tokenize` endpoint (the `tokenizePath` default in
