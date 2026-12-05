@@ -6,6 +6,7 @@ import {
   type ClusterNode,
   config as kubecfg,
   nodeRunKnobScopeWarnings,
+  noderunSchema,
   noderunStore,
   opsChatStopRefusal,
   router,
@@ -39,7 +40,7 @@ function registerWorkloadApply(server: McpServer): void {
     {
       title: "Apply a workload manifest",
       description:
-        "Apply a ModelRun or ModelHost manifest (YAML) to its target node: validate, run admission, place + start the server, and persist the manifest to the workloads store. `dryRun: true` validates and reports the parsed kind/name/node without applying. The narrow single-workload counterpart to llamactl.composite.apply — prefer this for single-model or single-service asks. A restart or eviction the node stop fence refuses (`StopRefused`, `EvictVictimBusy`, `EvictSessionActive`, `EvictSessionUnknown`) comes back as a tool error (`isError`) with code `apply_refused`: the server keeps running its current spec and a refusal never releases sessions, so the overrides are `llamactl residency release-session` and `llamactl residency force-unload`. When the parsed rel's routing stage (catalog stage with qualification pin/applied overrides, #518) is experimental or degraded, the `dryRun` `would` preview also carries `qualificationStage`: an experimental rel is served only on an exact model pin, and a degraded one is served but ranked behind healthy routes. For an enabled ModelRun (not `spec.gateway`) or an enabled ModelHost, the `dryRun` result also carries a top-level `knobScopeWarnings` list: the `nodeRunKnobScopeMismatch` text for each mis-scoped NodeRun in the local NodeRun store named `spec.node` or with spec.node equal to `spec.node`, sorted by `metadata.name`; it is omitted when there are none, `would` is unchanged, the wet apply carries no such field, and nothing is refused. Other previews are unchanged.",
+        "Apply a ModelRun or ModelHost manifest (YAML) to its target node: validate, run admission, place + start the server, and persist the manifest to the workloads store. `dryRun: true` validates and reports the parsed kind/name/node without applying. The narrow single-workload counterpart to llamactl.composite.apply — prefer this for single-model or single-service asks. A restart or eviction the node stop fence refuses (`StopRefused`, `EvictVictimBusy`, `EvictSessionActive`, `EvictSessionUnknown`) comes back as a tool error (`isError`) with code `apply_refused`: the server keeps running its current spec and a refusal never releases sessions, so the overrides are `llamactl residency release-session` and `llamactl residency force-unload`. When the parsed rel's routing stage (catalog stage with qualification pin/applied overrides, #518) is experimental or degraded, the `dryRun` `would` preview also carries `qualificationStage`: an experimental rel is served only on an exact model pin, and a degraded one is served but ranked behind healthy routes. For an enabled ModelRun (not `spec.gateway`) or an enabled ModelHost, the `dryRun` result also carries a top-level `knobScopeWarnings` list: the `nodeRunKnobScopeMismatch` text for each mis-scoped NodeRun in the local NodeRun store named `spec.node` or with spec.node equal to `spec.node`, sorted by `metadata.name`; it is omitted when there are none, `would` is unchanged, the wet apply carries no such field, and nothing is refused. The `dryRun` result also carries a top-level `inertKnobWarnings` list, after any `knobScopeWarnings`, under the same enabled ModelRun/ModelHost condition: the `nodeRunInertKnobWarnings` text for the NodeRun in the local store whose `metadata.name` equals `spec.node` when it sets spec.budget.memoryGiB next to spec.residency.safetyMarginRatio; it is omitted when there is none or the store cannot be read, `would` is unchanged and the wet apply carries no such field. Other previews are unchanged.",
       inputSchema: {
         yaml: z.string().min(1).describe("Raw YAML body of a ModelRun or ModelHost manifest."),
         dryRun: z.boolean().default(false),
@@ -85,10 +86,11 @@ function registerWorkloadApply(server: McpServer): void {
           rel === undefined
             ? undefined
             : workloadRuntime.catalogQualificationStages(envMod.resolveEnv()).get(rel);
-        // Part of #519: the same knob-scope warnings the CLI apply prints, as a
-        // top-level preview field. `would`, `message` and the audit row above
-        // are untouched and the wet path below never carries the field.
-        const warnings = dryRunKnobScopeWarnings(parsed);
+        // Part of #519: the same knob-scope and inert-knob warnings the CLI
+        // apply prints, as top-level preview fields. `would`, `message` and the
+        // audit row above are untouched and the wet path below never carries
+        // either field.
+        const { knobScope: knobScopeWarnings, inert } = dryRunNodeRunKnobWarnings(parsed);
         return toTextContent({
           dryRun: true,
           would: {
@@ -98,7 +100,8 @@ function registerWorkloadApply(server: McpServer): void {
               : {}),
           },
           message: `would apply ${preview.kind} ${preview.name} on node ${preview.node}`,
-          ...(warnings.length > 0 ? { knobScopeWarnings: warnings } : {}),
+          ...(knobScopeWarnings.length > 0 ? { knobScopeWarnings } : {}),
+          ...(inert.length > 0 ? { inertKnobWarnings: inert } : {}),
         });
       }
       const caller = router.createCaller({});
@@ -116,25 +119,32 @@ function registerWorkloadApply(server: McpServer): void {
   );
 }
 
-// Part of #519: the dry-run mirror of the CLI apply's knob-scope warnings. The
-// manifest is unvalidated here, so the schema defaults (enabled true, gateway
-// false) are read off the raw spec, and a NodeRun store that cannot be read
-// gives no warnings rather than turning the preview into an error.
-function dryRunKnobScopeWarnings(manifest: unknown): string[] {
+// Part of #519: the dry-run mirror of the CLI apply's knob-scope and
+// inert-knob warnings. The manifest is unvalidated here, so the schema
+// defaults (enabled true, gateway false) are read off the raw spec, and a
+// NodeRun store that cannot be read gives no warnings rather than turning the
+// preview into an error.
+function dryRunNodeRunKnobWarnings(manifest: unknown): { knobScope: string[]; inert: string[] } {
   const record = asRecord(manifest);
-  if (record === null) return [];
+  if (record === null) return { knobScope: [], inert: [] };
   const spec = asRecord(record["spec"]);
   const node = spec?.["node"];
-  if (spec === null || typeof node !== "string" || node === "") return [];
+  if (spec === null || typeof node !== "string" || node === "") {
+    return { knobScope: [], inert: [] };
+  }
   const kind = record["kind"];
   const counted =
     spec["enabled"] !== false &&
     (kind === "ModelRun" ? spec["gateway"] !== true : kind === "ModelHost");
-  if (!counted) return [];
+  if (!counted) return { knobScope: [], inert: [] };
   try {
-    return nodeRunKnobScopeWarnings(node, noderunStore.listNodeRuns());
+    const runs = noderunStore.listNodeRuns();
+    const knobScope = nodeRunKnobScopeWarnings(node, runs);
+    const selected = runs.find((run) => run.metadata.name === node);
+    const inert = selected !== undefined ? noderunSchema.nodeRunInertKnobWarnings(selected) : [];
+    return { knobScope, inert };
   } catch {
-    return [];
+    return { knobScope: [], inert: [] };
   }
 }
 
