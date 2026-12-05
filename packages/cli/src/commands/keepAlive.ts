@@ -17,6 +17,7 @@ import {
   resolveEffectiveNodeName,
 } from "../dispatcher.js";
 import { required } from "../required.js";
+import { realpathSync } from "../safe-fs.js";
 import { resolveWorkloadName } from "./_workload-resolve.js";
 
 const USAGE = `Usage: llamactl keep-alive <subcommand>
@@ -160,8 +161,10 @@ function duplicateStartRefusal(): { msg: string; pid: number | null } | null {
  * spelling that resolves back inside it names the same file the engine would open.
  * This is deliberately not the same rule as `evalSandboxLaunchRel` in
  * `packages/cli/src/commands/eval.ts`, which reads the raw env value. A spelling that
- * escapes the root (or normalizes to nothing) is returned unchanged, and no realpath
- * is consulted.
+ * escapes the root (or normalizes to nothing) is returned unchanged. The gate falls
+ * back to the real path under the real models root after both lexical candidates miss,
+ * and a real path that escapes the root or does not resolve is ignored, as in eval run
+ * (#1338).
  */
 function keepAliveGateRel(rel: string): string {
   const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
@@ -173,16 +176,36 @@ function keepAliveGateRel(rel: string): string {
   return canon;
 }
 
+// The launch rel with symlinks resolved on both sides, relative to the real models
+// root, or null when either side fails to resolve or the real path escapes the root.
+function keepAliveRealRel(rel: string): string | null {
+  const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
+  if (!root) return null;
+  try {
+    const realRoot = realpathSync(resolve(root));
+    const real = realpathSync(resolve(join(root, rel)));
+    const out = relative(realRoot, real);
+    if (out === "" || out === ".." || out.startsWith(`..${sep}`) || isAbsolute(out)) {
+      return null;
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Read-only exclusive-group gate for a resolved catalog rel (#517). The rel is canonicalized
  * under `LLAMA_CPP_MODELS` first, so a raw-spelling catalog row still matches through the
  * fallback lookup on the given spelling, while a spelling escaping the root stays unmapped.
- * Delegates to `exclusiveGroupLaunchRefusal` with the local store, using the matched spelling
- * as the refusal id. Returns null when the launch may proceed. `runStart` calls it before the
- * detached spawn with the target resolved by `resolveTarget`; the worker passes it as `beforeStart`,
- * which receives the rel the loop already resolved. `ignoreModel` names the caller's own workload
- * (the keep-alive target, raw) so its recorded row never refuses its own restart. A node with no
- * store file launches as before.
+ * The gate falls back to the real path under the real models root after both lexical
+ * candidates miss, and a real path that escapes the root or does not resolve is ignored,
+ * as in eval run (#1338). Delegates to `exclusiveGroupLaunchRefusal` with the local store,
+ * using the matched spelling as the refusal id. Returns null when the launch may proceed.
+ * `runStart` calls it before the detached spawn with the target resolved by `resolveTarget`;
+ * the worker passes it as `beforeStart`, which receives the rel the loop already resolved.
+ * `ignoreModel` names the caller's own workload (the keep-alive target, raw) so its recorded
+ * row never refuses its own restart. A node with no store file launches as before.
  */
 function keepAliveLaunchRefusal(rel: string, ignoreModel?: string): string | null {
   const gateRel = keepAliveGateRel(rel);
@@ -197,7 +220,16 @@ function keepAliveLaunchRefusal(rel: string, ignoreModel?: string): string | nul
       ...(ignoreModel !== undefined ? { ignoreModel } : {}),
     });
   }
-  return null;
+  const real = keepAliveRealRel(rel);
+  if (real === null || candidates.includes(real)) return null;
+  const entry = catalog.findByRel(real);
+  if (!entry) return null;
+  return exclusiveGroupLaunchRefusal({
+    id: real,
+    group: entry.residencyGroup,
+    storePath: defaultResidencyStorePath(),
+    ...(ignoreModel !== undefined ? { ignoreModel } : {}),
+  });
 }
 
 // The lifecycle opts the worker's recorded start/stop run under (#517): the
@@ -231,7 +263,14 @@ async function keepAliveRecordedStart(
 ): Promise<server.StartServerResult> {
   const gateRel = keepAliveGateRel(o.target);
   const gateRow = gateRel !== o.target ? catalog.findByRel(gateRel) : undefined;
-  const group = gateRow ? gateRow.residencyGroup : catalog.findByRel(o.target)?.residencyGroup;
+  const rawGroup = catalog.findByRel(o.target)?.residencyGroup;
+  let group = gateRow ? gateRow.residencyGroup : rawGroup;
+  if (!gateRow && rawGroup === undefined && catalog.findByRel(o.target) === null) {
+    const real = keepAliveRealRel(o.target);
+    if (real !== null && real !== gateRel && real !== o.target) {
+      group = catalog.findByRel(real)?.residencyGroup;
+    }
+  }
   const outcome = await runDirectResidencyStart(
     o.key.name,
     () => server.startServer(o),
