@@ -56,6 +56,9 @@ fi
     `#!/bin/sh
 printf '%s\\n' "$*" >> "$FAKE_SYSTEMCTL_LOG"
 case "$*" in
+  *show-environment*)
+    exit 0
+    ;;
   *show*)
     count=0
     if [ -f "$FAKE_SHOW_COUNT" ]; then
@@ -368,7 +371,7 @@ describe("install script KillMode=mixed cgroup re-check (#806)", () => {
 
     expect(result.exitCode).toBe(1);
     expect(result.systemctlPresent).toBe(false);
-    expect(result.systemctlLog.match(/show/g)?.length).toBe(1);
+    expect(result.systemctlLog.match(/(?:^|\s)show -p/gm)?.length).toBe(1);
     expect(result.stderr).toContain("refusing KillMode=mixed");
     expect(result.stderr).toContain("could not re-read llamactl-agent.service");
     expect(existsSync(result.unitPath)).toBe(false);
