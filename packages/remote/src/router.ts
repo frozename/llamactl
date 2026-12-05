@@ -1782,6 +1782,19 @@ async function getCompositeRuntime(kind: RuntimeKind = "docker"): Promise<Runtim
 }
 
 /**
+ * #517 test seam for the agent-side `benchPresetRun` subscription: a
+ * router-level test of the per-profile exclusive-group gate needs a
+ * deterministic llama-bench, not a spawned child. `null` is the production
+ * default, so benchPreset falls back to `bench.defaultRunCli` unless a test
+ * installs a fake.
+ */
+let _benchRunCliForTests: bench.RunCli | null = null;
+
+export function __setBenchRunCliForTests(runCli: bench.RunCli | null): void {
+  _benchRunCliForTests = runCli;
+}
+
+/**
  * #519 review seam for the compositeApply wet run: a router-level test needs a
  * controlled composite runtime and node client (nodeFacts memory is what sizes
  * the residency budget) to assert NodeRun budget/residency admission without a
@@ -5239,6 +5252,7 @@ export const router = t.router({
           signal: sig,
           onEvent: emit,
           launchRefusal: benchLaunchRefusal,
+          ...(_benchRunCliForTests !== null ? { runCli: _benchRunCliForTests } : {}),
         });
         if ("error" in result) throw new Error(result.error);
         emit({ type: "done-preset", result });

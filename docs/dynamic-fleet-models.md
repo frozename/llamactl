@@ -1678,6 +1678,69 @@ Coverage is `packages/cli/test/server-status-qualification.test.ts`,
 `packages/mcp/test/server-status-qualification-tool.test.ts` and
 `packages/remote/test/ops-chat-server-status-qualification.test.ts`.
 
+### Arguments, output and refusals of embersynth promote-private
+
+Part of #522. `llamactl embersynth promote-private <rel> [--path <file>]` (`runPromotePrivate`,
+`packages/cli/src/commands/embersynth.ts`) checks that a rel is routable under the
+`fusion-private-first` synthetic model. It is read-only: it writes neither `embersynth.yaml` nor
+the kubeconfig, and it changes no catalog, override or promotion row. `--path` defaults to
+`defaultEmbersynthConfigPath` (`packages/remote/src/config/embersynth.ts`), which is
+`LLAMACTL_EMBERSYNTH_CONFIG` when set, otherwise `embersynth.yaml` under `DEV_STORAGE` or
+`~/.llamactl`.
+
+The first argument after `promote-private` is the rel. A missing first argument, or one that
+starts with `--`, refuses with `embersynth promote-private: <rel> is required`, then a blank line
+and the usage, on stderr, and exits 1, so `llamactl embersynth promote-private --help` exits 1.
+Only the `--` prefix is checked, so `-h` as the first argument is taken as the rel. After the rel,
+`--path <file>` sets the file. `--path` with no value or an empty value refuses with
+`--path requires a value` and exits 1. `-h` or `--help` after the rel prints the usage on stdout
+and exits 0 before any other check, even for an experimental rel. Every other token is ignored,
+including a second positional, `--json` and `--path=<file>`, so `--path=<file>` leaves the default
+path in effect. `--node` is a global flag that `extractGlobalFlags`
+(`packages/cli/src/dispatcher.ts`) removes before the command runs, and the command has no remote
+path, so it always reads this machine's files.
+
+Every refusal goes to stderr and exits 1, in this order:
+
+1. the missing-rel refusal (`embersynth promote-private: <rel> is required`) and the `--path`
+   value refusal (`--path requires a value`) above;
+2. `embersynth promote-private: model '<rel>' is experimental (#518): experimental models are served only on an exact model pin and never under fusion-private-first`. The stage check runs before the YAML is read, so an experimental rel is refused even when the file does not exist.
+3. ``<path> does not exist. Run `llamactl embersynth init` first.``
+4. ``private-first profile not found in <path>. Run `llamactl embersynth sync` to seed defaults.``
+5. ``private-first profile is missing the "private" preferred tag. Edit <path> or re-seed with `sync`.``
+6. ``no agent nodes registered. Run `llamactl agent init` on a host, then `llamactl node add` to register.``
+7. ``no nodes in <path> carry the "private" tag. Re-run `llamactl embersynth sync` — agent nodes are tagged private by default.``
+
+The agent-node check reads the kubeconfig through `loadConfig`
+(`packages/core/src/config/kubeconfig.ts`), which is `LLAMACTL_CONFIG` or `config` under the same
+home. It counts the current context's cluster nodes whose `resolveNodeKind`
+(`packages/core/src/config/schema.ts`) is `agent`. With no kubeconfig file `loadConfig` returns
+`freshConfig`, whose cluster holds the `local` node, an agent, so that refusal fires only when a
+kubeconfig exists and its current cluster has no agent node.
+
+On success the command prints to stdout and exits 0:
+
+```text
+model '<rel>' is routable under fusion-private-first.
+  private-first profile: <label> (<tags>)
+  eligible private-tagged nodes (<n>):
+    - <id> → <endpoint>
+  request the model via: POST /v1/chat/completions { "model": "fusion-private-first", ... }
+  embersynth routes to a private-tagged node first; falls back to others only when no private node is healthy.
+```
+
+`<tags>` is the profile's preferred tags joined by commas. The listed nodes are the
+`embersynth.yaml` nodes whose tags include `private`, one line each, not the kubeconfig agents.
+The list is not filtered by rel: the command never checks that a listed node serves `<rel>`, or
+that `<rel>` is in the catalog or on disk, so a rel with no stage passes every check. A degraded
+rel adds the final `qualification=degraded` line described in Qualification and promotion.
+
+`embersynthQualificationStages` returns an empty map when `catalogQualificationStages` throws, so
+when the stage map cannot be built neither the experimental refusal nor the degraded line applies,
+and an experimental rel is reported routable.
+
+Coverage is `packages/cli/test/embersynth-cli.test.ts`.
+
 ### Demotion
 
 The optional `demotion` block on the promotion policy carries the floors
@@ -2246,11 +2309,38 @@ still the same `invalid workload manifest` tool error with no preview.
 An `experimental` rel is served only on an exact model pin, and a `degraded`
 one is served but ranked behind healthy routes. The key is a signal for the
 consumer only: it never changes routing or what the wet apply does, and the
-wet path is untouched. Ops Chat `llamactl.workload.apply` still previews only
-`wouldApply.bytes` and carries no flag.
+wet path is untouched. Ops Chat `llamactl.workload.apply` carries the same
+flag on its `wouldApply` preview; see the next section.
 
 Covered by
 `packages/mcp/test/workload-apply-dry-run-qualification-tool.test.ts`.
+
+### Qualification flag in the Ops Chat workload.apply dry-run preview
+
+`llamactl.workload.apply` (`packages/remote/src/ops-chat/dispatch.ts`, Part of
+#518) maps the Ops Chat apply tool onto the router's `workloadApply`
+procedure. With `dryRun` set the preview is `{ dryRun: true, wouldApply:
+{ bytes } }`, the manifest's byte length; it applies nothing.
+
+On the dry-run path the preview also keys the qualification stage off the rel
+the manifest itself names: a ModelRun's `spec.target.value`, or a ModelHost's
+first `hostedModels` rel. That rel is matched exactly against the stage map,
+so a ModelRun that targets an alias carries the alias string, which matches no
+catalog rel, so it is not flagged, the same as the MCP tool. The stage comes
+from `catalogQualificationStages` (`packages/core/src/workloadRuntime.ts`),
+built from `envMod.resolveEnv()`: the catalog row's stage first, then every
+`applied` row, then every `pin` row, so `pin` rows win.
+
+`qualificationStage` is added to `wouldApply` only when that stage is
+`experimental` or `degraded`. A YAML that cannot be parsed, or that names no
+rel, keeps the plain `bytes` preview. The wet path is untouched.
+
+An `experimental` rel is served only on an exact model pin, and a `degraded`
+one is served but ranked behind healthy routes. The key is a signal for the
+consumer only: it never changes routing or what the wet apply does.
+
+Covered by
+`packages/remote/test/ops-chat-workload-apply-dry-run-qualification.test.ts`.
 
 ### Reading `llamactl apply -f` output for a z13 template
 
