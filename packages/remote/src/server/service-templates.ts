@@ -161,7 +161,8 @@ ${pad}exit 1
 /** One EnvironmentFile= setting inside the drop-in scan. The list-order
  *  semantics are streaming: a file that sets the scope replaces the previous
  *  file result, an empty assignment resets that result, and unreadable files
- *  are skipped. */
+ *  are skipped. Supported systemd specifiers expand before the read; one that
+ *  cannot be resolved refuses the install instead of skipping the file. */
 function envFileScopeLines(): string[] {
   return [
     '          if [ "$KM_KEY" = "EnvironmentFile" ]; then',
@@ -173,6 +174,66 @@ function envFileScopeLines(): string[] {
     "              continue",
     "            fi",
     "            KM_FPATH=${KM_VAL#-}",
+    "            KM_FRAW=$KM_FPATH",
+    "            KM_FREST=$KM_FRAW",
+    '            KM_FOUT=""',
+    "            KM_FBAD=0",
+    '            while [ "$KM_FBAD" = 0 ]; do',
+    '              case "$KM_FREST" in',
+    "                *%*) ;;",
+    "                *) KM_FOUT=$KM_FOUT$KM_FREST; break ;;",
+    "              esac",
+    '              KM_FOUT=$KM_FOUT${KM_FREST%%"%"*}',
+    '              KM_FREST=${KM_FREST#*"%"}',
+    '              if [ -z "$KM_FREST" ]; then',
+    "                KM_FBAD=1",
+    "                break",
+    "              fi",
+    '              KM_FSPEC=${KM_FREST%"${KM_FREST#?}"}',
+    "              KM_FREST=${KM_FREST#?}",
+    '              case "$KM_FSPEC" in',
+    "                %) KM_FOUT=$KM_FOUT% ;;",
+    "                h)",
+    '                  if [ -z "${HOME:-}" ]; then',
+    "                    KM_FBAD=1",
+    "                  else",
+    "                    KM_FOUT=$KM_FOUT$HOME",
+    "                  fi",
+    "                  ;;",
+    "                u)",
+    "                  KM_FEXP=${USER:-}",
+    '                  if [ -z "$KM_FEXP" ]; then',
+    "                    KM_FEXP=$(id -un 2>/dev/null || true)",
+    "                  fi",
+    '                  if [ -z "$KM_FEXP" ]; then',
+    "                    KM_FBAD=1",
+    "                  else",
+    "                    KM_FOUT=$KM_FOUT$KM_FEXP",
+    "                  fi",
+    "                  ;;",
+    "                U)",
+    "                  KM_FEXP=$(id -u 2>/dev/null || true)",
+    '                  case "$KM_FEXP" in',
+    '                    ""|*[!0-9]*) KM_FBAD=1 ;;',
+    "                    *) KM_FOUT=$KM_FOUT$KM_FEXP ;;",
+    "                  esac",
+    "                  ;;",
+    "                t)",
+    '                  if [ -z "${XDG_RUNTIME_DIR:-}" ]; then',
+    "                    KM_FBAD=1",
+    "                  else",
+    "                    KM_FOUT=$KM_FOUT$XDG_RUNTIME_DIR",
+    "                  fi",
+    "                  ;;",
+    "                i|I) ;;",
+    "                *) KM_FBAD=1 ;;",
+    "              esac",
+    "            done",
+    '            if [ "$KM_FBAD" != 0 ]; then',
+    '              echo "llamactl install-agent: refusing KillMode=mixed: cannot resolve the systemd specifiers in EnvironmentFile $KM_FRAW from drop-in $KM_DROPIN, so its LLAMACTL_ENGINE_SCOPE cannot be checked; reinstall with killMode=process" >&2',
+    "              exit 1",
+    "            fi",
+    "            KM_FPATH=$KM_FOUT",
     '            if [ -r "$KM_FPATH" ] && cat "$KM_FPATH" >/dev/null 2>&1; then',
     '              while IFS= read -r KM_FLINE || [ -n "$KM_FLINE" ]; do',
     "                KM_FLINE=$(printf '%s\\n' \"$KM_FLINE\" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')",
@@ -224,8 +285,10 @@ function envFileScopeRefusalLines(): string[] {
  *  stripped only when they surround a whole whitespace-separated token, a scope
  *  token that still carries a quote (part of a quoted multi-assignment) counts
  *  as off, and EnvironmentFile= entries apply in list order after every
- *  Environment= setting. Drop-in lines are joined across odd-backslash
- *  continuations, and comments are dropped first, the way systemd reads them. */
+ *  Environment= setting. Their supported specifiers expand before the file
+ *  read, and one outside that set refuses the install. Drop-in lines are
+ *  joined across odd-backslash continuations, and comments are dropped first,
+ *  the way systemd reads them. */
 function dropInScopeBlock(): string {
   return [
     '  KM_DROPINS=""',
@@ -242,6 +305,8 @@ function dropInScopeBlock(): string {
     '  KM_FSCOPE_FILE=""',
     '  KM_FSCOPE_FROM=""',
     '  KM_FPATH=""',
+    '  KM_FRAW=""; KM_FREST=""; KM_FOUT=""',
+    '  KM_FSPEC=""; KM_FEXP=""; KM_FBAD=""',
     '  KM_FLINE=""',
     '  KM_FKEY=""',
     '  KM_FVAL=""',
@@ -353,9 +418,9 @@ function dropInScopeBlock(): string {
  * check reads systemd's drop-in list first and refuses when one is unreadable
  * or their ordered Environment= and EnvironmentFile= settings leave
  * LLAMACTL_ENGINE_SCOPE=off; the re-check stays cgroup-only. EnvironmentFile=
- * paths are read literally: systemd specifiers (%h, %E, ...) and wildcards are
- * not expanded, so such a path is skipped as unreadable and the guard fails
- * open on it, the same as resolveEnvironmentFiles in `agent install-systemd`.
+ * paths expand %h, %u, %U, %t and %% (with %i and %I empty because the agent
+ * unit is not a template); any other or unresolvable specifier refuses the
+ * install rather than failing open. Wildcards are still not expanded.
  *
  * Both modes record in KM_SEEN whether the unit was loaded with a non-empty
  * ControlGroup. `recheck: true` mirrors checkKillModeCgroupRecheck in
