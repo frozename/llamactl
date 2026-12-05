@@ -161,6 +161,27 @@ export function workloadManagedClaimOf(
   return `Managed ${claim.state} · ${claim.allocationGiB.toFixed(1)} GiB`;
 }
 
+// Part of #284: the console wording for an oMLX host's native/process mode on
+// the serving process. An undecided probe (mode "unknown") is shown, not
+// hidden, so it never reads like a non-oMLX row. The probe reason is not part
+// of the console projection and is not shown. Null when the status has no
+// omlxNative row for this exact workload.
+export function workloadEngineModeOf(
+  status: WorkloadResidencyStatus | undefined,
+  workload: string,
+): string | null {
+  const row = status?.omlxNative?.workloads.find((entry) => entry.workload === workload);
+  if (row === undefined) return null;
+  switch (row.mode) {
+    case "native":
+      return "Native mode";
+    case "process-fallback":
+      return "Whole-process mode";
+    case "unknown":
+      return "Native/process mode unknown";
+  }
+}
+
 export function workloadResidencyOf(
   status: WorkloadResidencyStatus | undefined,
   workload: string,
