@@ -584,8 +584,12 @@ line `<verb>: admission refused: <reason>` follows, where `<reason>` is
 `enable` of a ModelRun that is not a `spec.gateway` manifest, or of a
 ModelHost, can print `enable: warning:` lines on stderr before the
 result line, even before a refusal: one for each mis-scoped NodeRun
-named by or matching the manifest's `spec.node`. When no such NodeRun
-exists it prints none. `disable` never prints `enable: warning:` lines.
+named by or matching the manifest's `spec.node`. It also prints one
+with the `nodeRunInertKnobWarnings` text, after those, when the NodeRun
+whose `metadata.name` equals `spec.node` sets
+`spec.budget.memoryGiB` next to `spec.residency.safetyMarginRatio`. When
+neither applies it prints none. `disable` never prints `enable: warning:`
+lines.
 See
 [dynamic-residency.md](dynamic-residency.md#noderun-residency-policy-knobs).
 
@@ -1662,6 +1666,66 @@ rel adds the final `qualification=degraded` line described in Qualification and 
 `embersynthQualificationStages` returns an empty map when `catalogQualificationStages` throws, so
 when the stage map cannot be built neither the experimental refusal nor the degraded line applies,
 and an experimental rel is reported routable.
+
+Coverage is `packages/cli/test/embersynth-cli.test.ts`.
+
+### Arguments, output and refusals of embersynth init, sync and show
+
+Part of #522. `llamactl embersynth init [--path <file>]`,
+`llamactl embersynth sync [--path <file>]` and `llamactl embersynth show [--path <file>]`
+(`packages/cli/src/commands/embersynth.ts`) share one argument parser, `parseCommonOpts`. `--path`
+chooses the embersynth YAML; it defaults to `defaultEmbersynthConfigPath`
+(`packages/remote/src/config/embersynth.ts`). `--path` with no value or an empty value refuses
+with `--path requires a value` and exits 1. `--path` takes the next token as its value even when
+it starts with `--`, so `--path --help` uses a file named `--help` in the current directory, and
+`init` and `sync` write it. `-h` or `--help` prints the usage on stdout and exits 0 before any
+file is read or written. Every other token is ignored, including positionals, `--json` and
+`--path=<file>`, so `llamactl embersynth sync --path=<file>` rewrites the default file, not
+`<file>`.
+
+Top-level dispatch runs before the parser: no subcommand, `--help` or `-h` prints the usage on
+stdout and exits 0. Any other unknown subcommand, `help` included, prints
+`unknown embersynth subcommand: <subcommand>`, a blank line and the usage on stderr and exits 1,
+so `llamactl embersynth help` exits 1.
+
+`init` refuses an existing file first: it prints
+``<path> already exists. Use `llamactl embersynth sync` to refresh nodes while preserving profiles.``
+on stderr and exits 1, writing nothing. Otherwise it generates the config, creating parent
+directories as needed, saves it, and prints to stdout `wrote <path>`, then the indented lines
+`nodes: <n>`, `profiles: <n>` and `synthetic models: <ids>` — the synthetic model ids joined by
+", ", or `(none)` when there are none — and a final line telling you to start embersynth with
+`--config <path>`.
+
+`sync` never refuses a missing file: it writes a new one with the default profiles and still
+prints `profiles: <n> (preserved)`. Its output is `synced <path>`, then the indented lines
+`nodes: <n>` and `profiles: <n> (preserved)`. `sync` keeps `profiles:` only when the file's list
+is non-empty, `syntheticModels:` only when its map is non-empty, and `server:` and `policy:` when
+present. The `nodes:` block is regenerated whole, so hand edits to nodes are lost. This limits the
+promote-private "seed defaults" and "re-seed with `sync`" hints: a non-empty list is kept as it is,
+so `sync` never adds a missing `private-first` profile to a non-empty `profiles:` list, and never
+adds the `private` preferred tag to a kept `private-first` profile. The fix is to edit the file by
+hand, or to empty `profiles:` and sync again.
+
+Node generation lives in `generateEmbersynthConfig` and `collectAgentEmbersynthNodes`
+(`packages/remote/src/config/embersynth.ts`). It makes one `agent-<name>` node per agent node of
+the current context's cluster, tagged llamactl, agent, local and private, and skips the
+`inproc://local` endpoint (`LOCAL_NODE_ENDPOINT` in `packages/core/src/config/schema.ts`), a
+context with no user, and a user whose token does not resolve. It then makes one `provider-<name>`
+node per sirius provider with a non-empty baseUrl, tagged cloud and the provider's kind, so a
+kubeconfig whose only agent is the fresh `local` node gets no agent node, and re-running `sync`
+never clears the promote-private refusal about no `private`-tagged node. `init` and `sync` add the
+final `qualification=degraded` line described in Qualification and promotion after the summary.
+
+`show` refuses a missing file, printing
+``<path> does not exist. Run `llamactl embersynth init` first.`` on stderr and exiting 1.
+Otherwise `show` prints the parsed config as two-space-indented JSON, not the YAML text, with
+schema defaults filled in.
+
+`--node` (or `-n`) is a global flag that `extractGlobalFlags` (`packages/cli/src/dispatcher.ts`)
+removes before the command runs, and there is no remote path, so `init`, `sync` and `show` always
+read and write this machine's files: the kubeconfig, the sirius providers, the local bench history
+and the YAML. `--context` and `--cluster-config` are also removed and ignored: generation calls
+`loadConfig()` with no path and uses the kubeconfig's `currentContext`.
 
 Coverage is `packages/cli/test/embersynth-cli.test.ts`.
 
@@ -3124,6 +3188,8 @@ When the stream's completion-token count is below 2 or not finite,
 tokens; the decode stream produced <n>`, and the engine's rate is not stored.
 `ttft_ms` and `spec_acceptance` are still read from the same stream.
 
+`decode_tps` is read by `normaliseDecodeTps` (`packages/eval/src/perf/normalise.ts`) from llama.cpp `timings.predicted_per_second`, then `usage.completion_tokens_per_second`, then `usage.completion_tokens` divided by `usage.gufo.decode_ms`. The first source that gives a positive rate is stored. A rate field that is present but is not a positive number gives no rate, and the next source is read. A present `usage.gufo.decode_ms` whose value or `usage.completion_tokens` is missing or not a positive number gives no rate either. When no source gives a rate, `decode_tps` records `unavailable` with the first such reason: `engine reported <field> <value>; a decode rate must be a positive number` or `engine reported usage.gufo.decode_ms <ms> and usage.completion_tokens <tokens>; deriving a decode rate needs both to be positive numbers`, where a missing value reads `absent`. A payload with no rate field and no `usage.gufo.decode_ms` records `engine reports no decode rate`; a field whose value is null counts as missing.
+
 `--binary` gives the engine version, the engine commit and the `binary_sha256`.
 A `--version` line of `version: 0 (unknown)`, which llama.cpp prints for a build without git metadata, records `engine_version` null with the reason "engine --version reported version 0, the placeholder llama.cpp prints for a build without git metadata" instead of the placeholder `0`.
 `--gguf` gives `gguf_sha256`. `hf_revision` is derived from an HF
@@ -3926,13 +3992,20 @@ never borrowed.
 With `--launch`, the suite `ctx` is the launch flags' context size instead of
 `--ctx` (see Measured load with --launch).
 With no context, each of `prefill_4k_tps`, `prefill_16k_tps`,
-`prefill_32k_tps` and `prefill_64k_tps` is recorded `unavailable` with
-`model context unknown`. When the `/v1/models` request itself fails, each
+`prefill_32k_tps` and `prefill_64k_tps` is recorded `unavailable` with a
+reason naming the cause. When the `/v1/models` request itself fails, each
 size instead records `model context unknown: /v1/models failed: <message>`
 with the request's error, for example
-`model context unknown: /v1/models failed: listModels HTTP 503: <body>`, so a
-failed request is not reported the same way as an entry with no context
-field; the prefill reason from a scheduled suite still wins over either
+`model context unknown: /v1/models failed: listModels HTTP 503: <body>`. When
+`/v1/models` answers but yields no context, the reason names that cause:
+`model context unknown: /v1/models returned no data array` when there is no
+data array, `model context unknown: /v1/models lists no models` when the
+array is empty, `model context unknown: /v1/models lists <n> models and none
+has id '<model>'` when several entries match none, and `model context
+unknown: the /v1/models entry '<id>' has no positive context_length,
+max_model_len, meta.n_ctx or meta.n_ctx_train` for an entry with no usable
+context field. Bare `model context unknown` remains only as the fallback.
+Either way the prefill reason from a scheduled suite still wins
 (`resolveModelCtx`, `packages/eval/src/perf/runner.ts`). Otherwise each size
 builds a token-exact prompt
 through the engine's `/tokenize` endpoint (the `tokenizePath` default in
