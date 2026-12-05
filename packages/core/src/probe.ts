@@ -33,6 +33,8 @@ export async function probeHealthEndpoint(
   }, timeoutMs);
   try {
     const res = await fetchFn(`${endpoint}/health`, { signal: controller.signal });
+    // #367: release the unread /health body
+    await res.body?.cancel().catch(() => undefined);
     return { reachable: res.ok };
   } catch {
     return { reachable: false };

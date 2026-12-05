@@ -143,6 +143,15 @@ describe("deploy-node — --kill-mode", () => {
     );
   });
 
+  test("mixed note names the manager environment refusal", async () => {
+    const { result, stdout } = await deployWithKillMode("mixed");
+
+    expect(result).toBe(0);
+    expect(flat(stdout)).toContain(
+      "the systemd user manager environment sets LLAMACTL_ENGINE_SCOPE=off",
+    );
+  });
+
   test("mixed note names the unreadable drop-in refusal", async () => {
     const { result, stdout } = await deployWithKillMode("mixed");
 
@@ -240,7 +249,8 @@ describe("deploy-node — --kill-mode", () => {
         `  (KillMode=mixed: an agent restart kills every process in the agent's cgroup, so engines survive only if each runs in its own systemd scope;\n` +
         `   an engine spawned inside the agent cgroup (no user bus, LLAMACTL_ENGINE_SCOPE=off, or a failed scope setup) is still killed. The install script\n` +
         `   refuses while other processes already share an existing unit's cgroup or that cgroup cannot be read, while the unit's drop-ins (their Environment=\n` +
-        `   settings or the EnvironmentFile= files they name) leave LLAMACTL_ENGINE_SCOPE=off or a drop-in systemd lists cannot be read, and when a unit\n` +
+        `   settings or the EnvironmentFile= files they name) leave LLAMACTL_ENGINE_SCOPE=off, while the systemd user manager\n` +
+        `   environment sets LLAMACTL_ENGINE_SCOPE=off, while a drop-in systemd lists cannot be read, and when a unit\n` +
         `   loaded at its first check cannot be re-read right before the unit write. systemd (Linux) installs only; no effect on macOS launchd.)\n` +
         `The token is single-use and never redisplayed — re-run this command if the install is delayed.\n`,
     );
@@ -258,6 +268,7 @@ describe("deploy-node — --kill-mode", () => {
       "refusing KillMode=mixed: cannot read drop-in",
       "LLAMACTL_ENGINE_SCOPE=off (set by drop-in",
       "LLAMACTL_ENGINE_SCOPE=off (set by EnvironmentFile",
+      "systemd user manager environment",
       "cgroup.procs",
       "other process(es) in its cgroup",
       "could not re-read",

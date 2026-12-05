@@ -25,6 +25,7 @@ saved or a prior host is reaped.
 
 - Exactly one hosted model, and its `rel` must name a `.gguf` file.
 - A split model's `rel` must name its first shard (`-00001-of-NNNNN.gguf`, where NNNNN is the zero-padded shard count): osmos-api reads the tokenizer and architecture from that one file's header and finds the sibling shards by name, so any other shard, or a shard count of zero, is refused at `validateSpec` and again at launch.
+- The model file's GGUF header must declare a `general.architecture` that osmos-api has a chat dialect for, `deepseek41` or `qwen4exp`: a header that names any other architecture is refused before the manifest is saved or a prior host is reaped, and again at launch. A file whose header cannot be read is left to osmos-api.
 - The `rel` must stay lexically inside the models dir. An absolute `rel`, or one
   that walks out with `..`, is refused at `validateSpec` — before the manifest is
   saved or a prior host is reaped — and the file's existence is checked again at
@@ -85,8 +86,8 @@ anything:
   inside the models dir, and it must exist at launch. `--picks` must name a
   regular file (osmos-serve reads a ranking file); `--dspark` must name a
   directory (the drafter's directory, as the shipped DSpark assets are). Both
-  are checked at launch with symlinks followed, before `osmos.json` is
-  replaced.
+  are checked with symlinks followed before the manifest is saved or a prior
+  host is reaped, and again at launch before `osmos.json` is replaced.
 
 ## Readiness
 
