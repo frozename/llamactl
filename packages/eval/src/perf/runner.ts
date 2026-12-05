@@ -256,25 +256,39 @@ async function runLoadPhase(run: PerfSuiteRun): Promise<void> {
   run.observeGtt(await readPeakGtt(run.opts.readers, run.opts.readerReasons));
 }
 
-// The /v1/models entry for the model under test: the entry whose id is
-// modelName, else the only entry when the engine lists exactly one (e.g. a
-// llama-server alias such as "local"). Several entries with no match yield
-// null: another served model's context is never borrowed (#521).
-function modelsPayloadEntry(payload: unknown, modelName: string): Record<string, unknown> | null {
+// Every path that fails to resolve a context names its cause so a recorded
+// `unavailable` prefill metric reads the same as the payload that produced
+// it (#521).
+function ctxFromModelsPayload(
+  payload: unknown,
+  modelName: string,
+): { readonly ctx: number | null; readonly unknownReason?: string } {
   const data = asRecord(payload)?.["data"];
-  if (!Array.isArray(data)) return null;
+  if (!Array.isArray(data)) {
+    return {
+      ctx: null,
+      unknownReason: "model context unknown: /v1/models returned no data array",
+    };
+  }
   const entries = (data as unknown[]).flatMap((item) => {
     const record = asRecord(item);
     return record === null ? [] : [record];
   });
+  if (entries.length === 0) {
+    return { ctx: null, unknownReason: "model context unknown: /v1/models lists no models" };
+  }
+  // The entry whose id is modelName, else the only entry when the engine
+  // lists exactly one (e.g. a llama-server alias such as "local"). Several
+  // entries with no match yield no entry: another served model's context is
+  // never borrowed.
   const match = entries.find((entry) => entry["id"] === modelName);
-  if (match !== undefined) return match;
-  return entries.length === 1 ? (entries[0] ?? null) : null;
-}
-
-function ctxFromModelsPayload(payload: unknown, modelName: string): number | null {
-  const entry = modelsPayloadEntry(payload, modelName);
-  if (entry === null) return null;
+  const entry = match ?? (entries.length === 1 ? entries[0] : undefined);
+  if (entry === undefined) {
+    return {
+      ctx: null,
+      unknownReason: `model context unknown: /v1/models lists ${String(entries.length)} models and none has id '${modelName}'`,
+    };
+  }
   const meta = asRecord(entry["meta"]);
   // meta.n_ctx_train is only an upper bound for the served -c; any
   // overshoot is caught by step isolation when the engine rejects.
@@ -286,10 +300,14 @@ function ctxFromModelsPayload(payload: unknown, modelName: string): number | nul
   ];
   for (const candidate of candidates) {
     if (typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0) {
-      return candidate;
+      return { ctx: candidate };
     }
   }
-  return null;
+  const id = typeof entry["id"] === "string" ? entry["id"] : String(entry["id"]);
+  return {
+    ctx: null,
+    unknownReason: `model context unknown: the /v1/models entry '${id}' has no positive context_length, max_model_len, meta.n_ctx or meta.n_ctx_train`,
+  };
 }
 
 async function resolveModelCtx(
@@ -300,7 +318,7 @@ async function resolveModelCtx(
   const fromProvenance = run.opts.provenance.ctx;
   if (fromProvenance !== null && fromProvenance > 0) return { ctx: fromProvenance };
   try {
-    return { ctx: ctxFromModelsPayload(await run.client.listModels(), run.opts.model_name) };
+    return ctxFromModelsPayload(await run.client.listModels(), run.opts.model_name);
   } catch (err) {
     return {
       ctx: null,
