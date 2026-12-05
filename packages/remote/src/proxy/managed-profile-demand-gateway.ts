@@ -2,7 +2,7 @@ import { z } from "zod";
 
 import type { ResidencyApplyProfileResult } from "../residency/apply-profile.js";
 
-import { countedChatKind } from "../residency/counted-chat-shape.js";
+import { countedChatKind, reasoningChatControlsSchema } from "../residency/counted-chat-shape.js";
 
 const activationMode = z.enum(["on-demand", "resident-only"]).optional();
 
@@ -81,8 +81,8 @@ const chatMessage = z.strictObject({
   name: z.string().min(1).max(256).optional(),
 });
 const count = z.number().int().positive().optional();
-const textChat = z
-  .strictObject({
+const textChat = reasoningChatControlsSchema
+  .extend({
     model: z.string(),
     messages: z.array(chatMessage).min(1),
     n: z.literal(1).optional(),

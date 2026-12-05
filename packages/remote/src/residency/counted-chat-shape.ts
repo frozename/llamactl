@@ -18,8 +18,22 @@ const TEXT_FIELDS = new Set([
   "max_tokens",
   "max_completion_tokens",
   "n",
+  "reasoning_effort",
+  "chat_template_kwargs",
 ]);
 const TOOL_FIELDS = new Set([...TEXT_FIELDS, "tools", "tool_choice", "temperature"]);
+const reasoningEffort = z.enum(["none", "off", "minimal", "low", "medium", "high", "xhigh"]);
+
+export const reasoningChatControlsSchema = z.strictObject({
+  reasoning_effort: reasoningEffort.optional(),
+  chat_template_kwargs: z
+    .strictObject({
+      reasoning_effort: reasoningEffort.optional(),
+      enable_thinking: z.boolean().optional(),
+    })
+    .optional(),
+});
+
 const functionName = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/u);
 const callId = z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/u);
 const textMessage = z.strictObject({
@@ -235,8 +249,15 @@ function validStreaming(body: Record<string, unknown>): boolean {
   );
 }
 
+function validReasoningControls(body: Record<string, unknown>): boolean {
+  return reasoningChatControlsSchema.safeParse({
+    reasoning_effort: body["reasoning_effort"],
+    chat_template_kwargs: body["chat_template_kwargs"],
+  }).success;
+}
+
 export function countedChatKind(body: Record<string, unknown>): CountedChatKind | undefined {
-  if (!validStreaming(body)) return undefined;
+  if (!validStreaming(body) || !validReasoningControls(body)) return undefined;
   const fields = Object.keys(body);
   if (fields.every((field) => TEXT_FIELDS.has(field))) {
     return textMessages.safeParse(body["messages"]).success ? "text" : undefined;
