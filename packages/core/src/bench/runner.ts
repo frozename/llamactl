@@ -75,56 +75,185 @@ function nextLineBreak(value: string): number {
   return Math.min(nl, cr);
 }
 
-export const defaultRunCli: RunCli = (bin, args, onEvent, signal) => {
-  return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "";
-    let stderr = "";
-    const attach = (
-      stream: NodeJS.ReadableStream,
-      kind: "stdout" | "stderr",
-      bucket: (chunk: string) => void,
-    ): void => {
-      let buf = "";
-      stream.on("data", (chunk: Buffer) => {
-        const text = chunk.toString("utf8");
-        bucket(text);
-        buf += text;
-        buf = drainLines(buf, (line) => onEvent?.({ type: kind, line }));
-      });
-      stream.on("end", () => {
-        if (buf.length > 0) onEvent?.({ type: kind, line: buf });
-      });
-    };
-    attach(child.stdout, "stdout", (t) => {
-      stdout += t;
-    });
-    attach(child.stderr, "stderr", (t) => {
-      stderr += t;
-    });
-    const onAbort = (): void => {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // child may already be gone
-      }
-    };
-    if (signal) {
-      if (signal.aborted) onAbort();
-      else signal.addEventListener("abort", onAbort, { once: true });
-    }
-    child.once("error", (err) => {
-      signal?.removeEventListener("abort", onAbort);
-      reject(err);
-    });
-    child.once("exit", (code) => {
-      signal?.removeEventListener("abort", onAbort);
-      const c = code ?? 1;
-      onEvent?.({ type: "exit", code: c });
-      resolve({ code: c, stdout, stderr });
-    });
-  });
+/**
+ * Timers and the liveness probe the lost-exit watchdog uses. Production uses
+ * the real clock and `process.kill(pid, 0)`; tests inject fakes so the
+ * lost-event path runs without depending on a runtime bug (#517).
+ */
+export interface LostExitWatchDeps {
+  isAlive: (pid: number) => boolean;
+  setInterval: (fn: () => void, ms: number) => unknown;
+  clearInterval: (handle: unknown) => void;
+  now: () => number;
+}
+
+export interface LostExitWatchOptions {
+  /** How often to probe the child pid. */
+  pollMs?: number;
+  /** How long the pid may be gone with no exit event before giving up. */
+  graceMs?: number;
+  deps?: Partial<LostExitWatchDeps>;
+}
+
+const LOST_EXIT_POLL_MS = 1_000;
+const LOST_EXIT_GRACE_MS = 2_000;
+
+/** `process.kill(pid, 0)`: ESRCH means the pid is gone; EPERM means alive. */
+export function pidIsAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+const realWatchDeps: LostExitWatchDeps = {
+  isAlive: pidIsAlive,
+  setInterval: (fn, ms) => {
+    const handle = setInterval(fn, ms);
+    // The watchdog must never keep the process alive on its own.
+    handle.unref();
+    return handle;
+  },
+  clearInterval: (handle) => {
+    clearInterval(handle as ReturnType<typeof setInterval>);
+  },
+  now: () => Date.now(),
 };
+
+/**
+ * #517: Bun's node:child_process on macOS can drop a child's stdout and its
+ * 'exit' event entirely, even though the child exited and was reaped. Polls
+ * the pid; once it has been gone for `graceMs` without the caller stopping
+ * the watch, calls `onLost` exactly once. Returns a stop function that clears
+ * the interval; it is safe to call more than once.
+ */
+export function watchForLostExit(
+  pid: number,
+  onLost: () => void,
+  opts: LostExitWatchOptions = {},
+): () => void {
+  const deps: LostExitWatchDeps = { ...realWatchDeps, ...opts.deps };
+  const graceMs = opts.graceMs ?? LOST_EXIT_GRACE_MS;
+  let goneSince: number | null = null;
+  let stopped = false;
+  const stop = (): void => {
+    if (stopped) return;
+    stopped = true;
+    deps.clearInterval(handle);
+  };
+  const handle = deps.setInterval(() => {
+    if (stopped) return;
+    if (deps.isAlive(pid)) {
+      goneSince = null;
+      return;
+    }
+    const now = deps.now();
+    goneSince ??= now;
+    if (now - goneSince < graceMs) return;
+    stop();
+    onLost();
+  }, opts.pollMs ?? LOST_EXIT_POLL_MS);
+  return stop;
+}
+
+/** Exit code a run settles with when the child's exit event was lost. */
+export const LOST_EXIT_CODE = 1;
+
+export interface RunCliDeps {
+  spawn: typeof spawn;
+  lostExit: LostExitWatchOptions;
+}
+
+/**
+ * Build a {@link RunCli}. `deps` is an internal/test seam; production uses
+ * {@link defaultRunCli}.
+ */
+export function createRunCli(deps: Partial<RunCliDeps> = {}): RunCli {
+  const spawnFn = deps.spawn ?? spawn;
+  return (bin, args, onEvent, signal) =>
+    new Promise((resolve, reject) => {
+      const child = spawnFn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      let stopWatch: (() => void) | null = null;
+      const attach = (
+        stream: NodeJS.ReadableStream,
+        kind: "stdout" | "stderr",
+        bucket: (chunk: string) => void,
+      ): void => {
+        let buf = "";
+        stream.on("data", (chunk: Buffer) => {
+          const text = chunk.toString("utf8");
+          bucket(text);
+          buf += text;
+          buf = drainLines(buf, (line) => onEvent?.({ type: kind, line }));
+        });
+        stream.on("end", () => {
+          if (buf.length > 0) onEvent?.({ type: kind, line: buf });
+        });
+      };
+      attach(child.stdout, "stdout", (t) => {
+        stdout += t;
+      });
+      attach(child.stderr, "stderr", (t) => {
+        stderr += t;
+      });
+      const onAbort = (): void => {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // child may already be gone
+        }
+      };
+      // Every settle path goes through here: one settle, interval and abort
+      // listener always released.
+      const settle = (finish: () => void): void => {
+        if (settled) return;
+        settled = true;
+        stopWatch?.();
+        stopWatch = null;
+        signal?.removeEventListener("abort", onAbort);
+        finish();
+      };
+      const exitWith = (code: number): void => {
+        settle(() => {
+          onEvent?.({ type: "exit", code });
+          resolve({ code, stdout, stderr });
+        });
+      };
+      if (signal) {
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      }
+      child.once("spawn", () => {
+        const pid = child.pid;
+        if (settled || pid === undefined) return;
+        stopWatch = watchForLostExit(
+          pid,
+          () => {
+            const note = `llamactl: ${bin} (pid ${String(pid)}) is gone but its exit event was lost; treating the run as failed`;
+            stderr += (stderr.length > 0 && !stderr.endsWith("\n") ? "\n" : "") + note + "\n";
+            onEvent?.({ type: "stderr", line: note });
+            exitWith(LOST_EXIT_CODE);
+          },
+          deps.lostExit,
+        );
+      });
+      child.once("error", (err) => {
+        settle(() => {
+          reject(err);
+        });
+      });
+      child.once("exit", (code) => {
+        exitWith(code ?? 1);
+      });
+    });
+}
+
+export const defaultRunCli: RunCli = createRunCli();
 
 // ---- context helpers ---------------------------------------------------
 

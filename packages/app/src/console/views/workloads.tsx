@@ -27,6 +27,7 @@ import {
   residencyForNode,
   residencyOperationProgress,
   workloadCardKey,
+  workloadEngineModeOf,
   workloadLocation,
   workloadManagedClaimOf,
   workloadResidencyOf,
@@ -95,6 +96,7 @@ function ConsoleWorkloadRowCard({
   );
   const engineState = native?.servingState ?? native?.modelState;
   const managedClaim = workloadManagedClaimOf(residency, row.name);
+  const engineMode = workloadEngineModeOf(residency, row.name);
   return (
     <div data-testid={`console-workload-row-${row.name}`} style={{ display: "grid", gap: 4 }}>
       <div className="console-list-row">
@@ -128,8 +130,7 @@ function ConsoleWorkloadRowCard({
       <div className="console-caption" data-testid="console-workload-residency">
         {`Residency: ${workloadResidencyOf(residency, row.name)}`}
         {managedClaim === null ? null : ` · ${managedClaim}`}
-        {native?.mode === "native" ? " · Native mode" : null}
-        {native?.mode === "process-fallback" ? " · Whole-process mode" : null}
+        {engineMode === null ? null : ` · ${engineMode}`}
         {engineState === undefined ? null : ` · Engine inventory ${engineState}`}
       </div>
       {open ? <DescribeDrawer data={describe.data} /> : null}

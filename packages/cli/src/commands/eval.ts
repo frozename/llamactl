@@ -28,7 +28,7 @@ import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { getGlobals } from "../dispatcher.js";
 import { required } from "../required.js";
-import { existsSync, mkdirSync } from "../safe-fs.js";
+import { existsSync, mkdirSync, realpathSync } from "../safe-fs.js";
 import { runEvalPerf } from "./eval-perf.js";
 
 export { __resetEvalPerfTestSeams, __setEvalPerfTestSeams } from "./eval-perf.js";
@@ -286,19 +286,42 @@ function evalSandboxLaunchRel(model: string): string {
     : model;
 }
 
+// #517: the launch path with symlinks resolved on both sides, relative to the real
+// models root, or null when either side fails to resolve or the real path escapes the
+// root. Same rule as realRelUnder in packages/eval/src/matrix/launch-gate.ts (#1080).
+function evalSandboxLaunchRealRel(model: string): string | null {
+  const models = envValue("LLAMA_CPP_MODELS");
+  if (!models) return null;
+  try {
+    const realRoot = realpathSync(resolve(models));
+    // The same path modelPathForRel launches.
+    const real = realpathSync(resolve(join(models, model)));
+    const rel = relative(realRoot, real);
+    return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+      ? rel
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 // #517: the gate candidates, in the same order as router.ts
 // directStartGroupRels/benchLaunchRefusal (#1151, #1164), the CLI keepAliveGateRel
 // (#1125), benchLaunchGateRel (#1116) and admit measure (#1142): the canonical rel
 // first so the builtin row wins, the raw spelling second so a custom row keyed on it
 // still matches, and the first candidate that has a row decides even when its
-// residencyGroup is undefined. Lexical only, no realpath — a spelling that escapes
-// the root stays raw, which evalSandboxLaunchRel already guarantees.
+// residencyGroup is undefined. A spelling that misses under both lexical candidates is
+// looked up by its real path under the real models root, mirroring launchGateRefusal in
+// packages/eval/src/matrix/launch-gate.ts (#1080); a real path that escapes the root is
+// ignored, so a symlink that leaves the root keeps the pre-fix raw lookup.
 function evalSandboxLaunchCatalogRel(model: string): string {
   const canon = evalSandboxLaunchRel(model);
   const candidates = canon === model ? [model] : [canon, model];
   for (const candidate of candidates) {
     if (catalog.findByRel(candidate) !== null) return candidate;
   }
+  const real = evalSandboxLaunchRealRel(model);
+  if (real !== null && catalog.findByRel(real) !== null) return real;
   return canon;
 }
 
