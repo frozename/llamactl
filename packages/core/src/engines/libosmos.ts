@@ -57,6 +57,7 @@ import {
   writeFileSync,
 } from "../safe-fs.js";
 import { ensureWorkloadRuntimeDir } from "../workloadRuntime.js";
+import { readGgufArchitecture } from "./gguf-architecture.js";
 import { gracefulShutdown, pollUntilModelIds } from "./lifecycle.js";
 
 const OWNED_FLAGS = new Set(["--config", "--host", "--port", "--engine"]);
@@ -76,6 +77,7 @@ const BUDGET_GIB_RE = /^(?:0|[1-9]\d*)(?:\.\d+)?$/;
 const INT_MAX = 10_000_000;
 const PACK_MAX_BYTES = 63;
 const SPLIT_SHARD_RE = /-(\d{5})-of-(\d{5})\.gguf$/;
+const OSMOS_DIALECT_ARCHITECTURES: readonly string[] = ["deepseek41", "qwen4exp"];
 const OS_READINESS: ModelHostReadiness = {
   path: "/health",
   expectStatus: 200,
@@ -424,6 +426,16 @@ function resolveAssetPath(modelsDir: string, value: string, flag: string): strin
   return resolved;
 }
 
+// #557: osmos-api 934b51b9 tools/api/dialect.c kDialects serves only exact
+// architecture matches, and tools/api/main.c exits with "no chat dialect for
+// its architecture" on anything else. A header that cannot be read is unknown
+// and left to osmos-api.
+function modelArchitectureError(fullPath: string, rel: string): string | null {
+  const arch = readGgufArchitecture(fullPath);
+  if (arch === null || OSMOS_DIALECT_ARCHITECTURES.includes(arch)) return null;
+  return `libosmos requires a model whose GGUF general.architecture osmos-api has a chat dialect for (${OSMOS_DIALECT_ARCHITECTURES.join(", ")}): ${rel} declares ${JSON.stringify(arch)}`;
+}
+
 function resolveModelFile(modelsDir: string, rel: string): string {
   const root = resolve(modelsDir);
   const fullPath = resolve(root, rel);
@@ -433,6 +445,8 @@ function resolveModelFile(modelsDir: string, rel: string): string {
   if (!existsSync(fullPath) || !statSync(fullPath).isFile()) {
     throw new Error(`libosmos requires an existing model file: ${rel}`);
   }
+  const archError = modelArchitectureError(fullPath, rel);
+  if (archError !== null) throw new Error(archError);
   return fullPath;
 }
 
