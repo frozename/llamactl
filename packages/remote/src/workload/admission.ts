@@ -238,19 +238,35 @@ export function computeNodeBudget(input: AdmissionInput): AdmissionResult {
   };
 }
 
+export type WorkloadMemoryEstimateBasis = "heuristic-gguf-1.1" | "none";
+
+export interface MemoryCharge<Basis extends string> {
+  gib: number | null;
+  basis: Basis;
+}
+
+export type WorkloadMemoryCharge = MemoryCharge<WorkloadMemoryEstimateBasis>;
+
+export function estimateWorkloadMemoryCharge(
+  manifest: ModelRun,
+  resolved: ResolvedEnv,
+): WorkloadMemoryCharge {
+  if (manifest.spec.gateway) return { gib: null, basis: "none" };
+  if (manifest.spec.target.kind !== "rel") return { gib: null, basis: "none" };
+  const ggufPath = join(resolved.LLAMA_CPP_MODELS, manifest.spec.target.value);
+  try {
+    const sz = statSync(ggufPath).size;
+    return { gib: (sz * 1.1) / 1024 ** 3, basis: "heuristic-gguf-1.1" };
+  } catch {
+    return { gib: null, basis: "none" };
+  }
+}
+
 export function estimateWorkloadMemoryGiB(
   manifest: ModelRun,
   resolved: ResolvedEnv,
 ): number | null {
-  if (manifest.spec.gateway) return null;
-  if (manifest.spec.target.kind !== "rel") return null;
-  const ggufPath = join(resolved.LLAMA_CPP_MODELS, manifest.spec.target.value);
-  try {
-    const sz = statSync(ggufPath).size;
-    return (sz * 1.1) / 1024 ** 3;
-  } catch {
-    return null;
-  }
+  return estimateWorkloadMemoryCharge(manifest, resolved).gib;
 }
 
 function pathSizeBytes(path: string): number {
@@ -278,24 +294,37 @@ export function declaredModelHostMemoryGiB(manifest: {
   return resident ?? expected ?? null;
 }
 
+export type ModelHostMemoryEstimateBasis = "declared" | "heuristic-dir-2x" | "none";
+
+export type ModelHostMemoryCharge = MemoryCharge<ModelHostMemoryEstimateBasis>;
+
+export function estimateModelHostMemoryCharge(
+  manifest: ModelHostManifest,
+  resolved: ResolvedEnv,
+): ModelHostMemoryCharge {
+  const declared = declaredModelHostMemoryGiB(manifest);
+  if (declared !== null) return { gib: declared, basis: "declared" };
+  if (manifest.spec.resources?.diskBackedGiB !== undefined) return { gib: null, basis: "none" };
+  const rel = manifest.spec.hostedModels[0]?.rel;
+  if (!rel) return { gib: null, basis: "none" };
+  try {
+    return {
+      gib:
+        (pathSizeBytes(join(resolved.LLAMA_CPP_MODELS, rel)) *
+          MODEL_HOST_MEMORY_HEURISTIC_MULTIPLIER) /
+        1024 ** 3,
+      basis: "heuristic-dir-2x",
+    };
+  } catch {
+    return { gib: null, basis: "none" };
+  }
+}
+
 export function estimateModelHostMemoryGiB(
   manifest: ModelHostManifest,
   resolved: ResolvedEnv,
 ): number | null {
-  const declared = declaredModelHostMemoryGiB(manifest);
-  if (declared !== null) return declared;
-  if (manifest.spec.resources?.diskBackedGiB !== undefined) return null;
-  const rel = manifest.spec.hostedModels[0]?.rel;
-  if (!rel) return null;
-  try {
-    return (
-      (pathSizeBytes(join(resolved.LLAMA_CPP_MODELS, rel)) *
-        MODEL_HOST_MEMORY_HEURISTIC_MULTIPLIER) /
-      1024 ** 3
-    );
-  } catch {
-    return null;
-  }
+  return estimateModelHostMemoryCharge(manifest, resolved).gib;
 }
 
 /** #277 DF-04: a stale or key-mismatched measured envelope is worse than no
@@ -390,6 +419,26 @@ export function measuredEnvelopeAdmissibility(input: {
   return { usable: true, envelopeBytes: shape.envelopeBytes };
 }
 
+export interface ModelHostAdmissionChargeGiBInput {
+  estimateGiB: number | null;
+  residencyPolicyPresent: boolean;
+  envelope: MeasuredEnvelope | null | undefined;
+  candidateKey?: string | undefined;
+  nowMs?: number | undefined;
+  maxAgeMs?: number | undefined;
+}
+
+export type ModelHostAdmissionChargeInput<
+  EstimateBasis extends string = ModelHostMemoryEstimateBasis,
+> = ModelHostAdmissionChargeGiBInput & {
+  estimateBasis: EstimateBasis;
+};
+
+export type ModelHostAdmissionCharge<EstimateBasis extends string = ModelHostMemoryEstimateBasis> =
+  MemoryCharge<EstimateBasis | "measured"> & {
+    measuredIgnored?: MeasuredEnvelopeIgnoredReason;
+  };
+
 /** #277 DF-04: with a NodeRun residency policy and a usable measured
  *  calibration envelope, admission charges max(declared estimate,
  *  measured envelope). No policy, or no/unknown/invalid measurement,
@@ -398,26 +447,36 @@ export function measuredEnvelopeAdmissibility(input: {
  *  {@link measuredEnvelopeAdmissibility} names the reason. Never lowers
  *  the declared charge. The envelope's `envelopeBytes` (peak + calibration
  *  overhead) is the conservative stand-in for the p95 named in the issue. */
-export function modelHostAdmissionChargeGiB(input: {
-  estimateGiB: number | null;
-  residencyPolicyPresent: boolean;
-  envelope: MeasuredEnvelope | null | undefined;
-  candidateKey?: string | undefined;
-  nowMs?: number | undefined;
-  maxAgeMs?: number | undefined;
-}): number | null {
-  const { estimateGiB, residencyPolicyPresent, envelope } = input;
-  if (!residencyPolicyPresent) return estimateGiB;
-  if (envelope === null || envelope === undefined) return estimateGiB;
+export function modelHostAdmissionCharge<EstimateBasis extends string>(
+  input: ModelHostAdmissionChargeInput<EstimateBasis>,
+): ModelHostAdmissionCharge<EstimateBasis> {
+  const estimate = { gib: input.estimateGiB, basis: input.estimateBasis };
+  const { residencyPolicyPresent, envelope } = input;
+  if (!residencyPolicyPresent) return estimate;
+  if (envelope === null || envelope === undefined) return estimate;
   const admissibility = measuredEnvelopeAdmissibility({
     envelope,
     candidateKey: input.candidateKey,
     nowMs: input.nowMs ?? Date.now(),
     maxAgeMs: input.maxAgeMs ?? DEFAULT_MEASURED_ENVELOPE_MAX_AGE_MS,
   });
-  if (!admissibility.usable) return estimateGiB;
+  if (!admissibility.usable) {
+    return { ...estimate, measuredIgnored: admissibility.reason };
+  }
   const measuredGiB = admissibility.envelopeBytes / 1024 ** 3;
-  return estimateGiB === null ? measuredGiB : Math.max(estimateGiB, measuredGiB);
+  if (estimate.gib === null || measuredGiB > estimate.gib) {
+    return { gib: measuredGiB, basis: "measured" };
+  }
+  return { gib: Math.max(estimate.gib, measuredGiB), basis: estimate.basis };
+}
+
+export function modelHostAdmissionChargeGiB(
+  input: ModelHostAdmissionChargeGiBInput,
+): number | null {
+  return modelHostAdmissionCharge({
+    ...input,
+    estimateBasis: input.estimateGiB === null ? "none" : "declared",
+  }).gib;
 }
 
 /**

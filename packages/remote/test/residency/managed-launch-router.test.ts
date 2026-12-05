@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { guardJs } from "../../../core/test/fake-lifetime-guard.js";
 import { openAdmissionAuthority } from "../../src/residency/admission-authority.js";
 import {
   createManagedLaunchAdmission,
@@ -45,7 +46,9 @@ function replaceFixtureFile(path: string): void {
 }
 
 function writeManagedFakeEngine(path: string, port: number, beforeListen = ""): void {
+  // #335: guardJs exits the fake once this runner is gone or after a bound.
   const program = `
+    ${guardJs()}
     ${beforeListen}
     const listener = Bun.serve({ hostname: "127.0.0.1", port: ${String(port)}, fetch: () => new Response("ok") });
     process.on("SIGTERM", () => { listener.stop(true); process.exit(0); });
