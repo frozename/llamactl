@@ -16,40 +16,63 @@ function section(): string {
   return doc.slice(start, end).replaceAll(/\s+/g, " ");
 }
 
+// The install-script paragraph alone, so text the install-systemd paragraph
+// already carries cannot satisfy an assertion about the script.
+function installScriptParagraph(): string {
+  const text = section();
+  const start = text.indexOf("On hosts set up with the install script");
+  const end = text.indexOf("A refusal at that second check");
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  return text.slice(start, end);
+}
+
+// The rendered manager-environment read (managerEnvCheckBlock), from its first
+// assignment through the end of its here-doc.
+function managerEnvCheck(rendered: string): string {
+  const start = rendered.indexOf('KM_MENV=""');
+  const end = rendered.indexOf("KM_MENV_EOF\n  fi", start);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  return rendered.slice(start, end);
+}
+
 describe("docs/self-update.md install-script guard", () => {
   test("D1: documents the manager environment read and refusal", () => {
-    expect(section()).toContain(
+    expect(installScriptParagraph()).toContain(
       "the first check also reads `systemctl --user show-environment` and refuses when the systemd user manager environment sets `LLAMACTL_ENGINE_SCOPE=off`",
     );
-    expect(section()).toContain(
+    expect(installScriptParagraph()).toContain(
       "no drop-in `Environment=` or `EnvironmentFile=` setting assigns it",
     );
   });
 
   test("D2: documents fail-closed manager reads and the empty-reset fallback", () => {
-    expect(section()).toContain(
+    expect(installScriptParagraph()).toContain(
       "the script refuses when `systemctl --user show-environment` fails",
     );
-    expect(section()).toContain("An empty drop-in `Environment=` falls back to the manager value");
+    expect(installScriptParagraph()).toContain(
+      "An empty drop-in `Environment=` falls back to the manager value",
+    );
   });
 
   test("D3: documents divergence from install-systemd and the first-check-only scope", () => {
-    expect(section()).toContain(
+    expect(installScriptParagraph()).toContain(
       "Unlike `agent install-systemd`, it skips this read when `systemctl --user show` fails for the unit, and the re-check right before the unit write does not repeat it",
     );
   });
 
   test("D4: documents EnvironmentFile specifier expansion", () => {
-    expect(section()).toContain(
+    expect(installScriptParagraph()).toContain(
       "it expands `%h`, `%u`, `%U`, `%t` and `%%` in the path, with `%i` and `%I` expanding to nothing",
     );
-    expect(section()).toContain(
+    expect(installScriptParagraph()).toContain(
       "refuses a path with any other specifier or one it cannot resolve, such as `%t` without `XDG_RUNTIME_DIR`",
     );
   });
 
   test("D5: documents drop-in line continuations", () => {
-    expect(section()).toContain(
+    expect(installScriptParagraph()).toContain(
       "The script joins drop-in lines continued with a trailing backslash before it reads them",
     );
   });
@@ -76,7 +99,9 @@ describe("install-script guard source tie-in", () => {
     expect(first).toContain("systemctl --user show-environment");
     expect(first).toContain("systemctl --user unset-environment LLAMACTL_ENGINE_SCOPE");
     expect(first).toContain("cannot read the systemd user manager environment");
-    expect(first).toContain('if [ "$KM_SHOW_OK" = 1 ]; then');
+    expect(managerEnvCheck(first)).toContain(
+      'if [ "$KM_SHOW_OK" = 1 ]; then\n    KM_MENV=$(systemctl --user show-environment',
+    );
     expect(first).toContain("cannot resolve the systemd specifiers in EnvironmentFile");
   });
 
