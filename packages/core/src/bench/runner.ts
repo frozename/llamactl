@@ -75,9 +75,79 @@ function nextLineBreak(value: string): number {
   return Math.min(nl, cr);
 }
 
+/**
+ * TEMPORARY (#517): child-lifecycle trace for an intermittent macOS CI hang in
+ * the benchPresetRun R1 test. Inert unless LLAMACTL_DIAG_RUNCLI=1. Records are
+ * shared with the test through a global symbol so its watchdog can `ps` them.
+ */
+export interface RunCliDiagRecord {
+  pid: number | undefined;
+  argv: string[];
+  spawnedAtMs: number;
+  events: string[];
+  resolved: boolean;
+}
+
+const RUN_CLI_DIAG_KEY = Symbol.for("llamactl.diag.runCli");
+
+function runCliDiagRecords(): RunCliDiagRecord[] | null {
+  if (process.env["LLAMACTL_DIAG_RUNCLI"] !== "1") return null;
+  const store = globalThis as unknown as Record<symbol, RunCliDiagRecord[] | undefined>;
+  store[RUN_CLI_DIAG_KEY] ??= [];
+  return store[RUN_CLI_DIAG_KEY];
+}
+
+function traceRunCliChild(
+  records: RunCliDiagRecord[],
+  child: ReturnType<typeof spawn>,
+  argv: string[],
+  spawnedAtMs: number,
+): RunCliDiagRecord {
+  const record: RunCliDiagRecord = {
+    pid: child.pid,
+    argv,
+    spawnedAtMs,
+    events: [],
+    resolved: false,
+  };
+  records.push(record);
+  const log = (what: string): void => {
+    record.events.push(what);
+    console.error(
+      `[diag-r1] ${performance.now().toFixed(1)}ms runCli pid=${String(child.pid)} ${what}`,
+    );
+  };
+  log(`spawned at=${spawnedAtMs.toFixed(1)}ms argv=${JSON.stringify(argv)}`);
+  child.once("spawn", () => {
+    log("spawn");
+  });
+  child.once("error", (err) => {
+    log(`error ${String(err)}`);
+  });
+  child.once("exit", (code, sig) => {
+    log(`exit code=${String(code)} signal=${String(sig)}`);
+  });
+  child.once("close", (code, sig) => {
+    log(`close code=${String(code)} signal=${String(sig)}`);
+  });
+  child.stdout?.once("end", () => {
+    log("stdout end");
+  });
+  child.stderr?.once("end", () => {
+    log("stderr end");
+  });
+  return record;
+}
+
 export const defaultRunCli: RunCli = (bin, args, onEvent, signal) => {
   return new Promise((resolve, reject) => {
+    const diagRecords = runCliDiagRecords();
+    const spawnedAtMs = performance.now();
     const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const diag =
+      diagRecords === null
+        ? null
+        : traceRunCliChild(diagRecords, child, [bin, ...args], spawnedAtMs);
     let stdout = "";
     let stderr = "";
     const attach = (
@@ -122,6 +192,12 @@ export const defaultRunCli: RunCli = (bin, args, onEvent, signal) => {
       const c = code ?? 1;
       onEvent?.({ type: "exit", code: c });
       resolve({ code: c, stdout, stderr });
+      if (diag !== null) {
+        diag.resolved = true;
+        console.error(
+          `[diag-r1] ${performance.now().toFixed(1)}ms runCli pid=${String(child.pid)} resolved`,
+        );
+      }
     });
   });
 };

@@ -766,6 +766,8 @@ describe("I1: clean install", () => {
     // #289: 0600 bearer-file paths for the tunnel bearers, so launchd/systemd units never embed the token.
     BASELINE_ENV.add("LLAMACTL_TUNNEL_BEARER_FILE");
     BASELINE_ENV.add("LLAMACTL_TUNNEL_CENTRAL_BEARER_FILE");
+    // #517: temporary opt-in child-lifecycle trace in bench defaultRunCli for a macOS CI hang, not the worker RPC.
+    BASELINE_ENV.add("LLAMACTL_DIAG_RUNCLI");
     // #410: dist-dir override for the `llamactl console` web launcher, not the worker RPC.
     BASELINE_ENV.add("LLAMACTL_CONSOLE_DIST");
     // #609 (#284): residency operation store path override read by the read-only residencyStatus query, not the worker RPC.
