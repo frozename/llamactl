@@ -1227,3 +1227,63 @@ test("C8: a complete valid osmos.json yields its configured capacity (guard, pas
     context: 65536,
   });
 });
+
+test("C9: libosmos capacity accepts osmos.json paths one UTF-8 byte under osmos-api's 4096 byte limit", async () => {
+  useTempRuntime();
+  const atLimit = "a".repeat(4095);
+  // 2047 two-byte characters plus one ASCII byte: 2048 characters, 4095 bytes.
+  const multiByteAtLimit = "é".repeat(2047) + "a";
+  expect(Buffer.byteLength(multiByteAtLimit, "utf8")).toBe(4095);
+  const variants = [
+    ["model", { model: atLimit }],
+    ["model-multibyte", { model: multiByteAtLimit }],
+    ["picks", { picks: atLimit }],
+    ["drafter", { drafter: atLimit }],
+    ["overlay", { overlay: atLimit }],
+  ] as const;
+  for (const [suffix, fields] of variants) {
+    writeOsmosConfig(
+      `osmos-c9-${suffix}`,
+      osmosConfig({ max_context: 65536, parallel: 2, ...fields }),
+    );
+    fixture.routes.push(libosmosRoute(`osmos-c9-${suffix}`));
+  }
+
+  const observations = await inferenceObservations();
+
+  for (const [suffix] of variants) {
+    expect(requireWorkload(observations, `osmos-c9-${suffix}`).capacity).toEqual({
+      slots: 2,
+      context: 65536,
+    });
+  }
+});
+
+test("C10: libosmos capacity refuses osmos.json paths of 4096 UTF-8 bytes", async () => {
+  useTempRuntime();
+  const overLimit = "a".repeat(4096);
+  // 2048 two-byte characters: under 4096 characters but exactly 4096 bytes.
+  const multiByteOverLimit = "é".repeat(2048);
+  expect(multiByteOverLimit.length).toBe(2048);
+  expect(Buffer.byteLength(multiByteOverLimit, "utf8")).toBe(4096);
+  const variants = [
+    ["model", { model: overLimit }],
+    ["model-multibyte", { model: multiByteOverLimit }],
+    ["picks", { picks: overLimit }],
+    ["drafter", { drafter: overLimit }],
+    ["overlay", { overlay: overLimit }],
+  ] as const;
+  for (const [suffix, fields] of variants) {
+    writeOsmosConfig(
+      `osmos-c10-${suffix}`,
+      osmosConfig({ max_context: 65536, parallel: 2, ...fields }),
+    );
+    fixture.routes.push(libosmosRoute(`osmos-c10-${suffix}`));
+  }
+
+  const observations = await inferenceObservations();
+
+  for (const [suffix] of variants) {
+    expect(requireWorkload(observations, `osmos-c10-${suffix}`).capacity).toBeNull();
+  }
+});
