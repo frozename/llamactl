@@ -194,6 +194,18 @@ describe("llamactl.composite.apply dry-run workload qualification stages", () =>
     expect(Object.hasOwn(parsed, "workloadQualificationStages")).toBe(false);
   });
 
+  test("G2b: an alias target beside a rel workload is not flagged", async () => {
+    const parsed = await applyCompositeDryRun(
+      compositeYaml([
+        { node: "gpu1", value: "fake-org/plain.gguf" },
+        { node: "gpu2", kind: "alias", value: EXP_REL },
+      ]),
+    );
+
+    expect(Object.hasOwn(parsed, "workloadQualificationStages")).toBe(false);
+    expect(Object.keys(parsed).sort()).toEqual(["dryRun", "impliedEdges", "manifest", "order"]);
+  });
+
   test("G3: validated and candidate pins are not flagged", async () => {
     writeQualificationRows([qualificationLine(EXP_REL, "validated")]);
     const validated = await applyCompositeDryRun(compositeYaml([{ node: "gpu1", value: EXP_REL }]));
