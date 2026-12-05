@@ -20,6 +20,7 @@ import {
   RESIDENCY_APPLY_PROFILE_TOOL,
   residencyApplyProfileToolInput,
 } from "../residency/profile-protocol.js";
+import { parseManifestYaml } from "../workload/store.js";
 import { appendOpsChatAudit, hashArguments } from "./audit.js";
 
 type PresetName = presets.PresetName;
@@ -309,7 +310,7 @@ function requireString(obj: Record<string, unknown>, key: string): string {
  * only; it never changes resolution. Parity targets: MCP `promotions.list`
  * (#1057), `bench.history` (#1064), `catalog.promote`/`catalog.promoteDelete`
  * (#1107), `workload.list` (#1081), `catalog.list` (#1133) and MCP
- * `server.status` (#1266).
+ * `server.status` (#1266) and MCP `workload.apply` dry-run (#1276).
  */
 function stageFlag(
   stages: ReadonlyMap<string, string>,
@@ -318,6 +319,47 @@ function stageFlag(
   const stage = stages.get(rel);
   if (stage === "experimental" || stage === "degraded") return { qualificationStage: stage };
   return {};
+}
+
+/**
+ * Part of #518: the rel a workload manifest names, mirroring MCP's
+ * `dryRunManifestRel` (packages/mcp/src/tools/mutations.ts, #1276) exactly:
+ * a ModelRun's `spec.target.value` without checking `target.kind`, or a
+ * ModelHost's first `hostedModels` rel. Unparseable manifests and shapes
+ * that name no rel yield `undefined`.
+ */
+function dryRunManifestRel(yaml: string): string | undefined {
+  let parsed: unknown;
+  try {
+    parsed = parseManifestYaml(yaml);
+  } catch {
+    return undefined;
+  }
+  const record = asRecord(parsed);
+  if (record === null) return undefined;
+  const spec = asRecord(record["spec"]);
+  if (spec === null) return undefined;
+  if (record["kind"] === "ModelHost") {
+    const hosted = spec["hostedModels"];
+    const rel = Array.isArray(hosted) ? asRecord(hosted[0])?.["rel"] : undefined;
+    return typeof rel === "string" ? rel : undefined;
+  }
+  const value = asRecord(spec["target"])?.["value"];
+  return typeof value === "string" ? value : undefined;
+}
+
+/**
+ * Part of #518: the qualificationStage flag for a workload.apply dry-run
+ * preview, mirroring MCP workload.apply (#1276). The manifest's rel is
+ * matched exactly against catalogQualificationStages, so an alias target
+ * carries the alias string, which matches no catalog rel. Signal only.
+ */
+function workloadApplyDryRunFlag(yaml: string): {
+  qualificationStage?: "experimental" | "degraded";
+} {
+  const rel = dryRunManifestRel(yaml);
+  if (rel === undefined) return {};
+  return stageFlag(workloadRuntime.catalogQualificationStages(envMod.resolveEnv()), rel);
 }
 
 function buildBenchHistoryInput(args: Record<string, unknown>): { rel?: string; limit?: number } {
@@ -635,8 +677,14 @@ async function executeMutationDryRunTool(
     }
     case "llamactl.workload.apply": {
       // workloadApply validates + applies + persists; it has no native
-      // dry-run, so the preview just reports the manifest byte length.
+      // dry-run, so the preview reports the manifest byte length. Part of
+      // #518: the dry-run preview also carries qualificationStage off
+      // catalogQualificationStages() — see workloadApplyDryRunFlag.
       const yaml = requireString(args, "yaml");
+      if (dryRun) {
+        const flag = workloadApplyDryRunFlag(yaml);
+        return { dryRun: true, wouldApply: { bytes: yaml.length, ...flag } };
+      }
       return await dryRunOr(
         dryRun,
         { dryRun: true, wouldApply: { bytes: yaml.length } },
