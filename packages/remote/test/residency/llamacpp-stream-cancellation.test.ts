@@ -163,7 +163,7 @@ test("closes once and returns true when a busy slot becomes idle", async () => {
 
 test("leaves the stream open when the first probe is not OK", async () => {
   const h = makeHarness();
-  h.queue.push(new Response("[]", { status: 503 }));
+  h.queue.push(new Response(JSON.stringify([{ id: 0, is_processing: true }]), { status: 503 }));
   const result = await cancelLlamaCppStream(
     dispatch(() => h.state.owned),
     new AbortController().signal,
@@ -202,6 +202,21 @@ test.each([
   expect(result).toBeUndefined();
   expect(h.calls).toHaveLength(1);
   expect(h.closes).toBe(0);
+});
+
+test("does not treat an empty post-close slot list as idle", async () => {
+  const h = makeHarness();
+  h.queue.push(slotsResponse([{ id: 0, is_processing: true }]), slotsResponse([]));
+  const result = await cancelLlamaCppStream(
+    dispatch(() => h.state.owned),
+    new AbortController().signal,
+    h.closeTransport,
+    h.transport,
+  );
+  expect(result).toBe(false);
+  expect(h.calls).toHaveLength(3);
+  expect(h.closes).toBe(1);
+  expect(h.log).toEqual(["probe", "close", "probe", "probe"]);
 });
 
 test("accepts the inclusive maximum of 256 distinct slots", async () => {
