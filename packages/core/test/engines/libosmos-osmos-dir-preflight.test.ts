@@ -174,6 +174,23 @@ describe("#557 libosmos .osmos launch preflight", () => {
     expect(existsSync(join(fixture.runtimeDir, "workloads"))).toBe(false);
   });
 
+  test("G1b: without LLAMACTL_RUNTIME_DIR, does not create the workload runtime dir", () => {
+    const fallbackRoot = mkdtempSync(join(tmp, "rt-g1b-"));
+    const workloadName = "pf-g1b";
+    const workloadsRoot = join(fallbackRoot, "workloads");
+    const env: EngineBootEnv = { LLAMACTL_MODELS_DIR: modelsDir, workloadName };
+    const prior = process.env["LOCAL_AI_RUNTIME_DIR"];
+    process.env["LOCAL_AI_RUNTIME_DIR"] = fallbackRoot;
+    try {
+      expect(run(spec, env)).toEqual({ ok: true });
+      expect(existsSync(join(workloadsRoot, workloadName))).toBe(false);
+      expect(existsSync(workloadsRoot)).toBe(false);
+    } finally {
+      if (prior === undefined) delete process.env["LOCAL_AI_RUNTIME_DIR"];
+      else process.env["LOCAL_AI_RUNTIME_DIR"] = prior;
+    }
+  });
+
   test("G2: accepts a real .osmos dir without changing its mode", () => {
     const fixture = runtimeFixture("g2");
     mkdirWorkloadDir(fixture);
