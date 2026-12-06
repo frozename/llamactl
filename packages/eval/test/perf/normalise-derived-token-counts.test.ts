@@ -108,6 +108,16 @@ describe("#521 normaliseDecodeTps integer completion token counts", () => {
     );
   });
 
+  test("D3 an earlier invalid decode rate field wins over a fractional completion token count", () => {
+    expectDecodeUnavailable(
+      {
+        timings: { predicted_per_second: 0 },
+        usage: { completion_tokens: 2.5, gufo: { decode_ms: 2000 } },
+      },
+      "engine reported timings.predicted_per_second 0; a decode rate must be a positive number",
+    );
+  });
+
   test("G4 an invalid decode-ms value still takes precedence over a fractional count", () => {
     expectDecodeUnavailable(
       { usage: { completion_tokens: 2.5, gufo: { decode_ms: 0 } } },
@@ -146,6 +156,17 @@ describe("#521 normalisePrefillTps integer prompt token counts", () => {
       { usage: { prompt_tokens: 900.5, gufo: { prefill_ms: 1000 } } },
       { promptTokens: 4096, ttftMs: 0 },
       prefillIntegerReason(900.5),
+    );
+  });
+
+  test("P5 an earlier invalid prefill rate field wins over a fractional prompt token count", () => {
+    expectPrefillUnavailable(
+      {
+        timings: { prompt_per_second: 0 },
+        usage: { prompt_tokens: 900.5, gufo: { prefill_ms: 1000 } },
+      },
+      undefined,
+      "engine reported timings.prompt_per_second 0; a prefill rate must be a positive number",
     );
   });
 

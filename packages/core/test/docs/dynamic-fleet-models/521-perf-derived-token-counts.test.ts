@@ -36,4 +36,10 @@ describe("#521 perf derived token-count reasons", () => {
       "`engine reported usage.prompt_tokens <tokens>; deriving a prefill rate needs a positive integer prompt token count`",
     );
   });
+
+  test("D3 doc pin: capturing evidence documents the TTFT fallback token-count reason", () => {
+    expect(evidence).toContain(
+      "`time to first token <ms> ms for <tokens> prompt tokens; deriving a prefill rate needs a positive integer prompt token count`",
+    );
+  });
 });
