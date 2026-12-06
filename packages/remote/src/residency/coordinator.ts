@@ -10,8 +10,10 @@
  * ModelHost's first hosted rel, looking up the canonical rel under
  * LLAMA_CPP_MODELS first and the raw spelling as the fallback (#517), the
  * same rule as router.ts directResidencyGroup/catalogTargetGroup (#1164)
- * and the CLI keepAliveGateRel; a spelling that escapes the models root stays
- * raw. Executing the switch, fencing,
+ * and the CLI keepAliveGateRel; when every lexical candidate misses, the
+ * realpath of the rel under the real models root is tried as a last resort,
+ * and a real path that escapes the real root or a dangling symlink stays
+ * unmapped. Executing the switch, fencing,
  * suppression and crash recovery live outside this module.
  */
 import type {
@@ -29,6 +31,8 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import type { ModelHostManifest } from "../workload/modelhost-schema.js";
 import type { ModelRun } from "../workload/schema.js";
+
+import { realpathSync } from "../safe-fs.js";
 
 export const RESIDENCY_PROFILES_ANNOTATION = "llamactl.io/residency-profiles";
 export const RESIDENCY_PROTECTED_ANNOTATION = "llamactl.io/residency-protected";
@@ -56,14 +60,15 @@ export type ProfileWorkloadSource =
   | { kind: "ModelRun"; manifest: ModelRun }
   | { kind: "ModelHost"; manifest: ModelHostManifest };
 
-// Catalog lookup order for a profile-switch residency-group fallback (#517),
+// Lexical candidates for a profile-switch residency-group fallback (#517),
 // mirroring router.ts agentBenchGateRel/directStartGroupRels: the canonical rel
 // under LLAMA_CPP_MODELS is looked up first, so the builtin row a raw spelling
 // hides wins, then the raw spelling, so a custom row keyed on that form still
-// matches. Deliberately lexical with no realpath, and a spelling that escapes
-// the models root stays raw. This is a deliberate copy of the router.ts pair,
-// kept module-private rather than shared through a new export; keep the two in
-// sync when either changes.
+// matches. A spelling that lexically escapes the models root stays raw here;
+// profileRealRel below is the symlink fallback tried only when every lexical
+// candidate misses. This is a deliberate copy of the router.ts pair, kept
+// module-private rather than shared through a new export; keep the two in sync
+// when either changes.
 function profileGroupRels(rel: string): string[] {
   const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
   if (!root) return [rel];
@@ -72,6 +77,27 @@ function profileGroupRels(rel: string): string[] {
     return canon === rel ? [rel] : [canon, rel];
   }
   return [rel];
+}
+
+// Symlink fallback for the profile-switch group lookup (#517), the same rule as
+// the CLI keepAliveRealRel / benchLaunchRealRel / admitMeasureRealRel: resolve
+// the rel against the real
+// models root and return the relative spelling inside it. Returns null when
+// LLAMA_CPP_MODELS is unset, the file does not exist (a dangling symlink is a
+// miss, never an error), or the real path escapes the real root.
+function profileRealRel(rel: string): string | null {
+  const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
+  if (!root) return null;
+  try {
+    const realRoot = realpathSync(resolve(root));
+    const real = realpathSync(resolve(join(root, rel)));
+    const out = relative(realRoot, real);
+    return out !== "" && out !== ".." && !out.startsWith(`..${sep}`) && !isAbsolute(out)
+      ? out
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 // Catalog membership for a workload whose manifest carries no group label
@@ -84,7 +110,10 @@ function profileGroupRels(rel: string): string[] {
 // interior `..` spelling that stays inside the root still inherits its group;
 // a spelling that escapes the models root stays raw. The first candidate with
 // a row decides the result, and that row's residencyGroup may be undefined.
-// Any lookup failure is no group, the same
+// When every lexical candidate misses, the realpath fallback (#517) resolves
+// symlinks under the real models root and looks up that spelling; a real path
+// escaping the real root or a dangling symlink stays unmapped. Any lookup
+// failure is no group, the same
 // contract as router.ts catalogTargetGroup (#843), directResidencyGroup (#990)
 // and the #1009 apply-profile groupOf, so planning never aborts on the catalog
 // and the planner agrees with the executor on membership.
@@ -95,9 +124,14 @@ export function catalogResidencyGroupOf(src: ProfileWorkloadSource): string | un
         ? src.manifest.spec.hostedModels[0]?.rel
         : (targetMod.resolveTarget(src.manifest.spec.target.value) ?? undefined);
     if (rel === undefined) return undefined;
-    for (const candidate of profileGroupRels(rel)) {
+    const lexical = profileGroupRels(rel);
+    for (const candidate of lexical) {
       const entry = catalog.findByRel(candidate);
       if (entry !== null) return entry.residencyGroup;
+    }
+    const real = profileRealRel(rel);
+    if (real !== null && !lexical.includes(real)) {
+      return catalog.findByRel(real)?.residencyGroup;
     }
     return undefined;
   } catch {
