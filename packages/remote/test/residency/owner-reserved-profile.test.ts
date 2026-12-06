@@ -121,6 +121,33 @@ describe("createReservedProfileApply", () => {
     expect(calls).toHaveLength(0);
   });
 
+  test("refuses a reservation at the deadline as expired even while the busy latch is held", async () => {
+    setSystemTime(new Date(NOW));
+    const calls: IdleProfileWindow[] = [];
+    const pending = Promise.withResolvers<ResidencyApplyProfileResult>();
+    const apply = createReservedProfileApply(
+      NODE,
+      (window) => {
+        calls.push(window);
+        return pending.promise;
+      },
+      clientSignal(),
+    );
+
+    const first = apply(mutation(), clientSignal());
+    expect(calls).toHaveLength(1);
+
+    const atDeadline = await apply(mutation({ deadlineMs: NOW }), clientSignal());
+
+    expect(atDeadline).toEqual(
+      refusalPayload("ReservationDeadlineExceeded", "the reservation expired"),
+    );
+    expect(calls).toHaveLength(1);
+
+    pending.resolve(ok);
+    expect(await first).toBe(ok);
+  });
+
   test("accepts the owner deadline ceiling and refuses one millisecond beyond it", async () => {
     setSystemTime(new Date(NOW));
     expect(MANAGED_PROFILE_RESERVATION_MAX_MS).toBe(30_000);
