@@ -1,0 +1,192 @@
+// Part of #284 (DF-11): the console residencyStatus projection carries an unreadable store's error, with paths redacted.
+
+import { describe, expect, test } from "bun:test";
+
+import { CONSOLE_ALLOWLIST } from "../../src/console/allowlist.js";
+
+type OperationWire = {
+  operationId: string;
+  phase: string;
+  createdAtMs?: number;
+  updatedAtMs?: number;
+};
+
+type StoreWire = {
+  scope: string;
+  present: boolean;
+  error?: string;
+  nonterminal?: OperationWire[];
+};
+
+type ResidencyWire = {
+  node: string;
+  store?: StoreWire;
+};
+
+const P = "/sensitive/home/.llamactl/residency/operations.sqlite";
+const SCOPE = "serving-process";
+
+const wire = (value: unknown): ResidencyWire | null =>
+  JSON.parse(JSON.stringify(value)) as ResidencyWire | null;
+
+function project(out: unknown): ResidencyWire | null {
+  const entry = CONSOLE_ALLOWLIST["residencyStatus"];
+  expect(entry).toBeDefined();
+  return wire(entry!.project(out));
+}
+
+function inputWithStore(store: Record<string, unknown>): unknown {
+  return { node: "local", store };
+}
+
+function erroredInput(error: unknown, path?: string): unknown {
+  const store: Record<string, unknown> = {
+    present: true,
+    scope: SCOPE,
+    error,
+  };
+  if (path !== undefined) store["path"] = path;
+  return inputWithStore(store);
+}
+
+function hasKey(value: unknown, key: string): boolean | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? key in value
+    : undefined;
+}
+
+describe("console residencyStatus store error projection (#284)", () => {
+  test("E1: an unreadable store error projects without path or nonterminal keys", () => {
+    const projected = project(erroredInput("database is locked", P));
+
+    expect(projected).not.toBeNull();
+    expect(projected?.store).toEqual({
+      scope: SCOPE,
+      present: true,
+      error: "database is locked",
+    });
+    expect(hasKey(projected?.store, "path")).toBe(false);
+    expect(hasKey(projected?.store, "nonterminal")).toBe(false);
+  });
+
+  test("E2: the store path is redacted inside an error without eating I/O", () => {
+    const projected = project(erroredInput(`unable to open ${P}: disk I/O error`, P));
+
+    expect(projected).not.toBeNull();
+    expect(projected?.store?.error).toBe("unable to open [redacted]: disk I/O error");
+    expect(JSON.stringify(projected)).not.toContain("/sensitive");
+  });
+
+  test("E3: the store parent directory is redacted", () => {
+    const projected = project(
+      erroredInput("cannot create directory /sensitive/home/.llamactl/residency", P),
+    );
+
+    expect(projected).not.toBeNull();
+    expect(projected?.store?.error).toBe("cannot create directory [redacted]");
+  });
+
+  test("E4: the llamactl home directory is redacted inside quotes", () => {
+    const projected = project(
+      erroredInput("EACCES: permission denied, mkdir '/sensitive/home/.llamactl'", P),
+    );
+
+    expect(projected).not.toBeNull();
+    expect(projected?.store?.error).toBe("EACCES: permission denied, mkdir '[redacted]'");
+  });
+
+  test("E5: a sibling directory sharing only a prefix is redacted as a whole path", () => {
+    const projected = project(
+      erroredInput("unable to open /sensitive/home/.llamactl/residency2/x.sqlite", P),
+    );
+
+    expect(projected).not.toBeNull();
+    expect(projected?.store?.error).toBe("unable to open [redacted]");
+    expect(projected?.store?.error).not.toContain("[redacted]2/");
+  });
+
+  test("E6: a WAL sibling of the store path does not leak the sensitive prefix", () => {
+    const projected = project(erroredInput(`disk I/O error on ${P}-wal`, P));
+    const error = projected?.store?.error;
+
+    expect(projected).not.toBeNull();
+    expect(error).toBeDefined();
+    expect(error).not.toContain("/sensitive");
+    expect(error?.startsWith("disk I/O error on [redacted]")).toBe(true);
+  });
+
+  test("E7: a home-relative store path is redacted", () => {
+    const projected = project(
+      erroredInput("cannot open ~/.llamactl/residency/operations.sqlite", P),
+    );
+
+    expect(projected).not.toBeNull();
+    expect(projected?.store?.error).toBe("cannot open [redacted]");
+  });
+
+  test("E8: an error without a path is unchanged when the raw path key is missing", () => {
+    const projected = project(erroredInput("file is not a database"));
+
+    expect(projected).not.toBeNull();
+    expect(projected?.store?.error).toBe("file is not a database");
+  });
+
+  test("E9: a basename-only store path does not corrupt a plain error", () => {
+    const projected = project(erroredInput("file is not a database.", "operations.sqlite"));
+
+    expect(projected).not.toBeNull();
+    expect(projected?.store?.error).toBe("file is not a database.");
+  });
+
+  test("G1: a healthy store keeps nonterminal rows without an error key", () => {
+    const projected = project(
+      inputWithStore({
+        path: P,
+        present: true,
+        scope: SCOPE,
+        nonterminal: [
+          {
+            operationId: "op-1",
+            phase: "pending",
+            createdAtMs: 1,
+            updatedAtMs: 2,
+          },
+        ],
+      }),
+    );
+
+    expect(projected).not.toBeNull();
+    expect(hasKey(projected?.store, "error")).toBe(false);
+    expect(projected?.store?.nonterminal).toEqual([
+      {
+        operationId: "op-1",
+        phase: "pending",
+        createdAtMs: 1,
+        updatedAtMs: 2,
+      },
+    ]);
+  });
+
+  test("G2: an absent healthy store projects exactly scope and present", () => {
+    const projected = project(
+      inputWithStore({
+        path: P,
+        present: false,
+        scope: SCOPE,
+      }),
+    );
+
+    expect(projected).not.toBeNull();
+    expect(projected?.store).toEqual({ scope: SCOPE, present: false });
+  });
+
+  test("G3: non-string and empty errors are omitted", () => {
+    for (const error of [42, ""]) {
+      const projected = project(erroredInput(error, P));
+
+      expect(projected).not.toBeNull();
+      expect(projected?.store).toEqual({ scope: SCOPE, present: true });
+      expect(hasKey(projected?.store, "error")).toBe(false);
+    }
+  });
+});

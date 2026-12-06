@@ -270,6 +270,10 @@ const consoleResidencyStatus = z.object({
     .object({
       scope: servingProcess,
       present: z.boolean(),
+      // Part of #284: an unreadable store's error reaches the console
+      // (residencyStoreNotice in packages/app/src/console/workloads-scope.ts)
+      // with every path redacted, so an unreadable store no longer looks idle.
+      error: z.string().min(1).optional().catch(undefined),
       nonterminal: displayRows(
         z.object({
           operationId: residencyOperationId,
@@ -295,9 +299,34 @@ const consoleResidencyStatus = z.object({
     .optional(),
 });
 
+const ABSOLUTE_PATH_TOKEN = /(?<![^\s'"(=:])~?\/[^\s'"(),:]+/g;
+
+function redactStoreError(error: string, storePath: string | undefined): string {
+  if (storePath !== undefined && storePath !== "") {
+    error = error.replaceAll(storePath, REDACTED);
+  }
+  return error.replaceAll(ABSOLUTE_PATH_TOKEN, REDACTED);
+}
+
 function projectResidencyStatus(out: unknown): unknown {
+  // The store's own path never survives parsing; capture it first so the
+  // read error can be redacted against it (#284).
+  let storePath: string | undefined;
+  if (isRecord(out) && isRecord(out["store"]) && typeof out["store"]["path"] === "string") {
+    storePath = out["store"]["path"];
+  }
   const parsed = consoleResidencyStatus.safeParse(out);
-  return parsed.success ? redactDeep(parsed.data) : null;
+  if (!parsed.success) return null;
+  const data = parsed.data;
+  const store = data.store;
+  if (store !== undefined) {
+    if (typeof store.error === "string") {
+      store.error = redactStoreError(store.error, storePath);
+    } else {
+      delete store.error;
+    }
+  }
+  return redactDeep(data);
 }
 
 export const CONSOLE_ALLOWLIST: Record<string, ConsoleAllowlistEntry> = {
