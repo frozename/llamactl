@@ -158,11 +158,171 @@ ${pad}exit 1
 `;
 }
 
+const ENV_FILE_SCOPE_AWK = String.raw`BEGIN {
+  PREKEY = 0
+  KEYSTATE = 1
+  PREVALUE = 2
+  VALUESTATE = 3
+  VALUEESCAPE = 4
+  SINGLEQUOTE = 5
+  DOUBLEQUOTE = 6
+  DOUBLEQUOTEESCAPE = 7
+  COMMENTSTATE = 8
+  state = PREKEY
+  key = ""
+  value = ""
+  lastwhite = -1
+  scope = ""
+  scopeset = 0
+}
+
+function envnewline(c) {
+  return c == "\n" || c == "\r"
+}
+
+function envws(c) {
+  return c == " " || c == "\t" || envnewline(c)
+}
+
+function envtrimkey(k,    start, end) {
+  start = 1
+  while (start <= length(k) && envws(substr(k, start, 1))) start++
+  end = length(k)
+  while (end >= start && envws(substr(k, end, 1))) end--
+  if (end < start) return ""
+  return substr(k, start, end - start + 1)
+}
+
+function envstripexport(k,    rest, pos) {
+  if (substr(k, 1, 6) != "export" || length(k) <= 6 || !envws(substr(k, 7, 1))) return k
+  rest = substr(k, 8)
+  pos = 1
+  while (pos <= length(rest) && envws(substr(rest, pos, 1))) pos++
+  return substr(rest, pos)
+}
+
+function envappendunquoted(c) {
+  if (!envws(c)) {
+    lastwhite = -1
+  } else if (lastwhite < 0) {
+    lastwhite = length(value)
+  }
+  value = value c
+}
+
+function envpush(strip,    k) {
+  k = envstripexport(envtrimkey(key))
+  if (strip && lastwhite >= 0) value = substr(value, 1, lastwhite)
+  if (k == "LLAMACTL_ENGINE_SCOPE") {
+    scope = value
+    scopeset = 1
+  }
+  key = ""
+  value = ""
+  lastwhite = -1
+}
+
+function envvaluestate() {
+  return state == PREVALUE || state == VALUESTATE || state == VALUEESCAPE || state == SINGLEQUOTE || state == DOUBLEQUOTE || state == DOUBLEQUOTEESCAPE
+}
+
+function envconsume(c) {
+  if (state == PREKEY) {
+    if (c == "#" || c == ";") {
+      state = COMMENTSTATE
+    } else if (!envws(c)) {
+      state = KEYSTATE
+      key = c
+    }
+  } else if (state == KEYSTATE) {
+    if (envnewline(c)) {
+      state = PREKEY
+      key = ""
+    } else if (c == "=") {
+      state = PREVALUE
+      value = ""
+      lastwhite = -1
+    } else {
+      key = key c
+    }
+  } else if (state == PREVALUE) {
+    if (envnewline(c)) {
+      state = PREKEY
+      envpush(0)
+    } else if (c == "\047") {
+      state = SINGLEQUOTE
+    } else if (c == "\"") {
+      state = DOUBLEQUOTE
+    } else if (c == "\\") {
+      state = VALUEESCAPE
+    } else if (!envws(c)) {
+      state = VALUESTATE
+      envappendunquoted(c)
+    }
+  } else if (state == VALUESTATE) {
+    if (envnewline(c)) {
+      state = PREKEY
+      envpush(1)
+    } else if (c == "\\") {
+      state = VALUEESCAPE
+      lastwhite = -1
+    } else {
+      envappendunquoted(c)
+    }
+  } else if (state == VALUEESCAPE) {
+    state = VALUESTATE
+    if (!envnewline(c)) value = value c
+  } else if (state == SINGLEQUOTE) {
+    if (c == "\047") {
+      state = PREVALUE
+    } else {
+      value = value c
+    }
+  } else if (state == DOUBLEQUOTE) {
+    if (c == "\"") {
+      state = PREVALUE
+    } else if (c == "\\") {
+      state = DOUBLEQUOTEESCAPE
+    } else {
+      value = value c
+    }
+  } else if (state == DOUBLEQUOTEESCAPE) {
+    state = DOUBLEQUOTE
+    if (c == "\"" || c == "\\" || c == "\140" || c == "$") {
+      value = value c
+    } else if (c != "\n") {
+      value = value "\\" c
+    }
+  } else if (state == COMMENTSTATE) {
+    if (envnewline(c)) state = PREKEY
+  }
+}
+
+{
+  if (NR > 1) envconsume("\n")
+  for (i = 1; i <= length($0); i++) envconsume(substr($0, i, 1))
+}
+
+END {
+  if (nl == 1) envconsume("\n")
+  if (envvaluestate()) envpush(state == VALUESTATE)
+  if (scopeset) {
+    if (scope == "off") {
+      print "off"
+    } else {
+      print "set"
+    }
+  }
+}
+`;
+
 /** One EnvironmentFile= setting inside the drop-in scan. The list-order
  *  semantics are streaming: a file that sets the scope replaces the previous
  *  file result, an empty assignment resets that result, and unreadable files
- *  are skipped. Supported systemd specifiers expand before the read; one that
- *  cannot be resolved refuses the install instead of skipping the file. */
+ *  are skipped. File contents are parsed with systemd's EnvironmentFile
+ *  grammar, as parseEnvFile does. Supported systemd specifiers expand before
+ *  the read; one that cannot be resolved refuses the install instead of
+ *  skipping the file. */
 function envFileScopeLines(): string[] {
   return [
     '          if [ "$KM_KEY" = "EnvironmentFile" ]; then',
@@ -235,34 +395,30 @@ function envFileScopeLines(): string[] {
     "            fi",
     "            KM_FPATH=$KM_FOUT",
     '            if [ -r "$KM_FPATH" ] && cat "$KM_FPATH" >/dev/null 2>&1; then',
-    '              while IFS= read -r KM_FLINE || [ -n "$KM_FLINE" ]; do',
-    "                KM_FLINE=$(printf '%s\\n' \"$KM_FLINE\" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')",
-    "                KM_FLINE=$(printf '%s\\n' \"$KM_FLINE\" | sed 's/^export[[:space:]][[:space:]]*//')",
-    '                case "$KM_FLINE" in',
-    '                  ""|\\#*|\\;*) continue ;;',
-    "                esac",
-    '                case "$KM_FLINE" in',
-    "                  ?*=*) ;;",
-    "                  *) continue ;;",
-    "                esac",
-    "                KM_FKEY=${KM_FLINE%%=*}",
-    "                KM_FKEY=$(printf '%s\\n' \"$KM_FKEY\" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')",
-    '                if [ "$KM_FKEY" != "LLAMACTL_ENGINE_SCOPE" ]; then',
-    "                  continue",
-    "                fi",
-    "                KM_FVAL=${KM_FLINE#*=}",
-    "                KM_FVAL=$(printf '%s\\n' \"$KM_FVAL\" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')",
-    '                case "$KM_FVAL" in',
-    '                  \\"\\") KM_FVAL="" ;;',
-    '                  \\"?*\\") KM_FVAL=${KM_FVAL#\\"}; KM_FVAL=${KM_FVAL%\\"} ;;',
-    "                  \\'\\') KM_FVAL=\"\" ;;",
-    "                  \\'?*\\') KM_FVAL=${KM_FVAL#\\'}; KM_FVAL=${KM_FVAL%\\'} ;;",
-    "                esac",
-    "                KM_FSCOPE=$KM_FVAL",
-    "                KM_FSCOPE_SET=1",
-    "                KM_FSCOPE_FILE=$KM_FPATH",
-    "                KM_FSCOPE_FROM=$KM_DROPIN",
-    '              done < "$KM_FPATH"',
+    '              KM_FLAST=$(tail -c 1 "$KM_FPATH")',
+    '              if [ -z "$KM_FLAST" ]; then',
+    "                KM_FNL=1",
+    "              else",
+    "                KM_FNL=0",
+    "              fi",
+    `              if ! KM_FRES=$(awk -v nl="$KM_FNL" '${ENV_FILE_SCOPE_AWK}' "$KM_FPATH"); then`,
+    '                echo "llamactl install-agent: refusing KillMode=mixed: cannot parse EnvironmentFile $KM_FPATH from drop-in $KM_DROPIN, so its LLAMACTL_ENGINE_SCOPE cannot be checked; reinstall with killMode=process" >&2',
+    "                exit 1",
+    "              fi",
+    '              case "$KM_FRES" in',
+    "                off)",
+    "                  KM_FSCOPE=off",
+    "                  KM_FSCOPE_SET=1",
+    "                  KM_FSCOPE_FILE=$KM_FPATH",
+    "                  KM_FSCOPE_FROM=$KM_DROPIN",
+    "                  ;;",
+    "                set)",
+    "                  KM_FSCOPE=set",
+    "                  KM_FSCOPE_SET=1",
+    "                  KM_FSCOPE_FILE=$KM_FPATH",
+    "                  KM_FSCOPE_FROM=$KM_DROPIN",
+    "                  ;;",
+    "              esac",
     "            fi",
     "            continue",
     "          fi",
@@ -356,9 +512,9 @@ function dropInScopeBlock(): string {
     '  KM_FPATH=""',
     '  KM_FRAW=""; KM_FREST=""; KM_FOUT=""',
     '  KM_FSPEC=""; KM_FEXP=""; KM_FBAD=""',
-    '  KM_FLINE=""',
-    '  KM_FKEY=""',
-    '  KM_FVAL=""',
+    '  KM_FRES=""',
+    '  KM_FNL=""',
+    '  KM_FLAST=""',
     '  KM_RAW=""',
     '  KM_PEND=""',
     "  KM_EOF=0",

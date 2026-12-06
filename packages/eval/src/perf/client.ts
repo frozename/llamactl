@@ -129,21 +129,38 @@ async function httpListModels(ctx: HttpPerfEngineContext): Promise<unknown> {
   return data;
 }
 
-function parseTokenizePayload(data: unknown): PerfToken[] {
+/** Renders a malformed payload value for diagnostics (#521). */
+function shown(value: unknown): string {
+  if (value === undefined || value === null) return "absent";
+  if (typeof value === "number") return String(value);
+  return JSON.stringify(value);
+}
+
+function parseTokenizePayload(data: unknown, path: string): PerfToken[] {
   const tokens = asRecord(data)?.["tokens"];
   if (!Array.isArray(tokens)) {
-    throw new Error("tokenize returned non-string pieces");
+    throw new Error(`tokenize at ${path} returned no tokens array`);
   }
   const list: readonly unknown[] = tokens as unknown[];
   const out: PerfToken[] = [];
+  let index = 0;
   for (const item of list) {
     const record = asRecord(item);
-    const id = record?.["id"];
-    const piece = record?.["piece"];
+    if (record === null) {
+      // #521: name the cause so a recorded prefill reason says why the token-exact prompt could not be built.
+      throw new Error(
+        `tokenize at ${path} returned token ${String(index)} as ${shown(item)}, not an {id, piece} record; the engine must honour with_pieces`,
+      );
+    }
+    const id = record["id"];
+    const piece = record["piece"];
     if (typeof id !== "number" || typeof piece !== "string") {
-      throw new Error("tokenize returned non-string pieces");
+      throw new Error(
+        `tokenize at ${path} returned token ${String(index)} with id ${shown(id)} and piece ${shown(piece)}; each token needs a numeric id and a string piece`,
+      );
     }
     out.push({ id, piece });
+    index += 1;
   }
   return out;
 }
@@ -156,8 +173,15 @@ async function httpTokenize(ctx: HttpPerfEngineContext, content: string): Promis
   if (!resp.ok) {
     throw new Error(`tokenize HTTP ${String(resp.status)} at ${ctx.tokenizePath}`);
   }
-  const data: unknown = await resp.json();
-  return parseTokenizePayload(data);
+  let data: unknown;
+  try {
+    data = await resp.json();
+  } catch (err) {
+    throw new Error(
+      `tokenize at ${ctx.tokenizePath} returned a non-JSON body: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  return parseTokenizePayload(data, ctx.tokenizePath);
 }
 
 interface StreamAccumulator {
