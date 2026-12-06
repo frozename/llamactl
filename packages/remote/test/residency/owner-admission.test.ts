@@ -323,8 +323,9 @@ function dispatch(
   };
 }
 
-test("settled dispatches dispose their composite abort listeners", async () => {
-  const owner = createOwnerAdmission([group(18200, 18210)]);
+async function withAbortListenerCount<T>(
+  run: (activeListeners: () => number) => Promise<T>,
+): Promise<T> {
   const originalAdd = EventTarget.prototype.addEventListener;
   const originalRemove = EventTarget.prototype.removeEventListener;
   let activeAbortListeners = 0;
@@ -347,19 +348,90 @@ test("settled dispatches dispose their composite abort listeners", async () => {
     originalRemove.call(this, type, listener, options);
   } as typeof EventTarget.prototype.removeEventListener;
   try {
-    for (let i = 0; i < 8; i++) {
-      const response = await owner.forward(
-        dispatch(18200, () => Promise.resolve(new Response(null, { status: 204 }))),
-      );
-      expect(response?.status).toBe(204);
-    }
-    expect(activeAbortListeners).toBe(0);
+    return await run(() => activeAbortListeners);
   } finally {
     EventTarget.prototype.addEventListener = originalAdd;
     EventTarget.prototype.removeEventListener = originalRemove;
+  }
+}
+
+test("settled dispatches dispose their composite abort listeners", async () => {
+  const owner = createOwnerAdmission([group(18200, 18210)]);
+  try {
+    await withAbortListenerCount(async (activeListeners) => {
+      for (let i = 0; i < 8; i++) {
+        const response = await owner.forward(
+          dispatch(18200, () => Promise.resolve(new Response(null, { status: 204 }))),
+        );
+        expect(response?.status).toBe(204);
+      }
+      expect(activeListeners()).toBe(0);
+    });
+  } finally {
     owner.stop();
   }
 });
+
+test.each(["validation", "acquire", "generation"])(
+  "a pre-dial %s throw disposes listeners and releases admission resources",
+  async (failure) => {
+    const previous = getResidencyLeaseRegistry();
+    const leases = createResidencyLeases();
+    const calls: string[] = [];
+    setResidencyLeaseRegistry({
+      ...leases,
+      acquire: (workload) => {
+        calls.push("acquire");
+        if (failure === "acquire") throw new Error("pre-dial verification failed");
+        return leases.acquire(workload);
+      },
+    });
+    const owner = createOwnerAdmission([{ ...group(18200, 18210), foregroundConcurrency: 1 }], {
+      allowsManagedServing: () => {
+        calls.push("validate");
+        if (failure === "validation") throw new Error("pre-dial verification failed");
+        return true;
+      },
+      readInferenceEngineGeneration: () => {
+        calls.push("generation");
+        if (failure === "generation") throw new Error("pre-dial verification failed");
+        return undefined;
+      },
+    });
+    try {
+      await withAbortListenerCount(async (activeListeners) => {
+        const baseline = activeListeners();
+        let dials = 0;
+        await expect(
+          owner.forward(
+            dispatch(
+              18200,
+              () => {
+                dials++;
+                return Promise.resolve(new Response(null, { status: 204 }));
+              },
+              { workload: "granite" },
+            ),
+          ),
+        ).rejects.toThrow("pre-dial verification failed");
+        expect(calls).toEqual(
+          failure === "validation"
+            ? ["validate"]
+            : failure === "acquire"
+              ? ["validate", "acquire"]
+              : ["validate", "acquire", "generation"],
+        );
+        expect(dials).toBe(0);
+        expect(activeListeners()).toBe(baseline);
+        expect(leases.active("granite")).toEqual([]);
+        expect(owner.snapshot()).toMatchObject([{ queued: 0, executing: 0, fenced: false }]);
+      });
+    } finally {
+      owner.stop();
+      setResidencyLeaseRegistry(previous);
+    }
+  },
+);
 
 test("an aborted engine dial classifies the catch path with the abort reason", async () => {
   const owner = createOwnerAdmission([group(18200, 18210)]);
@@ -1442,6 +1514,89 @@ test("manual resolution releases and prunes exactly the settled holds it deletes
     setResidencyLeaseRegistry(previous);
   }
 });
+
+test.each(["verify", "automatic"])(
+  "a fence cleared before resolution preserves the settled hold for %s",
+  async (mode) => {
+    const previous = getResidencyLeaseRegistry();
+    const leases = createResidencyLeases();
+    setResidencyLeaseRegistry(leases);
+    const fixture = durableHoldsFixture();
+    const fencedWorkloads: (string | undefined)[] = [];
+    let recovery!: ReturnType<typeof createInferenceHoldRecovery>;
+    const owner = createOwnerAdmission(
+      [
+        {
+          ...group(18200, 18210),
+          ...(mode === "automatic" ? { autoUnfence: { idleReads: 1, intervalMs: 1 } } : {}),
+        },
+      ],
+      {
+        inferenceHolds: fixture.holds,
+        onFenced: (groupName, workload) => {
+          fencedWorkloads.push(workload);
+          void recovery?.handleFenced(groupName, workload);
+        },
+      },
+    );
+    recovery = createInferenceHoldRecovery(
+      fixture.holds,
+      owner,
+      {
+        inspectInferenceHoldGeneration: () => "unchanged",
+        readManagedEndpoint: () => ({ host: "127.0.0.1", port: 18200, engine: "llamacpp" }),
+      },
+      {
+        readSlots: () => Promise.resolve([{ id: 0, isProcessing: false }]),
+        sleep: () => Promise.resolve(),
+      },
+    );
+    try {
+      const held = heldResponse();
+      const response = await owner.forward(
+        dispatch(18200, () => Promise.resolve(held.response), { workload: "granite" }),
+      );
+      expect(response?.status).toBe(200);
+      const reading = response!.text().catch(() => undefined);
+      held.fail();
+      await reading;
+      for (let i = 0; i < 50 && owner.recoverySnapshot()[0]?.settledHolds.length !== 1; i++) {
+        await Bun.sleep(1);
+      }
+      expect(fencedWorkloads).toEqual(["granite"]);
+      expect(owner.recoverySnapshot()[0]?.settledHolds).toHaveLength(1);
+
+      if (mode === "verify") {
+        expect(owner.snapshot()[0]?.fenced).toBe(true);
+        expect(await recovery.verify({ workload: "granite", endpointPort: 18200 })).toBe(true);
+      } else {
+        for (let i = 0; i < 50 && owner.snapshot()[0]?.fenced === true; i++) await Bun.sleep(1);
+      }
+      expect(owner.snapshot()[0]?.fenced).toBe(false);
+      expect(owner.recoverySnapshot()[0]?.settledHolds).toHaveLength(1);
+      expect(leases.active("granite")).toHaveLength(1);
+
+      const resolved = await recovery.resolve({
+        workload: "granite",
+        reason: "operator verified idle",
+        endpointPort: 18200,
+      });
+      expect(resolved).toMatchObject({ ok: true, outcome: "resolved", holdsDeleted: 1 });
+      expect(fixture.holds.state("granite")).toBe("clear");
+      expect(leases.active("granite")).toHaveLength(0);
+      expect(owner.recoverySnapshot()[0]?.settledHolds).toEqual([]);
+
+      const drain = leases.beginDrain("granite");
+      expect(drain.ok).toBe(true);
+      if (!drain.ok) throw new Error("fixture drain refused");
+      expect(leases.commitUnload(drain.token)).toEqual({ ok: true, revoked: [] });
+    } finally {
+      owner.stop();
+      fixture.cleanup();
+      setResidencyLeaseRegistry(previous);
+    }
+  },
+);
 
 test("manual resolution refuses while the current hold execution is in flight", async () => {
   const previous = getResidencyLeaseRegistry();

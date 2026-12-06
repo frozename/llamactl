@@ -23,7 +23,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 
 import type { CountedChatKind } from "./counted-chat-shape.js";
-import type { InferenceHolds } from "./inference-holds.js";
+import type { InferenceHoldReceipt, InferenceHolds } from "./inference-holds.js";
 import type { OwnerActivity } from "./owner-activity.js";
 
 import { bearerFromHeader } from "../server/auth.js";
@@ -508,38 +508,53 @@ async function forwardGranted(
   },
 ): Promise<Response> {
   const client = dispatch.clientSignal;
-  const refusal = validateDial(group, dispatch, hard.signal, release);
-  if (refusal !== undefined) {
-    hard.dispose();
-    return refusal;
-  }
-  const acquired =
-    dispatch.workload === undefined
-      ? undefined
-      : getResidencyLeaseRegistry()?.acquire(dispatch.workload);
-  if (acquired?.ok === false) {
-    hard.dispose();
+  let admissionReleased = false;
+  const releaseAdmission = (): void => {
+    if (admissionReleased) return;
+    admissionReleased = true;
     release();
-    return Response.json(
-      { error: { type: acquired.reason === "Draining" ? "model_draining" : "model_not_loaded" } },
-      { status: 503 },
-    );
-  }
-  const lease = acquired?.lease;
-  const engineGeneration =
-    lease === undefined ? undefined : group.readInferenceEngineGeneration?.(lease.workload);
-  const hold =
-    lease === undefined
-      ? undefined
-      : group.inferenceHolds?.begin(lease.workload, group.model.name, engineGeneration);
-  if ((countedChat !== undefined || group.inferenceHolds !== undefined) && hold === undefined) {
+  };
+  let lease: ResidencyLease | undefined;
+  let hold: InferenceHoldReceipt | undefined;
+  try {
+    const refusal = validateDial(group, dispatch, hard.signal, releaseAdmission);
+    if (refusal !== undefined) {
+      hard.dispose();
+      return refusal;
+    }
+    const acquired =
+      dispatch.workload === undefined
+        ? undefined
+        : getResidencyLeaseRegistry()?.acquire(dispatch.workload);
+    if (acquired?.ok === false) {
+      hard.dispose();
+      releaseAdmission();
+      return Response.json(
+        { error: { type: acquired.reason === "Draining" ? "model_draining" : "model_not_loaded" } },
+        { status: 503 },
+      );
+    }
+    lease = acquired?.lease;
+    const engineGeneration =
+      lease === undefined ? undefined : group.readInferenceEngineGeneration?.(lease.workload);
+    hold =
+      lease === undefined
+        ? undefined
+        : group.inferenceHolds?.begin(lease.workload, group.model.name, engineGeneration);
+    if ((countedChat !== undefined || group.inferenceHolds !== undefined) && hold === undefined) {
+      hard.dispose();
+      lease?.release();
+      releaseAdmission();
+      return Response.json(
+        { error: { type: "model_unavailable", code: "residency_hold_unavailable" } },
+        { status: 503 },
+      );
+    }
+  } catch (error) {
     hard.dispose();
     lease?.release();
-    release();
-    return Response.json(
-      { error: { type: "model_unavailable", code: "residency_hold_unavailable" } },
-      { status: 503 },
-    );
+    releaseAdmission();
+    throw error;
   }
   const engineSignal =
     lease === undefined
@@ -594,7 +609,7 @@ async function forwardGranted(
         bytesReceived: completion.bytesReceived,
       });
     }
-    release();
+    releaseAdmission();
     disposeSignals();
   };
   const transport = selectOwnerDial(
@@ -925,12 +940,6 @@ export function createOwnerAdmission(
     const port = loopbackPort(target);
     return port === undefined ? undefined : targets.get(port);
   };
-  const releaseAllSettledHolds = (executionGroup: ExecutionGroup): void => {
-    for (const leases of executionGroup.settledHolds.values()) {
-      for (const lease of leases.values()) lease.release();
-    }
-    executionGroup.settledHolds.clear();
-  };
   const acquire = (
     request: LocalEngineRequest,
     count?: { execute: CountChatInput; kind: CountedChatKind },
@@ -1013,7 +1022,6 @@ export function createOwnerAdmission(
         return false;
       const { queued, executing } = executionGroup.admission.snapshot();
       if (queued !== 0 || executing !== 0) return false;
-      releaseAllSettledHolds(executionGroup);
       executionGroup.unconfirmed = new AbortController();
       return true;
     },
