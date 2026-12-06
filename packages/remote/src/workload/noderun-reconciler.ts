@@ -18,6 +18,8 @@ import {
 import { nodeRunInertKnobWarnings, nodeRunKnobScopeMismatch } from "./noderun-schema.js";
 import {
   defaultNodeRunsDir,
+  type InvalidNodeRunFile,
+  listInvalidNodeRuns,
   listNodeRuns,
   listShadowedNodeRuns,
   saveNodeRun,
@@ -67,6 +69,11 @@ export interface NodeRunReconcileResult {
    *  are none, never counted in `errors`, and independent of `opts.filter`: the
    *  report describes the directory, not the manifests this pass reconciled. */
   shadowed?: ShadowedNodeRunFile[];
+  /** Part of #519: advisory only — the NodeRun files that fail validation and are
+   *  therefore never reconciled. Omitted when there are none, never counted in
+   *  `errors`, and independent of `opts.filter`: the report describes the directory,
+   *  not the manifests this pass reconciled. */
+  invalid?: InvalidNodeRunFile[];
 }
 
 export interface NodeRunReconcileOptions {
@@ -105,6 +112,10 @@ export interface NodeRunReconcileOptions {
    *  Defaults to listShadowedNodeRuns; a test seam for the advisory contract
    *  that a read failure never fails the pass. */
   listShadowed?: (dir: string) => ShadowedNodeRunFile[];
+  /** Part of #519: lists the invalid NodeRun files in the workloads dir.
+   *  Defaults to listInvalidNodeRuns; a test seam for the advisory contract
+   *  that a read failure never fails the pass. */
+  listInvalid?: (dir: string) => InvalidNodeRunFile[];
 }
 
 /** #221: bound node queries; leave .mutate unbounded (null) so a long infraInstall
@@ -141,6 +152,13 @@ export async function reconcileNodeRunsOnce(
     shadowed = opts.listShadowed ? opts.listShadowed(dir) : listShadowedNodeRuns(dir);
   } catch {
     // The duplicate report is dropped; the reconcile itself still runs.
+  }
+  // Part of #519: advisory, so a read failure must never fail the pass.
+  let invalid: InvalidNodeRunFile[] = [];
+  try {
+    invalid = opts.listInvalid ? opts.listInvalid(dir) : listInvalidNodeRuns(dir);
+  } catch {
+    // The invalid-file report is dropped; the reconcile itself still runs.
   }
   const filtered = opts.filter ? manifests.filter(opts.filter) : manifests;
   // One pass state per call: after a node's first timeout, its later NodeRuns in this
@@ -210,5 +228,6 @@ export async function reconcileNodeRunsOnce(
     reports: slotReports.flat(),
     errors: slotErrors.reduce((sum, count) => sum + count, 0),
     ...(shadowed.length > 0 ? { shadowed } : {}),
+    ...(invalid.length > 0 ? { invalid } : {}),
   };
 }

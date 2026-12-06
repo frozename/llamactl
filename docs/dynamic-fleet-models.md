@@ -665,6 +665,28 @@ The structured key format remains available for reports consumed by
 operators and callers supplying their own verified key resolver. The
 `admit measure` RSS cache remains separate.
 
+### Arguments, output and refusals of admit calibrate and calibration-key
+
+Part of #522. `llamactl admit` with no arguments prints its usage on stdout and exits 2; `-h` or `--help` prints it and exits 0. The usage lists `admit calibrate` and `admit calibration-key` (`packages/cli/src/commands/admit.ts`).
+
+`llamactl admit calibrate <local-evidence.json>` takes exactly one argument. When that argument is `-h` or `--help` it prints its usage on stdout and exits 0; no argument, or more than one, prints the same usage on stderr and exits 2. An unreadable file or invalid JSON prints `admit calibrate: unable to read evidence (<error>)` and exits 2. A report that fails the schema prints `admit calibrate: invalid evidence (<details>)` and exits 2. The schema is strict at every level, so an unknown field in the report, `key`, `samples`, a sample or `options` is refused. The key is either the structured key or `{ managedLaunchDigest }` with 64 lowercase hex characters (`packages/cli/src/commands/admit-calibrate.ts`).
+
+A refusal prints `admit calibrate: <reason>` and exits 1 (`packages/core/src/resources/memory.ts`, `packages/fleet-supervisor/src/measured-memory.ts`). The four reasons:
+
+`invalid-key`: a blank (after trimming) `artifactRevision`, `engine`, `engineBuild` or `kvType`; a `draft` speculative mode with a blank `artifactRevision`; a non-positive or non-integer `ctx`, `prefillBatch` or `concurrency`; or a malformed digest.
+
+`invalid-input`: any of these. `minSamples` is not a safe integer of at least 1, or `overheadFraction` is not finite and >= 0. Any `ok` sample with a non-blank `source` has a negative or non-finite `processBytes`, `processDeviceBytes`, `sharedDeviceBytes` or `observedAtMs`; this check covers every such sample, including one that would otherwise be skipped for null `processBytes`. An explicit `disjoint` or `included` sample has null `processBytes`. An `included` sample's device bytes exceed `processBytes`. A disjoint sample's `processBytes` plus `processDeviceBytes` is not finite. The envelope (peak plus overhead) is not finite. A usable `ok` sample lacks an epoch-ms `observedAtMs` or carries a future one.
+
+`unknown-device`: a usable sample declares `unknown` accounting, or a disjoint sample (including a sample that omits `deviceAccounting`) has null `processDeviceBytes`.
+
+`insufficient-samples`: fewer usable samples than `minSamples`.
+
+Some samples are skipped rather than refused: those whose `status` is not `ok` or whose `source` is blank, and those with null `processBytes` and no `deviceAccounting`. A store write failure prints `admit calibrate: unable to record evidence (<error>)` and exits 1.
+
+On success it prints `Recorded <bytes> bytes in <path>`. Bytes is the envelope: the peak plus ceil(peak × overheadFraction). It prints `Kept existing calibration in <path>` (exit 0, nothing changed) when the stored row for the same key has a later measurement time (the latest usable sample's `observedAtMs`), or the same time with an equal or larger envelope. `--node` does not redirect `admit calibrate`: it always writes `measured-calibrations.sqlite` on the host that runs the command.
+
+`llamactl --node <owner> admit calibration-key <workload>` needs exactly one workload and an explicit `--node` other than `all`; the current context's default node does not count. Otherwise it prints `Usage: llamactl --node <owner> admit calibration-key <workload>` on stderr and exits 2. On success it prints the owner's result as one line of JSON on stdout and exits 0. Any failure prints `admit calibration-key: <message>` and exits 1, including the deadline `node '<node>' did not answer within <ms> ms`.
+
 ### Residency lifecycle states
 
 `packages/core/src/residency/lifecycle.ts` is pure and synchronous:
@@ -2325,7 +2347,10 @@ rel, keeps the plain `bytes` preview. The wet path is untouched.
 
 An `experimental` rel is served only on an exact model pin, and a `degraded`
 one is served but ranked behind healthy routes. The key is a signal for the
-consumer only: it never changes routing or what the wet apply does.
+consumer only: it never changes routing or what the wet apply does. The #519
+NodeRun knob warnings (`knobScopeWarnings`, `inertKnobWarnings`) are separate
+top-level fields beside `wouldApply` (see docs/dynamic-residency.md) and never
+change `wouldApply`.
 
 Covered by
 `packages/remote/test/ops-chat-workload-apply-dry-run-qualification.test.ts`.
@@ -3634,6 +3659,88 @@ preset schedule, or a suite schedule that declares none of them, shows `-`
 described above: the engine records `llamacpp`, c2/c4 record unavailable
 without a slot count, and quant, ctx, flags and hf_revision record null
 with the gateway reason. `--json` still prints every stored field.
+
+### Reading `bench schedule list` output and arguments
+
+Part of #522. Dispatch and rendering live in
+`packages/cli/src/commands/bench-schedule.ts`, the schedule store in
+`packages/remote/src/bench/schedule.ts`, the control-plane procedure in
+`packages/remote/src/router.ts`, and global-flag extraction in
+`packages/cli/src/dispatcher.ts`. Coverage:
+`packages/cli/test/bench-schedule.test.ts`.
+
+`runBenchSchedule` handles dispatch. A bare `llamactl bench schedule`, or
+`help`, `-h` or `--help` as the subcommand, prints the usage on stdout and
+exits 0. This check comes first, so `llamactl bench schedule --help` exits 0
+even when a global flag is given. A subcommand outside `add`, `kick`, `list`,
+`rm`, `run`, `start`, `status`, `stop` and `toggle` prints
+`Unknown bench schedule subcommand: <subcommand>`, a blank line, then the
+usage, all on stderr, and exits 1. That check runs before the global-flag
+refusals.
+
+`extractGlobalFlags` strips `--node`, `-n`, `--context` and
+`--cluster-config` wherever they sit in the bench schedule argv.
+`refuseUnsupportedGlobals` then checks `--context` first, `--cluster-config`
+second and `--node` third. The first match prints alone on stderr and exits 1:
+
+- `bench schedule: --context is not supported; schedules are stored on the control plane and resolve their node from the current config when they fire`
+- `bench schedule: --cluster-config is not supported; set LLAMACTL_CONFIG instead`
+- ``bench schedule list: --node is only accepted by `bench schedule add` ``
+
+`-n` counts as `--node`. Because these checks run before `list` parses its own
+arguments, `llamactl bench schedule list --help --node x` is refused rather
+than printing help.
+
+`parseJsonArgs` implements the usage `llamactl bench schedule list [--json]`.
+Arguments are scanned left to right, and the first decision wins: `--json`
+selects JSON; `-h` or `--help` prints the usage on stdout and exits 0;
+anything else, including a positional argument, prints
+`Unknown flag: <arg>` on stderr with no `bench schedule list:` prefix and
+exits 1. So `llamactl bench schedule list --bogus --help` refuses, while
+`llamactl bench schedule list --help --bogus` prints help.
+
+`list` reads through the router's `benchScheduleList` procedure, which is
+`loadSchedules`. A missing `bench-schedules.yaml` reads as no schedules. As
+in the rm/toggle section below, that file lives under the llamactl home, or at
+`LLAMACTL_BENCH_SCHEDULES` when that environment variable is set. Rows print
+in store order, and `add` appends.
+
+With no schedules the text form prints `No bench schedules` and exits 0.
+Contrast `catalog promotions`, which exits 1 when empty. `--json` is checked
+before the empty-store branch, so an empty store prints `[]`. Otherwise
+`--json` prints the stored rows as a pretty-printed JSON array. Every row
+carries `id`, `node`, `rel`, `mode`, `intervalSeconds`, `enabled`,
+`lastRunAt` and `lastError`; before the first run, the last two are `null`.
+The optional suite fields `kind`, `suite`, `engine`, `slots`, `quant`, `ctx`,
+`flags` and `hfRevision` appear only when set, with `flags` as the full token
+array rather than DECLARED's count.
+
+The text table is built by `rowCells` and `formatScheduleRows` from
+`ROW_HEADERS`. It prints one header line, then one row per schedule. The
+columns are `ID`, `NODE`, `REL`, `MODE`, `KIND`, `DECLARED`, `EVERY`,
+`STATE`, `LAST_RUN` and `LAST_ERROR`. Each column is padded to its widest
+cell, columns are separated by two spaces, and trailing spaces are trimmed.
+`KIND` and `DECLARED` are as described in the section above. The remaining
+columns are:
+
+- `MODE`: `auto`, `text` or `vision`, with `auto` the default.
+- `EVERY`: the stored `intervalSeconds` as plain integer seconds, not the
+  duration typed. `--every 6h` reads `21600` and `1d` reads `86400`.
+- `STATE`: `enabled` or `disabled`.
+- `LAST_RUN`: the stored `lastRunAt` timestamp, or `-` before the first run.
+- `LAST_ERROR`: the full `lastError`, or `-`.
+
+`parseDurationSeconds`, called from `planAddArgs`, gives `EVERY` its value.
+`--every` takes a positive integer with an optional lowercase `s`, `m`, `h` or
+`d` suffix; with no suffix it is seconds. Anything else, including `0`, a
+decimal, an uppercase suffix or `6hr`, refuses with
+`bench schedule add: invalid --every: <value>`. The router's
+`benchScheduleAdd` input schema then bounds the interval to 60 seconds through
+30 days (`2592000` seconds), before the store is touched; the store schema
+carries the same bounds. A value outside that range passes the CLI parse, but
+the control plane refuses it with `bench schedule add: ` followed by the
+schema's message, a Zod `Too small` message naming 60 or a `Too big` message
+above the cap, and nothing is saved.
 
 ### Argument refusals for bench schedule add
 

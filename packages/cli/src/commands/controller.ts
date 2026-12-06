@@ -702,6 +702,18 @@ export function shadowedNodeRunLines(
   );
 }
 
+/** Part of #519: one `[iso] noderun file <file>: warning: <text>` line per invalid
+ *  NodeRun file, and none when the pass reported none. There is no dedupe: the
+ *  lines repeat on every pass while the file stays invalid. */
+export function invalidNodeRunLines(
+  invalid: readonly noderunStore.InvalidNodeRunFile[] | undefined,
+  iso: string,
+): string[] {
+  return (invalid ?? []).map(
+    (e) => `[${iso}] noderun file ${e.file}: warning: ${noderunStore.invalidNodeRunWarning(e)}`,
+  );
+}
+
 export async function runReconcilePass(
   workloadsDir: string,
   resolveNodeIdentity: (n: string) => string | null,
@@ -740,6 +752,9 @@ export async function runReconcilePass(
   // before the idle line, so a directory full of duplicates never looks clean.
   const shadowedIso = new Date().toISOString();
   for (const line of shadowedNodeRunLines(noderunResult.shadowed, shadowedIso)) {
+    process.stdout.write(`${line}\n`);
+  }
+  for (const line of invalidNodeRunLines(noderunResult.invalid, shadowedIso)) {
     process.stdout.write(`${line}\n`);
   }
   const nowMs = Date.now();

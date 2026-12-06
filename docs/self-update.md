@@ -297,6 +297,22 @@ a listed drop-in cannot be read. It also reads the files those drop-ins name in
 `EnvironmentFile=` settings, after every `Environment=` setting, and refuses
 when one of them leaves `LLAMACTL_ENGINE_SCOPE=off`; it skips a file it cannot
 read, like `agent install-systemd`.
+Before it reads one, it expands `%h`, `%u`, `%U`, `%t` and `%%` in the
+path, with `%i` and `%I` expanding to nothing since the agent unit is not a
+template, and refuses a path with any other specifier or one it cannot
+resolve, such as `%t` without `XDG_RUNTIME_DIR`. The script joins drop-in
+lines continued with a trailing backslash before it reads them, as systemd
+does. When `systemctl --user show` can read the unit, including on a fresh
+install, the first check also reads `systemctl --user show-environment` and
+refuses when the systemd user manager environment sets
+`LLAMACTL_ENGINE_SCOPE=off` (the last value wins) and no drop-in
+`Environment=` or `EnvironmentFile=` setting assigns it; the refusal names
+`systemctl --user unset-environment LLAMACTL_ENGINE_SCOPE` as the fix. An
+empty drop-in `Environment=` falls back to the manager value, and the script
+refuses when `systemctl --user show-environment` fails. Unlike
+`agent install-systemd`, it skips this read when `systemctl --user show`
+fails for the unit, and the re-check right before the unit write does not
+repeat it.
 A refusal at that second check leaves the node registered and the existing
 unit with its current KillMode. The second check fails closed: when a unit
 that was loaded at the first check can no longer be read from systemd, or
@@ -350,7 +366,10 @@ The fix it prints adds a `killmode.conf` drop-in with `KillMode=process` in
 `[Service]`, then `systemctl --user daemon-reload` before the next stop or
 restart, since restarting the unit first would kill the hosts. The probe reads
 only that directory: drop-ins under `/etc/systemd/user`, `user.control` and
-`/run` are not read, and backslash line continuations are not joined. It
+`/run` are not read. The probe joins backslash line continuations the way
+systemd does: a line ending in an odd number of backslashes continues on the
+next, and comment lines inside a continuation are dropped. This applies to
+the agent check as well. It
 reports nothing on non-Linux hosts, with `--skip=units`, or when neither the
 unit file nor a drop-in is installed there.
 
