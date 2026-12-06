@@ -126,6 +126,40 @@ describe("#521 tokenize payload diagnostics", () => {
     );
   });
 
+  test("names a custom tokenize path when the tokens array is missing", async () => {
+    const client = createTokenizeClient({
+      body: JSON.stringify({ error: "busy" }),
+      tokenizePath: "/extras/tokenize",
+    });
+
+    await expect(client.tokenize("x")).rejects.toThrow(
+      "tokenize at /extras/tokenize returned no tokens array",
+    );
+  });
+
+  test("names a custom tokenize path when a token record is malformed", async () => {
+    const client = createTokenizeClient({
+      body: JSON.stringify({ tokens: [{ id: "7", piece: "a" }] }),
+      tokenizePath: "/extras/tokenize",
+    });
+
+    await expect(client.tokenize("x")).rejects.toThrow(
+      'tokenize at /extras/tokenize returned token 0 with id "7" and piece "a"; each token needs a numeric id and a string piece',
+    );
+  });
+
+  test("names a custom tokenize path when the success body is not JSON", async () => {
+    const client = createTokenizeClient({
+      body: "<html>oops</html>",
+      contentType: "text/html",
+      tokenizePath: "/extras/tokenize",
+    });
+
+    await expect(client.tokenize("x")).rejects.toThrow(
+      /^tokenize at \/extras\/tokenize returned a non-JSON body: /,
+    );
+  });
+
   test("resolves valid token records unchanged", async () => {
     const client = createTokenizeClient({
       body: JSON.stringify({
