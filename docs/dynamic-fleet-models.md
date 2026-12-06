@@ -1722,6 +1722,24 @@ Coverage is `packages/cli/test/server-status-qualification.test.ts`,
 `packages/mcp/test/server-status-qualification-tool.test.ts` and
 `packages/remote/test/ops-chat-server-status-qualification.test.ts`.
 
+### Reading the qualification flag in keep-alive status
+
+Part of #522. `llamactl keep-alive status [--json]` reports whether the keep-alive supervisor is running and prints its last state snapshot. The supervisor flag comes from #518, PR #1434. Locally the command reads `keepAliveStatus` in `packages/core/src/keepAlive.ts`. With a node selected it calls the agent's `keepAliveStatus` procedure. If that remote call fails, it prints `keep-alive status: remote call to '<node>' failed: <message>` on stderr and exits 1.
+
+The stage source is `statusStageFlag` in `packages/cli/src/commands/keepAlive.ts`, which looks up the snapshot's `model` value, not `target`, in `catalogQualificationStages` (`packages/core/src/workloadRuntime.ts`). That map is the catalog stage, overlaid with qualification `applied` rows and then `pin` rows. The lookup uses the catalog and overrides file of the machine that runs the CLI, even when the status is read from another node. Only `experimental` and `degraded` are flagged.
+
+In text form, the first line is `keep-alive: running (pid=<pid>)` or `keep-alive: stopped`. Then one line per snapshot field, in the form `key=value`, indented two spaces. For a flagged rel, a `qualification=experimental` or `qualification=degraded` line, also indented two spaces, is printed right after the `model=` line.
+
+With `--json`, the status object carries `running`, `pid`, `verdict` and `state`. It adds `qualificationStage` only for a flagged rel, and leaves the original keys unchanged.
+
+Output stays byte-identical in both forms in these cases: any other stage (unstaged or `validated`), a `model` of `pending` or `unknown`, a snapshot with no model line, and no state file.
+
+The command exits 0 when the supervisor is running and 1 when it is stopped, in both forms. `-h` or `--help` prints usage and exits 0. Any other `--` flag prints `Unknown flag: <flag>` and exits 1. Positional arguments are ignored.
+
+The flag is a signal only: `experimental` is served only on an exact model pin, and `degraded` routes are ranked behind healthy routes. The flag never changes the supervisor, routing or the exit code.
+
+Coverage: `packages/cli/test/keep-alive-status-qualification.test.ts` and `packages/cli/test/keep-alive-cli.test.ts`.
+
 ### Arguments, output and refusals of embersynth promote-private
 
 Part of #522. `llamactl embersynth promote-private <rel> [--path <file>]` (`runPromotePrivate`,
@@ -2474,6 +2492,38 @@ MCP tool.
 
 Covered by
 `packages/remote/test/ops-chat-composite-apply-dry-run-qualification.test.ts`.
+
+### Qualification flag in the MCP workload.delete dry-run preview
+
+`llamactl.workload.delete` (`packages/mcp/src/tools/mutations.ts`, Part of
+#518) is the MCP delete tool for a single persisted workload manifest. With
+`dryRun` set it returns the dry-run result fields — `found`, `kind`, `node`,
+`rel` and a `message` — and deletes nothing.
+
+The flag keys off the rel the manifest itself names, exactly the rel
+`workload.list` keys off: a ModelRun's `spec.target.value`, or a ModelHost's
+first `hostedModels` rel (its projected first hosted rel). That rel is matched
+exactly against the stage map, so a ModelRun that targets an alias carries the
+alias string and is not flagged, the same as `workload.list`.
+
+The stage comes from `catalogQualificationStages`
+(`packages/core/src/workloadRuntime.ts`), built from `envMod.resolveEnv()`:
+the catalog row's stage first, then every `applied` row, then every `pin` row,
+so `pin` rows win; `freeze` rows do not change the stage.
+
+`qualificationStage` is added to the dry-run result only when that stage is
+`experimental` or `degraded`. Any other stage, an unmapped rel, and a missing
+manifest all keep the plain base shape. `message` is unchanged, and so is the
+audit row.
+
+An `experimental` rel is served only on an exact model pin, and a `degraded`
+one is served but ranked behind healthy routes. The key is a signal for the
+consumer only: it never changes routing or what the wet delete does, and the
+wet run and the path-traversal guard are untouched. The Ops Chat
+`llamactl.workload.delete` preview carries no rel and no flag.
+
+Covered by
+`packages/mcp/test/workload-delete-dry-run-qualification-tool.test.ts`.
 
 ### Reading `llamactl apply -f` output for a z13 template
 
@@ -3897,6 +3947,65 @@ argument '4096'`. Quote the list instead: `--flags="--ctx-size 4096 -fa"`.
 `--kind=`, refuses with `--kind must be one of preset, suite` (`validateKind`).
 
 Coverage: `packages/cli/test/bench-schedule-add-argv.test.ts`.
+
+### Output and plan refusals of bench schedule add
+
+Part of #522. `llamactl bench schedule add` scans the argv with
+`parseAddArgs` left to right (`runAdd`,
+`packages/cli/src/commands/bench-schedule.ts`). A `-h` or `--help` token
+prints the usage on stdout and exits 0 unless an earlier token was already
+refused. Help wins over every planner refusal, so
+`llamactl bench schedule add --help` with no id exits 0. The `--context`
+and `--cluster-config` refusals still run first, because those global-flag
+refusals happen before add parses its own arguments (see the list section
+above).
+
+After the argv parses, `planAddArgs` checks the plan and the first failure
+wins, in this order: `bench schedule add: id is required`,
+`bench schedule add: --node is required`, `bench schedule add: --rel is
+required`, `bench schedule add: --every is required`, then
+`invalid --every: <value>` when the duration does not parse, then
+`bench schedule add: --mode must be one of auto, text, vision`, then the
+`--kind` check, then `--suite is required when kind is 'suite'` or
+`--suite is only valid when kind is 'suite'`, then the `--engine` checks,
+then the slots, quant/ctx, flags and hf-revision checks from the
+declared-field sections above. Each refusal prints
+`bench schedule add: <message>` on stderr and exits 1; the control plane is
+never called and nothing is saved. `--node` (or `-n`) is the global flag,
+and its value is stored as the schedule's node without being checked
+against the config.
+
+`resolveCaller` builds an in-process router caller
+(`packages/cli/src/commands/bench-schedule.ts`) rather than dialing a node
+agent, so add writes the `bench-schedules.yaml` of the host running the
+CLI, or `LLAMACTL_BENCH_SCHEDULES` when that environment variable is set.
+The router's `benchScheduleAdd` input schema
+(`packages/remote/src/router.ts`) checks again: the interval must be 60
+seconds to 30 days; `--suite` and `--engine` must match
+`^[a-z0-9][a-z0-9._-]*$`; the quant label is at most 64 characters; and
+`--flags` is at most 256 tokens. A schema refusal prints `bench schedule
+add: ` plus the Zod issue messages joined with `; ` (`describeCallerError`),
+and any other control-plane error prints its message. A duplicate id
+refuses as `bench schedule add: schedule with id '<id>' already exists`
+(`addSchedule`, `packages/remote/src/bench/schedule.ts`), and the store is
+unchanged. In every such case nothing is saved.
+
+Success prints `added <id>` on stdout and exits 0. The row is appended
+with `enabled: true`, mode `auto` unless `--mode` is given, and `lastRunAt`
+and `lastError` null.
+
+Neither the CLI nor the router checks `--suite` against `perf-quick` and
+`perf-full`, so `--suite perf-bogus` is saved. At each fire the suite
+runner (`createPerfBenchSuiteRunner`,
+`packages/cli/src/commands/bench-schedule.ts`) runs the engine and
+declared-field checks, then `resolvePerfSuite`, before any endpoint work.
+`resolvePerfSuite` throws `unknown perf suite '<suite>' (known: perf-quick, perf-full)`
+(`packages/eval/src/perf/suites.ts`), and `runWithOutcome`
+(`packages/remote/src/bench/scheduleLoop.ts`) stores that text in the
+schedule's `lastError`. Use `bench schedule rm` and add again with a valid
+preset.
+
+Coverage: `packages/cli/test/bench-schedule.test.ts`.
 
 ### Removing and pausing a suite schedule
 

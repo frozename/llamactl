@@ -138,6 +138,8 @@ The MCP and Ops Chat tool `llamactl.residency.applyProfile` uses `managed: true`
 
 The MCP `llamactl.residency.status` and `llamactl.residency.plan` tools also take an optional `managed: true`, which sends the read to the named authenticated agent resolved through kubeconfig, so the status carries the owner's `managed` section and the plan previews the owner-scoped switch. Without it, both tools answer from the MCP server's own process. A node that is not a pinned authenticated agent, or that cannot be reached, returns `isError` with `{ reason: "ManagedOwnerUnavailable", node, detail }`, where `detail` is the underlying error message. Neither read mutates anything or wakes a model.
 
+The MCP `llamactl.residency.profiles` tool takes the same optional `managed: true`: it lists the profiles declared on the owner's own ModelRun and ModelHost manifests, the `to` targets that `llamactl.residency.plan` and `llamactl.residency.applyProfile` accept with `managed: true`, and refuses an unpinned or unreachable node with the same `ManagedOwnerUnavailable` result. Without it, the tool reads the MCP server's own manifests. It never reads the residency store, starts or stops a workload, or wakes a model.
+
 Capture the current runtime binding from an authenticated managed owner with
 `llamactl residency status --node <name> --json --include-generations`.
 The opt-in response includes `nativeGenerationsObservedAtMs` and

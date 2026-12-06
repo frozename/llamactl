@@ -21,6 +21,11 @@ not merely beside the path a manifest names. A missing, non-regular or
 non-executable `osmos-serve` is refused at `validateSpec`, before the manifest is
 saved or a prior host is reaped.
 
+`osmos-api` itself must be an executable regular file, with any symlink followed:
+a directory or a non-executable file is refused at `validateSpec`, before the
+manifest is saved or a prior host is reaped. It is checked before its
+`osmos-serve` sibling.
+
 ## Model and identity
 
 - Exactly one hosted model, and its `rel` must name a `.gguf` file.
@@ -30,6 +35,10 @@ saved or a prior host is reaped.
   that walks out with `..`, is refused at `validateSpec` — before the manifest is
   saved or a prior host is reaped — and the file's existence is checked again at
   launch.
+- A missing model file, or a `rel` that names anything other than a regular file
+  (symlinks followed), is refused by the launch preflight before the manifest is
+  saved or a prior host is reaped, and again at launch before `osmos.json` is
+  written.
 - The pack is the `rel` basename without `.gguf`, and it must be 1-63 bytes.
 - osmos-api advertises the model as `osmos-<pack>`. The readiness probe folds
   that id back to `<pack>.gguf`, which is the hosted `rel` basename, so the
@@ -160,6 +169,14 @@ a symlinked config yields no observation rather than an escaped read. The adapte
 always replaces `osmos.json` through a same-directory temp file and a rename, so
 the config it wrote has exactly one link: a hard-linked config, one with more than
 one link, yields no observation either, and the HTTP slots fallback applies.
+
+The reader also refuses a config osmos-api would not boot from, so it never
+describes a server that cannot be running: an unknown or mistyped key, a missing
+`pack`, `model` or `max_context`, a `pack` over 63 bytes, a `model`, `picks`,
+`drafter` or `overlay` path that is empty or 4096 bytes or longer, a
+non-positive `budget_gib` or `drafted_budget_gib`, or a config file of 1 MiB or
+more yields no observation, and the HTTP slots fallback applies. A symlinked
+workload directory or `.osmos` yields no observation either.
 
 ## Example manifest
 
