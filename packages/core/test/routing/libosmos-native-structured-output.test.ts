@@ -181,7 +181,7 @@ describe("libosmos native structured output", () => {
     expect(features(body).structuredOutput).toBe(false);
   });
 
-  test("G7: output_config without a format, and non-record or text formats, do not require structured output", () => {
+  test("G7: output_config without a format, and non-record, typeless, non-string-type or text formats, do not require structured output", () => {
     const bodies: Record<string, unknown>[] = [
       { ...base, output_config: { effort: "high" } },
       { ...base, output_config: { format: null } },
@@ -189,6 +189,8 @@ describe("libosmos native structured output", () => {
       { ...base, output_format: null },
       { ...base, output_format: "json_schema" },
       { ...base, output_config: { format: { type: "text" } } },
+      { ...base, output_config: { format: {} } },
+      { ...base, output_format: { type: 1 } },
     ];
 
     for (const body of bodies) {
