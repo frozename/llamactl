@@ -83,12 +83,12 @@ import { z } from "zod";
 
 import type { CompositeApplyEvent } from "./composite/types.js";
 import type { ManagedStopProof } from "./residency/admission-authority.js";
+import type { createInferenceHoldRecovery } from "./residency/inference-hold-recovery.js";
 import type {
   CommitLaunchReadiness,
   ManagedApplyBudget,
   ManagedLaunchAdmission,
 } from "./residency/managed-launch-admission.js";
-import type { createInferenceHoldRecovery } from "./residency/inference-hold-recovery.js";
 import type { IdleProfileWindow, OwnerAdmissionPause } from "./residency/owner-activity.js";
 import type { ApplyReservedProfile } from "./residency/owner-reserved-profile.js";
 import type { Release, RequestAdmission } from "./residency/request-admission.js";

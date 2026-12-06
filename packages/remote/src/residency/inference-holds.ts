@@ -1,7 +1,7 @@
+import type { GenerationRecord } from "@llamactl/core/residency/generation-evidence";
+
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-
-import type { GenerationRecord } from "@llamactl/core/residency/generation-evidence";
 
 import {
   RESIDENCY_INFERENCE_HOLD_SCHEMA_VERSION,
@@ -186,15 +186,19 @@ function ensureAuditTable(db: Database): void {
   }
 }
 
-// These holds have no expiry. Only the original receipt can settle a dial
-// with confirmed completion; a new mount must treat prior holds as unresolved.
-export function createDurableInferenceHolds(opts: {
+type DurableInferenceHoldOptions = {
   path: string;
   verifyJournal: () => string | undefined;
-}): InferenceHolds & { initialize(): boolean } {
-  const incarnation = randomUUID();
-  let initialized = false;
-  const withJournal = <T>(use: (db: Database) => T): T | undefined => {
+};
+
+type JournalState = { initialized: boolean };
+type JournalAccess = <T>(use: (db: Database) => T) => T | undefined;
+
+function createJournalAccess(
+  opts: DurableInferenceHoldOptions,
+  state: JournalState,
+): JournalAccess {
+  return <T>(use: (db: Database) => T): T | undefined => {
     let db: Database | undefined;
     try {
       if (opts.verifyJournal() !== undefined) return undefined;
@@ -202,9 +206,9 @@ export function createDurableInferenceHolds(opts: {
       db.run(`PRAGMA busy_timeout = ${String(RESIDENCY_LEASE_AUDIT_BUSY_TIMEOUT_MS)}`);
       db.run("PRAGMA synchronous = FULL");
       if (opts.verifyJournal() !== undefined) return undefined;
-      if (!initialized && schemaVersion(db) === 1) upgradeSchema(db);
+      if (!state.initialized && schemaVersion(db) === 1) upgradeSchema(db);
       if (schemaVersion(db) !== RESIDENCY_INFERENCE_HOLD_SCHEMA_VERSION) return undefined;
-      initialized = true;
+      state.initialized = true;
       const result = use(db);
       return opts.verifyJournal() === undefined ? result : undefined;
     } catch {
@@ -213,158 +217,208 @@ export function createDurableInferenceHolds(opts: {
       db?.close();
     }
   };
+}
 
+function initializeDurableHolds(withJournal: JournalAccess): boolean {
+  return (
+    withJournal((db) => {
+      db.query("SELECT hold_id FROM inference_holds LIMIT 0").all();
+      ensureHoldColumns(db);
+      ensureAuditTable(db);
+      return true;
+    }) === true
+  );
+}
+
+function beginDurableHold(
+  withJournal: JournalAccess,
+  incarnation: string,
+  workload: string,
+  group: string | undefined,
+  engineGeneration: GenerationRecord | undefined,
+): InferenceHoldReceipt | undefined {
+  if (workload.trim().length === 0) return undefined;
+  const id = randomUUID();
+  const createdAtMs = Date.now();
+  const inserted = withJournal((db) => {
+    ensureHoldColumns(db);
+    return (
+      db.run(
+        `INSERT INTO inference_holds (
+           hold_id, workload, incarnation, group_name, engine_pid, engine_birth_id,
+           engine_start_time_ms, engine_executable, engine_process_group_id,
+           engine_process_group_scope, created_at_ms
+         )
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
+           SELECT 1 FROM inference_holds WHERE workload = ? AND incarnation != ?
+         )`,
+        [
+          id,
+          workload,
+          incarnation,
+          group ?? null,
+          engineGeneration?.pid ?? null,
+          engineGeneration?.birthId ?? null,
+          engineGeneration?.startTimeMs ?? null,
+          engineGeneration?.executable ?? null,
+          engineGeneration?.processGroupId ?? null,
+          engineGeneration?.processGroupScope ?? null,
+          createdAtMs,
+          workload,
+          incarnation,
+        ],
+      ).changes === 1
+    );
+  });
+  if (inserted !== true) return undefined;
   return {
-    initialize: () =>
-      withJournal((db) => {
-        db.query("SELECT hold_id FROM inference_holds LIMIT 0").all();
-        ensureHoldColumns(db);
-        ensureAuditTable(db);
-        return true;
-      }) === true,
-    begin(workload, group, engineGeneration): InferenceHoldReceipt | undefined {
-      if (workload.trim().length === 0) return undefined;
-      const id = randomUUID();
-      const createdAtMs = Date.now();
-      const inserted = withJournal((db) => {
-        ensureHoldColumns(db);
-        return (
+    holdId: id,
+    confirmCompletion: () =>
+      withJournal(
+        (db) =>
           db.run(
-            `INSERT INTO inference_holds (
-               hold_id, workload, incarnation, group_name, engine_pid, engine_birth_id,
-               engine_start_time_ms, engine_executable, engine_process_group_id,
-               engine_process_group_scope, created_at_ms
-             )
-             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
-               SELECT 1 FROM inference_holds WHERE workload = ? AND incarnation != ?
-             )`,
-            [
-              id,
-              workload,
-              incarnation,
-              group ?? null,
-              engineGeneration?.pid ?? null,
-              engineGeneration?.birthId ?? null,
-              engineGeneration?.startTimeMs ?? null,
-              engineGeneration?.executable ?? null,
-              engineGeneration?.processGroupId ?? null,
-              engineGeneration?.processGroupScope ?? null,
-              createdAtMs,
-              workload,
-              incarnation,
-            ],
-          ).changes === 1
-        );
-      });
-      if (inserted !== true) return undefined;
-      return {
-        holdId: id,
-        confirmCompletion: () =>
-          withJournal(
-            (db) =>
-              db.run(
-                "DELETE FROM inference_holds WHERE hold_id = ? AND workload = ? AND incarnation = ?",
-                [id, workload, incarnation],
-              ).changes === 1,
-          ) === true,
-      };
-    },
-    recordedGenerations(workload): readonly GenerationRecord[] | undefined {
-      if (workload.trim().length === 0) return undefined;
-      return withJournal((db) => {
-        ensureHoldColumns(db);
-        const records = holdRecords(readHoldRows(db, workload));
-        if (records.length === 0 || records.some((row) => row.generation === undefined)) {
-          return undefined;
-        }
-        return [
-          ...new Map(
-            records.map((row) => [JSON.stringify(row.generation), row.generation]),
-          ).values(),
-        ].filter((generation): generation is GenerationRecord => generation !== undefined);
-      });
-    },
-    recordedHolds(workload): readonly InferenceHoldRecord[] | undefined {
-      if (workload.trim().length === 0) return undefined;
-      return withJournal((db) => {
-        ensureHoldColumns(db);
-        const rows = readHoldRows(db, workload);
-        return rows.length === 0 ? undefined : holdRecords(rows);
-      });
-    },
-    resolvePrior(workload, reason, input): InferenceHoldResolution | undefined {
-      if (workload.trim().length === 0 || reason.trim().length === 0) return undefined;
-      const settledCurrent = new Set(
-        (input?.currentIncarnationHoldIds ?? []).filter((id) => id.length > 0),
+            "DELETE FROM inference_holds WHERE hold_id = ? AND workload = ? AND incarnation = ?",
+            [id, workload, incarnation],
+          ).changes === 1,
+      ) === true,
+  };
+}
+
+function recordedDurableGenerations(
+  withJournal: JournalAccess,
+  workload: string,
+): readonly GenerationRecord[] | undefined {
+  if (workload.trim().length === 0) return undefined;
+  return withJournal((db) => {
+    ensureHoldColumns(db);
+    const records = holdRecords(readHoldRows(db, workload));
+    if (records.length === 0 || records.some((row) => row.generation === undefined)) {
+      return undefined;
+    }
+    return [
+      ...new Map(records.map((row) => [JSON.stringify(row.generation), row.generation])).values(),
+    ].filter((generation): generation is GenerationRecord => generation !== undefined);
+  });
+}
+
+function recordedDurableHolds(
+  withJournal: JournalAccess,
+  workload: string,
+): readonly InferenceHoldRecord[] | undefined {
+  if (workload.trim().length === 0) return undefined;
+  return withJournal((db) => {
+    ensureHoldColumns(db);
+    const rows = readHoldRows(db, workload);
+    return rows.length === 0 ? undefined : holdRecords(rows);
+  });
+}
+
+function resolvePriorDurableHold(
+  withJournal: JournalAccess,
+  incarnation: string,
+  workload: string,
+  reason: string,
+  input: InferenceHoldResolutionInput | undefined,
+): InferenceHoldResolution | undefined {
+  if (workload.trim().length === 0 || reason.trim().length === 0) return undefined;
+  const settledCurrent = new Set(
+    (input?.currentIncarnationHoldIds ?? []).filter((id) => id.length > 0),
+  );
+  return withJournal((db) => {
+    ensureHoldColumns(db);
+    ensureAuditTable(db);
+    let resolution: InferenceHoldResolution | undefined;
+    db.transaction(() => {
+      const rows = readHoldRows(db, workload).filter(
+        (row) => row.incarnation !== incarnation || settledCurrent.has(row.hold_id),
       );
-      return withJournal((db) => {
-        ensureHoldColumns(db);
-        ensureAuditTable(db);
-        let resolution: InferenceHoldResolution | undefined;
-        db.transaction(() => {
-          const rows = readHoldRows(db, workload).filter(
-            (row) => row.incarnation !== incarnation || settledCurrent.has(row.hold_id),
-          );
-          let deleted = 0;
-          const deletedHoldIds: string[] = [];
-          for (const row of rows) {
-            const changes = db.run("DELETE FROM inference_holds WHERE hold_id = ?", [
-              row.hold_id,
-            ]).changes;
-            deleted += changes;
-            if (changes === 1) deletedHoldIds.push(row.hold_id);
-          }
-          const detail = JSON.stringify({
-            deletedRows: rows.map((row) => ({
-              hold_id: row.hold_id,
-              incarnation: row.incarnation,
-              engine_pid: row.engine_pid,
-              birth_id: row.engine_birth_id,
-              start_time: row.engine_start_time_ms,
-            })),
-            resolvingIncarnation: incarnation,
-            verification: input?.verification ?? null,
-          });
-          db.run(
-            `INSERT INTO inference_hold_audit (workload, scope, reason, deleted, created_at_ms, detail)
-             VALUES (?, 'prior', ?, ?, ?, ?)`,
-            [workload, reason, deleted, Date.now(), detail],
-          );
-          const row = db.query<{ seq: number }, []>("SELECT last_insert_rowid() AS seq").get();
-          resolution = { deleted, auditSeq: row?.seq ?? 0, deletedHoldIds };
-        }).immediate();
-        return resolution;
+      let deleted = 0;
+      const deletedHoldIds: string[] = [];
+      for (const row of rows) {
+        const changes = db.run("DELETE FROM inference_holds WHERE hold_id = ?", [
+          row.hold_id,
+        ]).changes;
+        deleted += changes;
+        if (changes === 1) deletedHoldIds.push(row.hold_id);
+      }
+      const detail = JSON.stringify({
+        deletedRows: rows.map((row) => ({
+          hold_id: row.hold_id,
+          incarnation: row.incarnation,
+          engine_pid: row.engine_pid,
+          birth_id: row.engine_birth_id,
+          start_time: row.engine_start_time_ms,
+        })),
+        resolvingIncarnation: incarnation,
+        verification: input?.verification ?? null,
       });
-    },
-    allClear: (group) =>
-      withJournal((db) => {
-        if (group === undefined) {
-          return db.query("SELECT 1 FROM inference_holds LIMIT 1").get() === null;
-        }
-        return (
-          db
-            .query<
-              { one: number },
-              [string]
-            >("SELECT 1 AS one FROM inference_holds WHERE group_name = ? OR group_name IS NULL LIMIT 1")
-            .get(group) === null
-        );
-      }) === true,
-    state(workload): InferenceHoldState {
-      if (workload.trim().length === 0) return "unknown";
+      db.run(
+        `INSERT INTO inference_hold_audit (workload, scope, reason, deleted, created_at_ms, detail)
+         VALUES (?, 'prior', ?, ?, ?, ?)`,
+        [workload, reason, deleted, Date.now(), detail],
+      );
+      const row = db.query<{ seq: number }, []>("SELECT last_insert_rowid() AS seq").get();
+      resolution = { deleted, auditSeq: row?.seq ?? 0, deletedHoldIds };
+    }).immediate();
+    return resolution;
+  });
+}
+
+function durableHoldsAllClear(withJournal: JournalAccess, group: string | undefined): boolean {
+  return (
+    withJournal((db) => {
+      if (group === undefined) {
+        return db.query("SELECT 1 FROM inference_holds LIMIT 1").get() === null;
+      }
       return (
-        withJournal((db): InferenceHoldState => {
-          const result = db
-            .query<
-              { prior: number | null },
-              [string, string]
-            >("SELECT MAX(incarnation != ?) AS prior FROM inference_holds WHERE workload = ?")
-            .get(incarnation, workload);
-          if (result === null) return "unknown";
-          if (result.prior === null) return "clear";
-          return result.prior === 0 ? "current" : "prior";
-        }) ?? "unknown"
+        db
+          .query<
+            { one: number },
+            [string]
+          >("SELECT 1 AS one FROM inference_holds WHERE group_name = ? OR group_name IS NULL LIMIT 1")
+          .get(group) === null
       );
-    },
+    }) === true
+  );
+}
+
+function durableHoldState(
+  withJournal: JournalAccess,
+  incarnation: string,
+  workload: string,
+): InferenceHoldState {
+  if (workload.trim().length === 0) return "unknown";
+  return (
+    withJournal((db): InferenceHoldState => {
+      const result = db
+        .query<
+          { prior: number | null },
+          [string, string]
+        >("SELECT MAX(incarnation != ?) AS prior FROM inference_holds WHERE workload = ?")
+        .get(incarnation, workload);
+      if (result === null) return "unknown";
+      if (result.prior === null) return "clear";
+      return result.prior === 0 ? "current" : "prior";
+    }) ?? "unknown"
+  );
+}
+
+// These holds have no expiry. Only the original receipt can settle a dial
+// with confirmed completion; a new mount must treat prior holds as unresolved.
+export function createDurableInferenceHolds(opts: DurableInferenceHoldOptions): InferenceHolds & {
+  initialize(): boolean;
+} {
+  const incarnation = randomUUID();
+  const withJournal = createJournalAccess(opts, { initialized: false });
+  return {
+    initialize: () => initializeDurableHolds(withJournal),
+    begin: (workload, group, engineGeneration) =>
+      beginDurableHold(withJournal, incarnation, workload, group, engineGeneration),
+    recordedGenerations: (workload) => recordedDurableGenerations(withJournal, workload),
+    recordedHolds: (workload) => recordedDurableHolds(withJournal, workload),
+    resolvePrior: (workload, reason, input) =>
+      resolvePriorDurableHold(withJournal, incarnation, workload, reason, input),
+    allClear: (group) => durableHoldsAllClear(withJournal, group),
+    state: (workload) => durableHoldState(withJournal, incarnation, workload),
   };
 }

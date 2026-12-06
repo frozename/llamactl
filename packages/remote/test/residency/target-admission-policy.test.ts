@@ -30,8 +30,8 @@ import { join } from "node:path";
 import type { InferenceHolds, InferenceHoldState } from "../../src/residency/inference-holds.js";
 
 import { openAdmissionStore } from "../../src/residency/admission-store.js";
-import { readManagedProfileSelection } from "../../src/residency/managed-profile-selection.js";
 import { createInferenceHoldRecovery } from "../../src/residency/inference-hold-recovery.js";
+import { readManagedProfileSelection } from "../../src/residency/managed-profile-selection.js";
 import { createOwnerAdmission } from "../../src/residency/owner-admission.js";
 import { openLocalAdmissionRuntime } from "../../src/residency/process-generation.js";
 import { openResidencyOperationStore } from "../../src/residency/store.js";

@@ -46,7 +46,6 @@ import type {
   ValidateParkedCredit,
 } from "./admission-authority.js";
 import type { NativeWakeLimits } from "./admission-store.js";
-import { evidenceForInferenceHoldGenerations } from "./inference-hold-recovery.js";
 import type { InferenceHoldRecord, InferenceHolds, InferenceHoldState } from "./inference-holds.js";
 
 import { existsSync, lstatSync, mkdirSync, readFileSync, statSync } from "../safe-fs.js";
@@ -67,6 +66,7 @@ import { saveModelHost } from "../workload/modelhost-store.js";
 import { loadNodeRunByName, nodeRunPath } from "../workload/noderun-store.js";
 import { ModelRunSchema } from "../workload/schema.js";
 import { defaultWorkloadsDir, loadWorkloadByNameAny, workloadPath } from "../workload/store.js";
+import { evidenceForInferenceHoldGenerations } from "./inference-hold-recovery.js";
 import {
   type CalibratableLaunch,
   deriveManagedLaunchCalibrationKey,
@@ -945,7 +945,7 @@ function inferenceEngineGeneration(
   resolved: ReturnType<typeof resolveEnv>,
   authority: AdmissionAuthority,
   workload: string,
-) {
+): GenerationRecord | undefined {
   if (opts.verifyJournalPair?.() !== undefined || !authority.isOperational()) return undefined;
   const route = readDesired(() => listWorkloadRoutes(resolved, workload))?.[0];
   if (route === undefined) return undefined;
@@ -1320,6 +1320,25 @@ function readNativeWakeLimits(
   return "refusal" in measured ? undefined : measured;
 }
 
+async function openManagedAdmissionRuntime(
+  opts: NodeManagedAdmissionOptions,
+  resolved: ReturnType<typeof resolveEnv>,
+  runtimeDir: string,
+  budgetGiB: () => number | undefined,
+): Promise<LocalAdmissionRuntime> {
+  mkdirSync(runtimeDir, { recursive: true });
+  return await openLocalAdmissionRuntime({
+    storePath: managedAdmissionStorePath(runtimeDir),
+    requireExisting: opts.requireExistingStore,
+    budgetGiB,
+    readPidFile: (name) => readManagedRuntimePid(resolved, name),
+    nativeAllocationFence: {
+      verifyOwner: () => opts.verifyJournalPair?.() === undefined,
+      validateParkedCredit: opts.validateParkedCredit,
+    },
+  });
+}
+
 export async function openNodeManagedAdmission(
   opts: NodeManagedAdmissionOptions,
 ): Promise<NodeManagedAdmission> {
@@ -1340,17 +1359,7 @@ export async function openNodeManagedAdmission(
     auditCapacity(opts, "reservation", measured);
     return "refusal" in measured ? undefined : measured.ledgerCeilingGiB;
   };
-  mkdirSync(runtimeDir, { recursive: true });
-  const runtime = await openLocalAdmissionRuntime({
-    storePath: managedAdmissionStorePath(runtimeDir),
-    requireExisting: opts.requireExistingStore,
-    budgetGiB,
-    readPidFile: (name) => readManagedRuntimePid(resolved, name),
-    nativeAllocationFence: {
-      verifyOwner: () => opts.verifyJournalPair?.() === undefined,
-      validateParkedCredit: opts.validateParkedCredit,
-    },
-  });
+  const runtime = await openManagedAdmissionRuntime(opts, resolved, runtimeDir, budgetGiB);
   const { authority } = runtime;
   const physical = measure && ownerPhysicalPolicy(opts, measure, authority);
   const runOwnedLifecycle = <T>(run: () => T): T =>

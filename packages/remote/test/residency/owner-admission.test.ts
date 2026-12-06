@@ -9,29 +9,27 @@ import {
   getResidencyLeaseRegistry,
   setResidencyLeaseRegistry,
 } from "@llamactl/core/residency/leases";
-import { expect, test } from "bun:test";
-
 import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { envForTemp, makeTempRuntime } from "../../../core/test/helpers.js";
+import { currentWorkerRpcHost } from "../../src/inference/procedures.js";
+import {
+  createInferenceHoldRecovery,
+  evidenceForInferenceHoldGenerations,
+} from "../../src/residency/inference-hold-recovery.js";
 import {
   createDurableInferenceHolds,
   type InferenceHoldReceipt,
   type InferenceHolds,
 } from "../../src/residency/inference-holds.js";
-import {
-  createInferenceHoldRecovery,
-  evidenceForInferenceHoldGenerations,
-} from "../../src/residency/inference-hold-recovery.js";
-
-import { envForTemp, makeTempRuntime } from "../../../core/test/helpers.js";
-import { currentWorkerRpcHost } from "../../src/inference/procedures.js";
 import { createOmlxOwnerFetch } from "../../src/residency/omlx-owner-http.js";
-import { router } from "../../src/router.js";
 import { createOwnerAdmission } from "../../src/residency/owner-admission.js";
 import { openResidencyOperationStore } from "../../src/residency/store.js";
+import { router } from "../../src/router.js";
 import { startAgentServer } from "../../src/server/serve.js";
 
 const group = (
@@ -323,11 +321,27 @@ function dispatch(
   };
 }
 
+type EventTargetPrototypeMethods = {
+  addEventListener: EventTarget["addEventListener"];
+  removeEventListener: EventTarget["removeEventListener"];
+};
+
+async function rejectionOf(promise: Promise<unknown> | undefined): Promise<unknown> {
+  if (promise === undefined) throw new Error("expected a promise");
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+  throw new Error("expected rejection");
+}
+
 async function withAbortListenerCount<T>(
   run: (activeListeners: () => number) => Promise<T>,
 ): Promise<T> {
-  const originalAdd = EventTarget.prototype.addEventListener;
-  const originalRemove = EventTarget.prototype.removeEventListener;
+  const prototypeMethods: EventTargetPrototypeMethods = EventTarget.prototype;
+  const originalAdd = prototypeMethods.addEventListener;
+  const originalRemove = prototypeMethods.removeEventListener;
   let activeAbortListeners = 0;
   EventTarget.prototype.addEventListener = function (
     this: EventTarget,
@@ -337,7 +351,7 @@ async function withAbortListenerCount<T>(
   ): void {
     if (this instanceof AbortSignal && type === "abort") activeAbortListeners++;
     originalAdd.call(this, type, listener, options);
-  } as typeof EventTarget.prototype.addEventListener;
+  };
   EventTarget.prototype.removeEventListener = function (
     this: EventTarget,
     type: string,
@@ -346,7 +360,7 @@ async function withAbortListenerCount<T>(
   ): void {
     if (this instanceof AbortSignal && type === "abort") activeAbortListeners--;
     originalRemove.call(this, type, listener, options);
-  } as typeof EventTarget.prototype.removeEventListener;
+  };
   try {
     return await run(() => activeAbortListeners);
   } finally {
@@ -402,7 +416,7 @@ test.each(["validation", "acquire", "generation"])(
       await withAbortListenerCount(async (activeListeners) => {
         const baseline = activeListeners();
         let dials = 0;
-        await expect(
+        const rejection = await rejectionOf(
           owner.forward(
             dispatch(
               18200,
@@ -413,7 +427,10 @@ test.each(["validation", "acquire", "generation"])(
               { workload: "granite" },
             ),
           ),
-        ).rejects.toThrow("pre-dial verification failed");
+        );
+        expect(rejection instanceof Error ? rejection.message : undefined).toBe(
+          "pre-dial verification failed",
+        );
         expect(calls).toEqual(
           failure === "validation"
             ? ["validate"]
@@ -1180,6 +1197,8 @@ test("an agent refuses a private selector without configured execution admission
   }
 });
 
+type LateRecoveryRef = { current?: ReturnType<typeof createInferenceHoldRecovery> };
+
 type RecoveryTestHolds = {
   begin(workload: string): InferenceHoldReceipt | undefined;
   state(workload: string): "clear" | "current" | "prior" | "unknown";
@@ -1199,7 +1218,10 @@ function recoveryHolds(): RecoveryTestHolds {
     begin: () => ({ holdId: "hold-recovery", confirmCompletion: () => false }),
     state: () => "prior",
     recordedGenerations: () => [{ pid: 4242, birthId: "darwin:1:0" }],
-    resolvePrior(workload, reason) {
+    resolvePrior(
+      workload,
+      reason,
+    ): { deleted: number; auditSeq: number; deletedHoldIds: string[] } | undefined {
       calls.push([workload, reason]);
       return { deleted: 1, auditSeq: 7, deletedHoldIds: ["hold-recovery"] };
     },
@@ -1218,7 +1240,7 @@ function durableHoldsFixture(): {
   return {
     path,
     holds: createDurableInferenceHolds({ path, verifyJournal: () => undefined }),
-    cleanup: () => {
+    cleanup: (): void => {
       rmSync(directory, { recursive: true, force: true });
     },
   };
@@ -1294,25 +1316,27 @@ test("the agent procedure delegates confirmed hold resolution to the installed r
       calls.push(input);
       return Promise.resolve(payload);
     },
-    verify: () => Promise.resolve(false),
-    handleFenced: () => undefined,
+    verify: (): Promise<boolean> => Promise.resolve(false),
+    handleFenced: (): void => undefined,
   };
   const caller = router.createCaller({ inferenceHoldRecovery: recovery });
-  await expect(
-    caller.residencyResolveInferenceHold({
-      workload: "granite",
-      reason: "operator verified idle",
-      confirm: true,
-    }),
-  ).resolves.toBe(payload);
+  const resolved = await caller.residencyResolveInferenceHold({
+    workload: "granite",
+    reason: "operator verified idle",
+    confirm: true,
+  });
+  expect(resolved).toBe(payload);
   expect(calls).toEqual([{ workload: "granite", reason: "operator verified idle" }]);
-  await expect(
+  const missingRecovery = await rejectionOf(
     router.createCaller({}).residencyResolveInferenceHold({
       workload: "granite",
       reason: "operator verified idle",
       confirm: true,
     }),
-  ).rejects.toThrow("ManagedInferenceHoldRecoveryUnavailable");
+  );
+  expect(missingRecovery instanceof Error ? missingRecovery.message : undefined).toBe(
+    "ManagedInferenceHoldRecoveryUnavailable",
+  );
 });
 
 test("verified idle slots resolve a prior inference hold and unfence the group", async () => {
@@ -1492,9 +1516,10 @@ test("manual resolution releases and prunes exactly the settled holds it deletes
     expect(fixture.holds.state("kapitsa")).toBe("current");
     expect(leases.active("granite")).toHaveLength(0);
     expect(leases.active("kapitsa")).toHaveLength(1);
-    expect(owner.recoverySnapshot()[0]?.settledHolds).toEqual([
-      { workload: "kapitsa", holdId: expect.any(String) },
-    ]);
+    const settledHolds = owner.recoverySnapshot()[0]?.settledHolds;
+    expect(settledHolds).toHaveLength(1);
+    expect(settledHolds?.[0]?.workload).toBe("kapitsa");
+    expect(typeof settledHolds?.[0]?.holdId).toBe("string");
     const drain = leases.beginDrain("granite");
     expect(drain).toMatchObject({ ok: true });
     if (drain.ok) expect(leases.commitUnload(drain.token)).toEqual({ ok: true, revoked: [] });
@@ -1523,7 +1548,7 @@ test.each(["verify", "automatic"])(
     setResidencyLeaseRegistry(leases);
     const fixture = durableHoldsFixture();
     const fencedWorkloads: (string | undefined)[] = [];
-    let recovery!: ReturnType<typeof createInferenceHoldRecovery>;
+    const recoveryRef: LateRecoveryRef = {};
     const owner = createOwnerAdmission(
       [
         {
@@ -1535,11 +1560,11 @@ test.each(["verify", "automatic"])(
         inferenceHolds: fixture.holds,
         onFenced: (groupName, workload) => {
           fencedWorkloads.push(workload);
-          void recovery?.handleFenced(groupName, workload);
+          recoveryRef.current?.handleFenced(groupName, workload);
         },
       },
     );
-    recovery = createInferenceHoldRecovery(
+    const recovery = createInferenceHoldRecovery(
       fixture.holds,
       owner,
       {
@@ -1551,6 +1576,7 @@ test.each(["verify", "automatic"])(
         sleep: () => Promise.resolve(),
       },
     );
+    recoveryRef.current = recovery;
     try {
       const held = heldResponse();
       const response = await owner.forward(
@@ -1822,17 +1848,17 @@ test("inference-hold recovery refuses while the workload is in flight", async ()
 
 test("an opted-in group automatically unfences after consecutive verified idle reads", async () => {
   const holds = recoveryHolds();
-  let recovery!: ReturnType<typeof createInferenceHoldRecovery>;
+  const recoveryRef: LateRecoveryRef = {};
   const owner = createOwnerAdmission(
     [{ ...group(18200, 18210), autoUnfence: { idleReads: 3, intervalMs: 1 } }],
     {
       onFenced: (groupName, workload) => {
-        void recovery?.handleFenced(groupName, workload);
+        recoveryRef.current?.handleFenced(groupName, workload);
       },
     },
   );
   let reads = 0;
-  recovery = createInferenceHoldRecovery(
+  recoveryRef.current = createInferenceHoldRecovery(
     holds,
     owner,
     {
@@ -1860,17 +1886,17 @@ test("an opted-in group automatically unfences after consecutive verified idle r
 
 test("automatic unfence verifies every workload implicated in the group fence", async () => {
   const holds = recoveryHolds();
-  let recovery!: ReturnType<typeof createInferenceHoldRecovery>;
+  const recoveryRef: LateRecoveryRef = {};
   const owner = createOwnerAdmission(
     [{ ...group(18200, 18210), autoUnfence: { idleReads: 1, intervalMs: 1 } }],
     {
       onFenced: (groupName, workload) => {
-        void recovery?.handleFenced(groupName, workload);
+        recoveryRef.current?.handleFenced(groupName, workload);
       },
     },
   );
   const verified = new Set<string>();
-  recovery = createInferenceHoldRecovery(
+  recoveryRef.current = createInferenceHoldRecovery(
     holds,
     owner,
     {
@@ -1917,17 +1943,17 @@ test("automatic unfence leaves an engine without verifiable slot state fenced", 
   });
   const port = listener.port!;
   const holds = recoveryHolds();
-  let recovery!: ReturnType<typeof createInferenceHoldRecovery>;
+  const recoveryRef: LateRecoveryRef = {};
   const owner = createOwnerAdmission(
     [{ ...group(port, port + 1), autoUnfence: { idleReads: 1, intervalMs: 1 } }],
     {
       onFenced: (groupName, workload) => {
-        void recovery?.handleFenced(groupName, workload);
+        recoveryRef.current?.handleFenced(groupName, workload);
       },
     },
   );
   let slotReads = 0;
-  recovery = createInferenceHoldRecovery(
+  recoveryRef.current = createInferenceHoldRecovery(
     holds,
     owner,
     {

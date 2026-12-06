@@ -260,6 +260,38 @@ export function renderResidencyStatus(s: ResidencyRenderInput, nowMs: number = D
   return lines.join("\n") + "\n";
 }
 
+type ManagedRender = NonNullable<ResidencyRenderInput["managed"]>;
+type ManagedClaimRender = ManagedRender["claims"][number];
+type ManagedExecutionRender = NonNullable<ManagedRender["execution"]>[number];
+
+function managedClaimLine(claim: ManagedClaimRender): string {
+  const hold = claim.inferenceHold === undefined ? "" : `  inference hold ${claim.inferenceHold}`;
+  return `  ${claim.workload}  ${claim.state}  ${claim.allocationGiB.toFixed(1)} GiB${hold}`;
+}
+
+function managedExecutionWait(group: ManagedExecutionRender): string {
+  return typeof group.oldestQueuedWaitMs === "number" &&
+    Number.isFinite(group.oldestQueuedWaitMs) &&
+    group.oldestQueuedWaitMs >= 0
+    ? `  oldest ${formatMs(group.oldestQueuedWaitMs)}`
+    : "";
+}
+
+function managedExecutionFence(group: ManagedExecutionRender): string {
+  if (!group.fenced) return "";
+  return (
+    `  fenced ${group.fenceReason ?? "unknown"}` +
+    (group.fenceWorkload === undefined ? "" : `  workload ${group.fenceWorkload}`) +
+    (group.fenceDurationMs === undefined ? "" : `  duration ${String(group.fenceDurationMs)} ms`) +
+    (group.fenceBytesReceived === undefined ? "" : `  bytes ${String(group.fenceBytesReceived)}`)
+  );
+}
+
+function managedExecutionLine(group: ManagedExecutionRender): string {
+  // #284 (DF-11): show the owner's oldest queued wait per execution group, matching the Workloads console (Part of #284).
+  return `  ${group.group}  ${String(group.executing)} active  ${String(group.queued)} queued${managedExecutionWait(group)}${managedExecutionFence(group)}`;
+}
+
 function pushManagedLines(lines: string[], managed: ResidencyRenderInput["managed"]): void {
   if (managed === undefined) return;
   const { profile, budgetGiB, claims, execution } = managed;
@@ -268,32 +300,8 @@ function pushManagedLines(lines: string[], managed: ResidencyRenderInput["manage
   lines.push(
     `Managed:    ${managed.ownerNodeId} · ${selected} · ledger ${managed.ledger} · ${budget}`,
   );
-  for (const claim of claims) {
-    const hold = claim.inferenceHold === undefined ? "" : `  inference hold ${claim.inferenceHold}`;
-    lines.push(`  ${claim.workload}  ${claim.state}  ${claim.allocationGiB.toFixed(1)} GiB${hold}`);
-  }
-  for (const group of execution ?? []) {
-    // #284 (DF-11): show the owner's oldest queued wait per execution group, matching the Workloads console (Part of #284).
-    const wait =
-      typeof group.oldestQueuedWaitMs === "number" &&
-      Number.isFinite(group.oldestQueuedWaitMs) &&
-      group.oldestQueuedWaitMs >= 0
-        ? `  oldest ${formatMs(group.oldestQueuedWaitMs)}`
-        : "";
-    const fence = !group.fenced
-      ? ""
-      : `  fenced ${group.fenceReason ?? "unknown"}` +
-        (group.fenceWorkload === undefined ? "" : `  workload ${group.fenceWorkload}`) +
-        (group.fenceDurationMs === undefined
-          ? ""
-          : `  duration ${String(group.fenceDurationMs)} ms`) +
-        (group.fenceBytesReceived === undefined
-          ? ""
-          : `  bytes ${String(group.fenceBytesReceived)}`);
-    lines.push(
-      `  ${group.group}  ${String(group.executing)} active  ${String(group.queued)} queued${wait}${fence}`,
-    );
-  }
+  for (const claim of claims) lines.push(managedClaimLine(claim));
+  for (const group of execution ?? []) lines.push(managedExecutionLine(group));
 }
 
 function pushLifecycleLines(lines: string[], lifecycle: ResidencyRenderInput["lifecycle"]): void {
@@ -1758,14 +1766,11 @@ type ResolveInferenceHoldView = {
   error?: string;
 };
 
-async function runResidencyResolveInferenceHold(
-  args: string[],
-  deps: ResidencyDeps,
-): Promise<number> {
-  const parsed = parseForceUnloadArgs(args, "resolve-inference-hold");
-  if ("exit" in parsed) return parsed.exit;
-  const workload = parsed.workload ?? "";
-  const reason = (parsed.reason ?? "").trim();
+function resolveInferenceHoldInputExit(
+  parsed: ForceUnloadFlags,
+  workload: string,
+  reason: string,
+): number | undefined {
   if (workload === "") {
     process.stderr.write(
       `residency resolve-inference-hold: a workload is required: llamactl residency resolve-inference-hold <workload> --reason <text> --yes\n${USAGE}`,
@@ -1792,7 +1797,10 @@ async function runResidencyResolveInferenceHold(
     );
     return 1;
   }
-  const node = parsed.node ?? getGlobals().nodeName ?? "";
+  return undefined;
+}
+
+function resolveInferenceHoldNodeExit(node: string): number | undefined {
   if (node === "") {
     process.stderr.write(`residency resolve-inference-hold: --node <name> is required\n${USAGE}`);
     return 1;
@@ -1803,6 +1811,53 @@ async function runResidencyResolveInferenceHold(
     );
     return 1;
   }
+  return undefined;
+}
+
+function writeResolveInferenceHoldResult(
+  result: ResolveInferenceHoldView,
+  workload: string,
+  json: boolean,
+): number {
+  if (json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.ok === true ? 0 : 1;
+  }
+  if (result.ok !== true) {
+    const refusalReason =
+      result.refusal?.reason ??
+      result.reason ??
+      (result.outcome === "not_cleared" ? "not_cleared" : "ResolveInferenceHoldFailed");
+    const detail = result.refusal?.detail ?? result.detail ?? result.error ?? "verification failed";
+    process.stderr.write(`residency resolve-inference-hold: ${refusalReason}: ${detail}\n`);
+    return 1;
+  }
+  const deleted = result.holdsDeleted ?? 0;
+  const lines = [
+    `Resolved inference hold: ${result.workload ?? workload}`,
+    `prior holds deleted ${String(deleted)}`,
+  ];
+  if (typeof result.auditSeq === "number") lines.push(`audit seq ${String(result.auditSeq)}`);
+  if (result.fenceCleared === true) {
+    lines.push(`unfenced ${result.group ?? "execution group"}`);
+  }
+  process.stdout.write(`${lines.join("\n")}\n`);
+  return 0;
+}
+
+async function runResidencyResolveInferenceHold(
+  args: string[],
+  deps: ResidencyDeps,
+): Promise<number> {
+  const parsed = parseForceUnloadArgs(args, "resolve-inference-hold");
+  if ("exit" in parsed) return parsed.exit;
+  const workload = parsed.workload ?? "";
+  const reason = (parsed.reason ?? "").trim();
+  const inputExit = resolveInferenceHoldInputExit(parsed, workload, reason);
+  if (inputExit !== undefined) return inputExit;
+  const node = parsed.node ?? getGlobals().nodeName ?? "";
+  const nodeExit = resolveInferenceHoldNodeExit(node);
+  if (nodeExit !== undefined) return nodeExit;
 
   try {
     const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
@@ -1811,31 +1866,7 @@ async function runResidencyResolveInferenceHold(
       reason,
       confirm: true,
     })) as ResolveInferenceHoldView;
-    if (parsed.json) {
-      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-      return result.ok === true ? 0 : 1;
-    }
-    if (result.ok !== true) {
-      const refusalReason =
-        result.refusal?.reason ??
-        result.reason ??
-        (result.outcome === "not_cleared" ? "not_cleared" : "ResolveInferenceHoldFailed");
-      const detail =
-        result.refusal?.detail ?? result.detail ?? result.error ?? "verification failed";
-      process.stderr.write(`residency resolve-inference-hold: ${refusalReason}: ${detail}\n`);
-      return 1;
-    }
-    const deleted = result.holdsDeleted ?? 0;
-    const lines = [
-      `Resolved inference hold: ${result.workload ?? workload}`,
-      `prior holds deleted ${String(deleted)}`,
-    ];
-    if (typeof result.auditSeq === "number") lines.push(`audit seq ${String(result.auditSeq)}`);
-    if (result.fenceCleared === true) {
-      lines.push(`unfenced ${result.group ?? "execution group"}`);
-    }
-    process.stdout.write(`${lines.join("\n")}\n`);
-    return 0;
+    return writeResolveInferenceHoldResult(result, workload, parsed.json);
   } catch (err) {
     process.stderr.write(`residency resolve-inference-hold: ${(err as Error).message}\n`);
     return 1;
@@ -2507,39 +2538,33 @@ export async function runResidency(args: string[], deps: ResidencyDeps = {}): Pr
     process.stdout.write(USAGE);
     return 0;
   }
-  if (sub === "status") {
-    return await runResidencyStatus(rest, deps);
+  switch (sub) {
+    case "status":
+      return await runResidencyStatus(rest, deps);
+    case "plan":
+      return await runResidencyPlan(rest, deps);
+    case "profiles":
+      return await runResidencyProfiles(rest, deps);
+    case "apply-profile":
+      return await runResidencyApplyProfile(rest, deps);
+    case "load":
+    case "unload":
+      return await runResidencyControl(sub, rest, deps);
+    case "cancel-operation":
+      return await runResidencyCancelOperation(rest, deps);
+    case "force-unload":
+      return await runResidencyForceUnload(rest, deps);
+    case "resolve-inference-hold":
+      return await runResidencyResolveInferenceHold(rest, deps);
+    case "evict-idle":
+      return await runResidencyEvictIdle(rest, deps);
+    case "release-idle":
+      return runResidencyReleaseIdle(rest, deps);
+    case "release-session":
+      return await runResidencyReleaseSession(rest, deps);
+    default:
+      process.stderr.write(`Unknown residency subcommand: ${sub}
+${USAGE}`);
+      return 1;
   }
-  if (sub === "plan") {
-    return await runResidencyPlan(rest, deps);
-  }
-  if (sub === "profiles") {
-    return await runResidencyProfiles(rest, deps);
-  }
-  if (sub === "apply-profile") {
-    return await runResidencyApplyProfile(rest, deps);
-  }
-  if (sub === "load" || sub === "unload") {
-    return await runResidencyControl(sub, rest, deps);
-  }
-  if (sub === "cancel-operation") {
-    return await runResidencyCancelOperation(rest, deps);
-  }
-  if (sub === "force-unload") {
-    return await runResidencyForceUnload(rest, deps);
-  }
-  if (sub === "resolve-inference-hold") {
-    return await runResidencyResolveInferenceHold(rest, deps);
-  }
-  if (sub === "evict-idle") {
-    return await runResidencyEvictIdle(rest, deps);
-  }
-  if (sub === "release-idle") {
-    return runResidencyReleaseIdle(rest, deps);
-  }
-  if (sub === "release-session") {
-    return await runResidencyReleaseSession(rest, deps);
-  }
-  process.stderr.write(`Unknown residency subcommand: ${sub}\n${USAGE}`);
-  return 1;
 }
