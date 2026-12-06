@@ -38,16 +38,20 @@ describe("#522 lifecycle keep-alive writer and ready sweep", () => {
 
   // Kills: dropping the #847 writer paragraph; unwrapping
   // keepAliveRecordedStart/Stop from runDirectResidencyStart/Stop; keying the
-  // row by the rel instead of o.key.name; dropping the catalog group lookup;
-  // unwiring the worker's start/stop seams; removing the keep-alive fallback
+  // row by the rel instead of o.key.name; dropping the catalog group lookup
+  // (keepAliveCatalogRow, which matches the lexical spellings and then the
+  // realpath through catalog.findByRel); unwiring the worker's start/stop seams; removing the keep-alive fallback
   // from directWorkloadProvenDown.
   test("keep-alive worker lifecycle writer (#847)", () => {
     const recordedStart = flat(enclosingBody(cli, "async function keepAliveRecordedStart("));
     expect(recordedStart, "runDirectResidencyStart(").toContain("runDirectResidencyStart(");
     expect(recordedStart, "o.key.name").toContain("o.key.name");
-    expect(recordedStart, "catalog.findByRel(o.target)?.residencyGroup").toContain(
-      "catalog.findByRel(o.target)?.residencyGroup",
+    expect(recordedStart, "keepAliveCatalogRow(o.target)?.entry.residencyGroup").toContain(
+      "keepAliveCatalogRow(o.target)?.entry.residencyGroup",
     );
+    const catalogRow = flat(enclosingBody(cli, "function keepAliveCatalogRow("));
+    expect(catalogRow, "catalog.findByRel(candidate)").toContain("catalog.findByRel(candidate)");
+    expect(catalogRow, "catalog.findByRel(real)").toContain("catalog.findByRel(real)");
 
     const recordedStop = flat(enclosingBody(cli, "async function keepAliveRecordedStop("));
     expect(recordedStop, "runDirectResidencyStop(").toContain("runDirectResidencyStop(");

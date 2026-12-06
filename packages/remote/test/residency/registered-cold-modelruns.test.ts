@@ -351,8 +351,9 @@ test
 
       for (const content of ["first cold turn", "next warm turn"]) {
         const response = await chat(content);
-        expect(response.status).toBe(200);
-        expect(await response.json()).toEqual({ fixture: "chat", usage: { prompt_tokens: 4 } });
+        const body = await response.text();
+        expect({ status: response.status, body }).toMatchObject({ status: 200 });
+        expect(JSON.parse(body)).toEqual({ fixture: "chat", usage: { prompt_tokens: 4 } });
       }
       expect((await chat("over")).status).toBe(400);
       expect((await chat("unavailable")).status).toBe(400);
@@ -722,6 +723,7 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
       );
       expect(child.exitCode).toBeNull();
       const gatewayUrl = readFileSync(resultPath, "utf8");
+      expect(gatewayUrl).toMatch(/^https:\/\//);
       const request = (
         url: string,
         pem: string,
@@ -1112,8 +1114,9 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
       "x-llamactl-declaration-provenance": "1",
     };
     const owner = join(import.meta.dir, "../../src/server/start-managed-agent.ts");
+    const atomicWrite = join(import.meta.dir, "../../src/atomic-write.ts");
     const program = `
-      import { writeFileSync } from "node:fs";
+      import { atomicWriteFileSync } from ${JSON.stringify(atomicWrite)};
       import { startManagedAgentServer } from ${JSON.stringify(owner)};
       const { opts, node, capacity, result } = JSON.parse(process.argv.at(-1));
       const { url } = await startManagedAgentServer(opts, node, {
@@ -1121,7 +1124,7 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
         readCapacity: () => capacity,
         onCapacityAudit: () => undefined,
       });
-      writeFileSync(result, url);
+      atomicWriteFileSync(result, url);
     `;
     let child: ReturnType<typeof Bun.spawn> | undefined;
     let pid: number | null = null;
@@ -1142,7 +1145,9 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
         5000,
       );
       expect(spawn.exitCode).toBeNull();
-      return readFileSync(result, "utf8");
+      const url = readFileSync(result, "utf8");
+      expect(url).toMatch(/^https:\/\//);
+      return url;
     }
     async function exitOwner(): Promise<void> {
       if (child === undefined) return;
@@ -1155,8 +1160,9 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
         tls,
         headers,
       });
-      expect(response.status).toBe(200);
-      return await response.json();
+      const body = await response.text();
+      expect({ status: response.status, body }).toMatchObject({ status: 200 });
+      return JSON.parse(body) as unknown;
     }
     async function infer(url: string): Promise<unknown> {
       const response = await fetch(`${url}/v1/completions`, {
@@ -1165,8 +1171,9 @@ test.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
         headers: { ...headers, "content-type": "application/json" },
         body: JSON.stringify({ model: REL, prompt: [1, 2], max_tokens: 3 }),
       });
-      expect(response.status).toBe(200);
-      return await response.json();
+      const body = await response.text();
+      expect({ status: response.status, body }).toMatchObject({ status: 200 });
+      return JSON.parse(body) as unknown;
     }
 
     try {
