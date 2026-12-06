@@ -73,7 +73,57 @@ function parseReportFormat(raw: string | undefined): MatrixCliArgs["report"] {
   throw new Error(`unknown report format: ${raw}`);
 }
 
+const MATRIX_RUN_VALUED_FLAGS = new Set([
+  "--models",
+  "--workloads",
+  "--out-db",
+  "--concurrency",
+  "--report",
+  "--report-out",
+  "--run-id",
+  "--corpus-override",
+]);
+const MATRIX_RUN_BOOLEAN_FLAGS = new Set(["--report-all-runs"]);
+
+// #521: strict argument walk. Only the separate `--flag value` form is read,
+// so `--flag=value` spellings are refused as unknown flags.
+function readMatrixRunFlag(argv: string[], index: number): number {
+  const tok = argv[index] ?? "";
+  if (!tok.startsWith("--")) {
+    throw new Error(`unexpected argument '${tok}'`);
+  }
+  const valued = MATRIX_RUN_VALUED_FLAGS.has(tok);
+  if (!valued && !MATRIX_RUN_BOOLEAN_FLAGS.has(tok)) {
+    throw new Error(`unknown flag '${tok}'`);
+  }
+  if (!valued) {
+    return index + 1;
+  }
+  // An empty value is accepted as given; only a missing or flag-looking next
+  // token means the value was never given.
+  const next = argv[index + 1];
+  if (next === undefined || next.startsWith("--")) {
+    throw new Error(`missing value for ${tok}`);
+  }
+  return index + 2;
+}
+
+function assertMatrixRunFlags(argv: string[]): void {
+  const seen = new Set<string>();
+  let i = 0;
+  while (i < argv.length) {
+    const tok = argv[i] ?? "";
+    const next = readMatrixRunFlag(argv, i);
+    if (seen.has(tok)) {
+      throw new Error(`${tok} given more than once`);
+    }
+    seen.add(tok);
+    i = next;
+  }
+}
+
 export function parseArgs(argv: string[]): MatrixCliArgs {
+  assertMatrixRunFlags(argv);
   const readArg = (flag: string): string | undefined => {
     const index = argv.indexOf(flag);
     return index >= 0 ? argv[index + 1] : undefined;
