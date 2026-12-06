@@ -3657,6 +3657,88 @@ described above: the engine records `llamacpp`, c2/c4 record unavailable
 without a slot count, and quant, ctx, flags and hf_revision record null
 with the gateway reason. `--json` still prints every stored field.
 
+### Reading `bench schedule list` output and arguments
+
+Part of #522. Dispatch and rendering live in
+`packages/cli/src/commands/bench-schedule.ts`, the schedule store in
+`packages/remote/src/bench/schedule.ts`, the control-plane procedure in
+`packages/remote/src/router.ts`, and global-flag extraction in
+`packages/cli/src/dispatcher.ts`. Coverage:
+`packages/cli/test/bench-schedule.test.ts`.
+
+`runBenchSchedule` handles dispatch. A bare `llamactl bench schedule`, or
+`help`, `-h` or `--help` as the subcommand, prints the usage on stdout and
+exits 0. This check comes first, so `llamactl bench schedule --help` exits 0
+even when a global flag is given. A subcommand outside `add`, `kick`, `list`,
+`rm`, `run`, `start`, `status`, `stop` and `toggle` prints
+`Unknown bench schedule subcommand: <subcommand>`, a blank line, then the
+usage, all on stderr, and exits 1. That check runs before the global-flag
+refusals.
+
+`extractGlobalFlags` strips `--node`, `-n`, `--context` and
+`--cluster-config` wherever they sit in the bench schedule argv.
+`refuseUnsupportedGlobals` then checks `--context` first, `--cluster-config`
+second and `--node` third. The first match prints alone on stderr and exits 1:
+
+- `bench schedule: --context is not supported; schedules are stored on the control plane and resolve their node from the current config when they fire`
+- `bench schedule: --cluster-config is not supported; set LLAMACTL_CONFIG instead`
+- ``bench schedule list: --node is only accepted by `bench schedule add` ``
+
+`-n` counts as `--node`. Because these checks run before `list` parses its own
+arguments, `llamactl bench schedule list --help --node x` is refused rather
+than printing help.
+
+`parseJsonArgs` implements the usage `llamactl bench schedule list [--json]`.
+Arguments are scanned left to right, and the first decision wins: `--json`
+selects JSON; `-h` or `--help` prints the usage on stdout and exits 0;
+anything else, including a positional argument, prints
+`Unknown flag: <arg>` on stderr with no `bench schedule list:` prefix and
+exits 1. So `llamactl bench schedule list --bogus --help` refuses, while
+`llamactl bench schedule list --help --bogus` prints help.
+
+`list` reads through the router's `benchScheduleList` procedure, which is
+`loadSchedules`. A missing `bench-schedules.yaml` reads as no schedules. As
+in the rm/toggle section below, that file lives under the llamactl home, or at
+`LLAMACTL_BENCH_SCHEDULES` when that environment variable is set. Rows print
+in store order, and `add` appends.
+
+With no schedules the text form prints `No bench schedules` and exits 0.
+Contrast `catalog promotions`, which exits 1 when empty. `--json` is checked
+before the empty-store branch, so an empty store prints `[]`. Otherwise
+`--json` prints the stored rows as a pretty-printed JSON array. Every row
+carries `id`, `node`, `rel`, `mode`, `intervalSeconds`, `enabled`,
+`lastRunAt` and `lastError`; before the first run, the last two are `null`.
+The optional suite fields `kind`, `suite`, `engine`, `slots`, `quant`, `ctx`,
+`flags` and `hfRevision` appear only when set, with `flags` as the full token
+array rather than DECLARED's count.
+
+The text table is built by `rowCells` and `formatScheduleRows` from
+`ROW_HEADERS`. It prints one header line, then one row per schedule. The
+columns are `ID`, `NODE`, `REL`, `MODE`, `KIND`, `DECLARED`, `EVERY`,
+`STATE`, `LAST_RUN` and `LAST_ERROR`. Each column is padded to its widest
+cell, columns are separated by two spaces, and trailing spaces are trimmed.
+`KIND` and `DECLARED` are as described in the section above. The remaining
+columns are:
+
+- `MODE`: `auto`, `text` or `vision`, with `auto` the default.
+- `EVERY`: the stored `intervalSeconds` as plain integer seconds, not the
+  duration typed. `--every 6h` reads `21600` and `1d` reads `86400`.
+- `STATE`: `enabled` or `disabled`.
+- `LAST_RUN`: the stored `lastRunAt` timestamp, or `-` before the first run.
+- `LAST_ERROR`: the full `lastError`, or `-`.
+
+`parseDurationSeconds`, called from `planAddArgs`, gives `EVERY` its value.
+`--every` takes a positive integer with an optional lowercase `s`, `m`, `h` or
+`d` suffix; with no suffix it is seconds. Anything else, including `0`, a
+decimal, an uppercase suffix or `6hr`, refuses with
+`bench schedule add: invalid --every: <value>`. The router's
+`benchScheduleAdd` input schema then bounds the interval to 60 seconds through
+30 days (`2592000` seconds), before the store is touched; the store schema
+carries the same bounds. A value outside that range passes the CLI parse, but
+the control plane refuses it with `bench schedule add: ` followed by the
+schema's message, a Zod `Too small` message naming 60 or a `Too big` message
+above the cap, and nothing is saved.
+
 ### Argument refusals for bench schedule add
 
 `llamactl bench schedule add` takes each valued flag as `--flag value` or
