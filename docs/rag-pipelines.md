@@ -116,6 +116,9 @@ the transform pipeline.
 
 Walks `root` with the glob, yielding one doc per text file. Binary
 files are skipped via a first-512-bytes printable-char heuristic.
+Files larger than 8 MiB (`RAG_FILE_MAX_BYTES`) are skipped with a
+`skipping file over 8388608 bytes` warning before they are read, so a
+wide glob over a directory holding model weights does not buffer them.
 Uses `Bun.Glob` when available, falls back to a recursive walker +
 minimal glob translator on plain Node.
 
@@ -164,7 +167,9 @@ finishes (successfully _or_ on abort). https URLs with
 `auth.tokenRef` set get rewritten to embed the token as
 `x-access-token` basic-auth — GitHub / GitLab / Gitea style. SSH
 URLs pass through unchanged (auth lives in the user's SSH
-config).
+config). The same 8 MiB source file cap (`RAG_FILE_MAX_BYTES`)
+applies to files in the clone: a larger file is skipped with a warning
+before it is read.
 
 ---
 
