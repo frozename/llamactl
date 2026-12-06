@@ -102,8 +102,8 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 function validIoSample(sample: IoByteCounts | null): sample is IoByteCounts {
   return (
     sample !== null &&
-    Number.isFinite(sample.readBytes) &&
-    Number.isFinite(sample.writeBytes) &&
+    Number.isSafeInteger(sample.readBytes) &&
+    Number.isSafeInteger(sample.writeBytes) &&
     sample.readBytes >= 0 &&
     sample.writeBytes >= 0
   );
@@ -113,6 +113,7 @@ type IoSample =
   | { readonly kind: "absent" }
   | { readonly kind: "empty" }
   | { readonly kind: "failed"; readonly message: string }
+  | { readonly kind: "invalid"; readonly value: IoByteCounts }
   | { readonly kind: "sample"; readonly value: IoByteCounts };
 
 function readerErrorMessage(err: unknown): string {
@@ -175,7 +176,9 @@ function createPerfSuiteRun(db: Database, opts: PerfSuiteOptions): PerfSuiteRun 
     if (io === undefined) return { kind: "absent" };
     try {
       const sample = await io();
-      return validIoSample(sample) ? { kind: "sample", value: sample } : { kind: "empty" };
+      if (sample === null) return { kind: "empty" };
+      if (!validIoSample(sample)) return { kind: "invalid", value: sample };
+      return { kind: "sample", value: sample };
     } catch (err) {
       return { kind: "failed", message: readerErrorMessage(err) };
     }
@@ -513,6 +516,23 @@ async function runConcurrencyPhase(run: PerfSuiteRun): Promise<void> {
   }
 }
 
+function ioReaderReason(io0: IoSample, io1: IoSample, absentReason: string | undefined): string {
+  const samples = [io0, io1];
+  for (const sample of samples) {
+    if (sample.kind === "failed") return `I/O reader failed: ${sample.message}`;
+  }
+  for (const sample of samples) {
+    if (sample.kind === "invalid") {
+      const value = sample.value;
+      return `I/O reader returned an invalid sample (read_bytes ${String(
+        value.readBytes,
+      )}, write_bytes ${String(value.writeBytes)}); I/O byte counts must be non-negative safe integers`;
+    }
+  }
+  if (io0.kind !== "absent") return "I/O reader returned no sample";
+  return absentReason ?? "no I/O reader for this platform";
+}
+
 async function runIoPhase(run: PerfSuiteRun, io0: IoSample): Promise<void> {
   await run.step(["ssd_read_bytes", "ssd_write_bytes"], async () => {
     const io1 = await run.sampleIo();
@@ -546,18 +566,7 @@ async function runIoPhase(run: PerfSuiteRun, io0: IoSample): Promise<void> {
       run.record("ssd_write_bytes", okMetric(writeDelta));
       return;
     }
-    let failureMessage: string | undefined;
-    for (const sample of [io0, io1]) {
-      if (sample.kind === "failed") {
-        failureMessage = sample.message;
-        break;
-      }
-    }
-    const reason = failureMessage
-      ? `I/O reader failed: ${failureMessage}`
-      : io0.kind !== "absent"
-        ? "I/O reader returned no sample"
-        : (run.sampleIoReason() ?? "no I/O reader for this platform");
+    const reason = ioReaderReason(io0, io1, run.sampleIoReason());
     run.record("ssd_read_bytes", unavailableMetric(reason));
     run.record("ssd_write_bytes", unavailableMetric(reason));
   });
@@ -567,6 +576,7 @@ type PeakRssSample =
   | { readonly kind: "absent" }
   | { readonly kind: "empty" }
   | { readonly kind: "failed"; readonly message: string }
+  | { readonly kind: "invalid"; readonly value: number }
   | { readonly kind: "sample"; readonly value: number };
 
 async function readPeakRss(readers: PerfSuiteReaders | undefined): Promise<PeakRssSample> {
@@ -574,11 +584,29 @@ async function readPeakRss(readers: PerfSuiteReaders | undefined): Promise<PeakR
   if (peakRss === undefined) return { kind: "absent" };
   try {
     const value = await peakRss();
-    return value !== null && Number.isFinite(value) && value > 0
-      ? { kind: "sample", value }
-      : { kind: "empty" };
+    if (value === null) return { kind: "empty" };
+    if (Number.isSafeInteger(value) && value > 0) return { kind: "sample", value };
+    return { kind: "invalid", value };
   } catch (err) {
     return { kind: "failed", message: readerErrorMessage(err) };
+  }
+}
+
+function peakRssReason(
+  sample: Exclude<PeakRssSample, { kind: "sample" }>,
+  absentReason: string | undefined,
+): string {
+  switch (sample.kind) {
+    case "failed":
+      return `peak-RSS reader failed: ${sample.message}`;
+    case "invalid":
+      return `peak-RSS reader returned ${String(
+        sample.value,
+      )}; a peak RSS must be a positive safe integer byte count`;
+    case "empty":
+      return "peak-RSS reader returned no sample";
+    case "absent":
+      return absentReason ?? "no peak-RSS reader";
   }
 }
 
@@ -618,17 +646,9 @@ async function runMemoryPhase(run: PerfSuiteRun): Promise<void> {
       run.record("peak_rss_bytes", okMetric(sample.value));
       return;
     }
-    if (sample.kind === "failed") {
-      run.record("peak_rss_bytes", unavailableMetric(`peak-RSS reader failed: ${sample.message}`));
-      return;
-    }
     run.record(
       "peak_rss_bytes",
-      unavailableMetric(
-        sample.kind === "absent"
-          ? (run.opts.readerReasons?.peakRss ?? "no peak-RSS reader")
-          : "peak-RSS reader returned no sample",
-      ),
+      unavailableMetric(peakRssReason(sample, run.opts.readerReasons?.peakRss)),
     );
   });
   // record() is first-write-wins, so the peak is folded in memory across

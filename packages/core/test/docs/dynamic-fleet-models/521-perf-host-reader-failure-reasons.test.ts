@@ -13,6 +13,8 @@ describe("#521 perf host reader failure reasons", () => {
 
   const readPeakGttBody = enclosingBody(runnerSrc, "async function readPeakGtt(");
   const gttReasonBody = enclosingBody(runnerSrc, "function gttObservationReason(");
+  const ioReasonBody = enclosingBody(runnerSrc, "function ioReaderReason(");
+  const peakRssReasonBody = enclosingBody(runnerSrc, "function peakRssReason(");
   const runIoPhaseBody = enclosingBody(runnerSrc, "async function runIoPhase(");
   const runMemoryPhaseBody = enclosingBody(runnerSrc, "async function runMemoryPhase(");
   const readerErrorBody = enclosingBody(runnerSrc, "function readerErrorMessage(");
@@ -25,8 +27,14 @@ describe("#521 perf host reader failure reasons", () => {
     expect(gttReasonBody).toContain("(status: ");
     expect(gttReasonBody).toContain(", source: ");
     expect(gttReasonBody).toContain("usedBytes: ");
-    expect(runIoPhaseBody).toContain("I/O reader failed: ");
-    expect(runMemoryPhaseBody).toContain("peak-RSS reader failed: ");
+    expect(ioReasonBody).toContain("I/O reader failed: ");
+    expect(ioReasonBody).toContain("I/O reader returned an invalid sample (");
+    expect(ioReasonBody).toContain("I/O reader returned no sample");
+    expect(peakRssReasonBody).toContain("peak-RSS reader failed: ");
+    expect(peakRssReasonBody).toContain("a peak RSS must be a positive safe integer byte count");
+    expect(peakRssReasonBody).toContain("peak-RSS reader returned no sample");
+    expect(runIoPhaseBody).toContain("ioReaderReason(");
+    expect(runMemoryPhaseBody).toContain("peakRssReason(");
     expect(readerErrorBody).toContain("instanceof Error");
   });
 
@@ -59,8 +67,10 @@ describe("#521 perf host reader failure reasons", () => {
     for (const needle of [
       "`I/O reader failed: <message>`",
       "`I/O reader returned no sample`",
+      "`I/O reader returned an invalid sample (read_bytes <read>, write_bytes <write>); I/O byte counts must be non-negative safe integers`",
       "`peak-RSS reader failed: <message>`",
       "`peak-RSS reader returned no sample`",
+      "`peak-RSS reader returned <value>; a peak RSS must be a positive safe integer byte count`",
       "`GTT reader failed: <message>`",
       "`GTT reader returned no sample`",
       "`GTT reader returned no sample (status: <status>)`",
@@ -104,6 +114,12 @@ describe("#521 perf host reader failure reasons", () => {
     ]) {
       expect(sec, needle).toContain(needle);
     }
+  });
+
+  test("doc pins zero VmHWM as an invalid sample and drops the old null wording", () => {
+    expect(sec).toContain("`VmHWM: 0 kB`");
+    expect(sec).not.toContain("returning null or a non-positive number records");
+    expect(sec).not.toContain("returns null or an invalid sample at");
   });
 
   test("doc no longer pins darwin rusage failures as null", () => {
