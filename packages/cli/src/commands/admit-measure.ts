@@ -16,7 +16,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import yaml from "yaml";
 
 import { required } from "../required.js";
-import { readFileSync } from "../safe-fs.js";
+import { readFileSync, realpathSync } from "../safe-fs.js";
 
 const MEASURE_USAGE = `llamactl admit measure — probe real RSS of a workload under load
 
@@ -204,6 +204,23 @@ function admitMeasureResidencyRels(modelRel: string, modelsDir: string): readonl
   return gateRel === modelRel ? [modelRel] : [gateRel, modelRel];
 }
 
+// #517: the launch path with symlinks resolved on both sides, relative to the real
+// models root, or null when either side fails to resolve or the real path escapes the
+// root. Same rule as evalSandboxLaunchRealRel in eval.ts and keepAliveRealRel in
+// keepAlive.ts.
+function admitMeasureRealRel(modelRel: string, modelsDir: string): string | null {
+  if (!modelsDir) return null;
+  try {
+    const realRoot = realpathSync(resolve(modelsDir));
+    // The same file the ModelRun branch launches as `${modelsDir}/${modelRel}`.
+    const real = realpathSync(resolve(join(modelsDir, modelRel)));
+    const r = relative(realRoot, real);
+    return r !== "" && r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r) ? r : null;
+  } catch {
+    return null;
+  }
+}
+
 // Membership comes from the shared residency normalizer (remote
 // residencyGroupLabelOf, #517) so `llamactl admit measure` sees the same group
 // as the planner and the lifecycle decorator: a trimmed non-empty label wins
@@ -212,12 +229,16 @@ function admitMeasureResidencyRels(modelRel: string, modelsDir: string): readonl
 // and oMLX ModelHost catalog fallbacks both canonicalize the rel under
 // LLAMA_CPP_MODELS first (#517) and keep the raw spelling as a fallback, which
 // matches the agent's modelhost.ts modelHostResidencyGroup and router.ts
-// directStartGroupRels for ModelHost first hosted rels. yaml.parse can yield
-// non-string label values, and the normalizer trims what it reads, so the
-// record is filtered to strings first.
+// directStartGroupRels for ModelHost first hosted rels. Only when every lexical
+// candidate misses does the ModelRun branch fall back to the realpath of the
+// launched file under the real models root (#517, admitMeasureRealRel, passed
+// in as realRel), so a lexical row wins even when its residencyGroup is
+// undefined. yaml.parse can yield non-string label values, and the normalizer
+// trims what it reads, so the record is filtered to strings first.
 function resolveResidencyGroup(
   meta: Record<string, unknown>,
   rels: readonly string[],
+  realRel?: string,
 ): string | undefined {
   const labels: Record<string, string> = {};
   for (const [key, value] of Object.entries((meta["labels"] ?? {}) as Record<string, unknown>)) {
@@ -229,6 +250,10 @@ function resolveResidencyGroup(
   if (labelGroup !== undefined) return labelGroup;
   for (const candidate of rels) {
     const entry = catalog.findByRel(candidate);
+    if (entry) return entry.residencyGroup;
+  }
+  if (realRel !== undefined) {
+    const entry = catalog.findByRel(realRel);
     if (entry) return entry.residencyGroup;
   }
   return undefined;
@@ -271,7 +296,15 @@ function readLaunchConfig(target: string, manifestPath: string): LaunchConfig | 
     launchArgs = ["--model", resolvedModel, ...extraArgs];
     healthPath = "/health";
     timeoutSecs = (spec["timeoutSeconds"] as number | undefined) ?? 60;
-    residencyGroup = resolveResidencyGroup(meta, admitMeasureResidencyRels(modelRel, modelsDir));
+    // #517: the ModelRun branch launches `${modelsDir}/${modelRel}`, so when
+    // no lexical candidate has a catalog row the group comes from the row for
+    // the symlink-resolved rel of that same file; a lexical row decides even
+    // when its residencyGroup is undefined.
+    residencyGroup = resolveResidencyGroup(
+      meta,
+      admitMeasureResidencyRels(modelRel, modelsDir),
+      admitMeasureRealRel(modelRel, modelsDir) ?? undefined,
+    );
   } else if (kind === "ModelHost") {
     const engine = spec["engine"] as string | undefined;
     if (engine !== "omlx") {

@@ -32,6 +32,10 @@ Subcommands:
   status [--json]
       Report whether the supervisor is running and print its last
       state snapshot (target / model / state / restarts / backoff).
+      When the model rel's routing stage (catalog stage with
+      qualification pin/applied overrides, #518) is experimental or
+      degraded, a \`qualification=<stage>\` line follows \`model=\` and
+      --json carries \`qualificationStage\`. This is a signal only.
 
   worker <target> [--interval=<s>] [--max-backoff=<s>]
       Internal entry point run by \`start\` inside a detached bun
