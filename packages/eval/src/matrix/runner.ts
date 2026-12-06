@@ -82,12 +82,14 @@ async function runWorkloadRows(
   totalCompletionTokens: number;
   totalWallMs: number;
   errors: number;
+  firstError: unknown;
 }> {
   const predictions: { pred: string; gold: string }[] = [];
   const rowMetrics: Record<string, number>[] = [];
   const wallMsArr: number[] = [];
   let totalCompletionTokens = 0;
   let errors = 0;
+  let firstError: unknown;
   const runRow = async (rowIndex: number): Promise<void> => {
     const row = rows[rowIndex];
     try {
@@ -135,6 +137,7 @@ async function runWorkloadRows(
       });
     } catch (err) {
       errors += 1;
+      firstError ??= err;
       const message = err instanceof Error ? err.message : String(err);
       console.warn(
         `[matrix] inference failed for ${workload.name} row ${String(rowIndex + 1)}: ${message}`,
@@ -163,7 +166,15 @@ async function runWorkloadRows(
   }
   const totalWallMs = Date.now() - batchStartMs;
 
-  return { predictions, rowMetrics, wallMsArr, totalCompletionTokens, totalWallMs, errors };
+  return {
+    predictions,
+    rowMetrics,
+    wallMsArr,
+    totalCompletionTokens,
+    totalWallMs,
+    errors,
+    firstError,
+  };
 }
 
 function numberOrZero(value: number | undefined): number {
@@ -439,6 +450,39 @@ function recordBootError(
   return cellsWritten;
 }
 
+/** #521: a cell where every corpus row failed inference is stored unscored,
+ *  never as a scored 0; only the first inference error's first line lands
+ *  on the cell. */
+function recordAllRowsFailedCell(
+  opts: RunMatrixOpts,
+  model: ModelSpec,
+  workload: WorkloadEval,
+  runId: string,
+  started: string,
+  finished: string,
+  reason: string,
+  errors: number,
+): void {
+  insertCellRow(opts.db, {
+    run_id: runId,
+    runner_version: 1,
+    model_name: model.name,
+    workload_name: workload.name,
+    model_spec_json: JSON.stringify(model),
+    n_rows: 0,
+    primary_metric_name: workload.primary_metric_name ?? "macro_f1",
+    primary_metric_value: 0,
+    per_class_metrics_json: JSON.stringify({ error: reason }),
+    latency_p50_ms: 0,
+    latency_p95_ms: 0,
+    throughput_tps: 0,
+    errors,
+    started_at: started,
+    finished_at: finished,
+    host_machine: os.hostname(),
+  });
+}
+
 async function runWorkloadCell(
   opts: RunMatrixOpts,
   model: ModelSpec,
@@ -501,6 +545,22 @@ async function runWorkloadCell(
     }
     const result = await runWorkloadRows(model, workload, rows, concurrency, runId, opts.db);
     const finished = new Date().toISOString();
+    if (rows.length > 0 && result.rowMetrics.length === 0) {
+      recordAllRowsFailedCell(
+        opts,
+        model,
+        workload,
+        runId,
+        started,
+        finished,
+        bootErrorReason(
+          `inference failed on every corpus row (${String(rows.length)})`,
+          result.firstError,
+        ),
+        corpusErrors + result.errors,
+      );
+      return;
+    }
     const agg = aggregateWorkloadMetrics(workload, result.predictions, result.rowMetrics);
     const wallSec = result.totalWallMs / 1000;
     const throughput = wallSec > 0 ? result.totalCompletionTokens / wallSec : 0;
