@@ -1,8 +1,3 @@
-import { join, relative } from "node:path";
-
-import type { Fetcher } from "../types.js";
-
-import { readdir, stat } from "../../../safe-fs-promises.js";
 /**
  * Filesystem source fetcher. Walks a root directory with a glob
  * pattern, yields one RawDoc per text file, and skips binary files
@@ -12,6 +7,11 @@ import { readdir, stat } from "../../../safe-fs-promises.js";
  * minimal glob matcher when running under plain Node (dev-time test
  * runs on CI that haven't switched to Bun yet).
  */
+import { join, relative } from "node:path";
+
+import type { Fetcher } from "../types.js";
+
+import { readdir, stat } from "../../../safe-fs-promises.js";
 import { createReadStream } from "../../../safe-fs.js";
 import { FilesystemSourceSpecSchema } from "../schema.js";
 

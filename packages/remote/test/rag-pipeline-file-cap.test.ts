@@ -7,7 +7,14 @@ import type { FetcherContext, RawDoc } from "../src/rag/pipeline/types.js";
 
 import * as fsFetcher from "../src/rag/pipeline/fetchers/filesystem.js";
 import { gitFetcher } from "../src/rag/pipeline/fetchers/git.js";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "../src/safe-fs.js";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "../src/safe-fs.js";
 
 const CAP = 8 * 1024 * 1024;
 
@@ -129,6 +136,21 @@ describe("RAG source per-file cap", () => {
       expect(logs.some((entry) => entry.msg.includes("unreadable file"))).toBe(false);
     },
   );
+
+  test("a source whose stat size is 0 is still bounded while reading", async () => {
+    // /dev/zero stats as size 0 but never ends, so only the running total
+    // can stop the read; a cap of 16 must yield null, not 16 or 17 bytes.
+    expect(await fsFetcher.readFileUnderCap("/dev/zero", 16)).toBeNull();
+  });
+
+  test("a symlink to an endless device is cut off at the cap", async () => {
+    // A glob root may hold a symlink to a device; its target stats as size 0,
+    // so the stat check passes and the running total must stop the read.
+    const link = join(tmp, "endless.md");
+    symlinkSync("/dev/zero", link);
+    expect(await fsFetcher.readFileUnderCap(link, 16)).toBeNull();
+    expect(await fsFetcher.readFileUnderCap(link, 0)).toBeNull();
+  });
 
   test("git source skips a committed file over the cap", async () => {
     const repoDir = join(tmp, "source-repo");
