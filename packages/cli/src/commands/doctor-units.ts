@@ -9,8 +9,8 @@
  * so the previous value stays). It does NOT read /etc/systemd/user,
  * ~/.config/systemd/user.control or /run drop-ins. EnvironmentFile=
  * paths in the agent check have %h, %u, %U, %t, %i/%I and %% expanded,
- * and a path with any other specifier is skipped. Backslash line
- * continuations are not joined, since llamactl units never use them.
+ * and a path with any other specifier is skipped. It joins backslash
+ * line continuations the way systemd does before parsing keys.
  * The agent check also reads `systemctl --user show-environment` when
  * the unit itself leaves LLAMACTL_ENGINE_SCOPE unset.
  */
@@ -26,6 +26,7 @@ import {
   expandSpecifiers,
   parseEnvFile,
   parseEnvironmentAssignments,
+  unitFileLogicalLines,
 } from "./update/services.js";
 
 export interface UnitOomProbeOptions {
@@ -79,7 +80,7 @@ function listUnitSources(unitDir: string, unit: string): string[] {
 function parseServiceAssignments(text: string, key: string): (string | null)[] {
   const assignments: (string | null)[] = [];
   let section = "";
-  for (const raw of text.split("\n")) {
+  for (const raw of unitFileLogicalLines(text)) {
     const line = raw.trim();
     if (line === "") continue;
     if (line.startsWith("#") || line.startsWith(";")) continue;
