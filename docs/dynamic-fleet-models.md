@@ -2475,6 +2475,38 @@ MCP tool.
 Covered by
 `packages/remote/test/ops-chat-composite-apply-dry-run-qualification.test.ts`.
 
+### Qualification flag in the MCP workload.delete dry-run preview
+
+`llamactl.workload.delete` (`packages/mcp/src/tools/mutations.ts`, Part of
+#518) is the MCP delete tool for a single persisted workload manifest. With
+`dryRun` set it returns the dry-run result fields — `found`, `kind`, `node`,
+`rel` and a `message` — and deletes nothing.
+
+The flag keys off the rel the manifest itself names, exactly the rel
+`workload.list` keys off: a ModelRun's `spec.target.value`, or a ModelHost's
+first `hostedModels` rel (its projected first hosted rel). That rel is matched
+exactly against the stage map, so a ModelRun that targets an alias carries the
+alias string and is not flagged, the same as `workload.list`.
+
+The stage comes from `catalogQualificationStages`
+(`packages/core/src/workloadRuntime.ts`), built from `envMod.resolveEnv()`:
+the catalog row's stage first, then every `applied` row, then every `pin` row,
+so `pin` rows win; `freeze` rows do not change the stage.
+
+`qualificationStage` is added to the dry-run result only when that stage is
+`experimental` or `degraded`. Any other stage, an unmapped rel, and a missing
+manifest all keep the plain base shape. `message` is unchanged, and so is the
+audit row.
+
+An `experimental` rel is served only on an exact model pin, and a `degraded`
+one is served but ranked behind healthy routes. The key is a signal for the
+consumer only: it never changes routing or what the wet delete does, and the
+wet run and the path-traversal guard are untouched. The Ops Chat
+`llamactl.workload.delete` preview carries no rel and no flag.
+
+Covered by
+`packages/mcp/test/workload-delete-dry-run-qualification-tool.test.ts`.
+
 ### Reading `llamactl apply -f` output for a z13 template
 
 Part of #522. Runbook step 5 runs
