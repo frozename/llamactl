@@ -4479,7 +4479,7 @@ Provenance in a matrix report.
 
 A matrix cell is unscored when its `n_rows` is 0 or less.
 
-The matrix runner writes such a cell in two cases. When a model or judge
+The matrix runner writes such a cell in three cases. When a model or judge
 boot fails or is refused, including a pre-launch gate refusal,
 `recordBootError` stores `n_rows` 0, `primary_metric_value` 0, `errors`
 1 and `per_class_metrics_json` `{"error":"<reason>"}`. The reason is
@@ -4490,6 +4490,16 @@ When a corpus fails to load, `runWorkloadCell` stores `n_rows` 0,
 `primary_metric_value` -1 and `per_class_metrics_json`
 `{"error":"corpus_load_failed"}` (verify
 `packages/eval/src/matrix/runner.ts`).
+When every corpus row fails inference (each chat request throws, e.g.
+`HTTP <status>: <body>`), `runWorkloadCell` stores `n_rows` 0,
+`primary_metric_value` 0, `errors` = corpus parse errors plus failed
+rows, and `per_class_metrics_json`
+`{"error":"inference failed on every corpus row (<n>): <first line of the first inference error>"}`.
+The cell therefore reads `no rows scored (inference failed on every
+corpus row (<n>): ...)` instead of a scored 0, and never counts as
+promotion evidence, while a cell where at least one row scored keeps
+its `n_rows` (the corpus row count) and its mean over the scored rows
+(verify `packages/eval/src/matrix/runner.ts`).
 
 The reason is truncated on purpose: only the first line of the boot error
 is stored, so a llama-server stderr tail never lands on the cell. The
