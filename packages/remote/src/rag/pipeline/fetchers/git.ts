@@ -4,7 +4,6 @@ import { join, relative, resolve, sep } from "node:path";
 
 import type { Fetcher, FetcherContext } from "../types.js";
 
-import { readFile } from "../../../safe-fs-promises.js";
 /**
  * Git source fetcher. Shallow-clones the declared repo into a tmpdir,
  * walks the resulting tree (reusing the filesystem fetcher's scanner
@@ -22,7 +21,7 @@ import { readFile } from "../../../safe-fs-promises.js";
  */
 import { mkdtempSync, rmSync } from "../../../safe-fs.js";
 import { GitSourceSpecSchema } from "../schema.js";
-import { looksBinary } from "./filesystem.js";
+import { looksBinary, RAG_FILE_MAX_BYTES, readFileUnderCap } from "./filesystem.js";
 
 type GitSourceSpec = ReturnType<typeof GitSourceSpecSchema.parse>;
 
@@ -30,7 +29,14 @@ type GitSourceSpec = ReturnType<typeof GitSourceSpecSchema.parse>;
  *  or unreadable) — both cases are logged, not fatal. */
 async function readIngestibleFile(absPath: string, ctx: FetcherContext): Promise<string | null> {
   try {
-    const buf = await readFile(absPath);
+    const buf = await readFileUnderCap(absPath, RAG_FILE_MAX_BYTES);
+    if (buf === null) {
+      ctx.log({
+        level: "warn",
+        msg: `skipping file over ${String(RAG_FILE_MAX_BYTES)} bytes: ${absPath}`,
+      });
+      return null;
+    }
     if (looksBinary(buf)) {
       ctx.log({ level: "warn", msg: `skipping binary file: ${absPath}` });
       return null;
