@@ -7,7 +7,7 @@ import type { ChildProcess, spawn, SpawnOptions } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +15,27 @@ import { PassThrough } from "node:stream";
 
 import { mkdtempSync, readFileSync, rmSync } from "../src/safe-fs.js";
 import { registerFleetTools } from "../src/tools/fleet.js";
+
+// Every test in this file must write its audits into a per-test temp dir:
+// without LLAMACTL_FLEET_DIR, appendAudit falls back to ~/.llamactl and each
+// run leaks mcp-audit lines into the operator's home (#517).
+let fleetDir = "";
+let originalFleetDir: string | undefined;
+
+beforeEach(() => {
+  originalFleetDir = process.env["LLAMACTL_FLEET_DIR"];
+  fleetDir = mkdtempSync(join(tmpdir(), "llamactl-fleet-audit-"));
+  process.env["LLAMACTL_FLEET_DIR"] = fleetDir;
+});
+
+afterEach(() => {
+  if (originalFleetDir === undefined) {
+    Reflect.deleteProperty(process.env, "LLAMACTL_FLEET_DIR");
+  } else {
+    process.env["LLAMACTL_FLEET_DIR"] = originalFleetDir;
+  }
+  rmSync(fleetDir, { recursive: true, force: true });
+});
 
 type SpawnFn = typeof spawn;
 type SpawnMockOptions = {
@@ -146,10 +167,6 @@ describe("llamactl_admit_measure", () => {
   });
 
   test("writes mcp-audit entry on success with LLAMACTL_FLEET_DIR", async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), "llamactl-fleet-audit-"));
-    const original = process.env["LLAMACTL_FLEET_DIR"];
-    process.env["LLAMACTL_FLEET_DIR"] = tmpDir;
-
     const calls: { cmd: string; args: string[] }[] = [];
     const spawnFn = mockSpawn({ code: 0, stdout: '{"peakMb":1024}' }, calls);
     const { client } = await connected({ spawn: spawnFn });
@@ -160,7 +177,7 @@ describe("llamactl_admit_measure", () => {
     const parsed = JSON.parse(textOf(result)) as { ok: boolean };
     expect(parsed.ok).toBe(true);
 
-    const raw = readFileSync(`${tmpDir}/audit.jsonl`, "utf8").trim();
+    const raw = readFileSync(`${fleetDir}/audit.jsonl`, "utf8").trim();
     const auditLine = JSON.parse(raw.split("\n").at(-1) ?? "{}") as {
       kind: string;
       tool: string;
@@ -169,12 +186,6 @@ describe("llamactl_admit_measure", () => {
     expect(auditLine.kind).toBe("mcp-audit");
     expect(auditLine.tool).toBe("llamactl_admit_measure");
     expect(auditLine.outcome).toBe("success");
-    if (original === undefined) {
-      delete process.env["LLAMACTL_FLEET_DIR"];
-    } else {
-      process.env["LLAMACTL_FLEET_DIR"] = original;
-    }
-    rmSync(tmpDir, { recursive: true, force: true });
   });
 
   // ── security: path traversal (defect 1) ──────────────────────────────────
