@@ -257,6 +257,41 @@ describe("console residencyStatus store error projection (#284)", () => {
     expect(JSON.stringify(projected)).not.toContain("/sensitive");
   });
 
+  test("W6: every occurrence of a spaced ancestor is redacted", () => {
+    const projected = project(
+      erroredInput("rename /Users/Jane Doe/a to /Users/Jane Doe/b failed", LITERAL_SPACED_STORE),
+    );
+
+    expect(projected).not.toBeNull();
+    expect(projected?.store?.error).toBe("rename [redacted] to [redacted] failed");
+    expect(JSON.stringify(projected)).not.toContain("Doe");
+  });
+
+  test("W7: a one-segment ancestor with a space is redacted; plain ones are not exact-matched", () => {
+    const spaced = project(erroredInput("mkdir /Jane Doe failed", "/Jane Doe/ops.sqlite"));
+
+    expect(spaced).not.toBeNull();
+    expect(spaced?.store?.error).toBe("mkdir [redacted] failed");
+    expect(JSON.stringify(spaced)).not.toContain("Doe");
+
+    // `/tmp` is not matched as an exact string, so `x/tmp` (no path-token
+    // start) survives while the bare `/tmp` token is still redacted.
+    const plain = project(erroredInput("mkdir x/tmp and /tmp failed", "/tmp/ops.sqlite"));
+
+    expect(plain).not.toBeNull();
+    expect(plain?.store?.error).toBe("mkdir x/tmp and [redacted] failed");
+  });
+
+  test("W8: a path token glued before a spaced ancestor redacts as one token", () => {
+    const projected = project(
+      erroredInput("open /private/Users/Jane Doe/.llamactl failed", LITERAL_SPACED_STORE),
+    );
+
+    expect(projected).not.toBeNull();
+    expect(projected?.store?.error).toBe("open [redacted] failed");
+    expect(JSON.stringify(projected)).not.toContain("Doe");
+  });
+
   test("G1: a healthy store keeps nonterminal rows without an error key", () => {
     const projected = project(
       inputWithStore({

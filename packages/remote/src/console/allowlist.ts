@@ -276,7 +276,10 @@ const consoleResidencyStatus = z.object({
       // (with the rest of that path token) and every other absolute path
       // token redacted, so an unreadable store no longer looks idle. A path
       // token starts at any `/` not preceded by a letter or digit, so text
-      // such as `MB /s` is over-redacted by design (fail closed).
+      // such as `MB /s` is over-redacted by design (fail closed). Known
+      // limit: a child segment with a space below an ancestor (e.g.
+      // `/Users/Jane Doe/My Models/x`) leaks the text after that space
+      // (`Models/x`); the home name itself stays redacted.
       error: z.string().min(1).optional().catch(undefined),
       nonterminal: displayRows(
         z.object({
@@ -314,22 +317,32 @@ const PATH_END = new RegExp(`[${PATH_END_CHARS}]`);
 // does not. This fails closed: unit text such as `MB /s` is redacted too.
 const ABSOLUTE_PATH_TOKEN = new RegExp(`(?<![A-Za-z0-9])~?/[^${PATH_END_CHARS}]+`, "g");
 
-// Ancestors shorter than two segments (`/`, `/Users`, `/tmp`) are never
-// matched as exact strings; ABSOLUTE_PATH_TOKEN still covers them.
+// A path token that ends right where an ancestor occurrence starts, e.g. the
+// `/private` in `/private/Users/Jane Doe/x`.
+const PATH_TOKEN_BEFORE = new RegExp(`(?<![A-Za-z0-9])~?/[^${PATH_END_CHARS}]*$`);
+
+// Plain one-segment ancestors (`/`, `/Users`, `/tmp`) are never matched as
+// exact strings; ABSOLUTE_PATH_TOKEN still covers them. A one-segment
+// ancestor containing whitespace or a PATH_END char (`/Jane Doe`) is, since
+// ABSOLUTE_PATH_TOKEN would cut it short.
 const MIN_ANCESTOR_SEGMENTS = 2;
 
 // Replaces every occurrence of `ancestor`, wherever it appears (no start
 // boundary), together with the rest of its path token: anything after it up
-// to whitespace or a PATH_END char. A sibling sharing only a name prefix
-// (`residency2/x`) or a path below it is therefore redacted whole, and
-// trailing `.`/`;`/`]` punctuation after a bare ancestor is handled.
+// to whitespace or a PATH_END char, and a path token directly before it (so
+// `/private/Users/Jane Doe/x` becomes one `[redacted]`). A sibling sharing
+// only a name prefix (`residency2/x`) or a path below it is therefore
+// redacted whole, and trailing `.`/`;`/`]` punctuation after a bare ancestor
+// is handled.
 function redactAncestorTokens(error: string, ancestor: string): string {
   let out = "";
   let from = 0;
   for (let at = error.indexOf(ancestor); at !== -1; at = error.indexOf(ancestor, from)) {
     let end = at + ancestor.length;
     while (end < error.length && !PATH_END.test(error.charAt(end))) end++;
-    out += error.slice(from, at) + REDACTED;
+    const before = PATH_TOKEN_BEFORE.exec(error.slice(from, at));
+    const start = before === null ? at : from + before.index;
+    out += error.slice(from, start) + REDACTED;
     from = end;
   }
   return out + error.slice(from);
@@ -344,6 +357,10 @@ function storePathAncestors(storePath: string): string[] {
   const ancestors: string[] = [];
   for (let end = segments.length - 1; end > MIN_ANCESTOR_SEGMENTS; end--) {
     ancestors.push(segments.slice(0, end).join("/"));
+  }
+  const first = segments[1];
+  if (segments.length > MIN_ANCESTOR_SEGMENTS && first !== undefined && PATH_END.test(first)) {
+    ancestors.push(`/${first}`);
   }
   return ancestors;
 }
