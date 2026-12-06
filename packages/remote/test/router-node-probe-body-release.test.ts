@@ -147,7 +147,9 @@ describe("nodeModels response body release", () => {
     installFetchQueue([body.response]);
 
     // eslint-disable-next-line @typescript-eslint/await-thenable, @typescript-eslint/no-confusing-void-expression -- Bun's rejects matcher is typed as void.
-    await expect(router.createCaller({}).nodeModels({ name: "peer" })).rejects.toThrow();
+    await expect(router.createCaller({}).nodeModels({ name: "peer" })).rejects.toThrow(
+      `remote /v1/models body unreadable: over ${String(8 * 1024 * 1024)} bytes or not JSON`,
+    );
     expect(body.drained()).toBe(false);
     expect(body.cancelled()).toBe(true);
   });
@@ -177,7 +179,10 @@ describe("nodeTest response body release", () => {
     installFetchQueue([body.response]);
 
     const result = await router.createCaller({}).nodeTest({ name: "peer" });
-    expect(result.ok).toBe(false);
+    expect(result).toEqual({
+      ok: false,
+      error: `probe response unreadable: over ${String(1024 * 1024)} bytes or not JSON`,
+    });
     expect(body.drained()).toBe(false);
     expect(body.cancelled()).toBe(true);
   });
