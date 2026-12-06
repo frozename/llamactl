@@ -354,6 +354,8 @@ describe("#519 MCP workload.apply thrown residency policy refusal", () => {
       new Error(budgetExceededMessage),
       sessionActiveMessage,
       undefined,
+      { message: COOLDOWN_MESSAGE },
+      null,
     ];
 
     for (const thrown of thrownValues) {
