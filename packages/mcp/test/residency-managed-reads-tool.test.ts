@@ -228,6 +228,33 @@ test(
 );
 
 test(
+  "M2b: managed residency plan forwards from to the authenticated owner",
+  async () => {
+    await withOwnerFixture(async ({ client, seen, cfg }) => {
+      const direct = createNodeClient(cfg, { nodeName: NODE });
+      const directPlan = await direct.residencyPlan.query({ node: NODE, to: "code", from: "chat" });
+      if (!directPlan.ok) throw new Error(`direct plan refused: ${directPlan.reason}`);
+      expect(directPlan.from).toBe("chat");
+      const inferredPlan = await direct.residencyPlan.query({ node: NODE, to: "code" });
+      if (!inferredPlan.ok) throw new Error(`inferred plan refused: ${inferredPlan.reason}`);
+      expect(inferredPlan.from).not.toBe("chat");
+
+      seen.length = 0;
+      const result = await client.callTool({
+        name: PLAN_TOOL,
+        arguments: { node: NODE, to: "code", from: "chat", managed: true },
+      });
+      expect(result.isError).not.toBe(true);
+      const parsed = resultOf(result) as { from?: unknown; servingNode?: unknown };
+      expect(parsed.from).toBe("chat");
+      expect(parsed.servingNode).toBe(NODE);
+      expect(sawResidencyProcedure(seen, "residencyPlan")).toBe(true);
+    });
+  },
+  TEST_TIMEOUT_MS,
+);
+
+test(
   "M3a: managed residency status refuses a non-agent node",
   async () => {
     await withOwnerFixture(async ({ client }) => {
@@ -236,7 +263,11 @@ test(
         arguments: { node: ALIAS, managed: true },
       });
       expect(result.isError).toBe(true);
-      expect(resultOf(result)).toEqual({ reason: "ManagedOwnerUnavailable", node: ALIAS });
+      expect(resultOf(result)).toEqual({
+        reason: "ManagedOwnerUnavailable",
+        node: ALIAS,
+        detail: "name an authenticated managed agent",
+      });
     });
   },
   TEST_TIMEOUT_MS,
@@ -251,7 +282,11 @@ test(
         arguments: { node: ALIAS, to: "code", managed: true },
       });
       expect(result.isError).toBe(true);
-      expect(resultOf(result)).toEqual({ reason: "ManagedOwnerUnavailable", node: ALIAS });
+      expect(resultOf(result)).toEqual({
+        reason: "ManagedOwnerUnavailable",
+        node: ALIAS,
+        detail: "name an authenticated managed agent",
+      });
     });
   },
   TEST_TIMEOUT_MS,

@@ -136,7 +136,7 @@ For a managed owner, use `apply-profile --managed`. This selects the authenticat
 
 The MCP and Ops Chat tool `llamactl.residency.applyProfile` uses `managed: true` to select the same versioned procedure. MCP resolves the named authenticated agent through kubeconfig. Ops Chat runs on the authenticated owning agent. For execution, set `dryRun: false` and `confirm: true`.
 
-The MCP `llamactl.residency.status` and `llamactl.residency.plan` tools also take an optional `managed: true`, which sends the read to the named authenticated agent resolved through kubeconfig, so the status carries the owner's `managed` section and the plan previews the owner-scoped switch. Without it, both tools answer from the MCP server's own process. A node that is not a pinned authenticated agent, or that cannot be reached, returns `isError` with `{ reason: "ManagedOwnerUnavailable", node }`. Neither read mutates anything or wakes a model.
+The MCP `llamactl.residency.status` and `llamactl.residency.plan` tools also take an optional `managed: true`, which sends the read to the named authenticated agent resolved through kubeconfig, so the status carries the owner's `managed` section and the plan previews the owner-scoped switch. Without it, both tools answer from the MCP server's own process. A node that is not a pinned authenticated agent, or that cannot be reached, returns `isError` with `{ reason: "ManagedOwnerUnavailable", node, detail }`, where `detail` is the underlying error message. Neither read mutates anything or wakes a model.
 
 Capture the current runtime binding from an authenticated managed owner with
 `llamactl residency status --node <name> --json --include-generations`.

@@ -42,6 +42,17 @@ function missingProcedure(error: unknown): boolean {
   );
 }
 
+// The managed read tools report every owner failure (resolution, transport,
+// abort or an owner-side error) as ManagedOwnerUnavailable; `detail` carries the
+// underlying error message so the cause is not lost.
+function managedOwnerUnavailable(
+  node: string,
+  error: unknown,
+): ReturnType<typeof toTextContent> & { isError: true } {
+  const detail = error instanceof Error ? error.message : String(error);
+  return { ...toTextContent({ reason: "ManagedOwnerUnavailable", node, detail }), isError: true };
+}
+
 function registerResidencyControl(server: McpServer): void {
   server.registerTool(
     RESIDENCY_CONTROL_TOOL,
@@ -112,7 +123,7 @@ function registerResidencyStatus(server: McpServer): void {
     {
       title: "Node residency status",
       description:
-        "Read-only. Mirrors the remote residencyStatus procedure. nodeRun/policy/budget come from the NodeRun matched by metadata.name, while the store section is always the serving process's own node-local residency store (scope \"serving-process\"), not `node`'s coordinator state. The leases section is this serving process's lease/drain registry snapshot: per-workload phase, epoch, active lease count, waiters and recent forced-unload audit. It reports status \"unavailable\" when no lease registry is installed. The omlxNative section reports, for each oMLX ModelHost on `node`, whether the native residency contract is used (native), the whole-process path is declared (process-fallback), or the state is unknown with a reason; it is probed and cached only on the serving process. The idleEviction section is an advisory read-out of the NodeRun idle-evict window against this serving process's ready lifecycle rows and lease activity, reported only when `node` is the serving node; nothing is evicted. The switchGates section is an advisory read-out of the NodeRun switchCooldownSeconds (from the last succeeded profile switch in this serving process's store) and minResidencySeconds (per ready lifecycle row), reported only when `node` is the serving node; a `held` resident would block a switch only if the target profile evicts it, and nothing is refused or switched. The ranking section is an advisory read-out of the ranking signals the unified proxy applies on the serving node (resident set, drain charge, cooldown/min-residency charge, in-flight load credit loadCredited, drain and degraded tiers); it is disabled when every ranking knob is 0 and never ranks anything. The effectivePolicy section lists every residency knob as resolved for `node`, in policy key order, with its value and whether it came from the defaults (defaulted), whether or not a NodeRun exists; it never changes anything. The sessions section is this serving process's session registry snapshot: idle timeout plus per-session workload, refs, idleMs and expiresInMs; it reports status \"unavailable\" when no session registry is installed, the registry cannot be read, or it has no snapshot. The optional `knobScopeWarnings` field lists, sorted by NodeRun metadata.name, the nodeRunKnobScopeMismatch text for each NodeRun whose metadata.name equals `node` or whose spec.node equals `node` and whose spec.budget/spec.residency are keyed by a metadata.name that differs from spec.node; the field is omitted when there are none; nothing is refused. The optional `inertKnobWarnings` field lists the nodeRunInertKnobWarnings text when the NodeRun selected by metadata.name sets spec.budget.memoryGiB next to spec.residency.safetyMarginRatio (the explicit budget makes the ratio inert); it is omitted when there is none; nothing is refused. With `managed: true` the call goes to the authenticated managed agent named by `node` through kubeconfig. A node that is not a pinned authenticated agent, or one that cannot be reached, returns `isError` with reason `ManagedOwnerUnavailable`.",
+        "Read-only. Mirrors the remote residencyStatus procedure. nodeRun/policy/budget come from the NodeRun matched by metadata.name, while the store section is always the serving process's own node-local residency store (scope \"serving-process\"), not `node`'s coordinator state. The leases section is this serving process's lease/drain registry snapshot: per-workload phase, epoch, active lease count, waiters and recent forced-unload audit. It reports status \"unavailable\" when no lease registry is installed. The omlxNative section reports, for each oMLX ModelHost on `node`, whether the native residency contract is used (native), the whole-process path is declared (process-fallback), or the state is unknown with a reason; it is probed and cached only on the serving process. The idleEviction section is an advisory read-out of the NodeRun idle-evict window against this serving process's ready lifecycle rows and lease activity, reported only when `node` is the serving node; nothing is evicted. The switchGates section is an advisory read-out of the NodeRun switchCooldownSeconds (from the last succeeded profile switch in this serving process's store) and minResidencySeconds (per ready lifecycle row), reported only when `node` is the serving node; a `held` resident would block a switch only if the target profile evicts it, and nothing is refused or switched. The ranking section is an advisory read-out of the ranking signals the unified proxy applies on the serving node (resident set, drain charge, cooldown/min-residency charge, in-flight load credit loadCredited, drain and degraded tiers); it is disabled when every ranking knob is 0 and never ranks anything. The effectivePolicy section lists every residency knob as resolved for `node`, in policy key order, with its value and whether it came from the defaults (defaulted), whether or not a NodeRun exists; it never changes anything. The sessions section is this serving process's session registry snapshot: idle timeout plus per-session workload, refs, idleMs and expiresInMs; it reports status \"unavailable\" when no session registry is installed, the registry cannot be read, or it has no snapshot. The optional `knobScopeWarnings` field lists, sorted by NodeRun metadata.name, the nodeRunKnobScopeMismatch text for each NodeRun whose metadata.name equals `node` or whose spec.node equals `node` and whose spec.budget/spec.residency are keyed by a metadata.name that differs from spec.node; the field is omitted when there are none; nothing is refused. The optional `inertKnobWarnings` field lists the nodeRunInertKnobWarnings text when the NodeRun selected by metadata.name sets spec.budget.memoryGiB next to spec.residency.safetyMarginRatio (the explicit budget makes the ratio inert); it is omitted when there is none; nothing is refused. With `managed: true` the call goes to the authenticated managed agent named by `node` through kubeconfig. A node that is not a pinned authenticated agent, or one that cannot be reached, returns `isError` with reason `ManagedOwnerUnavailable` and a `detail` carrying the error message.",
       inputSchema: {
         node: z.string().min(1).describe("Name of the NodeRun to inspect."),
         managed: z
@@ -131,11 +142,8 @@ function registerResidencyStatus(server: McpServer): void {
           return toTextContent(
             await client.residencyStatus.query({ node: input.node }, { signal }),
           );
-        } catch {
-          return {
-            ...toTextContent({ reason: "ManagedOwnerUnavailable", node: input.node }),
-            isError: true,
-          };
+        } catch (error) {
+          return managedOwnerUnavailable(input.node, error);
         }
       }
       const caller = router.createCaller({});
@@ -150,7 +158,7 @@ function registerResidencyPlan(server: McpServer): void {
     {
       title: "Node residency plan (dry run)",
       description:
-        "Read-only. Mirrors the remote residencyPlan query: a dry-run profile switch that returns the budget source, victims, replacements and protected workloads, or a refusal reason. It never starts, stops or loads a workload and never writes the residency store. The optional `knobScopeWarnings` field lists, sorted by NodeRun metadata.name, the nodeRunKnobScopeMismatch text for each mis-scoped NodeRun named `node` or with spec.node `node`; the optional `inertKnobWarnings` field lists the nodeRunInertKnobWarnings text for the NodeRun selected by `node`. `inertKnobWarnings` travels only with `budget`, so a refusal that stops before sizing never carries it; `knobScopeWarnings` also travels on a refusal that stops before sizing (StoreUnreadable, NotOptedIn, UnknownState, DuplicateId, UnknownMemory, LifecycleUnreadable). Each is omitted when there is nothing to warn about; nothing is refused. With `managed: true` the call goes to the authenticated managed agent named by `node` through kubeconfig. A node that is not a pinned authenticated agent, or one that cannot be reached, returns `isError` with reason `ManagedOwnerUnavailable`.",
+        "Read-only. Mirrors the remote residencyPlan query: a dry-run profile switch that returns the budget source, victims, replacements and protected workloads, or a refusal reason. It never starts, stops or loads a workload and never writes the residency store. The optional `knobScopeWarnings` field lists, sorted by NodeRun metadata.name, the nodeRunKnobScopeMismatch text for each mis-scoped NodeRun named `node` or with spec.node `node`; the optional `inertKnobWarnings` field lists the nodeRunInertKnobWarnings text for the NodeRun selected by `node`. `inertKnobWarnings` travels only with `budget`, so a refusal that stops before sizing never carries it; `knobScopeWarnings` also travels on a refusal that stops before sizing (StoreUnreadable, NotOptedIn, UnknownState, DuplicateId, UnknownMemory, LifecycleUnreadable). Each is omitted when there is nothing to warn about; nothing is refused. With `managed: true` the call goes to the authenticated managed agent named by `node` through kubeconfig. A node that is not a pinned authenticated agent, or one that cannot be reached, returns `isError` with reason `ManagedOwnerUnavailable` and a `detail` carrying the error message.",
       inputSchema: {
         node: z.string().min(1).describe("Name of the NodeRun to plan against."),
         to: z.string().min(1).describe("Target residency profile to switch to."),
@@ -179,11 +187,8 @@ function registerResidencyPlan(server: McpServer): void {
               { signal },
             ),
           );
-        } catch {
-          return {
-            ...toTextContent({ reason: "ManagedOwnerUnavailable", node }),
-            isError: true,
-          };
+        } catch (error) {
+          return managedOwnerUnavailable(node, error);
         }
       }
       const caller = router.createCaller({});
