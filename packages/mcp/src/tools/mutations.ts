@@ -40,7 +40,7 @@ function registerWorkloadApply(server: McpServer): void {
     {
       title: "Apply a workload manifest",
       description:
-        "Apply a ModelRun or ModelHost manifest (YAML) to its target node: validate, run admission, place + start the server, and persist the manifest to the workloads store. `dryRun: true` validates and reports the parsed kind/name/node without applying. The narrow single-workload counterpart to llamactl.composite.apply — prefer this for single-model or single-service asks. A restart or eviction the node stop fence refuses (`StopRefused`, `EvictVictimBusy`, `EvictSessionActive`, `EvictSessionUnknown`) comes back as a tool error (`isError`) with code `apply_refused`: the server keeps running its current spec and a refusal never releases sessions, so the overrides are `llamactl residency release-session` and `llamactl residency force-unload`. When the parsed rel's routing stage (catalog stage with qualification pin/applied overrides, #518) is experimental or degraded, the `dryRun` `would` preview also carries `qualificationStage`: an experimental rel is served only on an exact model pin, and a degraded one is served but ranked behind healthy routes. For an enabled ModelRun (not `spec.gateway`) or an enabled ModelHost, the `dryRun` result also carries a top-level `knobScopeWarnings` list: the `nodeRunKnobScopeMismatch` text for each mis-scoped NodeRun in the local NodeRun store named `spec.node` or with spec.node equal to `spec.node`, sorted by `metadata.name`; it is omitted when there are none, `would` is unchanged, the wet apply carries no such field, and nothing is refused. The `dryRun` result also carries a top-level `inertKnobWarnings` list, after any `knobScopeWarnings`, under the same enabled ModelRun/ModelHost condition: the `nodeRunInertKnobWarnings` text for the NodeRun in the local store whose `metadata.name` equals `spec.node` when it sets spec.budget.memoryGiB next to spec.residency.safetyMarginRatio; it is omitted when there is none or the store cannot be read, `would` is unchanged and the wet apply carries no such field. Other previews are unchanged. A verified eviction the NodeRun residency policy refuses (`EvictMinResidency`, `EvictMinResidencyUnknown`, `EvictCooldown`, `EvictCooldownUnknown`) also comes back as an `isError` tool error with code `apply_refused` and the message `workloadApply refused by the residency policy (<reason>): <message>`: nothing was evicted, stopped or started, and the overrides are waiting for the retry time in the message or changing spec.residency minResidencySeconds / switchCooldownSeconds.",
+        "Apply a ModelRun or ModelHost manifest (YAML) to its target node: validate, run admission, place + start the server, and persist the manifest to the workloads store. `dryRun: true` validates and reports the parsed kind/name/node without applying. The narrow single-workload counterpart to llamactl.composite.apply — prefer this for single-model or single-service asks. A restart or eviction the node stop fence refuses (`StopRefused`, `EvictVictimBusy`, `EvictSessionActive`, `EvictSessionUnknown`) comes back as a tool error (`isError`) with code `apply_refused`: the server keeps running its current spec and a refusal never releases sessions, so the overrides are `llamactl residency release-session` and `llamactl residency force-unload`. When the parsed rel's routing stage (catalog stage with qualification pin/applied overrides, #518) is experimental or degraded, the `dryRun` `would` preview also carries `qualificationStage`: an experimental rel is served only on an exact model pin, and a degraded one is served but ranked behind healthy routes. For an enabled ModelRun (not `spec.gateway`) or an enabled ModelHost, the `dryRun` result also carries a top-level `knobScopeWarnings` list: the `nodeRunKnobScopeMismatch` text for each mis-scoped NodeRun in the local NodeRun store named `spec.node` or with spec.node equal to `spec.node`, sorted by `metadata.name`; it is omitted when there are none, `would` is unchanged, the wet apply carries no such field, and nothing is refused. The `dryRun` result also carries a top-level `inertKnobWarnings` list, after any `knobScopeWarnings`, under the same enabled ModelRun/ModelHost condition: the `nodeRunInertKnobWarnings` text for the NodeRun in the local store whose `metadata.name` equals `spec.node` when it sets spec.budget.memoryGiB next to spec.residency.safetyMarginRatio; it is omitted when there is none or the store cannot be read, `would` is unchanged and the wet apply carries no such field. Other previews are unchanged. A verified eviction the NodeRun residency policy refuses (`EvictMinResidency`, `EvictMinResidencyUnknown`, `EvictCooldown`, `EvictCooldownUnknown`) also comes back as an `isError` tool error with code `apply_refused` and the message `workloadApply refused by the residency policy (<reason>): <message>`: nothing was evicted, stopped or started, and the overrides are waiting for the retry time in the message or changing spec.residency minResidencySeconds / switchCooldownSeconds. On a wet apply the agent's workloadApply procedure throws these refusals as a refusing to evict error instead of returning a status (ModelRun and ModelHost alike); the tool maps that thrown residency-policy refusal to the same isError apply_refused result and writes an audit row with ok: false, the code and the reason, while any other thrown error is surfaced unchanged with no audit row.",
       inputSchema: {
         yaml: z.string().min(1).describe("Raw YAML body of a ModelRun or ModelHost manifest."),
         dryRun: z.boolean().default(false),
@@ -48,64 +48,37 @@ function registerWorkloadApply(server: McpServer): void {
     },
     async (input) => {
       const { yaml, dryRun } = input;
-      if (dryRun) {
-        let preview: { kind: string; name: string; node: string };
-        let parsed: unknown;
-        try {
-          const manifest = workloadStore.parseManifestYaml(yaml) as {
-            kind: string;
-            metadata: { name: string };
-            spec: { node: string };
-          };
-          parsed = manifest;
-          preview = { kind: manifest.kind, name: manifest.metadata.name, node: manifest.spec.node };
-        } catch (err) {
-          appendAudit({
-            server: SERVER_SLUG,
-            tool: "llamactl.workload.apply",
-            input: { dryRun },
-            dryRun: true,
-            result: { error: (err as Error).message },
-          });
-          return toTextContent({
-            ok: false,
-            error: `invalid workload manifest: ${(err as Error).message}`,
-          });
-        }
+      if (dryRun) return workloadApplyDryRun(input);
+      const caller = router.createCaller({});
+      let result: unknown;
+      try {
+        result = await caller.workloadApply({ yaml });
+      } catch (err) {
+        // Part of #519: on a real wet apply the router's applyAgentWorkload
+        // throws TRPCError(INTERNAL_SERVER_ERROR, result.error) for these
+        // refusals — evictRefusalResult sets ApplyResult.error, and the
+        // ModelHost path returns {ok:false,error} — so the returned-status
+        // mapping in workloadApplyToolResult never sees them; map the
+        // thrown text instead.
+        const refusal = workloadApplyThrownResidencyRefusal(err);
+        if (refusal === null) throw err;
         appendAudit({
           server: SERVER_SLUG,
           tool: "llamactl.workload.apply",
-          input: { dryRun, ...preview },
-          dryRun: true,
-        });
-        const rel = dryRunManifestRel(parsed);
-        // Part of #518: the same routing stage the fleet reads flag, keyed by the
-        // rel the manifest itself names. A signal for the consumer only — it
-        // never changes routing or what the wet apply below does.
-        const stage =
-          rel === undefined
-            ? undefined
-            : workloadRuntime.catalogQualificationStages(envMod.resolveEnv()).get(rel);
-        // Part of #519: the same knob-scope and inert-knob warnings the CLI
-        // apply prints, as top-level preview fields. `would`, `message` and the
-        // audit row above are untouched and the wet path below never carries
-        // either field.
-        const { knobScope: knobScopeWarnings, inert } = dryRunNodeRunKnobWarnings(parsed);
-        return toTextContent({
-          dryRun: true,
-          would: {
-            ...preview,
-            ...(stage === "experimental" || stage === "degraded"
-              ? { qualificationStage: stage }
-              : {}),
+          input: { dryRun, bytes: yaml.length },
+          dryRun: false,
+          result: {
+            ok: false,
+            code: "apply_refused",
+            name: manifestName(yaml),
+            reason: refusal.reason,
           },
-          message: `would apply ${preview.kind} ${preview.name} on node ${preview.node}`,
-          ...(knobScopeWarnings.length > 0 ? { knobScopeWarnings } : {}),
-          ...(inert.length > 0 ? { inertKnobWarnings: inert } : {}),
         });
+        return {
+          ...toTextContent({ ok: false, code: "apply_refused", error: refusal.message }),
+          isError: true,
+        };
       }
-      const caller = router.createCaller({});
-      const result = await caller.workloadApply({ yaml });
       const { response, audit } = workloadApplyToolResult(result);
       appendAudit({
         server: SERVER_SLUG,
@@ -117,6 +90,65 @@ function registerWorkloadApply(server: McpServer): void {
       return response;
     },
   );
+}
+
+function workloadApplyDryRun(input: {
+  yaml: string;
+  dryRun: boolean;
+}): ReturnType<typeof toTextContent> {
+  const { yaml, dryRun } = input;
+  let preview: { kind: string; name: string; node: string };
+  let parsed: unknown;
+  try {
+    const manifest = workloadStore.parseManifestYaml(yaml) as {
+      kind: string;
+      metadata: { name: string };
+      spec: { node: string };
+    };
+    parsed = manifest;
+    preview = { kind: manifest.kind, name: manifest.metadata.name, node: manifest.spec.node };
+  } catch (err) {
+    appendAudit({
+      server: SERVER_SLUG,
+      tool: "llamactl.workload.apply",
+      input: { dryRun },
+      dryRun: true,
+      result: { error: (err as Error).message },
+    });
+    return toTextContent({
+      ok: false,
+      error: `invalid workload manifest: ${(err as Error).message}`,
+    });
+  }
+  appendAudit({
+    server: SERVER_SLUG,
+    tool: "llamactl.workload.apply",
+    input: { dryRun, ...preview },
+    dryRun: true,
+  });
+  const rel = dryRunManifestRel(parsed);
+  // Part of #518: the same routing stage the fleet reads flag, keyed by the
+  // rel the manifest itself names. A signal for the consumer only — it
+  // never changes routing or what the wet apply below does.
+  const stage =
+    rel === undefined
+      ? undefined
+      : workloadRuntime.catalogQualificationStages(envMod.resolveEnv()).get(rel);
+  // Part of #519: the same knob-scope and inert-knob warnings the CLI
+  // apply prints, as top-level preview fields. `would`, `message` and the
+  // audit row above are untouched and the wet path below never carries
+  // either field.
+  const { knobScope: knobScopeWarnings, inert } = dryRunNodeRunKnobWarnings(parsed);
+  return toTextContent({
+    dryRun: true,
+    would: {
+      ...preview,
+      ...(stage === "experimental" || stage === "degraded" ? { qualificationStage: stage } : {}),
+    },
+    message: `would apply ${preview.kind} ${preview.name} on node ${preview.node}`,
+    ...(knobScopeWarnings.length > 0 ? { knobScopeWarnings } : {}),
+    ...(inert.length > 0 ? { inertKnobWarnings: inert } : {}),
+  });
 }
 
 // Part of #519: the dry-run mirror of the CLI apply's knob-scope and
@@ -188,6 +220,59 @@ const EVICT_RESIDENCY_POLICY_REASONS = new Set([
   "EvictCooldown",
   "EvictCooldownUnknown",
 ]);
+
+// Part of #519: the four residency policy evict refusals as the router throws
+// them on a wet apply — evictRefusalMessage renders the why into
+// `refusing to evict '<target>': <why>; no eviction, stop, or start was
+// attempted`, and applyAgentWorkload turns that into a TRPCError whose
+// .message carries the whole refusal text. The why group is greedy so an inner
+// `; ` (the unknown-readiness texts contain one) survives.
+const THROWN_EVICT_REFUSAL_RE =
+  /^refusing to evict '[^']*': ([\s\S]*); no eviction, stop, or start was attempted$/;
+const THROWN_EVICT_WHY_PATTERNS: readonly [RegExp, string][] = [
+  [
+    /^it has been ready for \d+s, under the node's minResidencySeconds of \d+; retry in \d+s$/,
+    "EvictMinResidency",
+  ],
+  [/^its residency readiness could not be verified \([\s\S]*\)$/, "EvictMinResidencyUnknown"],
+  [
+    /^the node's last profile switch was \d+s ago, under the node's switchCooldownSeconds of \d+; retry in \d+s$/,
+    "EvictCooldown",
+  ],
+  [/^its node's last profile switch could not be verified \([\s\S]*\)$/, "EvictCooldownUnknown"],
+];
+
+export function workloadApplyThrownResidencyRefusal(
+  error: unknown,
+): { reason: string; message: string } | null {
+  if (!(error instanceof Error)) return null;
+  const message: string = error.message;
+  const match = THROWN_EVICT_REFUSAL_RE.exec(message);
+  if (match === null) return null;
+  const why = match[1];
+  if (why === undefined) return null;
+  for (const [pattern, reason] of THROWN_EVICT_WHY_PATTERNS) {
+    if (!pattern.test(why)) continue;
+    if (!EVICT_RESIDENCY_POLICY_REASONS.has(reason)) continue;
+    return {
+      reason,
+      message: `workloadApply refused by the residency policy (${reason}): ${message}`,
+    };
+  }
+  return null;
+}
+
+// Best-effort metadata.name for the audit row of a thrown refusal: the apply
+// never persisted, but the caller's YAML still names the workload.
+function manifestName(yaml: string): string | null {
+  try {
+    const metadata = asRecord(asRecord(workloadStore.parseManifestYaml(yaml))?.["metadata"]);
+    const parsed = metadata?.["name"];
+    return typeof parsed === "string" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (typeof value !== "object" || value === null) return null;
