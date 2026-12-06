@@ -190,7 +190,14 @@ import {
   readResidencyStoreSnapshot,
 } from "./residency/store.js";
 import { readFleetSnapshotOrLocalRoutes } from "./routes/fleet.js";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "./safe-fs.js";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "./safe-fs.js";
 import { searchLogs } from "./search/logs.js";
 import { resolveDefaultRagNode } from "./search/rag-node.js";
 import { searchSessions } from "./search/sessions.js";
@@ -1278,7 +1285,10 @@ function directModelRunStartOpts(
  * collapse to the canonical rel; a spelling that escapes the root keeps its raw
  * form. Serves the agent keep-alive gate too, mirroring the CLI's
  * `keepAliveGateRel` (#1125), and the direct-start residency-group fallback
- * below (#517).
+ * below (#517). Both launch gates fall back to the real path under the real
+ * models root (`agentLaunchRealRel`) after the lexical candidates miss, and a
+ * real path escaping the root is ignored, mirroring the CLI's
+ * `keepAliveRealRel` (#1425) and `evalSandboxLaunchRealRel` (#1338).
  */
 function agentBenchGateRel(rel: string): string {
   const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
@@ -1287,6 +1297,26 @@ function agentBenchGateRel(rel: string): string {
   return canon !== "" && canon !== ".." && !canon.startsWith(`..${sep}`) && !isAbsolute(canon)
     ? canon
     : rel;
+}
+
+// #517: the target spelling with symlinks resolved on both sides, relative to
+// the real models root, or null when either side fails to resolve or the real
+// path escapes the root. This is the path core bench and the keep-alive worker
+// actually open. Same rule as the CLI's `keepAliveRealRel` (#1425) and
+// `evalSandboxLaunchRealRel` (#1338); root is `resolveEnv`'s LLAMA_CPP_MODELS.
+function agentLaunchRealRel(rel: string): string | null {
+  const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
+  if (!root) return null;
+  try {
+    const realRoot = realpathSync(resolvePath(root));
+    const real = realpathSync(resolvePath(join(root, rel)));
+    const out = relative(realRoot, real);
+    return out !== "" && out !== ".." && !out.startsWith(`..${sep}`) && !isAbsolute(out)
+      ? out
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -1308,19 +1338,34 @@ function directStartGroupRels(rel: string): string[] {
  * before the catalog lookup and delegates to `exclusiveGroupLaunchRefusal` with
  * the local store, so the refusal names the canonical rel. A canonical spelling
  * that misses still falls back to the raw spelling, so a custom catalog row keyed
- * on the raw form matches. An unresolvable target or a rel with no catalog row
- * returns null, so the bench launches as before; a node with no store file
- * launches as before.
+ * on the raw form matches. After both lexical spellings miss, the real path
+ * under the real models root (`agentLaunchRealRel`) is consulted, and a real
+ * path escaping the root is ignored, mirroring the CLI's `keepAliveRealRel`
+ * (#1425) and `evalSandboxLaunchRealRel` (#1338). An unresolvable target or a
+ * rel with no catalog row returns null, so the bench launches as before; a
+ * node with no store file launches as before.
  */
 function benchLaunchRefusal(target: string): string | null {
   const rel = targetMod.resolveTarget(target);
   if (rel === null) return null;
   const gateRel = agentBenchGateRel(rel);
-  for (const candidate of gateRel === rel ? [rel] : [gateRel, rel]) {
+  const candidates = gateRel === rel ? [rel] : [gateRel, rel];
+  for (const candidate of candidates) {
     const entry = catalog.findByRel(candidate);
     if (entry) {
       return exclusiveGroupLaunchRefusal({
         id: candidate,
+        group: entry.residencyGroup,
+        storePath: defaultResidencyStorePath(),
+      });
+    }
+  }
+  const real = agentLaunchRealRel(rel);
+  if (real !== null && !candidates.includes(real)) {
+    const entry = catalog.findByRel(real);
+    if (entry) {
+      return exclusiveGroupLaunchRefusal({
+        id: real,
         group: entry.residencyGroup,
         storePath: defaultResidencyStorePath(),
       });
@@ -1340,18 +1385,35 @@ function benchLaunchRefusal(target: string): string | null {
  * stays the raw `<target>`, because the worker records its row under that target
  * and the fenced start that follows adopts or walks it. Callers run this after
  * their duplicate-supervisor checks, so ignoring that row never hides a live
- * supervisor. An unresolvable target, an uncatalogued rel, or a missing store
- * file returns null, so the supervisor spawns as before.
+ * supervisor. After both lexical spellings miss, the real path under the real
+ * models root (`agentLaunchRealRel`) is consulted, and a real path escaping the
+ * root is ignored, mirroring the CLI's `keepAliveRealRel` (#1425) and
+ * `evalSandboxLaunchRealRel` (#1338). An unresolvable target, an uncatalogued
+ * rel, or a missing store file returns null, so the supervisor spawns as
+ * before.
  */
 function keepAliveStartRefusal(target: string): string | null {
   const rel = targetMod.resolveTarget(target);
   if (rel === null) return null;
   const gateRel = agentBenchGateRel(rel);
-  for (const candidate of gateRel === rel ? [rel] : [gateRel, rel]) {
+  const candidates = gateRel === rel ? [rel] : [gateRel, rel];
+  for (const candidate of candidates) {
     const entry = catalog.findByRel(candidate);
     if (entry) {
       return exclusiveGroupLaunchRefusal({
         id: candidate,
+        group: entry.residencyGroup,
+        storePath: defaultResidencyStorePath(),
+        ignoreModel: target,
+      });
+    }
+  }
+  const real = agentLaunchRealRel(rel);
+  if (real !== null && !candidates.includes(real)) {
+    const entry = catalog.findByRel(real);
+    if (entry) {
+      return exclusiveGroupLaunchRefusal({
+        id: real,
         group: entry.residencyGroup,
         storePath: defaultResidencyStorePath(),
         ignoreModel: target,
@@ -1780,6 +1842,19 @@ async function getCompositeRuntime(kind: RuntimeKind = "docker"): Promise<Runtim
   const backend = createRuntimeBackend({ kind });
   _compositeRuntimes.set(kind, backend);
   return backend;
+}
+
+/**
+ * #517 test seam for the agent-side `benchPresetRun` subscription: a
+ * router-level test of the per-profile exclusive-group gate needs a
+ * deterministic llama-bench, not a spawned child. `null` is the production
+ * default, so benchPreset falls back to `bench.defaultRunCli` unless a test
+ * installs a fake.
+ */
+let _benchRunCliForTests: bench.RunCli | null = null;
+
+export function __setBenchRunCliForTests(runCli: bench.RunCli | null): void {
+  _benchRunCliForTests = runCli;
 }
 
 /**
@@ -5262,6 +5337,7 @@ export const router = t.router({
           signal: sig,
           onEvent: emit,
           launchRefusal: benchLaunchRefusal,
+          ...(_benchRunCliForTests !== null ? { runCli: _benchRunCliForTests } : {}),
         });
         if ("error" in result) throw new Error(result.error);
         emit({ type: "done-preset", result });

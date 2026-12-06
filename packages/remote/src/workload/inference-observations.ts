@@ -12,7 +12,7 @@ import {
   readSlotProgress,
   type SlotProgress,
 } from "@llamactl/fleet-supervisor";
-import { isAbsolute, join, relative } from "node:path";
+import { basename, isAbsolute, join, relative } from "node:path";
 import { z } from "zod";
 
 import { constants, open, realpath } from "../safe-fs.js";
@@ -188,10 +188,30 @@ async function readKapitsaCapacity(endpoint: URL, model: string): Promise<ModelC
   }
 }
 
-// Not strict: osmos.json also carries pack, model and the other keys the adapter wrote.
-const OsmosConfig = z.object({
+// osmos-api refuses an unknown or mistyped key and requires pack and model at
+// boot (config.c), so a config it would refuse never describes the running
+// server and yields no observation, and the HTTP slots fallback applies.
+// Part of #557
+const osmosPath = z
+  .string()
+  .min(1)
+  .refine((value) => Buffer.byteLength(value, "utf8") < 4096);
+const OsmosConfig = z.strictObject({
+  pack: z
+    .string()
+    .min(1)
+    .refine((value) => Buffer.byteLength(value, "utf8") <= 63),
+  title: z.string().optional(),
+  model: osmosPath,
+  picks: osmosPath.optional(),
+  drafter: osmosPath.optional(),
+  overlay: osmosPath.optional(),
+  budget_gib: z.number().positive().optional(),
+  drafted_budget_gib: z.number().positive().optional(),
+  no_guess: z.boolean().optional(),
   max_context: z.number().int().min(1).max(10_000_000),
   parallel: z.number().int().min(1).max(10_000_000).optional(),
+  max_tokens: z.number().int().min(1).max(10_000_000).optional(),
 });
 
 // osmos-api exposes no /slots or /metrics endpoint, so capacity comes from the
@@ -205,7 +225,8 @@ const OsmosConfig = z.object({
 // file and a rename, so the config it wrote has exactly one link. A hard-linked
 // osmos.json takes its contents from a file outside this workload's .osmos, so
 // like a symlinked one it yields no observation and the HTTP slots fallback
-// applies. Part of #557.
+// applies. The workload directory itself must not be a symlink, so another
+// workload's dir never lends its osmos.json. Part of #557.
 async function readLibosmosCapacity(
   runtimeRoot: string,
   directory: string,
@@ -214,6 +235,7 @@ async function readLibosmosCapacity(
     const [root, dir] = await Promise.all([realpath(runtimeRoot), realpath(directory)]);
     const relativeDir = relative(root, dir);
     if (relativeDir.startsWith("..") || isAbsolute(relativeDir)) return null;
+    if (dir !== join(root, basename(directory))) return null;
     // `dir` is already realpath'ed, so this holds exactly when .osmos is not a
     // symlink; a dangling link makes realpath throw into the null catch below.
     const home = join(dir, ".osmos");

@@ -185,6 +185,9 @@ Subcommands:
       residencyGroup, license), validated strictly and written as
       catalog column 9.
       A bare -- ends flag parsing.
+      When the added rel's routing stage (catalog stage with
+      qualification pin/applied overrides, #518) is experimental or
+      degraded, a fourth line '  qualification=<stage>' follows.
 
   promote <profile> <best|vision|balanced|fast> <rel-or-alias>
       Write a preset override so <profile>:<preset> resolves to the
@@ -414,6 +417,7 @@ async function writeCuratedEntry(parsed: Extract<ParsedAddArgs, { kind: "ok" }>)
       "",
     ].join("\n"),
   );
+  process.stdout.write(addedStageLine(result.entry.rel));
   return 0;
 }
 
@@ -537,6 +541,15 @@ function promotedStageLine(rel: string): string {
   if (!isLocalDispatch()) return "";
   const stage = workloadRuntime.catalogQualificationStages(envMod.resolveEnv()).get(rel);
   return stage === "experimental" || stage === "degraded" ? `qualification=${stage}\n` : "";
+}
+
+/** Part of #518: the routing stage line a successful `catalog add` may
+ *  append. The stage map is this node's (catalog stage with qualification
+ *  pin/applied overrides), read after the row is written; the line is a
+ *  signal only, never changing routing, the written row or the exit code. */
+function addedStageLine(rel: string): string {
+  const stage = workloadRuntime.catalogQualificationStages(envMod.resolveEnv()).get(rel);
+  return stage === "experimental" || stage === "degraded" ? `  qualification=${stage}\n` : "";
 }
 
 function resolvePromoteRel(targetArg: string | undefined): string | { error: string } {

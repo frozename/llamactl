@@ -33,6 +33,25 @@ function positiveRate(value: number | null): number | null {
   return value !== null && value > 0 ? value : null;
 }
 
+// A measured TTFT is a prefill-rate source too, but only when both of its
+// inputs are positive; a present-but-invalid fallback names its own inputs
+// (#521). Split out of normalisePrefillTps to keep its branch budget small.
+function fallbackPrefill(fallback: PrefillRateFallback | undefined): {
+  rate: number | null;
+  problem: string | undefined;
+} {
+  if (fallback === undefined) return { rate: null, problem: undefined };
+  const promptTokens = positiveRate(finiteNumber(fallback.promptTokens));
+  const ttftMs = positiveRate(finiteNumber(fallback.ttftMs));
+  if (promptTokens !== null && ttftMs !== null) {
+    return { rate: promptTokens / (ttftMs / 1000), problem: undefined };
+  }
+  return {
+    rate: null,
+    problem: `time to first token ${shown(fallback.ttftMs)} ms for ${shown(fallback.promptTokens)} prompt tokens; deriving a prefill rate needs both to be positive numbers`,
+  };
+}
+
 function isTokenCount(value: number): boolean {
   return Number.isSafeInteger(value) && value >= 0;
 }
@@ -88,24 +107,47 @@ export function normaliseAcceptance(payload: unknown): MetricValue {
   return unavailableMetric(firstProblem ?? "engine reports no draft acceptance");
 }
 
+function shown(v: unknown): string {
+  if (v === undefined || v === null) return "absent";
+  if (typeof v === "number") return String(v);
+  return JSON.stringify(v);
+}
+
 export function normaliseDecodeTps(payload: unknown): MetricValue {
   const root = asRecord(payload);
   const timings = asRecord(root?.["timings"]);
   const usage = asRecord(root?.["usage"]);
   const gufo = asRecord(usage?.["gufo"]);
 
-  const predicted = positiveRate(finiteNumber(timings?.["predicted_per_second"]));
+  // A present rate field that is not a positive number never blocks a later
+  // valid source; the first such problem is the recorded reason (#521).
+  let firstProblem: string | undefined;
+
+  const predictedRaw = timings?.["predicted_per_second"];
+  const predicted = positiveRate(finiteNumber(predictedRaw));
   if (predicted !== null) return okMetric(predicted);
+  if (predictedRaw !== undefined && predictedRaw !== null) {
+    firstProblem ??= `engine reported timings.predicted_per_second ${shown(predictedRaw)}; a decode rate must be a positive number`;
+  }
 
-  const perSecond = positiveRate(finiteNumber(usage?.["completion_tokens_per_second"]));
+  const perSecondRaw = usage?.["completion_tokens_per_second"];
+  const perSecond = positiveRate(finiteNumber(perSecondRaw));
   if (perSecond !== null) return okMetric(perSecond);
+  if (perSecondRaw !== undefined && perSecondRaw !== null) {
+    firstProblem ??= `engine reported usage.completion_tokens_per_second ${shown(perSecondRaw)}; a decode rate must be a positive number`;
+  }
 
-  const completionTokens = finiteNumber(usage?.["completion_tokens"]);
-  const decodeMs = finiteNumber(gufo?.["decode_ms"]);
+  const completionTokensRaw = usage?.["completion_tokens"];
+  const completionTokens = finiteNumber(completionTokensRaw);
+  const decodeMsRaw = gufo?.["decode_ms"];
+  const decodeMs = finiteNumber(decodeMsRaw);
   if (completionTokens !== null && completionTokens > 0 && decodeMs !== null && decodeMs > 0) {
     return okMetric(completionTokens / (decodeMs / 1000));
   }
-  return unavailableMetric("engine reports no decode rate");
+  if (gufo !== null && decodeMsRaw !== undefined && decodeMsRaw !== null) {
+    firstProblem ??= `engine reported usage.gufo.decode_ms ${shown(decodeMsRaw)} and usage.completion_tokens ${shown(completionTokensRaw)}; deriving a decode rate needs both to be positive numbers`;
+  }
+  return unavailableMetric(firstProblem ?? "engine reports no decode rate");
 }
 
 export function normalisePrefillTps(payload: unknown, fallback?: PrefillRateFallback): MetricValue {
@@ -114,28 +156,39 @@ export function normalisePrefillTps(payload: unknown, fallback?: PrefillRateFall
   const usage = asRecord(root?.["usage"]);
   const gufo = asRecord(usage?.["gufo"]);
 
-  const promptPerSecond = positiveRate(finiteNumber(timings?.["prompt_per_second"]));
+  // A present rate field that is not a positive number never blocks a later
+  // valid source; the first such problem is the recorded reason (#521).
+  let firstProblem: string | undefined;
+
+  const promptPerSecondRaw = timings?.["prompt_per_second"];
+  const promptPerSecond = positiveRate(finiteNumber(promptPerSecondRaw));
   if (promptPerSecond !== null) return okMetric(promptPerSecond);
+  if (promptPerSecondRaw !== undefined && promptPerSecondRaw !== null) {
+    firstProblem ??= `engine reported timings.prompt_per_second ${shown(promptPerSecondRaw)}; a prefill rate must be a positive number`;
+  }
 
-  const usagePerSecond = positiveRate(finiteNumber(usage?.["prompt_tokens_per_second"]));
+  const usagePerSecondRaw = usage?.["prompt_tokens_per_second"];
+  const usagePerSecond = positiveRate(finiteNumber(usagePerSecondRaw));
   if (usagePerSecond !== null) return okMetric(usagePerSecond);
+  if (usagePerSecondRaw !== undefined && usagePerSecondRaw !== null) {
+    firstProblem ??= `engine reported usage.prompt_tokens_per_second ${shown(usagePerSecondRaw)}; a prefill rate must be a positive number`;
+  }
 
-  const promptTokens = finiteNumber(usage?.["prompt_tokens"]);
-  const prefillMs = finiteNumber(gufo?.["prefill_ms"]);
+  const promptTokensRaw = usage?.["prompt_tokens"];
+  const promptTokens = finiteNumber(promptTokensRaw);
+  const prefillMsRaw = gufo?.["prefill_ms"];
+  const prefillMs = finiteNumber(prefillMsRaw);
   if (promptTokens !== null && promptTokens > 0 && prefillMs !== null && prefillMs > 0) {
     return okMetric(promptTokens / (prefillMs / 1000));
   }
-
-  if (
-    fallback !== undefined &&
-    Number.isFinite(fallback.promptTokens) &&
-    fallback.promptTokens > 0 &&
-    Number.isFinite(fallback.ttftMs) &&
-    fallback.ttftMs > 0
-  ) {
-    return okMetric(fallback.promptTokens / (fallback.ttftMs / 1000));
+  if (gufo !== null && prefillMsRaw !== undefined && prefillMsRaw !== null) {
+    firstProblem ??= `engine reported usage.gufo.prefill_ms ${shown(prefillMsRaw)} and usage.prompt_tokens ${shown(promptTokensRaw)}; deriving a prefill rate needs both to be positive numbers`;
   }
-  return unavailableMetric("engine reports no prefill rate");
+
+  const measured = fallbackPrefill(fallback);
+  if (measured.rate !== null) return okMetric(measured.rate);
+  firstProblem ??= measured.problem;
+  return unavailableMetric(firstProblem ?? "engine reports no prefill rate");
 }
 
 export function parseProcIo(text: string): IoByteCounts | null {

@@ -4,10 +4,12 @@ import { dirname, join } from "node:path";
 import {
   DEFAULT_UNITS,
   expandSpecifiers,
+  isIgnoredUnitLine,
   parseEnvFile,
   parseEnvironmentAssignments,
   parseSystemctlShow,
   readCgroupProcs,
+  unitFileLogicalLines,
 } from "../update/services.js";
 import {
   type BinarySource,
@@ -611,13 +613,34 @@ function readKillModeDropIns(
   return { ok: true, dropIns };
 }
 
+type ManagerEngineScopeResult =
+  | { ok: true; value: string | undefined }
+  | { ok: false; problem: string };
+
+// #806: the user manager environment reaches the agent even when no unit setting mentions it.
+function readManagerEngineScope(
+  deps: InstallLaunchdDeps,
+  _parsed: InstallSystemdFlags,
+): ManagerEngineScopeResult {
+  const res: SpawnProbeResult = deps.spawnSync("systemctl", ["--user", "show-environment"], {
+    encoding: "utf8",
+  });
+  if ((res.error !== null && res.error !== undefined) || res.status !== 0) {
+    const detail = firstPresent(res.stderr, res.stdout, res.error?.message);
+    return {
+      ok: false,
+      problem:
+        "refusing --kill-mode=mixed: cannot read the systemd user manager environment " +
+        `(systemctl --user show-environment failed: ${detail}); keep --kill-mode=process`,
+    };
+  }
+  const props = parseSystemctlShow(res.stdout ?? "");
+  return { ok: true, value: props["LLAMACTL_ENGINE_SCOPE"] };
+}
+
 interface DropInServiceSettings {
   environmentValues: string[];
   environmentFileValues: string[];
-}
-
-function isIgnoredUnitLine(line: string): boolean {
-  return line === "" || line.startsWith("#") || line.startsWith(";");
 }
 
 /** systemd.syntax(7): whitespace immediately before or after the "=" is ignored. */
@@ -634,36 +657,10 @@ function addDropInServiceSetting(settings: DropInServiceSettings, line: string):
   if (assignment.key === "EnvironmentFile") settings.environmentFileValues.push(assignment.value);
 }
 
-function endsWithContinuation(line: string): boolean {
-  let slashes = 0;
-  while (line.charAt(line.length - 1 - slashes) === "\\") slashes += 1;
-  return slashes % 2 === 1;
-}
-
-// systemd.syntax(7): a line ending in an odd number of backslashes continues on the next
-// physical line, and comment lines drop out even mid-continuation (#806).
-function dropInLogicalLines(text: string): string[] {
-  const lines: string[] = [];
-  let pending = "";
-  for (const raw of text.split("\n")) {
-    const physical = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-    const trimmed = physical.trim();
-    if (trimmed !== "" && isIgnoredUnitLine(trimmed)) continue;
-    if (endsWithContinuation(physical)) {
-      pending += `${physical.slice(0, -1)} `;
-      continue;
-    }
-    lines.push(pending + physical);
-    pending = "";
-  }
-  if (pending !== "") lines.push(pending);
-  return lines;
-}
-
 function parseDropInServiceSettings(text: string): DropInServiceSettings {
   const settings: DropInServiceSettings = { environmentValues: [], environmentFileValues: [] };
   let inService = false;
-  for (const raw of dropInLogicalLines(text)) {
+  for (const raw of unitFileLogicalLines(text)) {
     const line = raw.trim();
     if (isIgnoredUnitLine(line)) continue;
     if (/^\[[^\]]+\]$/.test(line)) {
@@ -677,6 +674,7 @@ function parseDropInServiceSettings(text: string): DropInServiceSettings {
 
 type EngineScopeSource =
   | { kind: "env-flag" }
+  | { kind: "manager-environment" }
   | { kind: "env-file"; path: string }
   | { kind: "drop-in-environment"; path: string }
   | { kind: "drop-in-environment-file"; file: string; dropInPath: string };
@@ -731,6 +729,13 @@ function unresolvedEnvironmentFileRefusal(raw: string, dropInPath: string): stri
 function engineScopeRefusal(source: EngineScopeSource): string | null {
   const suffix =
     "engines fall back to a direct spawn inside the agent cgroup, and the unit's stop would kill them";
+  if (source.kind === "manager-environment") {
+    return (
+      "--kill-mode=mixed is incompatible with LLAMACTL_ENGINE_SCOPE=off " +
+      "(set in the systemd user manager environment; see systemctl --user show-environment); " +
+      `${suffix}; clear it with systemctl --user unset-environment LLAMACTL_ENGINE_SCOPE`
+    );
+  }
   if (source.kind === "env-file") {
     return (
       `--kill-mode=mixed is incompatible with LLAMACTL_ENGINE_SCOPE=off (set by --env-file ${source.path}); ` +
@@ -765,24 +770,26 @@ function applyDropInEnvironmentValue(
   scope: EngineScopeSetting | undefined,
   value: string,
   dropInPath: string,
+  managerBase: EngineScopeSetting | undefined,
 ): EngineScopeSetting | undefined {
-  if (value === "") return undefined;
+  if (value === "") return managerBase;
   const assigned = parseEnvironmentAssignments(value)[ENGINE_SCOPE_KEY];
   if (assigned === undefined) return scope;
   return { value: assigned, source: { kind: "drop-in-environment", path: dropInPath } };
 }
 
-/** Environment= resolution: the --env flag, then each drop-in's Environment= in order. */
+/** Environment= resolution: the --env flag or manager base, then each drop-in's Environment= in order. */
 function resolveEnvironmentScope(
   parsed: InstallSystemdFlags,
   dropIns: ParsedKillModeDropIn[],
+  managerBase: EngineScopeSetting | undefined,
 ): EngineScopeSetting | undefined {
   const flagScope = parsed.envOverrides[ENGINE_SCOPE_KEY];
   let scope: EngineScopeSetting | undefined =
-    flagScope === undefined ? undefined : { value: flagScope, source: { kind: "env-flag" } };
+    flagScope === undefined ? managerBase : { value: flagScope, source: { kind: "env-flag" } };
   for (const dropIn of dropIns) {
     for (const value of dropIn.settings.environmentValues) {
-      scope = applyDropInEnvironmentValue(scope, value, dropIn.path);
+      scope = applyDropInEnvironmentValue(scope, value, dropIn.path, managerBase);
     }
   }
   return scope;
@@ -846,6 +853,7 @@ function checkKillModeEnvFiles(
   deps: InstallLaunchdDeps,
   parsed: InstallSystemdFlags,
   dropIns: KillModeDropIn[],
+  managerBase: EngineScopeSetting | undefined,
 ): string | null {
   if (parsed.killMode !== "mixed") return null;
   const parsedDropIns: ParsedKillModeDropIn[] = dropIns.map((dropIn) => ({
@@ -859,7 +867,7 @@ function checkKillModeEnvFiles(
   if (!files.ok) return unresolvedEnvironmentFileRefusal(files.raw, files.dropInPath);
   const scope = applyEnvironmentFiles(
     deps,
-    resolveEnvironmentScope(parsed, parsedDropIns),
+    resolveEnvironmentScope(parsed, parsedDropIns, managerBase),
     files.files,
   );
   if (scope?.value !== "off" || scope.source.kind === "env-flag") return null;
@@ -887,7 +895,22 @@ function checkInstallGuard(
     deps.stderr(`agent install-systemd: ${dropInsResult.problem}\n`);
     return { exitCode: 1, unitLoaded: false };
   }
-  const envProblem = checkKillModeEnvFiles(deps, parsed, dropInsResult.dropIns);
+  const managerEnvironmentResult: ManagerEngineScopeResult =
+    parsed.killMode === "mixed" && !parsed.dryRun
+      ? readManagerEngineScope(deps, parsed)
+      : { ok: true, value: undefined };
+  if (!managerEnvironmentResult.ok) {
+    deps.stderr(`agent install-systemd: ${managerEnvironmentResult.problem}\n`);
+    return { exitCode: 1, unitLoaded: false };
+  }
+  const managerBase: EngineScopeSetting | undefined =
+    managerEnvironmentResult.value === undefined
+      ? undefined
+      : {
+          value: managerEnvironmentResult.value,
+          source: { kind: "manager-environment" },
+        };
+  const envProblem = checkKillModeEnvFiles(deps, parsed, dropInsResult.dropIns, managerBase);
   if (envProblem !== null) {
     deps.stderr(`agent install-systemd: ${envProblem}\n`);
     return { exitCode: 1, unitLoaded: false };

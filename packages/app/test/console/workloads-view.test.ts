@@ -567,6 +567,46 @@ describe("workloads view (#410 P5a-3b)", () => {
     expect(row).not.toContain("Residency: Ready");
   });
 
+  test("WV-U1: unknown oMLX engine mode renders explicit unknown wording", () => {
+    queryResults["residencyStatus"] = {
+      node: "local",
+      omlxNative: {
+        scope: "serving-process",
+        workloads: [{ workload: "omlx", mode: "unknown", modelState: "unknown" }],
+      },
+    };
+
+    const row = rowBlock(renderView({ view: "workloads" }), "omlx");
+    expect(row).toContain("Native/process mode unknown");
+    expect(row).not.toContain("Native mode");
+    expect(row).not.toContain("Whole-process mode");
+    expect(row).toContain("Engine inventory unknown");
+    expect(row).not.toContain("Residency: Ready");
+  });
+
+  test("WV-U2: unknown engine wording matches exactly and never bleeds onto non-oMLX rows", () => {
+    queryResults["residencyStatus"] = {
+      node: "local",
+      omlxNative: {
+        scope: "serving-process",
+        workloads: [{ workload: "omlx-2", mode: "unknown", modelState: "unknown" }],
+      },
+    };
+    const prefixedMarkup = renderView({ view: "workloads" });
+    expect(rowBlock(prefixedMarkup, "omlx")).not.toContain("mode unknown");
+
+    // GUARD: passes at base by design; the RED half of this pin is WV-U1.
+    queryResults["residencyStatus"] = {
+      node: "local",
+      omlxNative: {
+        scope: "serving-process",
+        workloads: [{ workload: "omlx", mode: "unknown", modelState: "unknown" }],
+      },
+    };
+    const exactMarkup = renderView({ view: "workloads" });
+    expect(rowBlock(exactMarkup, "qwen")).not.toContain("mode unknown");
+  });
+
   test("phaseTone maps each phase bucket to its status tone", () => {
     expect(phaseTone("Running")).toBe("ok");
     expect(phaseTone("Mismatch")).toBe("warn");
@@ -648,6 +688,70 @@ describe("workloads view (#410 P5a-3b)", () => {
     expect(oldItem).toBe("Pending · op-old");
     expect(oldItem ?? "").not.toContain("started");
     expect(oldItem ?? "").not.toContain("last progress");
+  });
+
+  test("V2: active operations render model, target and reservation", () => {
+    queryResults["residencyStatus"] = {
+      node: "local",
+      lifecycle: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [],
+      },
+      leases: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [],
+      },
+      store: {
+        present: true,
+        scope: "serving-process",
+        nonterminal: [
+          {
+            operationId: "op-load",
+            phase: "pending",
+            model: "qwen",
+            targetState: "ready",
+            reservationGiB: 8,
+          },
+        ],
+      },
+    };
+
+    const markup = renderView({ view: "workloads" });
+    const items = [...markup.matchAll(/<li>([^<]*)<\/li>/g)].map((match) =>
+      (match[1] ?? "").replaceAll("&gt;", ">").replaceAll("&lt;", "<").replaceAll("&amp;", "&"),
+    );
+
+    expect(items).toContain("Pending · op-load · qwen -> ready · reserves 8.0 GiB");
+  });
+
+  test("V3: an unreadable store renders the error notice without the path or operations list", () => {
+    queryResults["residencyStatus"] = {
+      node: "local",
+      lifecycle: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [],
+      },
+      leases: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [],
+      },
+      store: {
+        path: "/tmp/r.db",
+        present: true,
+        scope: "serving-process",
+        error: "database is locked",
+      },
+    };
+
+    const markup = renderView({ view: "workloads" });
+
+    expect(markup).toContain("Residency store unreadable: database is locked");
+    expect(markup).not.toContain("/tmp/r.db");
+    expect(markup).not.toContain("Active residency operations");
   });
 
   test("the view touches only the allowed procedures and renders no Delete or Apply actions", () => {

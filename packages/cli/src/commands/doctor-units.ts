@@ -9,9 +9,12 @@
  * so the previous value stays). It does NOT read /etc/systemd/user,
  * ~/.config/systemd/user.control or /run drop-ins. EnvironmentFile=
  * paths in the agent check have %h, %u, %U, %t, %i/%I and %% expanded,
- * and a path with any other specifier is skipped. Backslash line
- * continuations are not joined, since llamactl units never use them.
+ * and a path with any other specifier is skipped. It joins backslash
+ * line continuations the way systemd does before parsing keys.
+ * The agent check also reads `systemctl --user show-environment` when
+ * the unit itself leaves LLAMACTL_ENGINE_SCOPE unset.
  */
+import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -23,6 +26,7 @@ import {
   expandSpecifiers,
   parseEnvFile,
   parseEnvironmentAssignments,
+  unitFileLogicalLines,
 } from "./update/services.js";
 
 export interface UnitOomProbeOptions {
@@ -32,10 +36,29 @@ export interface UnitOomProbeOptions {
   env?: NodeJS.ProcessEnv;
   /** uid behind the %U specifier; defaults to process.getuid?.(). */
   uid?: number;
+  /**
+   * systemd user manager environment, i.e. the stdout of
+   * `systemctl --user show-environment`. It is consulted only when the
+   * unit leaves LLAMACTL_ENGINE_SCOPE unset, so leaving it unset keeps
+   * the probe reading nothing but the unit files.
+   */
+  managerEnvironment?: () => string | null;
 }
 
 export function defaultUnitDir(env: NodeJS.ProcessEnv = process.env): string {
   return join(env["XDG_CONFIG_HOME"] ?? join(homedir(), ".config"), "systemd", "user");
+}
+
+/** Production probe options: the real unit dir plus the live systemd user manager environment. */
+export function defaultUnitProbeOptions(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv = process.env,
+): UnitOomProbeOptions {
+  return {
+    platform,
+    unitDir: defaultUnitDir(env),
+    managerEnvironment: readManagerEnvironment,
+  };
 }
 
 function listUnitSources(unitDir: string, unit: string): string[] {
@@ -57,7 +80,7 @@ function listUnitSources(unitDir: string, unit: string): string[] {
 function parseServiceAssignments(text: string, key: string): (string | null)[] {
   const assignments: (string | null)[] = [];
   let section = "";
-  for (const raw of text.split("\n")) {
+  for (const raw of unitFileLogicalLines(text)) {
     const line = raw.trim();
     if (line === "") continue;
     if (line.startsWith("#") || line.startsWith(";")) continue;
@@ -200,6 +223,34 @@ function effectiveKillMode(unitDir: string, sources: string[]): FileAssignment |
 
 const ENGINE_SCOPE_KEY = "LLAMACTL_ENGINE_SCOPE";
 
+const MANAGER_SCOPE_SOURCE = "systemd user manager environment";
+
+/** stdout of `systemctl --user show-environment`, or null when it cannot be read. */
+export function readManagerEnvironment(): string | null {
+  try {
+    const probe = spawnSync("systemctl", ["--user", "show-environment"], {
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    // A zero exit means the process ran, so the utf8 stdout is a string.
+    return probe.status === 0 ? probe.stdout : null;
+  } catch {
+    return null;
+  }
+}
+
+/** show-environment prints KEY=value lines; a later line replaces an earlier one. */
+function managerEngineScope(text: string): string | undefined {
+  let value: string | undefined;
+  for (const line of text.split("\n")) {
+    const entry = line.endsWith("\r") ? line.slice(0, -1) : line;
+    if (entry.startsWith(`${ENGINE_SCOPE_KEY}=`)) {
+      value = entry.slice(ENGINE_SCOPE_KEY.length + 1);
+    }
+  }
+  return value;
+}
+
 function inlineEnvironmentScope(
   text: string,
   initial: FileAssignment | undefined,
@@ -285,6 +336,32 @@ function effectiveEngineScope(
   return applyEnvironmentFiles(scope, environmentFiles, specifiers);
 }
 
+/**
+ * Unit-level sources win over the user manager environment, which is a
+ * login-time global: read it only when nothing in the unit set chose a
+ * value, so an explicit on stays quiet without spawning systemctl.
+ */
+function effectiveAgentEngineScope(
+  unitDir: string,
+  sources: string[],
+  opts: UnitOomProbeOptions,
+): FileAssignment | undefined {
+  const unitScope = effectiveEngineScope(unitDir, sources, unitSpecifiers(opts));
+  if (unitScope !== undefined) return unitScope;
+  const managerText = opts.managerEnvironment?.();
+  if (managerText === null || managerText === undefined) return undefined;
+  const raw = managerEngineScope(managerText);
+  return raw === undefined ? undefined : { raw, source: MANAGER_SCOPE_SOURCE };
+}
+
+function scopeFix(scope: FileAssignment, unit: string, unitDir: string): string {
+  const killModeFix = `add ${join(unitDir, unit + ".d", "killmode.conf")} with [Service] KillMode=process, then systemctl --user daemon-reload before the next stop or restart`;
+  if (scope.source === MANAGER_SCOPE_SOURCE) {
+    return `run systemctl --user unset-environment ${ENGINE_SCOPE_KEY} (or set ${ENGINE_SCOPE_KEY} in the unit), or add ${killModeFix}`;
+  }
+  return `remove ${ENGINE_SCOPE_KEY}=off (unit, drop-in or EnvironmentFile), or add ${killModeFix} (only ${unitDir} is inspected — drop-ins under /etc/systemd/user and user.control are not read)`;
+}
+
 function agentKillModeEngineScopeCheckResult(
   unit: string,
   killMode: FileAssignment | undefined,
@@ -292,7 +369,7 @@ function agentKillModeEngineScopeCheckResult(
   unitDir: string,
 ): CheckResult {
   const scopeClause = `but LLAMACTL_ENGINE_SCOPE=off (${scope.source}): engines the agent launches are direct spawns inside its cgroup, so stopping or restarting it kills them (#806)`;
-  const fix = `remove LLAMACTL_ENGINE_SCOPE=off (unit, drop-in or EnvironmentFile), or add ${join(unitDir, unit + ".d", "killmode.conf")} with [Service] KillMode=process, then systemctl --user daemon-reload before the next stop or restart (only ${unitDir} is inspected — drop-ins under /etc/systemd/user and user.control are not read)`;
+  const fix = scopeFix(scope, unit, unitDir);
   if (killMode === undefined) {
     return {
       system: "units",
@@ -368,7 +445,7 @@ export function checkAgentKillModeEngineScope(opts: UnitOomProbeOptions): CheckR
   if (sources.length === 0) return [];
   const killMode = effectiveKillMode(unitDir, sources);
   if (killMode !== undefined && (killMode.raw === "process" || killMode.raw === "none")) return [];
-  const scope = effectiveEngineScope(unitDir, sources, unitSpecifiers(opts));
+  const scope = effectiveAgentEngineScope(unitDir, sources, opts);
   if (scope?.raw !== "off") return [];
   return [agentKillModeEngineScopeCheckResult(unit, killMode, scope, unitDir)];
 }
