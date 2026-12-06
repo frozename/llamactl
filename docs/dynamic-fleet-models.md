@@ -4606,9 +4606,18 @@ integer is missing or outside 1 to 8. `--workloads` is a comma-separated list of
 plus 8 hex characters (`runMatrix`, `packages/eval/src/matrix/runner.ts`).
 
 Each refusal prints the error message on stderr and exits 1, and the order
-below is the order the checks run. `parseArgs` runs first: it refuses
-`unknown report format: <value>` for a `--report` value other than `md`, `csv`
-or `both`, then `--concurrency must be an integer between 1 and 8`, then
+below is the order the checks run. `parseArgs` first walks every argument
+(`assertMatrixRunFlags`, `packages/eval/src/matrix/cli.ts`) before it reads any
+value. It refuses `unknown flag '<arg>'` for a `--` token that is not one of the
+flags above; only the `--flag value` form is read, so a `--flag=value` spelling
+is also refused as an unknown flag. It refuses `unexpected argument '<arg>'` for
+a token that does not start with `--`. It refuses `missing value for <flag>`
+when a valued flag is last or the next token starts with `--`. It refuses
+`<flag> given more than once` for a repeated flag, `--report-all-runs` included.
+As a result, a mistyped `--out-db` no longer writes to the default db, and a
+valueless `--report-out` no longer swallows the next flag. An empty value is
+still read as given. Then it refuses `unknown report format: <value>` for a
+`--report` value other than `md`, `csv` or `both`, then `--concurrency must be an integer between 1 and 8`, then
 `--run-id and --report-all-runs are mutually exclusive`, then the usage line
 when `--models` or `--workloads` is missing. It then parses
 `--corpus-override`, refusing
