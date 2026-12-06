@@ -179,7 +179,7 @@ export function registerCompositeTools(server: McpServer): void {
     {
       title: "Get one Composite",
       description:
-        "Return a single Composite manifest (spec + last-known status) by name, or null when absent. Read-only.",
+        "Return a single Composite manifest (spec + last-known status) by name, or null when absent. Read-only. For each workload whose target is a rel (not an alias) at routing stage experimental or degraded (catalog stage with qualification pin/applied overrides, #518), the result also carries a top-level `workloadQualificationStages` list of `{ name, rel, qualificationStage }` in manifest order, where name is the workload's node, the same shape as the composite.apply dry run. It is omitted when no workload is flagged and when the composite is absent. An experimental rel is served only on an exact model pin and a degraded one is ranked behind healthy routes. The list is a signal only and never changes routing or the stored manifest.",
       inputSchema: {
         name: z.string().min(1).describe("metadata.name of the composite."),
       },
@@ -194,7 +194,13 @@ export function registerCompositeTools(server: McpServer): void {
         dryRun: false,
         result: { found: result !== null },
       });
-      return toTextContent(result);
+      if (result === null) return toTextContent(result);
+      // Part of #518: advisory qualification flags over the stored manifest;
+      // unflagged manifests serialise byte-identically.
+      const flags = compositeWorkloadQualificationStages(result.spec.workloads);
+      return toTextContent(
+        flags.length > 0 ? { ...result, workloadQualificationStages: flags } : result,
+      );
     },
   );
 }
