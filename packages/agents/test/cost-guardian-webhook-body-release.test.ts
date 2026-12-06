@@ -19,7 +19,9 @@ interface StreamFetchOptions {
   chunks: number;
   chunkBytes: number;
   cancelRejects?: boolean;
+  cancelNeverSettles?: boolean;
   chunkText?: string;
+  leadingEmptyChunk?: boolean;
 }
 
 function makeStreamFetch(
@@ -30,8 +32,14 @@ function makeStreamFetch(
   const cancels = { count: 0 };
   const encoder = new TextEncoder();
   let sent = 0;
+  let emptySent = false;
   const stream = new ReadableStream<Uint8Array>({
     pull(controller): void {
+      if (options.leadingEmptyChunk && !emptySent) {
+        emptySent = true;
+        controller.enqueue(new Uint8Array(0));
+        return;
+      }
       if (sent >= options.chunks) {
         controller.close();
         return;
@@ -47,6 +55,9 @@ function makeStreamFetch(
     },
     cancel(): Promise<void> | undefined {
       cancels.count += 1;
+      if (options.cancelNeverSettles) {
+        return new Promise<void>(() => undefined);
+      }
       if (options.cancelRejects) {
         return Promise.reject(new Error("stream cancel rejected"));
       }
@@ -96,7 +107,8 @@ describe("postGuardianWebhook — response body release", () => {
     }
     expect(outcome.status).toBe(500);
     expect(outcome.error).toBe("x".repeat(300));
-    expect(probe.pulled.bytes).toBeLessThanOrEqual(64 * 1024);
+    // Cap is 4 KiB; allow one extra 1 KiB chunk plus stream read-ahead.
+    expect(probe.pulled.bytes).toBeLessThanOrEqual(8 * 1024);
     expect(probe.cancels.count).toBe(1);
   });
 
@@ -104,6 +116,39 @@ describe("postGuardianWebhook — response body release", () => {
     makeStreamFetch(200, { chunks: 1, chunkBytes: 1, cancelRejects: true });
 
     expect(await post()).toEqual({ ok: true, status: 200 });
+  });
+
+  test("a 200 reply whose cancel() never settles still returns ok promptly", async () => {
+    const probe = makeStreamFetch(200, { chunks: 1, chunkBytes: 1, cancelNeverSettles: true });
+
+    const timedOut = Symbol("timed out");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const outcome = await Promise.race([
+      post(),
+      new Promise<typeof timedOut>((resolve) => {
+        timer = setTimeout(() => {
+          resolve(timedOut);
+        }, 500);
+      }),
+    ]);
+    clearTimeout(timer);
+
+    expect(outcome).toEqual({ ok: true, status: 200 });
+    expect(probe.cancels.count).toBe(1);
+  });
+
+  test("a 504 whose body starts with a zero-length chunk still reports the full error text", async () => {
+    const probe = makeStreamFetch(504, {
+      chunks: 1,
+      chunkBytes: 7,
+      chunkText: "timeout",
+      leadingEmptyChunk: true,
+    });
+
+    const outcome = await post();
+
+    expect(outcome).toEqual({ ok: false, status: 504, error: "timeout" });
+    expect(probe.pulled.bytes).toBe(7);
   });
 
   test("a 503 with a five-byte error body returns that body and pulls no further", async () => {

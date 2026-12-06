@@ -82,11 +82,12 @@ function defaultFetcher(
     body: init.body,
     ...(init.signal ? { signal: init.signal } : {}),
   };
-  return fetch(url, fetchInit).then(async (res) => {
+  return fetch(url, fetchInit).then((res) => {
     const ok = res.ok;
     const status = res.status;
     if (ok) {
-      await res.body?.cancel().catch(() => undefined);
+      // Fire-and-forget: a cancel that never settles must not delay the ok outcome.
+      void res.body?.cancel().catch(() => undefined);
       return { ok, status };
     }
     return { ok, status, text: () => readBoundedText(res, WEBHOOK_ERROR_MAX_BODY_BYTES) };
