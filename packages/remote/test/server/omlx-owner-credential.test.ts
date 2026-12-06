@@ -1,4 +1,4 @@
-// Part of #335: pins recoverOmlxOwnerCredential's pid, key-shape, entry-anchor, argv and digest/current guards and omlxCredentialDigest.
+// Part of #335: pins recoverOmlxOwnerCredential's pid, key-shape, entry-anchor, argv, duplicate-entry and digest/current guards and omlxCredentialDigest.
 
 import { afterEach, describe, expect, test } from "bun:test";
 
@@ -36,6 +36,49 @@ async function spawnHolder(env: Record<string, string>, argv: string[] = []): Pr
   const reader = child.stdout.getReader();
   await reader.read();
   reader.releaseLock();
+  return child;
+}
+
+// Bun.spawn cannot pass duplicate environment keys, so this launcher re-executes
+// itself through execve(2) via bun:ffi with the raw envp from HOLDER_ENVP, then
+// the exec'd holder prints ready and blocks on stdin like spawnHolder's child.
+const EXEC_WITH_RAW_ENVP = `
+const { dlopen, ptr } = require("bun:ffi");
+const lib = dlopen(process.platform === "darwin" ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", {
+  execve: { args: ["ptr", "ptr", "ptr"], returns: "i32" },
+});
+const cstr = (s) => Buffer.from(s + "\\0", "utf8");
+const keep = [];
+const vec = (items) => {
+  const out = new BigUint64Array(items.length + 1);
+  items.forEach((item, i) => {
+    const buf = cstr(item);
+    keep.push(buf);
+    out[i] = BigInt(ptr(buf));
+  });
+  keep.push(out);
+  return out;
+};
+const holder = "process.stdout.write('ready\\\\n'); await Bun.stdin.text();";
+const path = cstr(process.execPath);
+const argv = vec([process.execPath, "-e", holder]);
+const envp = vec(JSON.parse(process.env["HOLDER_ENVP"]));
+lib.symbols.execve(ptr(path), ptr(argv), ptr(envp));
+process.exit(97);
+`;
+
+async function spawnRawEnvHolder(envp: string[]): Promise<Holder> {
+  const child = Bun.spawn([process.execPath, "-e", EXEC_WITH_RAW_ENVP], {
+    env: { HOLDER_ENVP: JSON.stringify(envp) },
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  holders.push(child);
+  const reader = child.stdout.getReader();
+  const { value } = await reader.read();
+  reader.releaseLock();
+  expect(new TextDecoder().decode(value)).toBe("ready\n");
   return child;
 }
 
@@ -152,6 +195,33 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
       const current = counted([true]);
       expect(
         await recoverOmlxOwnerCredential(child.pid, omlxCredentialDigest(OTHER), current.fn),
+      ).toBeUndefined();
+    });
+
+    test("U0: the raw-envp holder exposes a single valid entry", async () => {
+      const child = await spawnRawEnvHolder([`OMLX_API_KEY=${KEY}`]);
+      const current = counted([true]);
+      expect(
+        await recoverOmlxOwnerCredential(child.pid, omlxCredentialDigest(KEY), current.fn),
+      ).toBe(KEY);
+    });
+
+    test("U1: refuses an environment with two valid credential entries", async () => {
+      const child = await spawnRawEnvHolder([`OMLX_API_KEY=${KEY}`, `OMLX_API_KEY=${KEY}`]);
+      const current = counted([true]);
+      expect(
+        await recoverOmlxOwnerCredential(child.pid, omlxCredentialDigest(KEY), current.fn),
+      ).toBeUndefined();
+    });
+
+    test("U2: refuses an environment whose malformed entry precedes a valid one", async () => {
+      const child = await spawnRawEnvHolder([
+        `OMLX_API_KEY=${"AB".repeat(32)}`,
+        `OMLX_API_KEY=${KEY}`,
+      ]);
+      const current = counted([true]);
+      expect(
+        await recoverOmlxOwnerCredential(child.pid, omlxCredentialDigest(KEY), current.fn),
       ).toBeUndefined();
     });
 
