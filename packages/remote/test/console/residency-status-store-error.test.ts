@@ -191,6 +191,72 @@ describe("console residencyStatus store error projection (#284)", () => {
     );
   });
 
+  // Pure-string cases: the projection never touches the filesystem.
+  const LITERAL_SPACED_STORE = "/Users/Jane Doe/.llamactl/residency/operations.sqlite";
+
+  test("W1: spaced paths wrapped in brackets, backticks or angle brackets are redacted", () => {
+    const cases: [string, string][] = [
+      ["open [/Users/Jane Doe/.llamactl/x]", "open [[redacted]]"],
+      ["open `/Users/Jane Doe/.llamactl`", "open `[redacted]`"],
+      ["open </Users/Jane Doe>", "open <[redacted]>"],
+      ["open {/Users/Jane Doe/.llamactl/residency}", "open {[redacted]}"],
+    ];
+    for (const [error, expected] of cases) {
+      const projected = project(erroredInput(error, LITERAL_SPACED_STORE));
+
+      expect(projected).not.toBeNull();
+      expect(projected?.store?.error).toBe(expected);
+      expect(JSON.stringify(projected)).not.toContain("Doe");
+    }
+  });
+
+  test("W2: space-free paths unrelated to the store are redacted inside wrappers", () => {
+    const cases: [string, string][] = [
+      ["open [/etc/secret-dir/a.db]", "open [[redacted]]"],
+      ["open `/opt/private/b.db`", "open `[redacted]`"],
+      ["open </srv/hidden>", "open <[redacted]>"],
+      ["open {/var/keep/c}", "open {[redacted]}"],
+      ["open [/sensitive/home/.llamactl]", "open [[redacted]]"],
+    ];
+    for (const [error, expected] of cases) {
+      const projected = project(erroredInput(error, LITERAL_SPACED_STORE));
+
+      expect(projected).not.toBeNull();
+      expect(projected?.store?.error).toBe(expected);
+    }
+  });
+
+  test("W3: a spaced ancestor followed by punctuation is redacted whole", () => {
+    const cases: [string, string][] = [
+      ["mkdir /Users/Jane Doe.", "mkdir [redacted]"],
+      ["mkdir /Users/Jane Doe; retry", "mkdir [redacted]; retry"],
+      ["mkdir /Users/Jane Doe, retry", "mkdir [redacted], retry"],
+      ["mkdir /Users/Jane Doe/x; retry", "mkdir [redacted]; retry"],
+    ];
+    for (const [error, expected] of cases) {
+      const projected = project(erroredInput(error, LITERAL_SPACED_STORE));
+
+      expect(projected).not.toBeNull();
+      expect(projected?.store?.error).toBe(expected);
+      expect(JSON.stringify(projected)).not.toContain("Doe");
+    }
+  });
+
+  test("W4: a shallow two-segment spaced ancestor is redacted", () => {
+    const projected = project(erroredInput("mkdir '/Users/Jane Doe'", LITERAL_SPACED_STORE));
+
+    expect(projected).not.toBeNull();
+    expect(projected?.store?.error).toBe("mkdir '[redacted]'");
+  });
+
+  test("W5: an ancestor glued to preceding text is still redacted", () => {
+    const projected = project(erroredInput("open abc/sensitive/home/.llamactl", P));
+
+    expect(projected).not.toBeNull();
+    expect(projected?.store?.error).toBe("open abc[redacted]");
+    expect(JSON.stringify(projected)).not.toContain("/sensitive");
+  });
+
   test("G1: a healthy store keeps nonterminal rows without an error key", () => {
     const projected = project(
       inputWithStore({

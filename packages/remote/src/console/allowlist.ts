@@ -272,9 +272,11 @@ const consoleResidencyStatus = z.object({
       present: z.boolean(),
       // Part of #284: an unreadable store's error reaches the console
       // (residencyStoreNotice in packages/app/src/console/workloads-scope.ts)
-      // with the store path, its ancestor directories (with anything below
-      // them) and every other whitespace-free absolute path token redacted,
-      // so an unreadable store no longer looks idle.
+      // with the store path, every occurrence of its ancestor directories
+      // (with the rest of that path token) and every other absolute path
+      // token redacted, so an unreadable store no longer looks idle. A path
+      // token starts at any `/` not preceded by a letter or digit, so text
+      // such as `MB /s` is over-redacted by design (fail closed).
       error: z.string().min(1).optional().catch(undefined),
       nonterminal: displayRows(
         z.object({
@@ -301,52 +303,40 @@ const consoleResidencyStatus = z.object({
     .optional(),
 });
 
-const ABSOLUTE_PATH_TOKEN = /(?<![^\s'"(=:])~?\/[^\s'"(),:]+/g;
+// A path token ends at whitespace or one of these closing/punctuation chars,
+// so paths wrapped in brackets, backticks, angle brackets, braces, parens or
+// quotes, or followed by `,` or `;`, are cut at the wrapper.
+const PATH_END_CHARS = "\\s\\]`>})'\",;";
+const PATH_END = new RegExp(`[${PATH_END_CHARS}]`);
+
+// Any `/` (or `~/`) not preceded by a letter or digit starts a path token, so
+// `[`, backtick, `<`, `{`, `(`, quotes, `=` and `:` all start one while `I/O`
+// does not. This fails closed: unit text such as `MB /s` is redacted too.
+const ABSOLUTE_PATH_TOKEN = new RegExp(`(?<![A-Za-z0-9])~?/[^${PATH_END_CHARS}]+`, "g");
 
 // Ancestors shorter than two segments (`/`, `/Users`, `/tmp`) are never
 // matched as exact strings; ABSOLUTE_PATH_TOKEN still covers them.
 const MIN_ANCESTOR_SEGMENTS = 2;
 
-// Same delimiters as ABSOLUTE_PATH_TOKEN: a path token may start after one of
-// PATH_START and runs until one of PATH_END.
-const PATH_START = /[\s'"(=:]/;
-const PATH_END = /[\s'"(),:]/;
-
-function isBoundary(char: string | undefined, delimiters: RegExp): boolean {
-  return char === undefined || delimiters.test(char);
-}
-
-// Where the ancestor match starting at `at` ends: right after the ancestor,
-// or, when a `/` follows it, at the end of that path token.
-function ancestorMatchEnd(error: string, at: number, ancestor: string): number {
-  let end = at + ancestor.length;
-  if (error[end] !== "/") return end;
-  while (end < error.length && !isBoundary(error[end], PATH_END)) end++;
-  return end;
-}
-
-// Replaces each occurrence of `ancestor` that starts a path token and is
-// either the whole token or followed by `/` (then the rest of the token is
-// redacted too). A sibling sharing only a name prefix (`residency2`) does not
-// match.
+// Replaces every occurrence of `ancestor`, wherever it appears (no start
+// boundary), together with the rest of its path token: anything after it up
+// to whitespace or a PATH_END char. A sibling sharing only a name prefix
+// (`residency2/x`) or a path below it is therefore redacted whole, and
+// trailing `.`/`;`/`]` punctuation after a bare ancestor is handled.
 function redactAncestorTokens(error: string, ancestor: string): string {
   let out = "";
   let from = 0;
   for (let at = error.indexOf(ancestor); at !== -1; at = error.indexOf(ancestor, from)) {
-    const end = ancestorMatchEnd(error, at, ancestor);
-    if (isBoundary(error[at - 1], PATH_START) && isBoundary(error[end], PATH_END)) {
-      out += error.slice(from, at) + REDACTED;
-      from = end;
-    } else {
-      out += error.slice(from, at + 1);
-      from = at + 1;
-    }
+    let end = at + ancestor.length;
+    while (end < error.length && !PATH_END.test(error.charAt(end))) end++;
+    out += error.slice(from, at) + REDACTED;
+    from = end;
   }
   return out + error.slice(from);
 }
 
 // The store path's ancestor directories, longest first. Matched as exact
-// strings they cover paths with spaces, commas or colons that
+// strings they cover paths with spaces, commas or other PATH_END chars that
 // ABSOLUTE_PATH_TOKEN would cut short (e.g. `/Users/Jane Doe/.llamactl`).
 function storePathAncestors(storePath: string): string[] {
   if (!storePath.startsWith("/")) return [];
