@@ -3802,8 +3802,9 @@ in store order, and `add` appends.
 With no schedules the text form prints `No bench schedules` and exits 0.
 Contrast `catalog promotions`, which exits 1 when empty. `--json` is checked
 before the empty-store branch, so an empty store prints `[]`. Otherwise
-`--json` prints the stored rows as a pretty-printed JSON array. Every row
-carries `id`, `node`, `rel`, `mode`, `intervalSeconds`, `enabled`,
+`--json` prints the stored rows as a pretty-printed JSON array, and flagged
+rows carry `qualificationStage` (see the qualification section below). Every
+row carries `id`, `node`, `rel`, `mode`, `intervalSeconds`, `enabled`,
 `lastRunAt` and `lastError`; before the first run, the last two are `null`.
 The optional suite fields `kind`, `suite`, `engine`, `slots`, `quant`, `ctx`,
 `flags` and `hfRevision` appear only when set, with `flags` as the full token
@@ -3835,6 +3836,29 @@ carries the same bounds. A value outside that range passes the CLI parse, but
 the control plane refuses it with `bench schedule add: ` followed by the
 schema's message, a Zod `Too small` message naming 60 or a `Too big` message
 above the cap, and nothing is saved.
+
+### Qualification flags in bench schedule list and status
+
+Part of #518. The stage source is `catalogQualificationStages` in
+`packages/core/src/workloadRuntime.ts`: the control plane's local catalog
+stage for each rel, overlaid with the qualification `applied` and `pin`
+overrides (a pin wins whatever the file order). `flagScheduleStages` in
+`packages/cli/src/commands/bench-schedule.ts` reads that map once per list
+or status and flags only the rows whose rel maps to `experimental` or
+`degraded`.
+
+In the text form of both `list` and `status`, a flagged row's line gets the
+suffix `  qualification=experimental` or `  qualification=degraded`
+appended after the trimmed row. The header line and every unflagged row
+stay byte-identical to the unflagged rendering.
+
+In the JSON form, a flagged row carries a `qualificationStage` key set to
+`experimental` or `degraded`, both in the `list` array and in `status`'s
+`schedules` array. Unflagged rows are unchanged.
+
+Routing semantics: `experimental` is served only on an exact model pin, and
+`degraded` routes are ranked behind healthy routes. The flags are a signal
+only: schedules, firing and exit codes are unchanged.
 
 ### Argument refusals for bench schedule add
 
