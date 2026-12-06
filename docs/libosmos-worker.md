@@ -25,6 +25,7 @@ saved or a prior host is reaped.
 
 - Exactly one hosted model, and its `rel` must name a `.gguf` file.
 - A split model's `rel` must name its first shard (`-00001-of-NNNNN.gguf`, where NNNNN is the zero-padded shard count): osmos-api reads the tokenizer and architecture from that one file's header and finds the sibling shards by name, so any other shard, or a shard count of zero, is refused at `validateSpec` and again at launch.
+- The model file's GGUF header must declare a `general.architecture` that osmos-api has a chat dialect for, `deepseek41` or `qwen4exp`: a header that names any other architecture is refused before the manifest is saved or a prior host is reaped, and again at launch. A file whose header cannot be read is left to osmos-api.
 - The `rel` must stay lexically inside the models dir. An absolute `rel`, or one
   that walks out with `..`, is refused at `validateSpec` — before the manifest is
   saved or a prior host is reaped — and the file's existence is checked again at
@@ -85,8 +86,8 @@ anything:
   inside the models dir, and it must exist at launch. `--picks` must name a
   regular file (osmos-serve reads a ranking file); `--dspark` must name a
   directory (the drafter's directory, as the shipped DSpark assets are). Both
-  are checked at launch with symlinks followed, before `osmos.json` is
-  replaced.
+  are checked with symlinks followed before the manifest is saved or a prior
+  host is reaped, and again at launch before `osmos.json` is replaced.
 
 ## Readiness
 
@@ -107,10 +108,19 @@ request before the body feeds the response-cache key and the upstream fetch:
 generation runs past client stop strings — a semantic change accepted for a
 benchmark arm, and never a silent one: every rewrite logs a `libosmos_greedy_rewrite`
 line naming the workload and the rewritten fields.
-An already-greedy body stays byte-identical, absent keys are never added, and
+An already-greedy body whose token caps are at most 999,999,999 stays
+byte-identical, absent keys are never added, and
 null values, an empty `stop` list and a non-integer `n` are left alone because
 osmos-api accepts them. The rewrite runs on the routed body, so it applies to
 translated Messages and Responses requests too.
+
+osmos-api reads the token cap — `max_completion_tokens`, or `max_tokens` when
+that is absent or null — only as a non-negative JSON integer of at most nine
+digits and answers 400 on a longer one, though it trims the cap to the context
+that is left anyway. So on a libosmos route the proxy clamps an integer
+`max_completion_tokens` or `max_tokens` above 999,999,999 to 999,999,999 and
+names it in the same `libosmos_greedy_rewrite` line; an in-range, null,
+negative or fractional cap is left for osmos-api to judge.
 
 ## Capabilities
 

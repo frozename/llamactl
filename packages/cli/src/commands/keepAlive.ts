@@ -1,3 +1,5 @@
+import type { schemas } from "@llamactl/core";
+
 import {
   catalog,
   env as envMod,
@@ -24,6 +26,7 @@ import {
   resolveEffectiveNodeName,
 } from "../dispatcher.js";
 import { required } from "../required.js";
+import { realpathSync } from "../safe-fs.js";
 import { resolveWorkloadName } from "./_workload-resolve.js";
 
 const USAGE = `Usage: llamactl keep-alive <subcommand>
@@ -164,15 +167,15 @@ function duplicateStartRefusal(): { msg: string; pid: number | null } | null {
 }
 
 /**
- * Canonicalize a target spelling under `LLAMA_CPP_MODELS` before it reaches the
- * catalog lookup (#517). The root is `resolveEnv`'s on purpose: it is the root core
- * `startServer` launches under (`server.ts` joins the rel against `resolveEnv`'s
- * `LLAMA_CPP_MODELS`), so a `./`, doubled-slash, interior-`..` or models-root-parent
- * spelling that resolves back inside it names the same file the engine would open.
- * This is deliberately not the same rule as `evalSandboxLaunchRel` in
- * `packages/cli/src/commands/eval.ts`, which reads the raw env value. A spelling that
- * escapes the root (or normalizes to nothing) is returned unchanged, and no realpath
- * is consulted.
+ * Canonicalize a target spelling under `LLAMA_CPP_MODELS` lexically (#517). The root is
+ * `resolveEnv`'s on purpose: it is the root core `startServer` launches under
+ * (`server.ts` joins the rel against `resolveEnv`'s `LLAMA_CPP_MODELS`), so a `./`,
+ * doubled-slash, interior-`..` or models-root-parent spelling that resolves back inside
+ * it names the same file the engine would open. This is deliberately not the same rule
+ * as `evalSandboxLaunchRel` in `packages/cli/src/commands/eval.ts`, which reads the raw
+ * env value. A spelling that escapes the root (or normalizes to nothing) is returned
+ * unchanged. No realpath is consulted here; `keepAliveRealRel` below is the symlink
+ * fallback for when both lexical spellings miss the catalog.
  */
 function keepAliveGateRel(rel: string): string {
   const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
@@ -184,31 +187,71 @@ function keepAliveGateRel(rel: string): string {
   return canon;
 }
 
-/**
- * Read-only exclusive-group gate for a resolved catalog rel (#517). The rel is canonicalized
- * under `LLAMA_CPP_MODELS` first, so a raw-spelling catalog row still matches through the
- * fallback lookup on the given spelling, while a spelling escaping the root stays unmapped.
- * Delegates to `exclusiveGroupLaunchRefusal` with the local store, using the matched spelling
- * as the refusal id. Returns null when the launch may proceed. `runStart` calls it before the
- * detached spawn with the target resolved by `resolveTarget`; the worker passes it as `beforeStart`,
- * which receives the rel the loop already resolved. `ignoreModel` names the caller's own workload
- * (the keep-alive target, raw) so its recorded row never refuses its own restart. A node with no
- * store file launches as before.
- */
-function keepAliveLaunchRefusal(rel: string, ignoreModel?: string): string | null {
+// #517: the launch path with symlinks resolved on both sides, relative to the real
+// models root, or null when either side fails to resolve or the real path escapes the
+// root. Same rule as evalSandboxLaunchRealRel in
+// `packages/cli/src/commands/eval.ts`. Root is `resolveEnv`'s LLAMA_CPP_MODELS, the
+// root core startServer launches under.
+function keepAliveRealRel(rel: string): string | null {
+  const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
+  if (!root) return null;
+  try {
+    const realRoot = realpathSync(resolve(root));
+    // The same path core startServer opens.
+    const real = realpathSync(resolve(join(root, rel)));
+    const r = relative(realRoot, real);
+    return r !== "" && r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r) ? r : null;
+  } catch {
+    return null;
+  }
+}
+
+// #517: the catalog row a keep-alive rel gates on, in the order router.ts
+// directStartGroupRels/benchLaunchRefusal and evalSandboxLaunchCatalogRel use:
+// the canonical rel first so the builtin row wins, the raw spelling second so a
+// custom row keyed on it still matches, and the first spelling with a row decides
+// even when its residencyGroup is undefined. Only when both lexical spellings miss
+// is the real path under the real models root consulted; a real path that escapes
+// the root is ignored, so a symlink that leaves the root keeps the pre-fix lookup.
+function keepAliveCatalogRow(
+  rel: string,
+): { candidate: string; entry: schemas.CuratedModel } | null {
   const gateRel = keepAliveGateRel(rel);
   const candidates = gateRel === rel ? [rel] : [gateRel, rel];
   for (const candidate of candidates) {
     const entry = catalog.findByRel(candidate);
-    if (!entry) continue;
-    return exclusiveGroupLaunchRefusal({
-      id: candidate,
-      group: entry.residencyGroup,
-      storePath: defaultResidencyStorePath(),
-      ...(ignoreModel !== undefined ? { ignoreModel } : {}),
-    });
+    if (entry) return { candidate, entry };
+  }
+  const real = keepAliveRealRel(rel);
+  if (real !== null) {
+    const entry = catalog.findByRel(real);
+    if (entry) return { candidate: real, entry };
   }
   return null;
+}
+
+/**
+ * Read-only exclusive-group gate for a resolved catalog rel (#517). The rel is matched
+ * through `keepAliveCatalogRow`: the canonical lexical spelling first, then the raw
+ * spelling, then — only when both miss — the real path under the realpath of
+ * `LLAMA_CPP_MODELS`, so a directory- or file-symlink alias still matches the row it
+ * names while a spelling escaping the root stays unmapped. Delegates to
+ * `exclusiveGroupLaunchRefusal` with the local store, using the matched spelling as the
+ * refusal id. Returns null when the launch may proceed. `runStart` calls it before the
+ * detached spawn with the target resolved by `resolveTarget`; the worker passes it as
+ * `beforeStart`, which receives the rel the loop already resolved. `ignoreModel` names
+ * the caller's own workload (the keep-alive target, raw) so its recorded row never
+ * refuses its own restart. A node with no store file launches as before.
+ */
+function keepAliveLaunchRefusal(rel: string, ignoreModel?: string): string | null {
+  const row = keepAliveCatalogRow(rel);
+  if (!row) return null;
+  return exclusiveGroupLaunchRefusal({
+    id: row.candidate,
+    group: row.entry.residencyGroup,
+    storePath: defaultResidencyStorePath(),
+    ...(ignoreModel !== undefined ? { ignoreModel } : {}),
+  });
 }
 
 // The lifecycle opts the worker's recorded start/stop run under (#517): the
@@ -229,20 +272,19 @@ function keepAliveLifecycleOpts(group: string | undefined): DirectLifecycleOpts 
 /**
  * The worker's engine start with its `residency_states` row recorded (#517). The
  * row is keyed by the workload name — the `<target>` as given — and grouped by
- * the catalog row of the rel being started. The canonical spelling is looked up
- * first and the first spelling with a catalog row decides the group, even when
- * that row has no residencyGroup, matching keepAliveLaunchRefusal, router.ts
- * directStartGroupRels and coordinator.ts catalogResidencyGroupOf (#517). A
- * failed start leaves it `failed` with that group. A walk that refuses before
- * the dep returns its detail as the start error, so the worker takes its
- * unchanged start-failed path.
+ * the catalog row of the rel being started, matched through `keepAliveCatalogRow`:
+ * the canonical spelling first, then the raw spelling, then — only when both miss —
+ * the real path under the realpath of `LLAMA_CPP_MODELS`. The first spelling with a
+ * catalog row decides the group, even when that row has no residencyGroup, matching
+ * keepAliveLaunchRefusal, router.ts directStartGroupRels and coordinator.ts
+ * catalogResidencyGroupOf (#517). A failed start leaves it `failed` with that group.
+ * A walk that refuses before the dep returns its detail as the start error, so the
+ * worker takes its unchanged start-failed path.
  */
 async function keepAliveRecordedStart(
   o: server.StartServerOptions,
 ): Promise<server.StartServerResult> {
-  const gateRel = keepAliveGateRel(o.target);
-  const gateRow = gateRel !== o.target ? catalog.findByRel(gateRel) : undefined;
-  const group = gateRow ? gateRow.residencyGroup : catalog.findByRel(o.target)?.residencyGroup;
+  const group = keepAliveCatalogRow(o.target)?.entry.residencyGroup;
   const outcome = await runDirectResidencyStart(
     o.key.name,
     () => server.startServer(o),
