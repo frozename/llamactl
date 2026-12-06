@@ -2325,7 +2325,10 @@ rel, keeps the plain `bytes` preview. The wet path is untouched.
 
 An `experimental` rel is served only on an exact model pin, and a `degraded`
 one is served but ranked behind healthy routes. The key is a signal for the
-consumer only: it never changes routing or what the wet apply does.
+consumer only: it never changes routing or what the wet apply does. The #519
+NodeRun knob warnings (`knobScopeWarnings`, `inertKnobWarnings`) are separate
+top-level fields beside `wouldApply` (see docs/dynamic-residency.md) and never
+change `wouldApply`.
 
 Covered by
 `packages/remote/test/ops-chat-workload-apply-dry-run-qualification.test.ts`.
