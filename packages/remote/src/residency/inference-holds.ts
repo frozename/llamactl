@@ -25,6 +25,7 @@ export interface InferenceHoldRecord {
 export interface InferenceHoldResolution {
   deleted: number;
   auditSeq: number;
+  deletedHoldIds: readonly string[];
 }
 
 export interface InferenceHoldResolutionInput {
@@ -305,10 +306,13 @@ export function createDurableInferenceHolds(opts: {
             (row) => row.incarnation !== incarnation || settledCurrent.has(row.hold_id),
           );
           let deleted = 0;
+          const deletedHoldIds: string[] = [];
           for (const row of rows) {
-            deleted += db.run("DELETE FROM inference_holds WHERE hold_id = ?", [
+            const changes = db.run("DELETE FROM inference_holds WHERE hold_id = ?", [
               row.hold_id,
             ]).changes;
+            deleted += changes;
+            if (changes === 1) deletedHoldIds.push(row.hold_id);
           }
           const detail = JSON.stringify({
             deletedRows: rows.map((row) => ({
@@ -318,6 +322,7 @@ export function createDurableInferenceHolds(opts: {
               birth_id: row.engine_birth_id,
               start_time: row.engine_start_time_ms,
             })),
+            resolvingIncarnation: incarnation,
             verification: input?.verification ?? null,
           });
           db.run(
@@ -326,7 +331,7 @@ export function createDurableInferenceHolds(opts: {
             [workload, reason, deleted, Date.now(), detail],
           );
           const row = db.query<{ seq: number }, []>("SELECT last_insert_rowid() AS seq").get();
-          resolution = { deleted, auditSeq: row?.seq ?? 0 };
+          resolution = { deleted, auditSeq: row?.seq ?? 0, deletedHoldIds };
         }).immediate();
         return resolution;
       });

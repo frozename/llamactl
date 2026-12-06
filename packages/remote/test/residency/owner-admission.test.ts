@@ -323,6 +323,70 @@ function dispatch(
   };
 }
 
+test("settled dispatches dispose their composite abort listeners", async () => {
+  const owner = createOwnerAdmission([group(18200, 18210)]);
+  const originalAdd = EventTarget.prototype.addEventListener;
+  const originalRemove = EventTarget.prototype.removeEventListener;
+  let activeAbortListeners = 0;
+  EventTarget.prototype.addEventListener = function (
+    this: EventTarget,
+    type: string,
+    listener: Parameters<typeof originalAdd>[1],
+    options?: boolean | AddEventListenerOptions,
+  ): void {
+    if (this instanceof AbortSignal && type === "abort") activeAbortListeners++;
+    originalAdd.call(this, type, listener, options);
+  } as typeof EventTarget.prototype.addEventListener;
+  EventTarget.prototype.removeEventListener = function (
+    this: EventTarget,
+    type: string,
+    listener: Parameters<typeof originalAdd>[1],
+    options?: boolean | EventListenerOptions,
+  ): void {
+    if (this instanceof AbortSignal && type === "abort") activeAbortListeners--;
+    originalRemove.call(this, type, listener, options);
+  } as typeof EventTarget.prototype.removeEventListener;
+  try {
+    for (let i = 0; i < 8; i++) {
+      const response = await owner.forward(
+        dispatch(18200, () => Promise.resolve(new Response(null, { status: 204 }))),
+      );
+      expect(response?.status).toBe(204);
+    }
+    expect(activeAbortListeners).toBe(0);
+  } finally {
+    EventTarget.prototype.addEventListener = originalAdd;
+    EventTarget.prototype.removeEventListener = originalRemove;
+    owner.stop();
+  }
+});
+
+test("an aborted engine dial classifies the catch path with the abort reason", async () => {
+  const owner = createOwnerAdmission([group(18200, 18210)]);
+  try {
+    const response = await owner.forward(
+      dispatch(
+        18200,
+        (signal) =>
+          new Promise<Response>((_resolve, reject) => {
+            signal.addEventListener(
+              "abort",
+              () => {
+                reject(new Error("dial aborted"));
+              },
+              { once: true },
+            );
+          }),
+        { deadlineMs: Date.now() + 20 },
+      ),
+    );
+    expect(response?.status).toBe(503);
+    expect(owner.snapshot()).toMatchObject([{ fenced: true, fenceReason: "deadline" }]);
+  } finally {
+    owner.stop();
+  }
+});
+
 function heldResponse(): { response: Response; end: () => void; fail: () => void } {
   let output!: ReadableStreamDefaultController<Uint8Array>;
   const response = new Response(
@@ -1048,7 +1112,10 @@ type RecoveryTestHolds = {
   begin(workload: string): InferenceHoldReceipt | undefined;
   state(workload: string): "clear" | "current" | "prior" | "unknown";
   recordedGenerations(workload: string): { pid: number; birthId: string }[] | undefined;
-  resolvePrior(workload: string, reason: string): { deleted: number; auditSeq: number } | undefined;
+  resolvePrior(
+    workload: string,
+    reason: string,
+  ): { deleted: number; auditSeq: number; deletedHoldIds: string[] } | undefined;
   allClear(): boolean;
   resolveCalls: [string, string][];
 };
@@ -1062,7 +1129,7 @@ function recoveryHolds(): RecoveryTestHolds {
     recordedGenerations: () => [{ pid: 4242, birthId: "darwin:1:0" }],
     resolvePrior(workload, reason) {
       calls.push([workload, reason]);
-      return { deleted: 1, auditSeq: 7 };
+      return { deleted: 1, auditSeq: 7, deletedHoldIds: ["hold-recovery"] };
     },
     allClear: () => true,
   };
@@ -1101,6 +1168,36 @@ async function fenceOwner(
   expect(response?.status).toBe(503);
   expect(owner.snapshot()).toMatchObject([{ fenced: true, executing: 0 }]);
 }
+
+test("an endpoint port override names the llama.cpp slot verifier", async () => {
+  const holds = recoveryHolds();
+  const owner = createOwnerAdmission([group(18200, 18210)]);
+  let observedEngine: string | undefined;
+  const recovery = createInferenceHoldRecovery(
+    holds,
+    owner,
+    { inspectInferenceHoldGeneration: () => "unchanged" },
+    {
+      readSlots: (_read, endpoint) => {
+        observedEngine = endpoint.engine;
+        return Promise.resolve([{ id: 0, isProcessing: false }]);
+      },
+      sleep: () => Promise.resolve(),
+    },
+  );
+  try {
+    await fenceOwner(owner);
+    const resolved = await recovery.resolve({
+      workload: "granite",
+      reason: "operator verified idle",
+      endpointPort: 18200,
+    });
+    expect(resolved).toMatchObject({ ok: true, outcome: "resolved" });
+    expect(observedEngine).toBe("llamacpp");
+  } finally {
+    owner.stop();
+  }
+});
 
 test("generation evidence reports a serving pid change as changed even when the old process is alive", () => {
   const recorded = { pid: 4242, birthId: "darwin:1:0" };
@@ -1261,6 +1358,84 @@ test("manual resolution deletes a settled current-incarnation hold and clears it
     } finally {
       db.close();
     }
+  } finally {
+    owner.stop();
+    fixture.cleanup();
+    setResidencyLeaseRegistry(previous);
+  }
+});
+
+test("manual resolution releases and prunes exactly the settled holds it deletes", async () => {
+  const previous = getResidencyLeaseRegistry();
+  const leases = createResidencyLeases();
+  setResidencyLeaseRegistry(leases);
+  const fixture = durableHoldsFixture();
+  const owner = createOwnerAdmission([group(18200, 18210)], {
+    inferenceHolds: fixture.holds,
+  });
+  const recovery = createInferenceHoldRecovery(
+    fixture.holds,
+    owner,
+    { inspectInferenceHoldGeneration: () => "unchanged" },
+    {
+      readSlots: () => Promise.resolve([{ id: 0, isProcessing: false }]),
+      sleep: () => Promise.resolve(),
+    },
+  );
+  try {
+    const firstEngine = heldResponse();
+    const secondEngine = heldResponse();
+    const first = await owner.forward(
+      dispatch(18200, () => Promise.resolve(firstEngine.response), { workload: "granite" }),
+    );
+    const second = await owner.forward(
+      dispatch(18200, () => Promise.resolve(secondEngine.response), { workload: "kapitsa" }),
+    );
+    expect(first?.status).toBe(200);
+    expect(second?.status).toBe(200);
+    const firstRead = first!.text().catch(() => undefined);
+    const secondRead = second!.text().catch(() => undefined);
+    firstEngine.fail();
+    secondEngine.fail();
+    await Promise.all([firstRead, secondRead]);
+    for (let i = 0; i < 50 && owner.snapshot()[0]?.fenced !== true; i++) await Bun.sleep(1);
+    expect(fixture.holds.state("granite")).toBe("current");
+    expect(fixture.holds.state("kapitsa")).toBe("current");
+    expect(leases.active("granite")).toHaveLength(1);
+    expect(leases.active("kapitsa")).toHaveLength(1);
+    expect(owner.recoverySnapshot()[0]?.settledHolds).toHaveLength(2);
+
+    const resolvedGranite = await recovery.resolve({
+      workload: "granite",
+      reason: "operator verified idle",
+      endpointPort: 18200,
+    });
+    expect(resolvedGranite).toMatchObject({
+      ok: false,
+      outcome: "not_cleared",
+      holdsDeleted: 1,
+      fenceCleared: false,
+    });
+    expect(fixture.holds.state("granite")).toBe("clear");
+    expect(fixture.holds.state("kapitsa")).toBe("current");
+    expect(leases.active("granite")).toHaveLength(0);
+    expect(leases.active("kapitsa")).toHaveLength(1);
+    expect(owner.recoverySnapshot()[0]?.settledHolds).toEqual([
+      { workload: "kapitsa", holdId: expect.any(String) },
+    ]);
+    const drain = leases.beginDrain("granite");
+    expect(drain).toMatchObject({ ok: true });
+    if (drain.ok) expect(leases.commitUnload(drain.token)).toEqual({ ok: true, revoked: [] });
+
+    const resolvedKapitsa = await recovery.resolve({
+      workload: "kapitsa",
+      reason: "operator verified idle",
+      endpointPort: 18200,
+    });
+    expect(resolvedKapitsa).toMatchObject({ ok: true, outcome: "resolved", fenceCleared: true });
+    expect(leases.active("kapitsa")).toHaveLength(0);
+    expect(owner.recoverySnapshot()[0]?.settledHolds).toEqual([]);
+    expect(owner.snapshot()).toMatchObject([{ fenced: false }]);
   } finally {
     owner.stop();
     fixture.cleanup();
@@ -1507,7 +1682,7 @@ test("an opted-in group automatically unfences after consecutive verified idle r
     owner,
     {
       inspectInferenceHoldGeneration: () => "unchanged",
-      readManagedEndpoint: () => ({ host: "127.0.0.1", port: 18200 }),
+      readManagedEndpoint: () => ({ host: "127.0.0.1", port: 18200, engine: "llamacpp" }),
     },
     {
       readSlots: () => {
@@ -1548,7 +1723,7 @@ test("automatic unfence verifies every workload implicated in the group fence", 
         verified.add(workload);
         return "unchanged";
       },
-      readManagedEndpoint: () => ({ host: "127.0.0.1", port: 18200 }),
+      readManagedEndpoint: () => ({ host: "127.0.0.1", port: 18200, engine: "llamacpp" }),
     },
     {
       readSlots: () => Promise.resolve([{ id: 0, isProcessing: false }]),

@@ -9,7 +9,10 @@ import {
   ExecutionAdmissionSchema,
 } from "@llamactl/core/config/agent-config";
 import type { GenerationRecord } from "@llamactl/core/residency/generation-evidence";
-import { getResidencyLeaseRegistry } from "@llamactl/core/residency/leases";
+import {
+  getResidencyLeaseRegistry,
+  type Lease as ResidencyLease,
+} from "@llamactl/core/residency/leases";
 import {
   modelKeyOf,
   type QueueModelRef,
@@ -81,7 +84,7 @@ interface ExecutionGroup {
   foregroundPorts: number[];
   backgroundPorts: number[];
   fence?: ExecutionFenceEvent;
-  settledHolds: Map<string, Set<string>>;
+  settledHolds: Map<string, Map<string, ResidencyLease>>;
   executingWorkloads: Map<string, number>;
   unconfirmed: AbortController;
   stopping: AbortController;
@@ -147,6 +150,7 @@ export interface OwnerAdmission {
   snapshot: () => OwnerAdmissionSnapshot[];
   recoverySnapshot: () => OwnerAdmissionRecoveryGroup[];
   clearFence: (group: string) => boolean;
+  releaseResolvedHolds: (group: string, workload: string, holdIds: readonly string[]) => void;
 }
 
 function loopbackPort(target: string): number | undefined {
@@ -209,12 +213,15 @@ type CancelEngineBody = (closeBody: () => Promise<void>) => Promise<boolean | un
 type ClassifiedAbortSignal = {
   signal: AbortSignal;
   fenceReason: () => ExecutionFenceReason | undefined;
+  dispose: () => void;
 };
 
 function compositeAbortSignal(
   sources: readonly { signal: AbortSignal; reason: () => ExecutionFenceReason }[],
 ): ClassifiedAbortSignal {
   const controller = new AbortController();
+  const handlers: { signal: AbortSignal; handler: () => void }[] = [];
+  let disposed = false;
   let reason: ExecutionFenceReason | undefined;
   const fire = (source: { signal: AbortSignal; reason: () => ExecutionFenceReason }): void => {
     if (controller.signal.aborted) return;
@@ -222,20 +229,25 @@ function compositeAbortSignal(
     controller.abort(source.signal.reason);
   };
   for (const source of sources) {
-    if (source.signal.aborted) fire(source);
-    else {
-      source.signal.addEventListener(
-        "abort",
-        () => {
-          fire(source);
-        },
-        { once: true },
-      );
+    if (source.signal.aborted) {
+      fire(source);
+    } else {
+      const handler = (): void => {
+        fire(source);
+      };
+      source.signal.addEventListener("abort", handler, { once: true });
+      handlers.push({ signal: source.signal, handler });
     }
   }
   return {
     signal: controller.signal,
     fenceReason: () => (controller.signal.aborted ? reason : undefined),
+    dispose: (): void => {
+      if (disposed) return;
+      disposed = true;
+      for (const { signal, handler } of handlers) signal.removeEventListener("abort", handler);
+      handlers.length = 0;
+    },
   };
 }
 
@@ -497,12 +509,16 @@ async function forwardGranted(
 ): Promise<Response> {
   const client = dispatch.clientSignal;
   const refusal = validateDial(group, dispatch, hard.signal, release);
-  if (refusal !== undefined) return refusal;
+  if (refusal !== undefined) {
+    hard.dispose();
+    return refusal;
+  }
   const acquired =
     dispatch.workload === undefined
       ? undefined
       : getResidencyLeaseRegistry()?.acquire(dispatch.workload);
   if (acquired?.ok === false) {
+    hard.dispose();
     release();
     return Response.json(
       { error: { type: acquired.reason === "Draining" ? "model_draining" : "model_not_loaded" } },
@@ -517,6 +533,7 @@ async function forwardGranted(
       ? undefined
       : group.inferenceHolds?.begin(lease.workload, group.model.name, engineGeneration);
   if ((countedChat !== undefined || group.inferenceHolds !== undefined) && hold === undefined) {
+    hard.dispose();
     lease?.release();
     release();
     return Response.json(
@@ -534,6 +551,13 @@ async function forwardGranted(
           },
           { signal: lease.signal, reason: (): ExecutionFenceReason => "lease_revoked" },
         ]);
+  let signalsDisposed = false;
+  const disposeSignals = (): void => {
+    if (signalsDisposed) return;
+    signalsDisposed = true;
+    engineSignal.dispose();
+    if (engineSignal !== hard) hard.dispose();
+  };
   const startedAtMs = Date.now();
   let executionSettled = false;
   if (dispatch.workload !== undefined) {
@@ -559,9 +583,9 @@ async function forwardGranted(
     if (holdConfirmed) lease?.release();
     else {
       if (lease !== undefined && hold !== undefined) {
-        const ids = group.settledHolds.get(lease.workload) ?? new Set<string>();
-        ids.add(hold.holdId);
-        group.settledHolds.set(lease.workload, ids);
+        const leases = group.settledHolds.get(lease.workload) ?? new Map<string, ResidencyLease>();
+        leases.set(hold.holdId, lease);
+        group.settledHolds.set(lease.workload, leases);
       }
       fence(group, {
         reason: confirmed ? "hold_not_confirmed" : (completion.reason ?? "dispatch_error"),
@@ -571,6 +595,7 @@ async function forwardGranted(
       });
     }
     release();
+    disposeSignals();
   };
   const transport = selectOwnerDial(
     group,
@@ -590,6 +615,7 @@ async function forwardGranted(
     resolve(new Response(null, { status: 499 }));
   };
   client.addEventListener("abort", clientAbort, { once: true });
+  let engineResponseStreaming = false;
 
   const work = (async (): Promise<Response> => {
     try {
@@ -617,7 +643,7 @@ async function forwardGranted(
           return refusal;
         }
       }
-      return await forwardEngineResponse(
+      const response = await forwardEngineResponse(
         dispatch,
         engineSignal,
         complete,
@@ -625,6 +651,8 @@ async function forwardGranted(
         countedChat?.body,
         hold !== undefined && group.cancelDetachedLlamaCppStreams,
       );
+      engineResponseStreaming = response.body !== null && !executionSettled;
+      return response;
     } catch {
       complete(false, {
         reason: engineSignal.signal.aborted
@@ -635,6 +663,7 @@ async function forwardGranted(
       return fencedResponse();
     } finally {
       client.removeEventListener("abort", clientAbort);
+      if (!engineResponseStreaming) disposeSignals();
     }
   })();
   return await Promise.race([work, cancelled]);
@@ -858,7 +887,7 @@ export function createOwnerAdmission(
       ...(spec.autoUnfence === undefined ? {} : { autoUnfence: spec.autoUnfence }),
       foregroundPorts: [...spec.foregroundPorts],
       backgroundPorts: [...spec.backgroundPorts],
-      settledHolds: new Map<string, Set<string>>(),
+      settledHolds: new Map<string, Map<string, ResidencyLease>>(),
       executingWorkloads: new Map<string, number>(),
       unconfirmed: new AbortController(),
       stopping: new AbortController(),
@@ -895,6 +924,12 @@ export function createOwnerAdmission(
   ): { group: ExecutionGroup; priority: RequestPriority } | undefined => {
     const port = loopbackPort(target);
     return port === undefined ? undefined : targets.get(port);
+  };
+  const releaseAllSettledHolds = (executionGroup: ExecutionGroup): void => {
+    for (const leases of executionGroup.settledHolds.values()) {
+      for (const lease of leases.values()) lease.release();
+    }
+    executionGroup.settledHolds.clear();
   };
   const acquire = (
     request: LocalEngineRequest,
@@ -960,8 +995,8 @@ export function createOwnerAdmission(
           queued,
           executing,
           executingWorkloads: [...executionGroup.executingWorkloads.keys()],
-          settledHolds: [...executionGroup.settledHolds.entries()].flatMap(([workload, ids]) =>
-            [...ids].map((holdId) => ({ workload, holdId })),
+          settledHolds: [...executionGroup.settledHolds.entries()].flatMap(([workload, leases]) =>
+            [...leases.keys()].map((holdId) => ({ workload, holdId })),
           ),
           ...(executionGroup.autoUnfence === undefined
             ? {}
@@ -978,8 +1013,20 @@ export function createOwnerAdmission(
         return false;
       const { queued, executing } = executionGroup.admission.snapshot();
       if (queued !== 0 || executing !== 0) return false;
+      releaseAllSettledHolds(executionGroup);
       executionGroup.unconfirmed = new AbortController();
       return true;
+    },
+    releaseResolvedHolds: (name, workload, holdIds): void => {
+      const executionGroup = groups.find((candidate) => candidate.model.name === name);
+      if (executionGroup === undefined) return;
+      const leases = executionGroup.settledHolds.get(workload);
+      if (leases === undefined) return;
+      for (const holdId of holdIds) {
+        leases.get(holdId)?.release();
+        leases.delete(holdId);
+      }
+      if (leases.size === 0) executionGroup.settledHolds.delete(workload);
     },
   };
 }

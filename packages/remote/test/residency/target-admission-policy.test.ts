@@ -395,7 +395,7 @@ test("an unidentified hold refuses when the live ledger generation started after
     recordedHolds: () => [{ createdAtMs }],
     resolvePrior: (workload) => {
       resolveCalls.push(workload);
-      return { deleted: 1, auditSeq: 1 };
+      return { deleted: 1, auditSeq: 1, deletedHoldIds: ["unidentified-hold"] };
     },
     allClear: () => false,
   };
@@ -424,6 +424,97 @@ test("an unidentified hold refuses when the live ledger generation started after
       witness.authority.close();
       if (captured === undefined) throw new Error("fixture process generation is unobservable");
       const generation = { ...captured, startTimeMs: createdAtMs + 1 };
+      const claim = policy.authority.admit({
+        runtimeKey: workload,
+        specDigest: request.effectiveSpecDigest,
+        kind: "ModelHost",
+        allocationGiB: 1,
+      });
+      if (claim.kind !== "admitted") throw new Error("fixture claim was not admitted");
+      expect(policy.authority.recordGeneration(claim.claimId, claim.fenceToken, generation)).toBe(
+        true,
+      );
+
+      const owner = createOwnerAdmission([
+        {
+          name: "metal",
+          foregroundPorts: [19095],
+          backgroundPorts: [19096],
+          foregroundConcurrency: 1,
+          maxQueued: 1,
+          maxQueueWaitMs: 1000,
+          starvationBoundMs: 1000,
+          maxQueuedBytes: 65536,
+          maxPerPrincipal: 2,
+        },
+      ]);
+      let slotReads = 0;
+      try {
+        const recovery = createInferenceHoldRecovery(holds, owner, policy.admission, {
+          readSlots: () => {
+            slotReads++;
+            return Promise.resolve([{ id: 0, isProcessing: false }]);
+          },
+          sleep: () => Promise.resolve(),
+        });
+        const resolved = await recovery.resolve({
+          workload,
+          reason: "operator verified idle",
+        });
+        expect(resolved).toMatchObject({
+          ok: false,
+          outcome: "refused",
+          refusal: { reason: "engine_generation_changed" },
+        });
+        expect(slotReads).toBe(0);
+        expect(resolveCalls).toEqual([]);
+      } finally {
+        owner.stop();
+      }
+    },
+    undefined,
+    holds,
+  );
+});
+
+test("an unidentified hold without a creation time never proves an unchanged generation", async () => {
+  const resolveCalls: string[] = [];
+  const holds: InferenceHolds = {
+    begin: () => ({ holdId: "unidentified-hold", confirmCompletion: () => false }),
+    state: () => "prior",
+    recordedGenerations: () => undefined,
+    recordedHolds: () => [{}, { createdAtMs: 2_000 }],
+    resolvePrior: (workload) => {
+      resolveCalls.push(workload);
+      return { deleted: 1, auditSeq: 1, deletedHoldIds: ["unidentified-hold"] };
+    },
+    allClear: () => false,
+  };
+  await withCapacityOwner(
+    () => localCapacity(56),
+    async (policy, request, runtimeDir) => {
+      writeModelHostState(
+        {
+          kind: "ModelHost",
+          engine: "llamacpp",
+          pid: process.pid,
+          host: "127.0.0.1",
+          port: 19095,
+          modelAliases: [workload],
+          startedAt: new Date(0).toISOString(),
+        },
+        { name: workload },
+        resolveEnv(),
+      );
+      const witness = await openLocalAdmissionRuntime({
+        storePath: join(runtimeDir, "witness-admission.db"),
+        budgetGiB: () => 1,
+        readPidFile: () => undefined,
+      });
+      const captured = witness.capture(process.pid);
+      witness.authority.close();
+      if (captured === undefined) throw new Error("fixture process generation is unobservable");
+      const generation = { ...captured, startTimeMs: 1_500 };
       const claim = policy.authority.admit({
         runtimeKey: workload,
         specDigest: request.effectiveSpecDigest,

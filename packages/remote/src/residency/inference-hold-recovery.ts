@@ -21,7 +21,7 @@ export interface InferenceHoldSlot {
 export interface InferenceHoldEngineEndpoint {
   host: string;
   port: number;
-  engine?: string;
+  engine: string;
 }
 
 export function evidenceForInferenceHoldGenerations(
@@ -188,7 +188,7 @@ function selectGroup(
 
 export function createInferenceHoldRecovery(
   holds: Pick<InferenceHolds, "state" | "recordedGenerations" | "resolvePrior" | "allClear">,
-  owner: Pick<OwnerAdmission, "recoverySnapshot" | "clearFence">,
+  owner: Pick<OwnerAdmission, "recoverySnapshot" | "clearFence" | "releaseResolvedHolds">,
   target: InferenceHoldRecoveryTarget,
   options: RecoveryOptions = {},
 ): InferenceHoldRecovery {
@@ -213,7 +213,7 @@ export function createInferenceHoldRecovery(
     const endpoint =
       input.endpointPort === undefined
         ? target.readManagedEndpoint?.(workload)
-        : { host: "127.0.0.1", port: input.endpointPort };
+        : { host: "127.0.0.1", port: input.endpointPort, engine: "llamacpp" };
     if (
       endpoint === undefined ||
       !Number.isInteger(endpoint.port) ||
@@ -358,6 +358,7 @@ export function createInferenceHoldRecovery(
           },
         };
       }
+      owner.releaseResolvedHolds(verified.group.group, workload, resolution.deletedHoldIds);
       const current = owner
         .recoverySnapshot()
         .find((candidate) => candidate.group === verified.group.group);

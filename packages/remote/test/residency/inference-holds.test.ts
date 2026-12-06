@@ -248,7 +248,7 @@ test("resolution deletes only explicitly settled current-incarnation rows and au
       currentIncarnationHoldIds: [settled!.holdId],
       verification: { engineGeneration: "unchanged", idleReads: 2 },
     });
-    expect(resolved).toMatchObject({ deleted: 1 });
+    expect(resolved).toMatchObject({ deleted: 1, deletedHoldIds: [settled!.holdId] });
     expect(holds.state("victim")).toBe("current");
 
     const db = new Database(path, { readonly: true });
@@ -263,6 +263,7 @@ test("resolution deletes only explicitly settled current-incarnation rows and au
         .get();
       const detail = JSON.parse(audit?.detail ?? "null") as {
         deletedRows?: Record<string, unknown>[];
+        resolvingIncarnation?: unknown;
         verification?: unknown;
       };
       expect(detail.verification).toEqual({ engineGeneration: "unchanged", idleReads: 2 });
@@ -275,6 +276,7 @@ test("resolution deletes only explicitly settled current-incarnation rows and au
           start_time: 1_700_000_000_000,
         },
       ]);
+      expect(detail.resolvingIncarnation).toBe(detail.deletedRows?.[0]?.["incarnation"]);
     } finally {
       db.close();
     }

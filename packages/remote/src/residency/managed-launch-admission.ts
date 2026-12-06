@@ -106,7 +106,7 @@ export interface ManagedLaunchAdmission {
   readInferenceEngineGeneration?: (workload: string) => GenerationRecord | undefined;
   readManagedEndpoint?: (
     workload: string,
-  ) => { host: string; port: number; engine?: string } | undefined;
+  ) => { host: string; port: number; engine: string } | undefined;
   readCalibration?: (workload: string) => ManagedCalibrationReadout | undefined;
   allowsProfileServing?: (workload: string) => boolean;
   allowsManagedServing?: (workload: string) => boolean;

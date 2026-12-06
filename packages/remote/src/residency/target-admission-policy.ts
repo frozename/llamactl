@@ -932,7 +932,7 @@ function managedEndpoint(
   resolved: ReturnType<typeof resolveEnv>,
   authority: AdmissionAuthority,
   workload: string,
-): { host: string; port: number; engine?: string } | undefined {
+): { host: string; port: number; engine: string } | undefined {
   if (opts.verifyJournalPair?.() !== undefined || !authority.isOperational()) return undefined;
   const route = readDesired(() => listWorkloadRoutes(resolved, workload))?.[0];
   return route === undefined
@@ -971,20 +971,20 @@ function unidentifiedInferenceHoldEvidence(
   const identifiedEvidence = evidenceForInferenceHoldGenerations(identified, routePid, judge);
   const mixedIdentityIsStrictlyUnchanged =
     identified.length === 0 || identifiedEvidence === "unchanged";
-  const created = holdRows.flatMap((row) =>
-    row.generation === undefined &&
-    row.createdAtMs !== undefined &&
-    Number.isFinite(row.createdAtMs)
-      ? [row.createdAtMs]
-      : [],
+  const unidentified = holdRows.filter((row) => row.generation === undefined);
+  const created = unidentified.flatMap((row) =>
+    row.createdAtMs !== undefined && Number.isFinite(row.createdAtMs) ? [row.createdAtMs] : [],
   );
+  const createdIncomplete =
+    unidentified.length > 0 &&
+    unidentified.some((row) => row.createdAtMs === undefined || !Number.isFinite(row.createdAtMs));
   const unique = [
     ...new Map(generations.map((generation) => [JSON.stringify(generation), generation])).values(),
   ];
   const verdicts = new Map<GenerationRecord, "alive" | "dead" | "unknown">(
     unique.map((generation) => [generation, judge(generation)]),
   );
-  if (mixedIdentityIsStrictlyUnchanged && created.length > 0) {
+  if (!createdIncomplete && mixedIdentityIsStrictlyUnchanged && created.length > 0) {
     const earliest = Math.min(...created);
     const current = unique.find(
       (generation) =>
