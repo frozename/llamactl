@@ -687,6 +687,24 @@ On success it prints `Recorded <bytes> bytes in <path>`. Bytes is the envelope: 
 
 `llamactl --node <owner> admit calibration-key <workload>` needs exactly one workload and an explicit `--node` other than `all`; the current context's default node does not count. Otherwise it prints `Usage: llamactl --node <owner> admit calibration-key <workload>` on stderr and exits 2. On success it prints the owner's result as one line of JSON on stdout and exits 0. Any failure prints `admit calibration-key: <message>` and exits 1, including the deadline `node '<node>' did not answer within <ms> ms`.
 
+### Arguments, output and refusals of the admit check
+
+Part of #522. `llamactl admit <workload-name-or-yaml-path> [flags]` is a local dry run: it starts nothing and writes nothing. It reads one manifest and probes the memory of the machine that runs the command, then projects whether the workload would still fit after loading. A target ending in `.yaml` is read as a path; any other target reads `templates/workloads/<target>.yaml` relative to the current directory. Unlike `admit measure`, the target is not validated against a name pattern; whatever follows the rules above is passed to the file reader. The workload name reported in every output line is `metadata.name` when the manifest declares one, and the target argument otherwise. A YAML document whose top level is not a mapping (a list or a scalar) is treated as an empty manifest, so it reaches the memory refusal below.
+
+The flags are `--headroom-mb=<n>` (default 1024), `--safety-factor=<f>` (default 1.3, alias `--overhead-factor=<f>`), `--compressor-max-mb=<n>` (off by default), `--json` and `--quiet`. Only the `=` forms are read; any other argument, including `--headroom-mb 512` with a space or an unknown flag, is silently ignored. Flags are applied left to right: the first bad value stops the parse, and a later repeat of a good flag overwrites an earlier one. A value that is not a finite non-negative number prints `admit: <flag> must be a finite non-negative number (got <value>)` on stderr and exits 2 before the manifest is read. An empty value such as `--headroom-mb=` reads as 0 and is accepted. JavaScript coerces the empty string to 0 when parsing the flag value (`packages/cli/src/commands/admit.ts`).
+
+Refusals come in two shapes. An unreadable file or invalid YAML prints `admit: failed to read <path>: <message>` and exits 2. A manifest that declares neither prints `admit: <name>: spec.resources must declare expectedMemoryGiB or residentGiB — cannot project headroom` and exits 2. This applies even when a measured peak is cached for the model, because the declared charge is resolved first. The declared charge is `declaredModelHostMemoryGiB` in `packages/remote/src/workload/admission.ts`. When both are declared the larger is charged. A streamed ModelHost can therefore carry `residentGiB` alone and a ModelRun its `expectedMemoryGiB` alone.
+
+Before projecting, the check looks up a prior measurement. The cache key is `<spec.target.value>::` for a ModelRun and `<spec.hostedModels[0].rel>::` for a ModelHost; any other kind has no lookup. These are exactly the keys `admit measure` writes, so measuring a workload once makes every later `admit` check use the measured peak. The cache file is `LLAMACTL_MEASURED_MEMORY_PATH` when set, otherwise `$HOME/.llamactl/measured-memory.json` (`packages/fleet-supervisor/src/measured-memory.ts`). A missing or unreadable file, invalid JSON, a missing key, or an `rssPeakMb` that is non-finite or negative falls back to the declared charge without complaint. With a measured peak the projection is free − peak × 1.05 / 1024 GiB, ignoring the safety factor entirely; without one it is free − declared GiB × safety factor (`projectAdmissionHeadroom` in `packages/fleet-supervisor/src/policy.ts`).
+
+Free memory comes from `probeNodeMem` in `packages/fleet-supervisor/src/node-probe.ts`. On macOS it is the `vm_stat` "Pages free" count times the page size. On Linux it is MemAvailable from `/proc/meminfo`, and compressor is used swap (SwapTotal − SwapFree), so `--compressor-max-mb` compares against used swap there rather than a macOS-style compressor pool. On any other platform free is 0, which denies nearly everything. The check does not consult the snapshot's `available` flag, so a reading with no data runs with 0 MiB free instead of refusing.
+
+The decision runs in `projectAdmissionHeadroom` (`packages/fleet-supervisor/src/policy.ts`). The headroom gate reports `projected_free_below_headroom` when projected free is below the headroom minimum. The headroom check runs first. A workload that fails both gates therefore reports only the headroom reason. Then, only when `--compressor-max-mb` is set, a compressor at or above the ceiling reports `compressor_above_threshold`. Exit 0 means ALLOW and exit 1 means DENY. Exit 2 is reserved for usage errors, unreadable manifests and the memory refusal.
+
+Output has three forms. `--json` wins over `--quiet`. When both are given, the JSON form prints. The JSON object carries `workload`, `currentFreeMb`, `currentFreeGiB`, `currentCompressorMb`, `compressorMaxMb` (null when unset), `expectedMemoryGiB`, `safetyFactor`, `measuredPeakMb` (null when no measurement matched), `headroomMinMb`, `projectedFreeGiB`, `allowed`, `reason` (null when allowed) and `source`. The quiet form is one line: `allow <name>` on success, and `deny <name> — <reason> (projected_free=<x>GiB, min=<y>GiB)` on denial. The narrative form prints a `workload:` line, a `current free:` line, a `compressor:` line only when `--compressor-max-mb` was passed, then either the measured-peak line ending `[source: measured]` or the expected-to-load line ending `[source: declared]`, followed by `projected free:`, `headroom min:`, `decision: ALLOW` or `decision: DENY`, and a `reason:` line on denial (`packages/cli/src/commands/admit.ts`).
+
+`--node` is ignored: `extractGlobalFlags` strips it in `packages/cli/src/dispatcher.ts` before `runAdmit` sees argv, and the check reads the local manifest and local memory regardless. To let the check use real measurements, run `admit measure` first; it fills the RSS cache described in [Recording a measured memory envelope](dynamic-fleet-models.md#recording-a-measured-memory-envelope).
+
 ### Residency lifecycle states
 
 `packages/core/src/residency/lifecycle.ts` is pure and synchronous:
@@ -1340,6 +1358,82 @@ with its columns padded, and it uses the `gen=`, `prompt=` and `tuned=` field na
 `vision=` line carrying `load_ms=`, `encode_ms=`, `prompt_tps=`, `gen_tps=` and `updated=`.
 A legacy-only match prints `mode=legacy ctx=legacy`. Rows with no tuned record follow a blank
 line and `missing_benchmarks:`, printed without the gen, prompt or tuned fields.
+
+### Reading `llamactl bench preset` output and refusals
+
+Part of #522. `llamactl bench preset` (`packages/cli/src/commands/bench.ts`) takes
+`[target] [auto|text|vision] [--json]`, sweeps three tuned llama-bench profiles against the
+target, and records the winning profile as this node's tuned launch record.
+
+The arguments go through `parseBenchRunArgs`, the same left-to-right parser `bench vision`
+shares, so `-h` or `--help` prints the whole `llamactl bench` usage, `--json` selects JSON,
+and any other `--` argument prints `Unknown flag: <flag>` — all exactly as the
+"Reading `llamactl bench vision` output and refusals" section below describes; see it rather
+than re-deriving the rules here. The first positional is the
+target and defaults to `current`, resolved by `resolveTarget` (`packages/core/src/target.ts`).
+The second positional is the mode and defaults to `auto`; a third positional is ignored. Any
+other mode prints `Unknown bench mode: <mode>` on stderr and exits 1, before the
+exclusive-group gate and before any `--node` dispatch.
+
+In core, `benchPreset` (`packages/core/src/bench/runner.ts`) returns the first of these
+errors, in this order: `Unknown bench target: <target>`; `Model file not found: <path>`;
+`llama-bench binary not found: <bin>`, where `<bin>` is `llama-bench` under `$LLAMA_CPP_BIN` —
+here the model file is checked before the binary, the reverse of `bench vision`; and
+`Bench preset aborted` when the run's abort signal has already fired at the check before each
+profile's spawn, which only the remote `benchPresetRun` path can produce because the local path
+passes `benchPreset` no signal. The injected launch gate is then re-checked before every profile: a group peer
+admitted mid-sweep refuses the later profiles, and a refused sweep writes no tuned record and
+no history row even if earlier profiles succeeded. That in-sweep refusal comes back as a core
+error, so it prints without the `bench preset: ` prefix and gains the `{"error": ...}` JSON
+form under `--json`, while the CLI's own pre-gate refusal prints `bench preset: <refusal>` on
+stderr even under `--json`. Last is `No successful benchmark profiles for <rel>`, which fires
+only when all three profiles exit non-zero.
+
+The three profiles run in order: `default`, `throughput` and `conservative`. Each is one
+llama-bench process with `-m <model>`, `-pg 256,64`, `-r 1`, `-ngl 999`, the profile's
+`benchProfileArgs` (`packages/core/src/bench/launchArgs.ts`: default `-fa 1 -b 2048 -ub 512`,
+throughput `-fa 1 -b 4096 -ub 1024`, conservative `-fa 0 -b 1024 -ub 256`) and `-o jsonl`. Note that
+the mode does not change the argv: it only labels and keys the record. With `auto` the mode comes
+from `defaultModeForRel` (`packages/core/src/bench/mode.ts`): the Qwen3.5-27B lock to text,
+then a local mmproj sibling means vision, then a catalog class of multimodal means vision,
+otherwise text. `parseBenchJsonlStats` reads `gen_ts` from the first JSONL row with n_gen > 0
+and `prompt_ts` from the first row with n_prompt > 0 and n_gen 0, and gives "-1" when a value
+is missing.
+
+The winner is picked on gen tokens per second: `gen_ts` is compared after being rounded to the
+nearest integer, ties on gen_ts break on prompt_ts (also rounded), and the earlier profile
+keeps an exact tie. Note that a profile that exits 0 with no parsable row still counts as a
+success with `-1`, which means a sweep whose processes all exit 0 always writes a record.
+
+Everything the sweep prints goes to the command's own stderr: a `-- profile=<profile> --`
+header, the `$ <command>` line, every llama-bench stdout and stderr line, then either
+`-- profile=<profile> gen_ts=<gen_ts> prompt_ts=<prompt_ts> --` or
+`-- profile=<profile> failed (code=<n>) --`.
+
+On success the text output is three lines on stdout, in this order:
+`Saved tuned launch profile for <rel>`,
+`machine=<machine> mode=<mode> ctx=<ctx> build=<build>` and
+`profile=<profile> gen_tps=<gen_ts> prompt_tps=<prompt_ts>`, and the command exits 0. Note
+that the text labels read `gen_tps` and `prompt_tps` while the values are the `gen_ts` and
+`prompt_ts` fields. `--json` prints the whole result instead, including `bestProfile` and
+`attempts` — the per-profile profile, gen_ts, prompt_ts, code and success. Errors print on
+stderr as text, or as `{"error": ...}` on stdout under `--json`, and both exit 1.
+
+`writeBenchProfile` (`packages/core/src/bench/runner.ts`) upserts `llama-bench-profiles.tsv`
+under `$LOCAL_AI_RUNTIME_DIR` (the path comes from `benchProfileFile` in
+`packages/core/src/bench/store.ts`), keyed by machine, rel, mode, ctx and build, with nine columns:
+machine, rel, mode, ctx, build, profile, gen_ts, prompt_ts and updated_at. ctx is part of the
+key, unlike `bench-vision.tsv`, so a re-run at another ctx adds a row rather than updating
+one. The writer always also appends a ten-column row to `llama-bench-history.tsv` ending in
+the winner's `serverProfileArgs` server flags, which is what `bench history` lists.
+
+With `--node` on a non-local node, the CLI subscribes to the agent's `benchPresetRun`
+procedure (`packages/remote/src/router.ts`) instead of running core in this process, and
+`auto` is not sent: mode is omitted from the input and the agent defaults it there. The agent
+runs the same gate, passes its signal and the gate to `benchPreset`, throws any refusal or
+core error as a stream error, and emits `done-preset` with the result when it succeeds. The
+CLI turns any throw into one line, `bench preset: remote call to '<node>' failed: <message>`
+on stderr, and exits 1 with no JSON even under `--json`.
 
 ### Reading `llamactl bench vision` output and refusals
 
@@ -2347,7 +2441,10 @@ rel, keeps the plain `bytes` preview. The wet path is untouched.
 
 An `experimental` rel is served only on an exact model pin, and a `degraded`
 one is served but ranked behind healthy routes. The key is a signal for the
-consumer only: it never changes routing or what the wet apply does.
+consumer only: it never changes routing or what the wet apply does. The #519
+NodeRun knob warnings (`knobScopeWarnings`, `inertKnobWarnings`) are separate
+top-level fields beside `wouldApply` (see docs/dynamic-residency.md) and never
+change `wouldApply`.
 
 Covered by
 `packages/remote/test/ops-chat-workload-apply-dry-run-qualification.test.ts`.
@@ -3705,8 +3802,9 @@ in store order, and `add` appends.
 With no schedules the text form prints `No bench schedules` and exits 0.
 Contrast `catalog promotions`, which exits 1 when empty. `--json` is checked
 before the empty-store branch, so an empty store prints `[]`. Otherwise
-`--json` prints the stored rows as a pretty-printed JSON array. Every row
-carries `id`, `node`, `rel`, `mode`, `intervalSeconds`, `enabled`,
+`--json` prints the stored rows as a pretty-printed JSON array, and flagged
+rows carry `qualificationStage` (see the qualification section below). Every
+row carries `id`, `node`, `rel`, `mode`, `intervalSeconds`, `enabled`,
 `lastRunAt` and `lastError`; before the first run, the last two are `null`.
 The optional suite fields `kind`, `suite`, `engine`, `slots`, `quant`, `ctx`,
 `flags` and `hfRevision` appear only when set, with `flags` as the full token
@@ -3738,6 +3836,29 @@ carries the same bounds. A value outside that range passes the CLI parse, but
 the control plane refuses it with `bench schedule add: ` followed by the
 schema's message, a Zod `Too small` message naming 60 or a `Too big` message
 above the cap, and nothing is saved.
+
+### Qualification flags in bench schedule list and status
+
+Part of #518. The stage source is `catalogQualificationStages` in
+`packages/core/src/workloadRuntime.ts`: the control plane's local catalog
+stage for each rel, overlaid with the qualification `applied` and `pin`
+overrides (a pin wins whatever the file order). `flagScheduleStages` in
+`packages/cli/src/commands/bench-schedule.ts` reads that map once per list
+or status and flags only the rows whose rel maps to `experimental` or
+`degraded`.
+
+In the text form of both `list` and `status`, a flagged row's line gets the
+suffix `  qualification=experimental` or `  qualification=degraded`
+appended after the trimmed row. The header line and every unflagged row
+stay byte-identical to the unflagged rendering.
+
+In the JSON form, a flagged row carries a `qualificationStage` key set to
+`experimental` or `degraded`, both in the `list` array and in `status`'s
+`schedules` array. Unflagged rows are unchanged.
+
+Routing semantics: `experimental` is served only on an exact model pin, and
+`degraded` routes are ranked behind healthy routes. The flags are a signal
+only: schedules, firing and exit codes are unchanged.
 
 ### Argument refusals for bench schedule add
 
@@ -3776,6 +3897,65 @@ argument '4096'`. Quote the list instead: `--flags="--ctx-size 4096 -fa"`.
 `--kind=`, refuses with `--kind must be one of preset, suite` (`validateKind`).
 
 Coverage: `packages/cli/test/bench-schedule-add-argv.test.ts`.
+
+### Output and plan refusals of bench schedule add
+
+Part of #522. `llamactl bench schedule add` scans the argv with
+`parseAddArgs` left to right (`runAdd`,
+`packages/cli/src/commands/bench-schedule.ts`). A `-h` or `--help` token
+prints the usage on stdout and exits 0 unless an earlier token was already
+refused. Help wins over every planner refusal, so
+`llamactl bench schedule add --help` with no id exits 0. The `--context`
+and `--cluster-config` refusals still run first, because those global-flag
+refusals happen before add parses its own arguments (see the list section
+above).
+
+After the argv parses, `planAddArgs` checks the plan and the first failure
+wins, in this order: `bench schedule add: id is required`,
+`bench schedule add: --node is required`, `bench schedule add: --rel is
+required`, `bench schedule add: --every is required`, then
+`invalid --every: <value>` when the duration does not parse, then
+`bench schedule add: --mode must be one of auto, text, vision`, then the
+`--kind` check, then `--suite is required when kind is 'suite'` or
+`--suite is only valid when kind is 'suite'`, then the `--engine` checks,
+then the slots, quant/ctx, flags and hf-revision checks from the
+declared-field sections above. Each refusal prints
+`bench schedule add: <message>` on stderr and exits 1; the control plane is
+never called and nothing is saved. `--node` (or `-n`) is the global flag,
+and its value is stored as the schedule's node without being checked
+against the config.
+
+`resolveCaller` builds an in-process router caller
+(`packages/cli/src/commands/bench-schedule.ts`) rather than dialing a node
+agent, so add writes the `bench-schedules.yaml` of the host running the
+CLI, or `LLAMACTL_BENCH_SCHEDULES` when that environment variable is set.
+The router's `benchScheduleAdd` input schema
+(`packages/remote/src/router.ts`) checks again: the interval must be 60
+seconds to 30 days; `--suite` and `--engine` must match
+`^[a-z0-9][a-z0-9._-]*$`; the quant label is at most 64 characters; and
+`--flags` is at most 256 tokens. A schema refusal prints `bench schedule
+add: ` plus the Zod issue messages joined with `; ` (`describeCallerError`),
+and any other control-plane error prints its message. A duplicate id
+refuses as `bench schedule add: schedule with id '<id>' already exists`
+(`addSchedule`, `packages/remote/src/bench/schedule.ts`), and the store is
+unchanged. In every such case nothing is saved.
+
+Success prints `added <id>` on stdout and exits 0. The row is appended
+with `enabled: true`, mode `auto` unless `--mode` is given, and `lastRunAt`
+and `lastError` null.
+
+Neither the CLI nor the router checks `--suite` against `perf-quick` and
+`perf-full`, so `--suite perf-bogus` is saved. At each fire the suite
+runner (`createPerfBenchSuiteRunner`,
+`packages/cli/src/commands/bench-schedule.ts`) runs the engine and
+declared-field checks, then `resolvePerfSuite`, before any endpoint work.
+`resolvePerfSuite` throws `unknown perf suite '<suite>' (known: perf-quick, perf-full)`
+(`packages/eval/src/perf/suites.ts`), and `runWithOutcome`
+(`packages/remote/src/bench/scheduleLoop.ts`) stores that text in the
+schedule's `lastError`. Use `bench schedule rm` and add again with a valid
+preset.
+
+Coverage: `packages/cli/test/bench-schedule.test.ts`.
 
 ### Removing and pausing a suite schedule
 
@@ -4479,7 +4659,7 @@ Provenance in a matrix report.
 
 A matrix cell is unscored when its `n_rows` is 0 or less.
 
-The matrix runner writes such a cell in two cases. When a model or judge
+The matrix runner writes such a cell in three cases. When a model or judge
 boot fails or is refused, including a pre-launch gate refusal,
 `recordBootError` stores `n_rows` 0, `primary_metric_value` 0, `errors`
 1 and `per_class_metrics_json` `{"error":"<reason>"}`. The reason is
@@ -4490,6 +4670,16 @@ When a corpus fails to load, `runWorkloadCell` stores `n_rows` 0,
 `primary_metric_value` -1 and `per_class_metrics_json`
 `{"error":"corpus_load_failed"}` (verify
 `packages/eval/src/matrix/runner.ts`).
+When every corpus row fails inference (each chat request throws, e.g.
+`HTTP <status>: <body>`), `runWorkloadCell` stores `n_rows` 0,
+`primary_metric_value` 0, `errors` = corpus parse errors plus failed
+rows, and `per_class_metrics_json`
+`{"error":"inference failed on every corpus row (<n>): <first line of the first inference error>"}`.
+The cell therefore reads `no rows scored (inference failed on every
+corpus row (<n>): ...)` instead of a scored 0, and never counts as
+promotion evidence, while a cell where at least one row scored keeps
+its `n_rows` (the corpus row count) and its mean over the scored rows
+(verify `packages/eval/src/matrix/runner.ts`).
 
 The reason is truncated on purpose: only the first line of the boot error
 is stored, so a llama-server stderr tail never lands on the cell. The
