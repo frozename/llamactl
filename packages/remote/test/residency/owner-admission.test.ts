@@ -1517,9 +1517,9 @@ test("manual resolution releases and prunes exactly the settled holds it deletes
     expect(leases.active("granite")).toHaveLength(0);
     expect(leases.active("kapitsa")).toHaveLength(1);
     const settledHolds = owner.recoverySnapshot()[0]?.settledHolds;
-    expect(settledHolds).toHaveLength(1);
-    expect(settledHolds?.[0]?.workload).toBe("kapitsa");
-    expect(typeof settledHolds?.[0]?.holdId).toBe("string");
+    const kapitsaHoldId = settledHolds?.[0]?.holdId;
+    if (typeof kapitsaHoldId !== "string") throw new Error("expected a settled kapitsa hold id");
+    expect(settledHolds).toEqual([{ workload: "kapitsa", holdId: kapitsaHoldId }]);
     const drain = leases.beginDrain("granite");
     expect(drain).toMatchObject({ ok: true });
     if (drain.ok) expect(leases.commitUnload(drain.token)).toEqual({ ok: true, revoked: [] });
