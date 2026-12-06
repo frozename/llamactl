@@ -246,6 +246,50 @@ describe("Ops Chat workload.apply dry-run NodeRun knob warnings", () => {
     expect(calls).toEqual([]);
   });
 
+  test("R6: the inert NodeRun is selected by metadata.name, not spec.node", async () => {
+    const yaml6 = nodeRunYaml("aa-gpu1", "gpu1", { memoryGiB: 40, safetyMarginRatio: 0.6 });
+    const nodeRun = parseNodeRun(yaml6);
+    const warning = nodeRunKnobScopeMismatch(nodeRun);
+    if (warning === null) throw new Error("aa-gpu1 fixture produced no knob-scope warning");
+    expect(nodeRunInertKnobWarnings(nodeRun).length).toBeGreaterThan(0);
+    writeNodeRun(yaml6);
+    const yaml = modelRunYaml("wl-by-name", "gpu1");
+
+    const { res, calls } = await dispatchApply(yaml);
+
+    expect(res.ok).toBe(true);
+    expect(res.result).toEqual({
+      dryRun: true,
+      wouldApply: { bytes: yaml.length },
+      knobScopeWarnings: [warning],
+    });
+    expect(res.result as Record<string, unknown>).not.toHaveProperty("inertKnobWarnings");
+    expect(calls).toEqual([]);
+  });
+
+  test("G0: a NodeRun or unknown-kind manifest keeps the exact base preview shape", async () => {
+    writeNodeRun(inertNodeRun().yaml);
+    writeNodeRun(misScopedNodeRun("gpu1-knobs").yaml);
+    const nodeRunManifest = nodeRunYaml("gpu1-applied", "gpu1");
+    const unknownKind = [
+      "apiVersion: llamactl/v1",
+      "kind: Widget",
+      "metadata:",
+      "  name: wl-widget",
+      "spec:",
+      "  node: gpu1",
+      "",
+    ].join("\n");
+
+    for (const yaml of [nodeRunManifest, unknownKind]) {
+      const { res, calls } = await dispatchApply(yaml);
+
+      expect(res.ok).toBe(true);
+      expectPlainPreview(res.result, yaml);
+      expect(calls).toEqual([]);
+    }
+  });
+
   test("G1: a disabled ModelRun keeps the exact base preview shape", async () => {
     const inert = inertNodeRun();
     const scoped = misScopedNodeRun("gpu1-knobs");

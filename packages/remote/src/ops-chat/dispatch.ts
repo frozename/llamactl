@@ -368,9 +368,10 @@ function workloadApplyDryRunFlag(yaml: string): {
 
 /**
  * Part of #519: the knob-scope and inert-knob warnings for a workload.apply
- * dry-run preview, mirroring MCP workload.apply (#1318/#1395) exactly: the
- * unvalidated manifest is read off the raw spec (schema defaults enabled
- * true, gateway false), warnings come from the dispatching process's local
+ * dry-run preview, mirroring the warning rules of MCP workload.apply
+ * (#1318/#1395). Unlike MCP, which validates the manifest first, Ops Chat
+ * reads the unvalidated manifest off the raw spec (schema defaults enabled
+ * true, gateway false); warnings come from the dispatching process's local
  * NodeRun store, and an unreadable store or unparseable YAML yields no
  * warnings. Advisory top-level fields only — `wouldApply` and the wet path
  * never carry them, and nothing is refused.
