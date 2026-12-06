@@ -58,6 +58,7 @@ Subcommands:
   unload <workload> --node <name> [--wait-seconds <1-60>] [--execute --yes] [--json]   Preview stopping an idle, unprotected workload on its managed owner. A wait drains active leases before stopping. Execution leaves the desired manifest enabled, so eligible workloads can load again.
   cancel-operation <operationId> --yes [--node <name>] [--json] [--dry-run]   Request an abort of an in-flight profile switch started by apply-profile --execute --yes in the process serving <node> (an agent serve process); it stops before its next step boundary. Process-local: a switch run in-process by a local-endpoint CLI invocation cannot be cancelled from another CLI invocation. Requires --yes. Add --dry-run (in place of --yes) for a read-only preview via one residencyCancelOperationPreview query: what the cancel would answer (would-request-cancel / not-found / already-terminal / not-owned-by-this-process); it never delivers the abort.
   force-unload <workload> --reason <text> --yes [--node <name>] [--json] [--dry-run]   Operator override of the stop fence: revoke active leases (audited as an operator override), then stop the workload. Destructive; requires --yes. Reports the released session ids when a session registry is installed. Add --dry-run (in place of --yes) for a read-only preview via one residencyForceUnloadPreview query: the lease ids it would revoke and the session ids it would release; it never revokes, releases or stops.
+  resolve-inference-hold <workload> --reason <text> --yes [--node <name>] [--json]         Resolve prior-incarnation durable inference holds after verifying the engine is reachable, every llama.cpp slot is idle on consecutive reads, the engine generation is safe, and no current execution is in flight. Deletes only prior-incarnation hold rows, writes an audit row, and clears the owner fence when all holds are clear. Destructive; requires --yes.
   evict-idle --node <name> [--yes] [--json]   Operator-initiated idle eviction: dry by default (one residencyEvictIdle query reports the window and which residents would be evicted). Add --yes to stamp the durable idle hold on each targeted local manifest and run the fenced stop, keeping the hold only on workloads that come back evicted. Workloads with no local manifest are reported skipped (NotHeld) and never targeted. Destructive with --yes.
   release-idle <workload> [--json]   Clear the durable idle hold from a local ModelRun or ModelHost manifest so the reconciler may start it again. Reports whether the hold was released, absent, or the manifest does not exist.
   release-session <sessionId> --yes [--force] [--node <name>] [--json] [--dry-run]   Operator release of one session binding by id: drops only the binding; the DF-05 leases of in-flight requests stay held, so LeasesActive still fences their stop. An idle binding drops; an in-flight binding refuses unless --force is given. Requires --yes. Add --dry-run (in place of --yes) for a read-only preview via one residencyReleaseSessionPreview query: what the release would answer (released / SessionInFlight / SessionNotFound / Unavailable / SessionsUnknown); it never drops the binding.
@@ -267,8 +268,18 @@ function pushManagedLines(lines: string[], managed: ResidencyRenderInput["manage
     lines.push(`  ${claim.workload}  ${claim.state}  ${claim.allocationGiB.toFixed(1)} GiB${hold}`);
   }
   for (const group of execution ?? []) {
+    const fence = !group.fenced
+      ? ""
+      : `  fenced ${group.fenceReason ?? "unknown"}` +
+        (group.fenceWorkload === undefined ? "" : `  workload ${group.fenceWorkload}`) +
+        (group.fenceDurationMs === undefined
+          ? ""
+          : `  duration ${String(group.fenceDurationMs)} ms`) +
+        (group.fenceBytesReceived === undefined
+          ? ""
+          : `  bytes ${String(group.fenceBytesReceived)}`);
     lines.push(
-      `  ${group.group}  ${String(group.executing)} active  ${String(group.queued)} queued${group.fenced ? "  fenced" : ""}`,
+      `  ${group.group}  ${String(group.executing)} active  ${String(group.queued)} queued${fence}`,
     );
   }
 }
@@ -1470,7 +1481,12 @@ interface ForceUnloadFlags {
 
 type ArgStep = { consumed: number } | { exit: number };
 
-function applyForceUnloadArg(args: string[], i: number, flags: ForceUnloadFlags): ArgStep {
+function applyForceUnloadArg(
+  args: string[],
+  i: number,
+  flags: ForceUnloadFlags,
+  command: string,
+): ArgStep {
   const arg = required(args[i]);
   const next = args[i + 1];
   if (arg === "--json") {
@@ -1499,7 +1515,7 @@ function applyForceUnloadArg(args: string[], i: number, flags: ForceUnloadFlags)
   }
   if (arg === "--node") {
     if (next === undefined) {
-      process.stderr.write("residency force-unload: --node requires a value\n");
+      process.stderr.write(`residency ${command}: --node requires a value\n`);
       return { exit: 1 };
     }
     flags.node = next;
@@ -1510,14 +1526,17 @@ function applyForceUnloadArg(args: string[], i: number, flags: ForceUnloadFlags)
     return { consumed: 1 };
   }
   if (arg.startsWith("--")) {
-    process.stderr.write(`residency force-unload: unknown argument ${arg}\n`);
+    process.stderr.write(`residency ${command}: unknown argument ${arg}\n`);
     return { exit: 1 };
   }
   flags.workload ??= arg;
   return { consumed: 1 };
 }
 
-function parseForceUnloadArgs(args: string[]): ForceUnloadFlags | { exit: number } {
+function parseForceUnloadArgs(
+  args: string[],
+  command = "force-unload",
+): ForceUnloadFlags | { exit: number } {
   const flags: ForceUnloadFlags = {
     workload: undefined,
     reason: undefined,
@@ -1528,7 +1547,7 @@ function parseForceUnloadArgs(args: string[]): ForceUnloadFlags | { exit: number
   };
   let i = 0;
   while (i < args.length) {
-    const step = applyForceUnloadArg(args, i, flags);
+    const step = applyForceUnloadArg(args, i, flags, command);
     if ("exit" in step) return step;
     i += step.consumed;
   }
@@ -1655,6 +1674,100 @@ async function runResidencyForceUnload(args: string[], deps: ResidencyDeps): Pro
     return 0;
   } catch (err) {
     process.stderr.write(`residency force-unload: ${(err as Error).message}\n`);
+    return 1;
+  }
+}
+
+type ResolveInferenceHoldView = {
+  ok?: boolean;
+  workload?: string;
+  group?: string;
+  holdsDeleted?: number;
+  fenceCleared?: boolean;
+  auditSeq?: number;
+  refusal?: { reason?: string; detail?: string };
+  reason?: string;
+  detail?: string;
+  error?: string;
+};
+
+async function runResidencyResolveInferenceHold(
+  args: string[],
+  deps: ResidencyDeps,
+): Promise<number> {
+  const parsed = parseForceUnloadArgs(args, "resolve-inference-hold");
+  if ("exit" in parsed) return parsed.exit;
+  const workload = parsed.workload ?? "";
+  const reason = (parsed.reason ?? "").trim();
+  if (workload === "") {
+    process.stderr.write(
+      `residency resolve-inference-hold: a workload is required: llamactl residency resolve-inference-hold <workload> --reason <text> --yes\n${USAGE}`,
+    );
+    return 1;
+  }
+  if (reason === "") {
+    process.stderr.write("residency resolve-inference-hold: --reason <text> is required\n");
+    return 1;
+  }
+  if (reason.length > 500) {
+    process.stderr.write(
+      "residency resolve-inference-hold: --reason must be at most 500 characters\n",
+    );
+    return 1;
+  }
+  if (parsed.dryRun) {
+    process.stderr.write("residency resolve-inference-hold: --dry-run is not supported\n");
+    return 1;
+  }
+  if (!parsed.yes) {
+    process.stderr.write(
+      `residency resolve-inference-hold: refusing without --yes (prior inference holds on ${workload} will be deleted after verification)\n`,
+    );
+    return 1;
+  }
+  const node = parsed.node ?? getGlobals().nodeName ?? "";
+  if (node === "") {
+    process.stderr.write(`residency resolve-inference-hold: --node <name> is required\n${USAGE}`);
+    return 1;
+  }
+  if (node === "all") {
+    process.stderr.write(
+      "residency resolve-inference-hold: --node all is not supported; name one node\n",
+    );
+    return 1;
+  }
+
+  try {
+    const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
+    const result = (await client.residencyResolveInferenceHold.mutate({
+      workload,
+      reason,
+      confirm: true,
+    })) as ResolveInferenceHoldView;
+    if (parsed.json) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      return result.ok === true ? 0 : 1;
+    }
+    if (result.ok !== true) {
+      const refusalReason = result.refusal?.reason ?? result.reason ?? "ResolveInferenceHoldFailed";
+      const detail =
+        result.refusal?.detail ?? result.detail ?? result.error ?? "verification failed";
+      process.stderr.write(`residency resolve-inference-hold: ${refusalReason}: ${detail}\n`);
+      return 1;
+    }
+    const deleted = result.holdsDeleted ?? 0;
+    const lines = [
+      `Resolved inference hold: ${result.workload ?? workload}`,
+      `prior holds deleted ${String(deleted)}`,
+    ];
+    if (typeof result.auditSeq === "number") lines.push(`audit seq ${String(result.auditSeq)}`);
+    if (result.fenceCleared === true) {
+      lines.push(`unfenced ${result.group ?? "execution group"}`);
+    }
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return 0;
+  } catch (err) {
+    process.stderr.write(`residency resolve-inference-hold: ${(err as Error).message}\n`);
     return 1;
   }
 }
@@ -2318,6 +2431,9 @@ export async function runResidency(args: string[], deps: ResidencyDeps = {}): Pr
   }
   if (sub === "force-unload") {
     return await runResidencyForceUnload(rest, deps);
+  }
+  if (sub === "resolve-inference-hold") {
+    return await runResidencyResolveInferenceHold(rest, deps);
   }
   if (sub === "evict-idle") {
     return await runResidencyEvictIdle(rest, deps);

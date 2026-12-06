@@ -76,6 +76,7 @@ import {
   type OwnerAdmission,
   type SelectOwnerTransport,
 } from "../residency/owner-admission.js";
+import { createInferenceHoldRecovery } from "../residency/inference-hold-recovery.js";
 import {
   type ApplyReservedProfile,
   createReservedProfileApply,
@@ -405,6 +406,7 @@ export interface StartAgentOptions {
   };
   executionAdmission?: ExecutionAdmissionConfig;
   managedInferenceHolds?: InferenceHolds;
+  inferenceHoldRecovery?: ReturnType<typeof createInferenceHoldRecovery>;
   selectManagedEngineTransport?: SelectOwnerTransport | undefined;
   selectManagedEngineReadiness?: Parameters<typeof installLocalEngineForwarder>[1];
   /** Trusted programmatic owner wiring. The host must verify that no ingress bypasses these admissions. */
@@ -1048,6 +1050,9 @@ function requestContext(
   }
   if (opts.managedLaunchAdmission !== undefined) {
     context.managedLaunchAdmission = opts.managedLaunchAdmission;
+  }
+  if (opts.inferenceHoldRecovery !== undefined) {
+    context.inferenceHoldRecovery = opts.inferenceHoldRecovery;
   }
   if (claims !== null) context.inferenceClaims = claims;
   if (applyReservedProfile !== undefined) context.applyReservedProfile = applyReservedProfile;
@@ -1717,6 +1722,7 @@ function prepareExecutionHooks(opts: StartAgentOptions): {
   const allowsProfileServing =
     activity === undefined ? undefined : opts.managedLaunchAdmission?.allowsProfileServing;
   const allowsManagedServing = opts.managedLaunchAdmission?.allowsManagedServing;
+  let recovery = opts.inferenceHoldRecovery;
   const owner = createOwnerAdmission(opts.executionAdmission ?? [], {
     observeWait: (group, sample): void => {
       observeAdmissionWait("execution", group, sample);
@@ -1727,11 +1733,31 @@ function prepareExecutionHooks(opts: StartAgentOptions): {
     ...(opts.selectManagedEngineTransport === undefined
       ? {}
       : { selectEngineTransport: opts.selectManagedEngineTransport }),
+    ...(opts.managedLaunchAdmission?.readInferenceEngineGeneration === undefined
+      ? {}
+      : {
+          readInferenceEngineGeneration: opts.managedLaunchAdmission.readInferenceEngineGeneration,
+        }),
+    onFenced: (group, workload): void => {
+      recovery?.handleFenced(group, workload);
+    },
     noAuth: opts.noAuth === true && isLoopbackAddress(opts.bindHost ?? "127.0.0.1"),
     ...(opts.managedInferenceHolds === undefined
       ? {}
       : { inferenceHolds: opts.managedInferenceHolds }),
   });
+  if (
+    recovery === undefined &&
+    opts.managedInferenceHolds !== undefined &&
+    opts.managedLaunchAdmission !== undefined
+  ) {
+    recovery = createInferenceHoldRecovery(
+      opts.managedInferenceHolds,
+      owner,
+      opts.managedLaunchAdmission,
+    );
+    opts.inferenceHoldRecovery = recovery;
+  }
   let uninstall: (() => void) | undefined;
   return {
     owner,

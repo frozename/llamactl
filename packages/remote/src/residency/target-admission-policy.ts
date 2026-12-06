@@ -41,10 +41,12 @@ import type {
   AdmissionAuthority,
   AdmitRequest,
   AuthorityClaimRow,
+  GenerationRecord,
   ManagedStopProof,
   ValidateParkedCredit,
 } from "./admission-authority.js";
 import type { NativeWakeLimits } from "./admission-store.js";
+import { evidenceForInferenceHoldGenerations } from "./inference-hold-recovery.js";
 import type { InferenceHolds, InferenceHoldState } from "./inference-holds.js";
 
 import { existsSync, lstatSync, mkdirSync, readFileSync, statSync } from "../safe-fs.js";
@@ -925,6 +927,61 @@ function nativeGenerationStatus(
   return { nativeGenerationsObservedAtMs, nativeGenerations };
 }
 
+function managedEndpoint(
+  opts: NodeManagedAdmissionOptions,
+  resolved: ReturnType<typeof resolveEnv>,
+  authority: AdmissionAuthority,
+  workload: string,
+): { host: string; port: number; engine?: string } | undefined {
+  if (opts.verifyJournalPair?.() !== undefined || !authority.isOperational()) return undefined;
+  const route = readDesired(() => listWorkloadRoutes(resolved, workload))?.[0];
+  return route === undefined
+    ? undefined
+    : { host: route.host, port: route.port, engine: route.engine };
+}
+
+function inferenceEngineGeneration(
+  opts: NodeManagedAdmissionOptions,
+  resolved: ReturnType<typeof resolveEnv>,
+  authority: AdmissionAuthority,
+  workload: string,
+) {
+  if (opts.verifyJournalPair?.() !== undefined || !authority.isOperational()) return undefined;
+  const route = readDesired(() => listWorkloadRoutes(resolved, workload))?.[0];
+  if (route === undefined) return undefined;
+  const generation = authority
+    .snapshot()
+    .filter((row) => row.runtimeKey === workload)
+    .flatMap((row) => row.generations)
+    .findLast((candidate) => candidate.pid === route.pid && candidate.birthId !== undefined);
+  return generation !== undefined && authority.judgeRecordedGeneration(generation) === "alive"
+    ? generation
+    : undefined;
+}
+
+function inferenceHoldGenerationEvidence(
+  opts: NodeManagedAdmissionOptions,
+  resolved: ReturnType<typeof resolveEnv>,
+  authority: AdmissionAuthority,
+  workload: string,
+  recorded?: readonly GenerationRecord[],
+): "unchanged" | "changed" | "gone" | undefined {
+  if (opts.verifyJournalPair?.() !== undefined || !authority.isOperational()) return undefined;
+  const route = readDesired(() => listWorkloadRoutes(resolved, workload))?.[0];
+  if (recorded !== undefined && recorded.length > 0) {
+    return evidenceForInferenceHoldGenerations(recorded, route?.pid, (generation) =>
+      authority.judgeRecordedGeneration(generation),
+    );
+  }
+  const rows = authority.snapshot().filter((row) => row.runtimeKey === workload);
+  if (rows.length === 0) return undefined;
+  return evidenceForInferenceHoldGenerations(
+    rows.flatMap((row) => row.generations),
+    route?.pid,
+    (generation) => authority.judgeRecordedGeneration(generation),
+  );
+}
+
 function verifyManagedDesiredOwner(
   manifest: DesiredManifest,
   workloadsDir: string,
@@ -1287,6 +1344,11 @@ export async function openNodeManagedAdmission(
       ownerNodeId: opts.nodeName,
       readStatus: () => managedReadout(opts, runtime.authority, budgetGiB),
       readNativeGenerationStatus: () => nativeGenerationStatus(opts, resolved, authority),
+      inspectInferenceHoldGeneration: (workload, recorded) =>
+        inferenceHoldGenerationEvidence(opts, resolved, authority, workload, recorded),
+      readInferenceEngineGeneration: (workload) =>
+        inferenceEngineGeneration(opts, resolved, authority, workload),
+      readManagedEndpoint: (workload) => managedEndpoint(opts, resolved, authority, workload),
       readCalibration: readOwnedCalibration.bind(null, compile, workloadsDir, aliases),
       allowsManagedServing: (workload) =>
         opts.verifyJournalPair?.() === undefined && authority.allowsServing(workload),

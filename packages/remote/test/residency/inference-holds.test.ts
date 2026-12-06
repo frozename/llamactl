@@ -140,3 +140,121 @@ test("a subprocess killed during the owner engine dial leaves a durable workload
     cleanup();
   }
 });
+
+test("resolving prior holds deletes only prior rows and writes an audit row with the reason", () => {
+  const { path, open, cleanup } = fixture();
+  try {
+    const first = open();
+    expect(
+      first.begin("victim", "metal", {
+        pid: 4242,
+        birthId: "darwin:1:0",
+        startTimeMs: 1_700_000_000_000,
+        executable: "/opt/llama.cpp/llama-server",
+        processGroupId: 4242,
+        processGroupScope: "darwin",
+      }),
+    ).toBeDefined();
+    const reopened = open() as InferenceHolds & {
+      resolvePrior(
+        workload: string,
+        reason: string,
+      ): { deleted: number; auditSeq: number } | undefined;
+    };
+    expect(reopened.state("victim")).toBe("prior");
+    expect(reopened.recordedGenerations?.("victim")).toEqual([
+      {
+        pid: 4242,
+        birthId: "darwin:1:0",
+        startTimeMs: 1_700_000_000_000,
+        executable: "/opt/llama.cpp/llama-server",
+        processGroupId: 4242,
+        processGroupScope: "darwin",
+      },
+    ]);
+
+    const resolved = reopened.resolvePrior("victim", "operator verified idle");
+    expect(resolved).toMatchObject({ deleted: 1 });
+    expect(reopened.state("victim")).toBe("clear");
+
+    expect(reopened.begin("victim")).toBeDefined();
+    expect(reopened.state("victim")).toBe("current");
+    const noop = reopened.resolvePrior("victim", "second check");
+    expect(noop).toMatchObject({ deleted: 0 });
+    expect(reopened.state("victim")).toBe("current");
+
+    const db = new Database(path, { readonly: true });
+    try {
+      const rows = db
+        .query<
+          {
+            workload: string;
+            reason: string;
+            scope: string;
+            deleted: number;
+          },
+          []
+        >("SELECT workload, reason, scope, deleted FROM inference_hold_audit ORDER BY seq ASC")
+        .all();
+      expect(rows).toEqual([
+        { workload: "victim", reason: "operator verified idle", scope: "prior", deleted: 1 },
+        { workload: "victim", reason: "second check", scope: "prior", deleted: 0 },
+      ]);
+    } finally {
+      db.close();
+    }
+  } finally {
+    cleanup();
+  }
+});
+
+test("group-scoped hold clearance ignores unresolved holds in other execution groups", () => {
+  const { open, cleanup } = fixture();
+  try {
+    const first = open();
+    expect(first.begin("victim", "metal")).toBeDefined();
+    expect(first.begin("unrelated", "cpu")).toBeDefined();
+    const reopened = open() as InferenceHolds & {
+      resolvePrior(
+        workload: string,
+        reason: string,
+      ): { deleted: number; auditSeq: number } | undefined;
+    };
+    expect(reopened.allClear?.("metal")).toBe(false);
+    expect(reopened.resolvePrior("victim", "operator verified idle")).toMatchObject({ deleted: 1 });
+    expect(reopened.allClear?.("metal")).toBe(true);
+    expect(reopened.allClear?.()).toBe(false);
+    expect(reopened.state("unrelated")).toBe("prior");
+  } finally {
+    cleanup();
+  }
+});
+
+test("resolution upgrades a pre-group legacy hold table without discarding its evidence", () => {
+  const { path, open, cleanup } = fixture();
+  try {
+    const setup = new Database(path, { readwrite: true });
+    try {
+      setup.run(`
+        CREATE TABLE inference_holds (
+          hold_id TEXT PRIMARY KEY NOT NULL,
+          workload TEXT NOT NULL,
+          incarnation TEXT NOT NULL
+        )
+      `);
+      setup.run("INSERT INTO inference_holds VALUES ('hold-1', 'victim', 'prior-incarnation')");
+      setup.run("UPDATE schema_version SET version = 2");
+    } finally {
+      setup.close();
+    }
+    const holds = open();
+    expect(holds.state("victim")).toBe("prior");
+    expect(holds.resolvePrior?.("victim", "legacy incident resolution")).toMatchObject({
+      deleted: 1,
+    });
+    expect(holds.state("victim")).toBe("clear");
+    expect(holds.allClear?.("metal")).toBe(true);
+  } finally {
+    cleanup();
+  }
+});

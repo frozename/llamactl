@@ -12,10 +12,15 @@ import {
 import { expect, test } from "bun:test";
 
 import type { InferenceHoldReceipt } from "../../src/residency/inference-holds.js";
+import {
+  createInferenceHoldRecovery,
+  evidenceForInferenceHoldGenerations,
+} from "../../src/residency/inference-hold-recovery.js";
 
 import { envForTemp, makeTempRuntime } from "../../../core/test/helpers.js";
 import { currentWorkerRpcHost } from "../../src/inference/procedures.js";
 import { createOmlxOwnerFetch } from "../../src/residency/omlx-owner-http.js";
+import { router } from "../../src/router.js";
 import { createOwnerAdmission } from "../../src/residency/owner-admission.js";
 import { startAgentServer } from "../../src/server/serve.js";
 
@@ -51,6 +56,18 @@ test("agent config preserves execution admission and rejects a port with competi
     AgentConfigSchema.safeParse({
       ...raw,
       executionAdmission: [...raw.executionAdmission, { ...group(18220, 18200), name: "other" }],
+    }).success,
+  ).toBe(false);
+  const automatic = { ...group(18220, 18230), autoUnfence: { idleReads: 3, intervalMs: 1000 } };
+  expect(AgentConfigSchema.parse({ ...raw, executionAdmission: [automatic] })).toMatchObject({
+    executionAdmission: [automatic],
+  });
+  expect(
+    AgentConfigSchema.safeParse({
+      ...raw,
+      executionAdmission: [
+        { ...group(18220, 18230), autoUnfence: { idleReads: 0, intervalMs: 1000 } },
+      ],
     }).success,
   ).toBe(false);
 });
@@ -320,7 +337,9 @@ function heldResponse(): { response: Response; end: () => void; fail: () => void
 test("a broken engine stream fences the group before a queued request can dial", async () => {
   const gate = createOwnerAdmission([group(18200, 18210)]);
   const held = heldResponse();
-  const first = await gate.forward(dispatch(18210, () => Promise.resolve(held.response)));
+  const first = await gate.forward(
+    dispatch(18210, () => Promise.resolve(held.response), { workload: "granite" }),
+  );
   expect(first?.status).toBe(200);
   let sent = false;
   const waiting = gate.forward(
@@ -331,12 +350,35 @@ test("a broken engine stream fences the group before a queued request can dial",
   );
   expect(gate.snapshot()).toMatchObject([{ queued: 1, executing: 1, fenced: false }]);
   const drain = first!.text();
-  held.fail();
-  expect(await drain.catch((error: unknown) => error)).toEqual(new Error("upstream disconnected"));
+  const stderr: string[] = [];
+  const write = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk: string | Uint8Array): boolean => {
+    stderr.push(typeof chunk === "string" ? chunk : String(chunk));
+    return true;
+  };
+  try {
+    held.fail();
+    expect(await drain.catch((error: unknown) => error)).toEqual(
+      new Error("upstream disconnected"),
+    );
+  } finally {
+    process.stderr.write = write;
+  }
+  const fenceLog = JSON.parse(stderr.join("")) as Record<string, unknown>;
+  expect(fenceLog).toMatchObject({
+    event: "execution_group_fence",
+    group: "metal",
+    workload: "granite",
+    reason: "read_error",
+    bytesReceived: 1,
+  });
+  expect(fenceLog["durationMs"]).toBeNumber();
   const refusal = await waiting;
   expect(refusal?.status).toBe(503);
   expect(await refusal!.json()).toMatchObject({ error: { code: "execution_group_fenced" } });
-  expect(gate.snapshot()).toMatchObject([{ queued: 0, executing: 0, fenced: true }]);
+  expect(gate.snapshot()).toMatchObject([
+    { queued: 0, executing: 0, fenced: true, fenceReason: "read_error", fenceWorkload: "granite" },
+  ]);
   expect(sent).toBe(false);
   gate.stop();
 });
@@ -500,7 +542,9 @@ test("an unconfirmed engine abort blocks unload through and after reader cancell
     expect(await reading).toEqual(new Error("engine deadline passed"));
     await Bun.sleep(0);
     expect(leases.commitUnload(drain.token)).toMatchObject({ ok: false, reason: "LeasesActive" });
-    expect(gate.snapshot()).toMatchObject([{ executing: 0, fenced: true }]);
+    expect(gate.snapshot()).toMatchObject([
+      { executing: 0, fenced: true, fenceReason: "deadline", fenceWorkload: "granite" },
+    ]);
     expect(settlements).toBe(0);
   } finally {
     cancelFinished.resolve(undefined);
@@ -913,5 +957,387 @@ test("an agent refuses a private selector without configured execution admission
     }).toThrow("ManagedEngineTransportAdmissionRequired");
   } finally {
     await running?.stop();
+  }
+});
+
+type RecoveryTestHolds = {
+  begin(workload: string): InferenceHoldReceipt | undefined;
+  state(workload: string): "clear" | "current" | "prior" | "unknown";
+  recordedGenerations(workload: string): { pid: number; birthId: string }[] | undefined;
+  resolvePrior(workload: string, reason: string): { deleted: number; auditSeq: number } | undefined;
+  allClear(): boolean;
+  resolveCalls: [string, string][];
+};
+
+function recoveryHolds(): RecoveryTestHolds {
+  const calls: [string, string][] = [];
+  return {
+    resolveCalls: calls,
+    begin: () => ({ confirmCompletion: () => false }),
+    state: () => "prior",
+    recordedGenerations: () => [{ pid: 4242, birthId: "darwin:1:0" }],
+    resolvePrior(workload, reason) {
+      calls.push([workload, reason]);
+      return { deleted: 1, auditSeq: 7 };
+    },
+    allClear: () => true,
+  };
+}
+
+async function fenceOwner(owner: ReturnType<typeof createOwnerAdmission>): Promise<void> {
+  const response = await owner.forward(
+    dispatch(
+      18200,
+      () => {
+        throw new Error("dial failed");
+      },
+      { workload: "granite" },
+    ),
+  );
+  expect(response?.status).toBe(503);
+  expect(owner.snapshot()).toMatchObject([{ fenced: true, executing: 0 }]);
+}
+
+test("generation evidence reports a serving pid change as changed even when the old process is alive", () => {
+  const recorded = { pid: 4242, birthId: "darwin:1:0" };
+  expect(evidenceForInferenceHoldGenerations([recorded], 5151, () => "alive")).toBe("changed");
+  expect(evidenceForInferenceHoldGenerations([recorded], 4242, () => "alive")).toBe("unchanged");
+  expect(evidenceForInferenceHoldGenerations([recorded], 5151, () => "dead")).toBe("gone");
+  expect(evidenceForInferenceHoldGenerations([recorded], 4242, () => "unknown")).toBe("changed");
+});
+
+test("the agent procedure delegates confirmed hold resolution to the installed recovery", async () => {
+  const calls: unknown[] = [];
+  const payload = {
+    ok: true,
+    outcome: "resolved" as const,
+    workload: "granite",
+    holdsDeleted: 1,
+    auditSeq: 7,
+    fenceCleared: true,
+  };
+  const recovery = {
+    resolve: (input: unknown): Promise<typeof payload> => {
+      calls.push(input);
+      return Promise.resolve(payload);
+    },
+    verify: () => Promise.resolve(false),
+    handleFenced: () => undefined,
+  };
+  const caller = router.createCaller({ inferenceHoldRecovery: recovery });
+  await expect(
+    caller.residencyResolveInferenceHold({
+      workload: "granite",
+      reason: "operator verified idle",
+      confirm: true,
+    }),
+  ).resolves.toBe(payload);
+  expect(calls).toEqual([{ workload: "granite", reason: "operator verified idle" }]);
+  await expect(
+    router.createCaller({}).residencyResolveInferenceHold({
+      workload: "granite",
+      reason: "operator verified idle",
+      confirm: true,
+    }),
+  ).rejects.toThrow("ManagedInferenceHoldRecoveryUnavailable");
+});
+
+test("verified idle slots resolve a prior inference hold and unfence the group", async () => {
+  const holds = recoveryHolds();
+  const owner = createOwnerAdmission([group(18200, 18210)]);
+  let reads = 0;
+  const recovery = createInferenceHoldRecovery(
+    holds,
+    owner,
+    { inspectInferenceHoldGeneration: () => "unchanged" },
+    {
+      readSlots: () => {
+        reads++;
+        return Promise.resolve([{ id: 0, isProcessing: false }]);
+      },
+      sleep: () => Promise.resolve(),
+    },
+  );
+  try {
+    await fenceOwner(owner);
+    const resolved = await recovery.resolve({
+      workload: "granite",
+      reason: "operator verified idle",
+      endpointPort: 18200,
+    });
+    expect(resolved).toMatchObject({
+      ok: true,
+      outcome: "resolved",
+      workload: "granite",
+      holdsDeleted: 1,
+      auditSeq: 7,
+      fenceCleared: true,
+      verification: { idleReads: 3, engineGeneration: "unchanged" },
+    });
+    expect(reads).toBe(3);
+    expect(holds.resolveCalls).toEqual([["granite", "operator verified idle"]]);
+    expect(owner.snapshot()).toMatchObject([{ fenced: false }]);
+  } finally {
+    owner.stop();
+  }
+});
+
+test("inference-hold recovery refuses while any engine slot is processing", async () => {
+  const holds = recoveryHolds();
+  const owner = createOwnerAdmission([group(18200, 18210)]);
+  let reads = 0;
+  const recovery = createInferenceHoldRecovery(
+    holds,
+    owner,
+    { inspectInferenceHoldGeneration: () => "unchanged" },
+    {
+      readSlots: () => {
+        reads++;
+        return Promise.resolve([
+          { id: 0, isProcessing: false },
+          { id: 1, isProcessing: true },
+        ]);
+      },
+      sleep: () => Promise.resolve(),
+    },
+  );
+  try {
+    await fenceOwner(owner);
+    const resolved = await recovery.resolve({
+      workload: "granite",
+      reason: "operator verified idle",
+      endpointPort: 18200,
+    });
+    expect(resolved).toMatchObject({
+      ok: false,
+      outcome: "refused",
+      refusal: { reason: "slot_processing" },
+      verification: {
+        observedSlots: [
+          { id: 0, isProcessing: false },
+          { id: 1, isProcessing: true },
+        ],
+      },
+    });
+    expect(reads).toBe(1);
+    expect(holds.resolveCalls).toEqual([]);
+    expect(owner.snapshot()).toMatchObject([{ fenced: true }]);
+  } finally {
+    owner.stop();
+  }
+});
+
+test("inference-hold recovery refuses when the engine process generation changed", async () => {
+  const holds = recoveryHolds();
+  const owner = createOwnerAdmission([group(18200, 18210)]);
+  let reads = 0;
+  let recorded: unknown;
+  const recovery = createInferenceHoldRecovery(
+    holds,
+    owner,
+    {
+      inspectInferenceHoldGeneration: (_workload, generations) => {
+        recorded = generations;
+        const current = { pid: 5151, birthId: "darwin:2:0" };
+        return generations?.length === 1 &&
+          generations[0]?.pid === current.pid &&
+          generations[0].birthId === current.birthId
+          ? "unchanged"
+          : "changed";
+      },
+    },
+    {
+      readSlots: () => {
+        reads++;
+        return Promise.resolve([{ id: 0, isProcessing: false }]);
+      },
+      sleep: () => Promise.resolve(),
+    },
+  );
+  try {
+    await fenceOwner(owner);
+    const resolved = await recovery.resolve({
+      workload: "granite",
+      reason: "operator verified idle",
+      endpointPort: 18200,
+    });
+    expect(resolved).toMatchObject({
+      ok: false,
+      outcome: "refused",
+      refusal: { reason: "engine_generation_changed" },
+    });
+    expect(recorded).toEqual([{ pid: 4242, birthId: "darwin:1:0" }]);
+    expect(reads).toBe(0);
+    expect(holds.resolveCalls).toEqual([]);
+    expect(owner.snapshot()).toMatchObject([{ fenced: true }]);
+  } finally {
+    owner.stop();
+  }
+});
+
+test("inference-hold recovery refuses while the workload is in flight", async () => {
+  const holds = recoveryHolds();
+  const owner = createOwnerAdmission([group(18200, 18210)]);
+  const held = heldResponse();
+  const recovery = createInferenceHoldRecovery(
+    holds,
+    owner,
+    { inspectInferenceHoldGeneration: () => "unchanged" },
+    {
+      readSlots: () => Promise.resolve([{ id: 0, isProcessing: false }]),
+      sleep: () => Promise.resolve(),
+    },
+  );
+  try {
+    const active = await owner.forward(
+      dispatch(18200, () => Promise.resolve(held.response), { workload: "granite" }),
+    );
+    expect(active?.status).toBe(200);
+    const resolved = await recovery.resolve({
+      workload: "granite",
+      reason: "operator verified idle",
+      endpointPort: 18200,
+    });
+    expect(resolved).toMatchObject({
+      ok: false,
+      outcome: "refused",
+      refusal: { reason: "execution_in_flight" },
+    });
+    expect(holds.resolveCalls).toEqual([]);
+    held.end();
+    await active?.text();
+  } finally {
+    owner.stop();
+  }
+});
+
+test("an opted-in group automatically unfences after consecutive verified idle reads", async () => {
+  const holds = recoveryHolds();
+  let recovery!: ReturnType<typeof createInferenceHoldRecovery>;
+  const owner = createOwnerAdmission(
+    [{ ...group(18200, 18210), autoUnfence: { idleReads: 3, intervalMs: 1 } }],
+    {
+      onFenced: (groupName, workload) => {
+        void recovery?.handleFenced(groupName, workload);
+      },
+    },
+  );
+  let reads = 0;
+  recovery = createInferenceHoldRecovery(
+    holds,
+    owner,
+    {
+      inspectInferenceHoldGeneration: () => "unchanged",
+      readManagedEndpoint: () => ({ host: "127.0.0.1", port: 18200 }),
+    },
+    {
+      readSlots: () => {
+        reads++;
+        return Promise.resolve([{ id: 0, isProcessing: false }]);
+      },
+      sleep: () => Promise.resolve(),
+    },
+  );
+  try {
+    await fenceOwner(owner);
+    for (let i = 0; i < 20 && owner.snapshot()[0]?.fenced === true; i++) await Bun.sleep(1);
+    expect(reads).toBe(3);
+    expect(owner.snapshot()).toMatchObject([{ fenced: false }]);
+    expect(holds.resolveCalls).toEqual([]);
+  } finally {
+    owner.stop();
+  }
+});
+
+test("automatic unfence verifies every workload implicated in the group fence", async () => {
+  const holds = recoveryHolds();
+  let recovery!: ReturnType<typeof createInferenceHoldRecovery>;
+  const owner = createOwnerAdmission(
+    [{ ...group(18200, 18210), autoUnfence: { idleReads: 1, intervalMs: 1 } }],
+    {
+      onFenced: (groupName, workload) => {
+        void recovery?.handleFenced(groupName, workload);
+      },
+    },
+  );
+  const verified = new Set<string>();
+  recovery = createInferenceHoldRecovery(
+    holds,
+    owner,
+    {
+      inspectInferenceHoldGeneration: (workload) => {
+        verified.add(workload);
+        return "unchanged";
+      },
+      readManagedEndpoint: () => ({ host: "127.0.0.1", port: 18200 }),
+    },
+    {
+      readSlots: () => Promise.resolve([{ id: 0, isProcessing: false }]),
+      sleep: () => Promise.resolve(),
+    },
+  );
+  try {
+    const firstEngine = heldResponse();
+    const secondEngine = heldResponse();
+    const first = await owner.forward(
+      dispatch(18200, () => Promise.resolve(firstEngine.response), { workload: "granite" }),
+    );
+    const second = await owner.forward(
+      dispatch(18200, () => Promise.resolve(secondEngine.response), { workload: "kapitsa" }),
+    );
+    expect(first?.status).toBe(200);
+    expect(second?.status).toBe(200);
+    const firstDrain = first!.text().catch(() => undefined);
+    const secondDrain = second!.text().catch(() => undefined);
+    firstEngine.fail();
+    secondEngine.fail();
+    await Promise.all([firstDrain, secondDrain]);
+    for (let i = 0; i < 20 && owner.snapshot()[0]?.fenced === true; i++) await Bun.sleep(1);
+    expect(owner.snapshot()).toMatchObject([{ fenced: false }]);
+    expect([...verified].sort()).toEqual(["granite", "kapitsa"]);
+  } finally {
+    owner.stop();
+  }
+});
+
+test("inference-hold recovery probes reachability without requiring llama.cpp slots on other engines", async () => {
+  const holds = recoveryHolds();
+  const owner = createOwnerAdmission([group(18200, 18210)]);
+  let slotReads = 0;
+  let probes = 0;
+  const recovery = createInferenceHoldRecovery(
+    holds,
+    owner,
+    {
+      inspectInferenceHoldGeneration: () => "unchanged",
+      readManagedEndpoint: () => ({ host: "127.0.0.1", port: 18200, engine: "omlx" }),
+    },
+    {
+      readSlots: () => {
+        slotReads++;
+        return Promise.resolve([{ id: 0, isProcessing: false }]);
+      },
+      probeEndpoint: () => {
+        probes++;
+        return Promise.resolve(true);
+      },
+      sleep: () => Promise.resolve(),
+    },
+  );
+  try {
+    await fenceOwner(owner);
+    const resolved = await recovery.resolve({
+      workload: "granite",
+      reason: "operator verified idle",
+    });
+    expect(resolved).toMatchObject({
+      ok: true,
+      outcome: "resolved",
+      fenceCleared: true,
+      verification: { idleReads: 0 },
+    });
+    expect({ slotReads, probes }).toEqual({ slotReads: 0, probes: 1 });
+  } finally {
+    owner.stop();
   }
 });

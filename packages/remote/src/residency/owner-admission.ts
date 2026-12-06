@@ -8,6 +8,7 @@ import {
   type ExecutionAdmissionConfig,
   ExecutionAdmissionSchema,
 } from "@llamactl/core/config/agent-config";
+import type { GenerationRecord } from "@llamactl/core/residency/generation-evidence";
 import { getResidencyLeaseRegistry } from "@llamactl/core/residency/leases";
 import {
   modelKeyOf,
@@ -42,6 +43,25 @@ export type SelectOwnerTransport = (
   workload?: string,
 ) => typeof fetch | null | undefined;
 
+export type ExecutionFenceReason =
+  | "deadline"
+  | "read_error"
+  | "dispatch_error"
+  | "cancel_probe_failed"
+  | "hold_not_confirmed";
+
+export interface ExecutionFenceEvent {
+  reason: ExecutionFenceReason;
+  workload?: string;
+  durationMs: number;
+  bytesReceived: number;
+}
+
+type EngineCompletion = {
+  reason: ExecutionFenceReason | undefined;
+  bytesReceived: number;
+};
+
 interface ExecutionGroup {
   model: QueueModelRef;
   admission: ReservableRequestAdmission;
@@ -52,6 +72,13 @@ interface ExecutionGroup {
   allowsProfileServing?: (workload: string) => boolean;
   allowsManagedServing?: (workload: string) => boolean;
   selectEngineTransport?: SelectOwnerTransport;
+  readInferenceEngineGeneration?: (workload: string) => GenerationRecord | undefined;
+  onFenced?: (group: string, workload: string | undefined) => void;
+  autoUnfence?: { idleReads: number; intervalMs: number };
+  foregroundPorts: number[];
+  backgroundPorts: number[];
+  fence?: ExecutionFenceEvent;
+  executingWorkloads: Map<string, number>;
   unconfirmed: AbortController;
   stopping: AbortController;
 }
@@ -59,8 +86,24 @@ interface ExecutionGroup {
 export type OwnerAdmissionSnapshot = Pick<QueueSnapshot, "queued" | "executing" | "queuedBytes"> & {
   group: string;
   fenced: boolean;
+  fenceReason?: ExecutionFenceReason;
+  fenceWorkload?: string;
+  fenceDurationMs?: number;
+  fenceBytesReceived?: number;
   oldestQueuedWaitMs?: number;
 };
+
+export interface OwnerAdmissionRecoveryGroup {
+  group: string;
+  foregroundPorts: number[];
+  backgroundPorts: number[];
+  fenced: boolean;
+  stopping: boolean;
+  queued: number;
+  executing: number;
+  executingWorkloads: string[];
+  autoUnfence?: { idleReads: number; intervalMs: number };
+}
 
 export interface OwnerPermit {
   send: (send: LocalEngineDispatch["send"], actualBody?: string | null) => Promise<Response>;
@@ -97,6 +140,8 @@ export interface OwnerAdmission {
   stop: () => void;
   isQuiescent: () => boolean;
   snapshot: () => OwnerAdmissionSnapshot[];
+  recoverySnapshot: () => OwnerAdmissionRecoveryGroup[];
+  clearFence: (group: string) => boolean;
 }
 
 function loopbackPort(target: string): number | undefined {
@@ -136,8 +181,22 @@ function unconfiguredTarget(): Response {
   );
 }
 
-function fence(group: ExecutionGroup): void {
-  group.unconfirmed.abort();
+function fence(group: ExecutionGroup, event: ExecutionFenceEvent): void {
+  if (!group.unconfirmed.signal.aborted) {
+    group.fence = event;
+    group.unconfirmed.abort();
+  }
+  process.stderr.write(
+    JSON.stringify({
+      event: "execution_group_fence",
+      group: group.model.name,
+      workload: event.workload ?? null,
+      reason: event.reason,
+      durationMs: event.durationMs,
+      bytesReceived: event.bytesReceived,
+    }) + "\n",
+  );
+  group.onFenced?.(group.model.name, event.workload);
 }
 
 type CancelEngineBody = (closeBody: () => Promise<void>) => Promise<boolean | undefined>;
@@ -147,11 +206,14 @@ function bindEngineBody(
   response: Response,
   dispatch: LocalEngineDispatch,
   hard: AbortSignal,
-  finish: (confirmed: boolean) => void,
+  finish: (confirmed: boolean, completion: EngineCompletion) => void,
   cancelEngine?: CancelEngineBody,
 ): Response {
   if (response.body === null) {
-    finish(!hard.aborted);
+    finish(!hard.aborted, {
+      reason: hard.aborted ? "deadline" : undefined,
+      bytesReceived: 0,
+    });
     return response;
   }
   const reader = response.body.getReader();
@@ -161,29 +223,33 @@ function bindEngineBody(
   let aborting = false;
   let settled = false;
   let reading = Promise.resolve();
+  let bytesReceived = 0;
   let output: ReadableStreamDefaultController<Uint8Array>;
 
-  const settle = (confirmed: boolean): void => {
+  const settle = (confirmed: boolean, reason?: ExecutionFenceReason): void => {
     if (settled) return;
     settled = true;
     client.removeEventListener("abort", clientAbort);
     hard.removeEventListener("abort", engineAbort);
-    finish(confirmed);
+    finish(confirmed, { reason, bytesReceived });
   };
   const read = async (): Promise<void> => {
     try {
       const chunk = await reader.read();
       if (settled || aborting) return;
       if (chunk.done) {
-        settle(!hard.aborted);
+        settle(!hard.aborted, hard.aborted ? "deadline" : undefined);
         if (!detached) output.close();
-      } else if (!detached) {
-        receivedOutput ||= chunk.value.byteLength > 0;
-        output.enqueue(chunk.value);
+      } else {
+        bytesReceived += chunk.value.byteLength;
+        if (!detached) {
+          receivedOutput ||= chunk.value.byteLength > 0;
+          output.enqueue(chunk.value);
+        }
       }
     } catch (error) {
       if (settled || aborting) return;
-      settle(false);
+      settle(false, "read_error");
       if (!detached) output.error(error);
     }
   };
@@ -203,14 +269,14 @@ function bindEngineBody(
     void cancelEngine(() => reader.cancel()).then(
       (confirmed) => {
         if (confirmed !== undefined) {
-          settle(confirmed);
+          settle(confirmed, confirmed === false ? "cancel_probe_failed" : undefined);
           return;
         }
         aborting = false;
         drain();
       },
       () => {
-        settle(false);
+        settle(false, "cancel_probe_failed");
       },
     );
   };
@@ -221,7 +287,7 @@ function bindEngineBody(
   };
   const engineAbort = (): void => {
     if (!detached) output.error(hard.reason);
-    settle(false);
+    settle(false, "deadline");
     void reader.cancel().catch(() => undefined);
   };
 
@@ -338,7 +404,7 @@ function selectOwnerDial(
 async function forwardEngineResponse(
   dispatch: LocalEngineDispatch,
   hard: AbortSignal,
-  finish: (confirmed: boolean) => void,
+  finish: (confirmed: boolean, completion: EngineCompletion) => void,
   transport: typeof fetch | undefined,
   body: string | undefined,
   cancelDetachedStream: boolean,
@@ -401,7 +467,12 @@ async function forwardGranted(
     );
   }
   const lease = acquired?.lease;
-  const hold = lease === undefined ? undefined : group.inferenceHolds?.begin(lease.workload);
+  const engineGeneration =
+    lease === undefined ? undefined : group.readInferenceEngineGeneration?.(lease.workload);
+  const hold =
+    lease === undefined
+      ? undefined
+      : group.inferenceHolds?.begin(lease.workload, group.model.name, engineGeneration);
   if ((countedChat !== undefined || group.inferenceHolds !== undefined) && hold === undefined) {
     lease?.release();
     release();
@@ -411,11 +482,36 @@ async function forwardGranted(
     );
   }
   const engineSignal = lease === undefined ? hard : AbortSignal.any([hard, lease.signal]);
-  const complete = (confirmed: boolean): void => {
+  const startedAtMs = Date.now();
+  let executionSettled = false;
+  if (dispatch.workload !== undefined) {
+    group.executingWorkloads.set(
+      dispatch.workload,
+      (group.executingWorkloads.get(dispatch.workload) ?? 0) + 1,
+    );
+  }
+  const complete = (
+    confirmed: boolean,
+    completion: EngineCompletion = { reason: undefined, bytesReceived: 0 },
+  ): void => {
+    if (executionSettled) return;
+    executionSettled = true;
+    if (dispatch.workload !== undefined) {
+      const count = (group.executingWorkloads.get(dispatch.workload) ?? 1) - 1;
+      if (count <= 0) group.executingWorkloads.delete(dispatch.workload);
+      else group.executingWorkloads.set(dispatch.workload, count);
+    }
     // Lifecycle drains must keep seeing the lease when only transport
     // cancellation has settled.
     if (confirmed && (hold?.confirmCompletion() ?? true)) lease?.release();
-    else fence(group);
+    else {
+      fence(group, {
+        reason: confirmed ? "hold_not_confirmed" : (completion.reason ?? "dispatch_error"),
+        ...(dispatch.workload === undefined ? {} : { workload: dispatch.workload }),
+        durationMs: Math.max(0, Date.now() - startedAtMs),
+        bytesReceived: completion.bytesReceived,
+      });
+    }
     release();
   };
   const transport = selectOwnerDial(group, dispatch, engineSignal, hold !== undefined, () => {
@@ -449,7 +545,11 @@ async function forwardGranted(
             ? undefined
             : admissionErrorResponse(new RequestAdmissionError(issue, null, "engine-chat-count")));
         if (refusal !== undefined) {
-          complete(!engineSignal.aborted);
+          const confirmed = !engineSignal.aborted;
+          complete(confirmed, {
+            reason: confirmed ? undefined : "deadline",
+            bytesReceived: 0,
+          });
           return refusal;
         }
       }
@@ -462,7 +562,7 @@ async function forwardGranted(
         hold !== undefined && group.cancelDetachedLlamaCppStreams,
       );
     } catch {
-      complete(false);
+      complete(false, { reason: "dispatch_error", bytesReceived: 0 });
       return fencedResponse();
     } finally {
       client.removeEventListener("abort", clientAbort);
@@ -658,6 +758,8 @@ export function createOwnerAdmission(
     allowsProfileServing?: (workload: string) => boolean;
     allowsManagedServing?: (workload: string) => boolean;
     selectEngineTransport?: SelectOwnerTransport;
+    readInferenceEngineGeneration?: (workload: string) => GenerationRecord | undefined;
+    onFenced?: (group: string, workload: string | undefined) => void;
     observeWait?: (group: string, sample: RequestQueueWait) => void;
   } = {},
 ): OwnerAdmission {
@@ -680,6 +782,14 @@ export function createOwnerAdmission(
       ...(options.selectEngineTransport === undefined
         ? {}
         : { selectEngineTransport: options.selectEngineTransport }),
+      ...(options.readInferenceEngineGeneration === undefined
+        ? {}
+        : { readInferenceEngineGeneration: options.readInferenceEngineGeneration }),
+      ...(options.onFenced === undefined ? {} : { onFenced: options.onFenced }),
+      ...(spec.autoUnfence === undefined ? {} : { autoUnfence: spec.autoUnfence }),
+      foregroundPorts: [...spec.foregroundPorts],
+      backgroundPorts: [...spec.backgroundPorts],
+      executingWorkloads: new Map<string, number>(),
       unconfirmed: new AbortController(),
       stopping: new AbortController(),
       admission: createRequestAdmission({
@@ -747,17 +857,56 @@ export function createOwnerAdmission(
     },
     isQuiescent: (): boolean => groups.length > 0 && groups.every(groupQuiescent),
     snapshot: (): OwnerAdmissionSnapshot[] =>
-      groups.map(({ admission, model, unconfirmed }) => {
+      groups.map(({ admission, model, unconfirmed, fence }) => {
         const { queued, queuedBytes, executing } = admission.snapshot();
         const oldestQueuedWaitMs = admission.oldestQueuedWaitMs();
+        const fenced = unconfirmed.signal.aborted;
         return {
           group: model.name,
           queued,
           queuedBytes,
           executing,
-          fenced: unconfirmed.signal.aborted,
+          fenced,
+          ...(fenced && fence !== undefined
+            ? {
+                fenceReason: fence.reason,
+                fenceDurationMs: fence.durationMs,
+                fenceBytesReceived: fence.bytesReceived,
+                ...(fence.workload === undefined ? {} : { fenceWorkload: fence.workload }),
+              }
+            : {}),
           ...(oldestQueuedWaitMs === null ? {} : { oldestQueuedWaitMs }),
         };
       }),
+    recoverySnapshot: (): OwnerAdmissionRecoveryGroup[] =>
+      groups.map((executionGroup) => {
+        const { queued, executing } = executionGroup.admission.snapshot();
+        return {
+          group: executionGroup.model.name,
+          foregroundPorts: [...executionGroup.foregroundPorts],
+          backgroundPorts: [...executionGroup.backgroundPorts],
+          fenced: executionGroup.unconfirmed.signal.aborted,
+          stopping: executionGroup.stopping.signal.aborted,
+          queued,
+          executing,
+          executingWorkloads: [...executionGroup.executingWorkloads.keys()],
+          ...(executionGroup.autoUnfence === undefined
+            ? {}
+            : { autoUnfence: { ...executionGroup.autoUnfence } }),
+        };
+      }),
+    clearFence: (name): boolean => {
+      const executionGroup = groups.find((candidate) => candidate.model.name === name);
+      if (
+        executionGroup === undefined ||
+        !executionGroup.unconfirmed.signal.aborted ||
+        executionGroup.stopping.signal.aborted
+      )
+        return false;
+      const { queued, executing } = executionGroup.admission.snapshot();
+      if (queued !== 0 || executing !== 0) return false;
+      executionGroup.unconfirmed = new AbortController();
+      return true;
+    },
   };
 }
