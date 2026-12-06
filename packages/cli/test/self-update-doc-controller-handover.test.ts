@@ -160,6 +160,7 @@ describe("controller hand-over KillMode source tie-ins", () => {
     let queryCentralCalls = 0;
     let labelHostCalls = 0;
     let stopLocalControllerCalls = 0;
+    let clock = 0;
     const stderr: string[] = [];
     const deps: HandoverDeps = {
       listLocalHosts: () => [
@@ -180,8 +181,13 @@ describe("controller hand-over KillMode source tie-ins", () => {
         stopLocalControllerCalls += 1;
         return Promise.resolve({ ok: true, detail: "stopLocalController must not run" });
       },
-      now: () => 0,
-      sleep: () => Promise.resolve(),
+      // An advancing clock: if the unit check ever ran after verifyAdoption, the
+      // rejecting queryCentral would time out and return 1 instead of polling forever.
+      now: () => clock,
+      sleep: (ms) => {
+        clock += ms;
+        return Promise.resolve();
+      },
       stdout: noop,
       stderr: (line) => {
         stderr.push(line);
@@ -201,6 +207,8 @@ describe("controller hand-over KillMode source tie-ins", () => {
 
   test("T3: a stop-time refusal leaves the adopted labels in place", async () => {
     const labelCalls: [string, string][] = [];
+    const labels = new Map<string, string>();
+    let unlabelHostCalls = 0;
     const stderr: string[] = [];
     const host = { name: "host", specHash: "hosthash", enabled: true, managedBy: null };
     const opts: HandoverOptions = { ...BASE_OPTIONS, dryRun: false };
@@ -221,8 +229,12 @@ describe("controller hand-over KillMode source tie-ins", () => {
       },
       labelHost: (name, manager) => {
         labelCalls.push([name, manager]);
+        labels.set(name, manager);
       },
-      unlabelHost: noop,
+      unlabelHost: (name) => {
+        unlabelHostCalls += 1;
+        labels.delete(name);
+      },
       checkLocalController: () => Promise.resolve(null),
       stopLocalController: () => Promise.resolve({ ok: false, detail: "re-check refused" }),
       now: () => 0,
@@ -237,6 +249,8 @@ describe("controller hand-over KillMode source tie-ins", () => {
 
     expect(result).toBe(1);
     expect(labelCalls).toEqual([["host", "central"]]);
+    expect(unlabelHostCalls).toBe(0);
+    expect(labels.get("host")).toBe("central");
     expect(stderr.join("\n")).toContain("llamactl.io/managed-by=central");
     expect(stderr.join("\n")).toContain("the local controller is still running");
   });
