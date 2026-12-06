@@ -133,6 +133,41 @@ describe("probeFleet — response bodies are released", () => {
     expect(cancels.count).toBe(2);
   });
 
+  test("latency is time-to-headers and excludes the body cancel", async () => {
+    const clock = { t: 1_700_000_000_000 };
+    let cancels = 0;
+    const fakeFetch = async (): Promise<Response> => {
+      // Headers arrive 20ms after the request starts.
+      clock.t += 20;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(c): void {
+          c.enqueue(new TextEncoder().encode("x".repeat(1024)));
+        },
+        cancel(): Promise<void> {
+          // A slow cancel must not count toward the probe latency.
+          cancels += 1;
+          clock.t += 500;
+          return Promise.resolve();
+        },
+      });
+      return new Response(stream, { status: 200 });
+    };
+    const { kubeconfigPath, siriusProvidersPath } = writeFixture();
+
+    const report = await probeFleet({
+      kubeconfigPath,
+      siriusProvidersPath,
+      fetch: fakeFetch as unknown as typeof globalThis.fetch,
+      timeoutMs: 1000,
+      now: () => clock.t,
+    });
+
+    expect(report.probes).toHaveLength(2);
+    expect(report.probes.map((p) => p.state)).toEqual(["healthy", "healthy"]);
+    expect(report.probes.map((p) => p.latencyMs)).toEqual([20, 20]);
+    expect(cancels).toBe(2);
+  });
+
   test("a null body response is healthy without cancellation", async () => {
     const recordedUrls: string[] = [];
     const fakeFetch = async (url: string | URL): Promise<Response> => {
