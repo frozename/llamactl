@@ -1680,6 +1680,7 @@ async function runResidencyForceUnload(args: string[], deps: ResidencyDeps): Pro
 
 type ResolveInferenceHoldView = {
   ok?: boolean;
+  outcome?: string;
   workload?: string;
   group?: string;
   holdsDeleted?: number;
@@ -1749,7 +1750,10 @@ async function runResidencyResolveInferenceHold(
       return result.ok === true ? 0 : 1;
     }
     if (result.ok !== true) {
-      const refusalReason = result.refusal?.reason ?? result.reason ?? "ResolveInferenceHoldFailed";
+      const refusalReason =
+        result.refusal?.reason ??
+        result.reason ??
+        (result.outcome === "not_cleared" ? "not_cleared" : "ResolveInferenceHoldFailed");
       const detail =
         result.refusal?.detail ?? result.detail ?? result.error ?? "verification failed";
       process.stderr.write(`residency resolve-inference-hold: ${refusalReason}: ${detail}\n`);

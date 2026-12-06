@@ -3,16 +3,15 @@
 // generation and in-flight execution must all be affirmative before any hold
 // row is deleted or a fence is reset.
 import { readBoundedText } from "@llamactl/fleet-supervisor/peer-fetch";
-import { createConnection } from "node:net";
 import { z } from "zod";
 
 import { formatHostForUrl } from "@llamactl/core/engines";
 import type { GenerationRecord } from "@llamactl/core/residency/generation-evidence";
 
-import type { InferenceHolds } from "./inference-holds.js";
+import type { InferenceHoldGenerationEvidence, InferenceHolds } from "./inference-holds.js";
 import type { OwnerAdmission, OwnerAdmissionRecoveryGroup } from "./owner-admission.js";
 
-export type InferenceHoldGenerationEvidence = "unchanged" | "changed" | "gone";
+export type { InferenceHoldGenerationEvidence } from "./inference-holds.js";
 
 export interface InferenceHoldSlot {
   id: number;
@@ -62,11 +61,12 @@ export type InferenceHoldRecoveryRefusalReason =
   | "slot_processing"
   | "engine_generation_changed"
   | "execution_in_flight"
+  | "idle_unverifiable"
   | "verification_failed";
 
 export interface InferenceHoldRecoveryResult {
   ok: boolean;
-  outcome: "resolved" | "refused" | "failed";
+  outcome: "resolved" | "refused" | "failed" | "not_cleared";
   workload: string;
   group?: string;
   holdsDeleted?: number;
@@ -85,11 +85,8 @@ type ReadSlots = (
   read: number,
   endpoint: InferenceHoldEngineEndpoint,
 ) => Promise<InferenceHoldSlot[] | undefined>;
-type ProbeEndpoint = (endpoint: InferenceHoldEngineEndpoint) => Promise<boolean>;
-
 type RecoveryOptions = {
   readSlots?: ReadSlots;
-  probeEndpoint?: ProbeEndpoint;
   sleep?: (ms: number) => Promise<void>;
 };
 
@@ -143,20 +140,6 @@ async function readLlamaCppSlots(
   }
 }
 
-function probeTcpEndpoint(endpoint: InferenceHoldEngineEndpoint): Promise<boolean> {
-  const host = endpoint.host === "0.0.0.0" ? "127.0.0.1" : endpoint.host;
-  return new Promise((resolve) => {
-    const socket = createConnection({ host, port: endpoint.port, timeout: 1000 });
-    const settle = (reachable: boolean): void => {
-      socket.destroy();
-      resolve(reachable);
-    };
-    socket.once("connect", () => settle(true));
-    socket.once("timeout", () => settle(false));
-    socket.once("error", () => settle(false));
-  });
-}
-
 function validSlots(slots: InferenceHoldSlot[]): boolean {
   return (
     slots.length > 0 &&
@@ -178,6 +161,7 @@ function refusal(
     ok: false,
     outcome: "refused",
     workload,
+    fenceCleared: false,
     refusal: { reason, detail },
     ...(verification === undefined ? {} : { verification }),
   };
@@ -209,7 +193,6 @@ export function createInferenceHoldRecovery(
   options: RecoveryOptions = {},
 ): InferenceHoldRecovery {
   const readSlots = options.readSlots ?? readLlamaCppSlots;
-  const probeEndpoint = options.probeEndpoint ?? probeTcpEndpoint;
   const sleep = options.sleep ?? ((ms: number): Promise<void> => Bun.sleep(ms));
   const automatic = new Set<string>();
   const automaticBlocked = new Set<string>();
@@ -277,39 +260,40 @@ export function createInferenceHoldRecovery(
     }
     const idleReads = input.idleReads ?? 3;
     const intervalMs = input.intervalMs ?? 1000;
-    const llamaCppStyle = endpoint.engine === undefined || endpoint.engine === "llamacpp";
-    if (!llamaCppStyle && !(await probeEndpoint(endpoint).catch(() => false))) {
-      return refusal(workload, "engine_unreachable", "the workload engine endpoint is unreachable");
+    if (endpoint.engine !== undefined && endpoint.engine !== "llamacpp") {
+      return refusal(
+        workload,
+        "idle_unverifiable",
+        "the workload engine has no verifiable slot-state reader",
+      );
     }
-    if (llamaCppStyle) {
-      for (let read = 1; read <= idleReads; read++) {
-        const slots = await readSlots(read, endpoint).catch(() => undefined);
-        if (slots === undefined) {
-          return refusal(
-            workload,
-            "engine_unreachable",
-            "the workload engine did not return verifiable slot state",
-          );
-        }
-        if (!validSlots(slots)) {
-          return refusal(
-            workload,
-            "verification_failed",
-            "the workload engine returned malformed slot state",
-          );
-        }
-        if (slots.some((slot) => slot.isProcessing)) {
-          return refusal(
-            workload,
-            "slot_processing",
-            "at least one engine slot is still processing",
-            {
-              observedSlots: slots,
-            },
-          );
-        }
-        if (read < idleReads) await sleep(intervalMs);
+    for (let read = 1; read <= idleReads; read++) {
+      const slots = await readSlots(read, endpoint).catch(() => undefined);
+      if (slots === undefined) {
+        return refusal(
+          workload,
+          "engine_unreachable",
+          "the workload engine did not return verifiable slot state",
+        );
       }
+      if (!validSlots(slots)) {
+        return refusal(
+          workload,
+          "verification_failed",
+          "the workload engine returned malformed slot state",
+        );
+      }
+      if (slots.some((slot) => slot.isProcessing)) {
+        return refusal(
+          workload,
+          "slot_processing",
+          "at least one engine slot is still processing",
+          {
+            observedSlots: slots,
+          },
+        );
+      }
+      if (read < idleReads) await sleep(intervalMs);
     }
     const after = owner.recoverySnapshot().find((candidate) => candidate.group === group.group);
     if (after?.executingWorkloads.includes(workload) === true) {
@@ -329,7 +313,7 @@ export function createInferenceHoldRecovery(
         "the recorded engine process identity changed during verification",
       );
     }
-    return { group, evidence, idleReads: llamaCppStyle ? idleReads : 0 };
+    return { group, evidence, idleReads };
   };
 
   const api: InferenceHoldRecovery = {
@@ -353,7 +337,15 @@ export function createInferenceHoldRecovery(
           ),
       );
       if ("outcome" in verified) return verified;
-      const resolution = holds.resolvePrior?.(workload, reason);
+      const resolution = holds.resolvePrior?.(workload, reason, {
+        currentIncarnationHoldIds: verified.group.settledHolds
+          .filter((hold) => hold.workload === workload)
+          .map((hold) => hold.holdId),
+        verification: {
+          engineGeneration: verified.evidence,
+          idleReads: verified.idleReads,
+        },
+      });
       if (resolution === undefined) {
         return {
           ok: false,
@@ -366,10 +358,30 @@ export function createInferenceHoldRecovery(
           },
         };
       }
+      const current = owner
+        .recoverySnapshot()
+        .find((candidate) => candidate.group === verified.group.group);
+      const requiresClear = current?.fenced === true;
       const fenceCleared =
-        holds.allClear?.(verified.group.group) === true
+        requiresClear && holds.allClear?.(verified.group.group) === true
           ? owner.clearFence(verified.group.group)
           : false;
+      if (requiresClear && !fenceCleared) {
+        return {
+          ok: false,
+          outcome: "not_cleared",
+          workload,
+          group: verified.group.group,
+          holdsDeleted: resolution.deleted,
+          auditSeq: resolution.auditSeq,
+          fenceCleared: false,
+          error: "the execution group fence remains active",
+          verification: {
+            idleReads: verified.idleReads,
+            engineGeneration: verified.evidence,
+          },
+        };
+      }
       return {
         ok: true,
         outcome: "resolved",
@@ -426,6 +438,7 @@ export function createInferenceHoldRecovery(
             // Another in-flight failure can implicate a workload while these reads are awaited.
             const version = automaticVersions.get(groupName) ?? 0;
             let verifiedAll = true;
+            let unrecoverable = false;
             for (const fencedWorkload of [...(automaticWorkloads.get(groupName) ?? [])]) {
               const verified = await verifyWorkload({
                 workload: fencedWorkload,
@@ -434,9 +447,11 @@ export function createInferenceHoldRecovery(
               }).catch(() => refusal(fencedWorkload, "verification_failed", "verification failed"));
               if ("outcome" in verified) {
                 verifiedAll = false;
+                unrecoverable = verified.refusal?.reason === "idle_unverifiable";
                 break;
               }
             }
+            if (unrecoverable) break;
             if (
               verifiedAll &&
               (automaticVersions.get(groupName) ?? 0) === version &&

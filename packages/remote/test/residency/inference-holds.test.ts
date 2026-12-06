@@ -145,22 +145,19 @@ test("resolving prior holds deletes only prior rows and writes an audit row with
   const { path, open, cleanup } = fixture();
   try {
     const first = open();
-    expect(
-      first.begin("victim", "metal", {
-        pid: 4242,
-        birthId: "darwin:1:0",
-        startTimeMs: 1_700_000_000_000,
-        executable: "/opt/llama.cpp/llama-server",
-        processGroupId: 4242,
-        processGroupScope: "darwin",
-      }),
-    ).toBeDefined();
-    const reopened = open() as InferenceHolds & {
-      resolvePrior(
-        workload: string,
-        reason: string,
-      ): { deleted: number; auditSeq: number } | undefined;
-    };
+    const receipt = first.begin("victim", "metal", {
+      pid: 4242,
+      birthId: "darwin:1:0",
+      startTimeMs: 1_700_000_000_000,
+      executable: "/opt/llama.cpp/llama-server",
+      processGroupId: 4242,
+      processGroupScope: "darwin",
+    });
+    expect(receipt).toBeDefined();
+    expect(receipt?.holdId).toBeString();
+    const reopened = open();
+    const resolvePrior = reopened.resolvePrior?.bind(reopened);
+    expect(resolvePrior).toBeDefined();
     expect(reopened.state("victim")).toBe("prior");
     expect(reopened.recordedGenerations?.("victim")).toEqual([
       {
@@ -173,13 +170,17 @@ test("resolving prior holds deletes only prior rows and writes an audit row with
       },
     ]);
 
-    const resolved = reopened.resolvePrior("victim", "operator verified idle");
+    const resolved = resolvePrior!("victim", "operator verified idle", {
+      verification: { engineGeneration: "unchanged", idleReads: 3 },
+    });
     expect(resolved).toMatchObject({ deleted: 1 });
     expect(reopened.state("victim")).toBe("clear");
 
     expect(reopened.begin("victim")).toBeDefined();
     expect(reopened.state("victim")).toBe("current");
-    const noop = reopened.resolvePrior("victim", "second check");
+    const noop = resolvePrior!("victim", "second check", {
+      verification: { engineGeneration: "unchanged", idleReads: 3 },
+    });
     expect(noop).toMatchObject({ deleted: 0 });
     expect(reopened.state("victim")).toBe("current");
 
@@ -192,13 +193,87 @@ test("resolving prior holds deletes only prior rows and writes an audit row with
             reason: string;
             scope: string;
             deleted: number;
+            detail: string | null;
           },
           []
-        >("SELECT workload, reason, scope, deleted FROM inference_hold_audit ORDER BY seq ASC")
+        >(
+          "SELECT workload, reason, scope, deleted, detail FROM inference_hold_audit ORDER BY seq ASC",
+        )
         .all();
-      expect(rows).toEqual([
+      expect(rows.map(({ detail: _detail, ...row }) => row)).toEqual([
         { workload: "victim", reason: "operator verified idle", scope: "prior", deleted: 1 },
         { workload: "victim", reason: "second check", scope: "prior", deleted: 0 },
+      ]);
+      const detail = JSON.parse(rows[0]?.detail ?? "null") as {
+        deletedRows?: Record<string, unknown>[];
+        verification?: unknown;
+      };
+      expect(detail.verification).toEqual({ engineGeneration: "unchanged", idleReads: 3 });
+      expect(detail.deletedRows).toEqual([
+        {
+          hold_id: receipt?.holdId,
+          incarnation: expect.any(String),
+          engine_pid: 4242,
+          birth_id: "darwin:1:0",
+          start_time: 1_700_000_000_000,
+        },
+      ]);
+    } finally {
+      db.close();
+    }
+  } finally {
+    cleanup();
+  }
+});
+
+test("resolution deletes only explicitly settled current-incarnation rows and audits them", () => {
+  const { path, open, cleanup } = fixture();
+  try {
+    const holds = open();
+    const generation = {
+      pid: 4242,
+      birthId: "darwin:1:0",
+      startTimeMs: 1_700_000_000_000,
+    };
+    const settled = holds.begin("victim", "metal", generation);
+    const active = holds.begin("victim", "metal", generation);
+    expect(settled?.holdId).toBeString();
+    expect(active?.holdId).toBeString();
+    expect(active?.holdId).not.toBe(settled?.holdId);
+    const records = holds.recordedHolds?.("victim");
+    expect(records).toHaveLength(2);
+    expect(records?.every((row) => typeof row.createdAtMs === "number")).toBe(true);
+
+    const resolved = holds.resolvePrior?.("victim", "operator verified idle", {
+      currentIncarnationHoldIds: [settled!.holdId],
+      verification: { engineGeneration: "unchanged", idleReads: 2 },
+    });
+    expect(resolved).toMatchObject({ deleted: 1 });
+    expect(holds.state("victim")).toBe("current");
+
+    const db = new Database(path, { readonly: true });
+    try {
+      const remaining = db
+        .query<{ hold_id: string }, []>("SELECT hold_id FROM inference_holds")
+        .all()
+        .map((row) => row.hold_id);
+      expect(remaining).toEqual([active!.holdId]);
+      const audit = db
+        .query<{ detail: string | null }, []>("SELECT detail FROM inference_hold_audit LIMIT 1")
+        .get();
+      const detail = JSON.parse(audit?.detail ?? "null") as {
+        deletedRows?: Record<string, unknown>[];
+        verification?: unknown;
+      };
+      expect(detail.verification).toEqual({ engineGeneration: "unchanged", idleReads: 2 });
+      expect(detail.deletedRows).toEqual([
+        {
+          hold_id: settled?.holdId,
+          incarnation: expect.any(String),
+          engine_pid: 4242,
+          birth_id: "darwin:1:0",
+          start_time: 1_700_000_000_000,
+        },
       ]);
     } finally {
       db.close();

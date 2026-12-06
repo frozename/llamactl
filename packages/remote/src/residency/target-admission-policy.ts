@@ -47,7 +47,7 @@ import type {
 } from "./admission-authority.js";
 import type { NativeWakeLimits } from "./admission-store.js";
 import { evidenceForInferenceHoldGenerations } from "./inference-hold-recovery.js";
-import type { InferenceHolds, InferenceHoldState } from "./inference-holds.js";
+import type { InferenceHoldRecord, InferenceHolds, InferenceHoldState } from "./inference-holds.js";
 
 import { existsSync, lstatSync, mkdirSync, readFileSync, statSync } from "../safe-fs.js";
 import { modelHostCalibrationLaunch, pinModelHostStartup } from "../server/modelhost.js";
@@ -959,6 +959,52 @@ function inferenceEngineGeneration(
     : undefined;
 }
 
+function unidentifiedInferenceHoldEvidence(
+  holdRows: readonly InferenceHoldRecord[],
+  generations: readonly GenerationRecord[],
+  routePid: number | undefined,
+  judge: (generation: GenerationRecord) => "alive" | "dead" | "unknown",
+): "unchanged" | "changed" | "gone" | undefined {
+  const identified = holdRows.flatMap((row) =>
+    row.generation === undefined ? [] : [row.generation],
+  );
+  const identifiedEvidence = evidenceForInferenceHoldGenerations(identified, routePid, judge);
+  const mixedIdentityIsStrictlyUnchanged =
+    identified.length === 0 || identifiedEvidence === "unchanged";
+  const created = holdRows.flatMap((row) =>
+    row.generation === undefined &&
+    row.createdAtMs !== undefined &&
+    Number.isFinite(row.createdAtMs)
+      ? [row.createdAtMs]
+      : [],
+  );
+  const unique = [
+    ...new Map(generations.map((generation) => [JSON.stringify(generation), generation])).values(),
+  ];
+  const verdicts = new Map<GenerationRecord, "alive" | "dead" | "unknown">(
+    unique.map((generation) => [generation, judge(generation)]),
+  );
+  if (mixedIdentityIsStrictlyUnchanged && created.length > 0) {
+    const earliest = Math.min(...created);
+    const current = unique.find(
+      (generation) =>
+        generation.pid === routePid &&
+        verdicts.get(generation) === "alive" &&
+        generation.startTimeMs !== undefined &&
+        Number.isFinite(generation.startTimeMs) &&
+        generation.startTimeMs <= earliest,
+    );
+    if (
+      current !== undefined &&
+      unique.every((generation) => generation === current || verdicts.get(generation) === "dead")
+    )
+      return "unchanged";
+  }
+  return unique.length > 0 && unique.every((generation) => verdicts.get(generation) === "dead")
+    ? "gone"
+    : "changed";
+}
+
 function inferenceHoldGenerationEvidence(
   opts: NodeManagedAdmissionOptions,
   resolved: ReturnType<typeof resolveEnv>,
@@ -975,11 +1021,14 @@ function inferenceHoldGenerationEvidence(
   }
   const rows = authority.snapshot().filter((row) => row.runtimeKey === workload);
   if (rows.length === 0) return undefined;
-  return evidenceForInferenceHoldGenerations(
-    rows.flatMap((row) => row.generations),
-    route?.pid,
-    (generation) => authority.judgeRecordedGeneration(generation),
-  );
+  const generations = rows.flatMap((row) => row.generations);
+  const judge = (generation: GenerationRecord): "alive" | "dead" | "unknown" =>
+    authority.judgeRecordedGeneration(generation);
+  const holdRows = opts.inferenceHolds?.recordedHolds?.(workload);
+  if (holdRows?.some((row) => row.generation === undefined) === true) {
+    return unidentifiedInferenceHoldEvidence(holdRows, generations, route?.pid, judge);
+  }
+  return evidenceForInferenceHoldGenerations(generations, route?.pid, judge);
 }
 
 function verifyManagedDesiredOwner(

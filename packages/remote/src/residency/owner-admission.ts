@@ -45,6 +45,9 @@ export type SelectOwnerTransport = (
 
 export type ExecutionFenceReason =
   | "deadline"
+  | "lease_revoked"
+  | "stopping"
+  | "engine_signal"
   | "read_error"
   | "dispatch_error"
   | "cancel_probe_failed"
@@ -78,6 +81,7 @@ interface ExecutionGroup {
   foregroundPorts: number[];
   backgroundPorts: number[];
   fence?: ExecutionFenceEvent;
+  settledHolds: Map<string, Set<string>>;
   executingWorkloads: Map<string, number>;
   unconfirmed: AbortController;
   stopping: AbortController;
@@ -102,6 +106,7 @@ export interface OwnerAdmissionRecoveryGroup {
   queued: number;
   executing: number;
   executingWorkloads: string[];
+  settledHolds: readonly { workload: string; holdId: string }[];
   autoUnfence?: { idleReads: number; intervalMs: number };
 }
 
@@ -201,17 +206,50 @@ function fence(group: ExecutionGroup, event: ExecutionFenceEvent): void {
 
 type CancelEngineBody = (closeBody: () => Promise<void>) => Promise<boolean | undefined>;
 
+type ClassifiedAbortSignal = {
+  signal: AbortSignal;
+  fenceReason: () => ExecutionFenceReason | undefined;
+};
+
+function compositeAbortSignal(
+  sources: readonly { signal: AbortSignal; reason: () => ExecutionFenceReason }[],
+): ClassifiedAbortSignal {
+  const controller = new AbortController();
+  let reason: ExecutionFenceReason | undefined;
+  const fire = (source: { signal: AbortSignal; reason: () => ExecutionFenceReason }): void => {
+    if (controller.signal.aborted) return;
+    reason = source.reason();
+    controller.abort(source.signal.reason);
+  };
+  for (const source of sources) {
+    if (source.signal.aborted) fire(source);
+    else {
+      source.signal.addEventListener(
+        "abort",
+        () => {
+          fire(source);
+        },
+        { once: true },
+      );
+    }
+  }
+  return {
+    signal: controller.signal,
+    fenceReason: () => (controller.signal.aborted ? reason : undefined),
+  };
+}
+
 /** A disconnected client must not make a still-running engine slot available. */
 function bindEngineBody(
   response: Response,
   dispatch: LocalEngineDispatch,
-  hard: AbortSignal,
+  hard: ClassifiedAbortSignal,
   finish: (confirmed: boolean, completion: EngineCompletion) => void,
   cancelEngine?: CancelEngineBody,
 ): Response {
   if (response.body === null) {
-    finish(!hard.aborted, {
-      reason: hard.aborted ? "deadline" : undefined,
+    finish(!hard.signal.aborted, {
+      reason: hard.signal.aborted ? (hard.fenceReason() ?? "deadline") : undefined,
       bytesReceived: 0,
     });
     return response;
@@ -230,7 +268,7 @@ function bindEngineBody(
     if (settled) return;
     settled = true;
     client.removeEventListener("abort", clientAbort);
-    hard.removeEventListener("abort", engineAbort);
+    hard.signal.removeEventListener("abort", engineAbort);
     finish(confirmed, { reason, bytesReceived });
   };
   const read = async (): Promise<void> => {
@@ -238,7 +276,10 @@ function bindEngineBody(
       const chunk = await reader.read();
       if (settled || aborting) return;
       if (chunk.done) {
-        settle(!hard.aborted, hard.aborted ? "deadline" : undefined);
+        settle(
+          !hard.signal.aborted,
+          hard.signal.aborted ? (hard.fenceReason() ?? "deadline") : undefined,
+        );
         if (!detached) output.close();
       } else {
         bytesReceived += chunk.value.byteLength;
@@ -286,8 +327,8 @@ function bindEngineBody(
     detach();
   };
   const engineAbort = (): void => {
-    if (!detached) output.error(hard.reason);
-    settle(false, "deadline");
+    if (!detached) output.error(hard.signal.reason);
+    settle(false, hard.fenceReason() ?? "deadline");
     void reader.cancel().catch(() => undefined);
   };
 
@@ -302,10 +343,10 @@ function bindEngineBody(
     cancel: detach,
   });
 
-  hard.addEventListener("abort", engineAbort, { once: true });
+  hard.signal.addEventListener("abort", engineAbort, { once: true });
   client.addEventListener("abort", clientAbort, { once: true });
   if (client.aborted) clientAbort();
-  if (hard.aborted) engineAbort();
+  if (hard.signal.aborted) engineAbort();
   return new Response(body, {
     status: response.status,
     statusText: response.statusText,
@@ -313,12 +354,14 @@ function bindEngineBody(
   });
 }
 
-function hardSignal(group: ExecutionGroup, dispatch: LocalEngineRequest): AbortSignal {
+function hardSignal(group: ExecutionGroup, dispatch: LocalEngineRequest): ClassifiedAbortSignal {
   const left = Math.min(2_147_483_647, Math.max(0, dispatch.deadlineMs - Date.now()));
-  return AbortSignal.any([
-    AbortSignal.timeout(left),
-    group.stopping.signal,
-    ...(dispatch.engineSignal === undefined ? [] : [dispatch.engineSignal]),
+  return compositeAbortSignal([
+    { signal: AbortSignal.timeout(left), reason: () => "deadline" },
+    { signal: group.stopping.signal, reason: () => "stopping" },
+    ...(dispatch.engineSignal === undefined
+      ? []
+      : [{ signal: dispatch.engineSignal, reason: () => "engine_signal" as const }]),
   ]);
 }
 
@@ -403,7 +446,7 @@ function selectOwnerDial(
 
 async function forwardEngineResponse(
   dispatch: LocalEngineDispatch,
-  hard: AbortSignal,
+  hard: ClassifiedAbortSignal,
   finish: (confirmed: boolean, completion: EngineCompletion) => void,
   transport: typeof fetch | undefined,
   body: string | undefined,
@@ -418,7 +461,7 @@ async function forwardEngineResponse(
     peerChat || (cancelDetachedStream && dispatch.pretokenizedCompletion === true)
       ? new AbortController()
       : undefined;
-  const signal = abort === undefined ? hard : AbortSignal.any([hard, abort.signal]);
+  const signal = abort === undefined ? hard.signal : AbortSignal.any([hard.signal, abort.signal]);
   const response = await dispatch.send(signal, body, transport);
   const isEventStream =
     response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ===
@@ -428,7 +471,7 @@ async function forwardEngineResponse(
       ? async (closeBody): Promise<boolean | undefined> =>
           await cancelLlamaCppStream(
             dispatch,
-            hard,
+            hard.signal,
             async (): Promise<void> => {
               abort.abort();
               await closeBody().catch(() => undefined);
@@ -443,7 +486,7 @@ async function forwardEngineResponse(
 async function forwardGranted(
   group: ExecutionGroup,
   dispatch: LocalEngineDispatch,
-  hard: AbortSignal,
+  hard: ClassifiedAbortSignal,
   release: Release,
   countedChat?: {
     count: CountChatInput;
@@ -453,7 +496,7 @@ async function forwardGranted(
   },
 ): Promise<Response> {
   const client = dispatch.clientSignal;
-  const refusal = validateDial(group, dispatch, hard, release);
+  const refusal = validateDial(group, dispatch, hard.signal, release);
   if (refusal !== undefined) return refusal;
   const acquired =
     dispatch.workload === undefined
@@ -481,7 +524,16 @@ async function forwardGranted(
       { status: 503 },
     );
   }
-  const engineSignal = lease === undefined ? hard : AbortSignal.any([hard, lease.signal]);
+  const engineSignal =
+    lease === undefined
+      ? hard
+      : compositeAbortSignal([
+          {
+            signal: hard.signal,
+            reason: (): ExecutionFenceReason => hard.fenceReason() ?? "deadline",
+          },
+          { signal: lease.signal, reason: (): ExecutionFenceReason => "lease_revoked" },
+        ]);
   const startedAtMs = Date.now();
   let executionSettled = false;
   if (dispatch.workload !== undefined) {
@@ -503,8 +555,14 @@ async function forwardGranted(
     }
     // Lifecycle drains must keep seeing the lease when only transport
     // cancellation has settled.
-    if (confirmed && (hold?.confirmCompletion() ?? true)) lease?.release();
+    const holdConfirmed = confirmed && (hold?.confirmCompletion() ?? true);
+    if (holdConfirmed) lease?.release();
     else {
+      if (lease !== undefined && hold !== undefined) {
+        const ids = group.settledHolds.get(lease.workload) ?? new Set<string>();
+        ids.add(hold.holdId);
+        group.settledHolds.set(lease.workload, ids);
+      }
       fence(group, {
         reason: confirmed ? "hold_not_confirmed" : (completion.reason ?? "dispatch_error"),
         ...(dispatch.workload === undefined ? {} : { workload: dispatch.workload }),
@@ -514,9 +572,15 @@ async function forwardGranted(
     }
     release();
   };
-  const transport = selectOwnerDial(group, dispatch, engineSignal, hold !== undefined, () => {
-    complete(true);
-  });
+  const transport = selectOwnerDial(
+    group,
+    dispatch,
+    engineSignal.signal,
+    hold !== undefined,
+    () => {
+      complete(true);
+    },
+  );
   if (transport instanceof Response) return transport;
 
   // Once the dial starts, the HTTP connection stays alive until terminal
@@ -530,9 +594,9 @@ async function forwardGranted(
   const work = (async (): Promise<Response> => {
     try {
       if (countedChat !== undefined) {
-        const result = await countedChat.count(engineSignal, countedChat.body, transport);
+        const result = await countedChat.count(engineSignal.signal, countedChat.body, transport);
         const inputTokens = await readChatInputTokens(result);
-        const changed = beforeDialRefusal(dispatch, engineSignal, group);
+        const changed = beforeDialRefusal(dispatch, engineSignal.signal, group);
         const issue =
           inputTokens === undefined
             ? "ContextUnverified"
@@ -545,9 +609,9 @@ async function forwardGranted(
             ? undefined
             : admissionErrorResponse(new RequestAdmissionError(issue, null, "engine-chat-count")));
         if (refusal !== undefined) {
-          const confirmed = !engineSignal.aborted;
+          const confirmed = !engineSignal.signal.aborted;
           complete(confirmed, {
-            reason: confirmed ? undefined : "deadline",
+            reason: confirmed ? undefined : (engineSignal.fenceReason() ?? "deadline"),
             bytesReceived: 0,
           });
           return refusal;
@@ -562,7 +626,12 @@ async function forwardGranted(
         hold !== undefined && group.cancelDetachedLlamaCppStreams,
       );
     } catch {
-      complete(false, { reason: "dispatch_error", bytesReceived: 0 });
+      complete(false, {
+        reason: engineSignal.signal.aborted
+          ? (engineSignal.fenceReason() ?? "deadline")
+          : "dispatch_error",
+        bytesReceived: 0,
+      });
       return fencedResponse();
     } finally {
       client.removeEventListener("abort", clientAbort);
@@ -789,6 +858,7 @@ export function createOwnerAdmission(
       ...(spec.autoUnfence === undefined ? {} : { autoUnfence: spec.autoUnfence }),
       foregroundPorts: [...spec.foregroundPorts],
       backgroundPorts: [...spec.backgroundPorts],
+      settledHolds: new Map<string, Set<string>>(),
       executingWorkloads: new Map<string, number>(),
       unconfirmed: new AbortController(),
       stopping: new AbortController(),
@@ -890,6 +960,9 @@ export function createOwnerAdmission(
           queued,
           executing,
           executingWorkloads: [...executionGroup.executingWorkloads.keys()],
+          settledHolds: [...executionGroup.settledHolds.entries()].flatMap(([workload, ids]) =>
+            [...ids].map((holdId) => ({ workload, holdId })),
+          ),
           ...(executionGroup.autoUnfence === undefined
             ? {}
             : { autoUnfence: { ...executionGroup.autoUnfence } }),

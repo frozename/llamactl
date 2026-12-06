@@ -10,13 +10,31 @@ import {
 
 export type InferenceHoldState = "clear" | "current" | "prior" | "unknown";
 
+export type InferenceHoldGenerationEvidence = "unchanged" | "changed" | "gone";
+
 export interface InferenceHoldReceipt {
+  holdId: string;
   confirmCompletion(): boolean;
+}
+
+export interface InferenceHoldRecord {
+  generation?: GenerationRecord | undefined;
+  createdAtMs?: number | undefined;
 }
 
 export interface InferenceHoldResolution {
   deleted: number;
   auditSeq: number;
+}
+
+export interface InferenceHoldResolutionInput {
+  currentIncarnationHoldIds?: readonly string[] | undefined;
+  verification?:
+    | {
+        engineGeneration: InferenceHoldGenerationEvidence;
+        idleReads: number;
+      }
+    | undefined;
 }
 
 export interface InferenceHolds {
@@ -27,7 +45,12 @@ export interface InferenceHolds {
   ): InferenceHoldReceipt | undefined;
   state(workload: string): InferenceHoldState;
   recordedGenerations?(workload: string): readonly GenerationRecord[] | undefined;
-  resolvePrior?(workload: string, reason: string): InferenceHoldResolution | undefined;
+  recordedHolds?(workload: string): readonly InferenceHoldRecord[] | undefined;
+  resolvePrior?(
+    workload: string,
+    reason: string,
+    input?: InferenceHoldResolutionInput,
+  ): InferenceHoldResolution | undefined;
   allClear?(group?: string): boolean;
 }
 
@@ -52,7 +75,8 @@ function upgradeSchema(db: Database): void {
         engine_start_time_ms INTEGER,
         engine_executable TEXT,
         engine_process_group_id INTEGER,
-        engine_process_group_scope TEXT
+        engine_process_group_scope TEXT,
+        created_at_ms INTEGER
       )
     `);
     db.run("CREATE INDEX idx_inference_holds_workload ON inference_holds (workload)");
@@ -82,6 +106,82 @@ function ensureHoldColumns(db: Database): void {
   }
   if (!columns.some((column) => column.name === "engine_process_group_scope")) {
     db.run("ALTER TABLE inference_holds ADD COLUMN engine_process_group_scope TEXT");
+  }
+  if (!columns.some((column) => column.name === "created_at_ms")) {
+    db.run("ALTER TABLE inference_holds ADD COLUMN created_at_ms INTEGER");
+  }
+}
+
+type HoldRow = {
+  hold_id: string;
+  incarnation: string;
+  engine_pid: number | null;
+  engine_birth_id: string | null;
+  engine_start_time_ms: number | null;
+  engine_executable: string | null;
+  engine_process_group_id: number | null;
+  engine_process_group_scope: string | null;
+  created_at_ms: number | null;
+};
+
+function rowGeneration(row: HoldRow): GenerationRecord | undefined {
+  if (
+    row.engine_pid === null ||
+    (row.engine_birth_id === null &&
+      row.engine_start_time_ms === null &&
+      row.engine_executable === null)
+  )
+    return undefined;
+  return {
+    pid: row.engine_pid,
+    ...(row.engine_birth_id === null ? {} : { birthId: row.engine_birth_id }),
+    ...(row.engine_start_time_ms === null ? {} : { startTimeMs: row.engine_start_time_ms }),
+    ...(row.engine_executable === null ? {} : { executable: row.engine_executable }),
+    ...(row.engine_process_group_id === null
+      ? {}
+      : { processGroupId: row.engine_process_group_id }),
+    ...(row.engine_process_group_scope === null
+      ? {}
+      : { processGroupScope: row.engine_process_group_scope }),
+  };
+}
+
+function readHoldRows(db: Database, workload: string): HoldRow[] {
+  return db
+    .query<HoldRow, [string]>(
+      `SELECT
+         hold_id, incarnation, engine_pid, engine_birth_id, engine_start_time_ms,
+         engine_executable, engine_process_group_id, engine_process_group_scope, created_at_ms
+       FROM inference_holds WHERE workload = ?`,
+    )
+    .all(workload);
+}
+
+function holdRecords(rows: readonly HoldRow[]): InferenceHoldRecord[] {
+  return rows.map((row) => {
+    const generation = rowGeneration(row);
+    return {
+      ...(generation === undefined ? {} : { generation }),
+      ...(row.created_at_ms === null ? {} : { createdAtMs: row.created_at_ms }),
+    };
+  });
+}
+
+function ensureAuditTable(db: Database): void {
+  db.run(`
+    CREATE TABLE IF NOT EXISTS inference_hold_audit (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      workload TEXT NOT NULL,
+      scope TEXT NOT NULL CHECK (scope IN ('prior')),
+      reason TEXT NOT NULL,
+      deleted INTEGER NOT NULL,
+      created_at_ms INTEGER NOT NULL,
+      detail TEXT
+    )
+  `);
+  const columns = db.query<{ name: string }, []>("PRAGMA table_info(inference_hold_audit)").all();
+  if (!columns.some((column) => column.name === "detail")) {
+    db.run("ALTER TABLE inference_hold_audit ADD COLUMN detail TEXT");
   }
 }
 
@@ -118,21 +218,13 @@ export function createDurableInferenceHolds(opts: {
       withJournal((db) => {
         db.query("SELECT hold_id FROM inference_holds LIMIT 0").all();
         ensureHoldColumns(db);
-        db.run(`
-          CREATE TABLE IF NOT EXISTS inference_hold_audit (
-            seq INTEGER PRIMARY KEY AUTOINCREMENT,
-            workload TEXT NOT NULL,
-            scope TEXT NOT NULL CHECK (scope IN ('prior')),
-            reason TEXT NOT NULL,
-            deleted INTEGER NOT NULL,
-            created_at_ms INTEGER NOT NULL
-          )
-        `);
+        ensureAuditTable(db);
         return true;
       }) === true,
     begin(workload, group, engineGeneration): InferenceHoldReceipt | undefined {
       if (workload.trim().length === 0) return undefined;
       const id = randomUUID();
+      const createdAtMs = Date.now();
       const inserted = withJournal((db) => {
         ensureHoldColumns(db);
         return (
@@ -140,9 +232,9 @@ export function createDurableInferenceHolds(opts: {
             `INSERT INTO inference_holds (
                hold_id, workload, incarnation, group_name, engine_pid, engine_birth_id,
                engine_start_time_ms, engine_executable, engine_process_group_id,
-               engine_process_group_scope
+               engine_process_group_scope, created_at_ms
              )
-             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
                SELECT 1 FROM inference_holds WHERE workload = ? AND incarnation != ?
              )`,
             [
@@ -156,6 +248,7 @@ export function createDurableInferenceHolds(opts: {
               engineGeneration?.executable ?? null,
               engineGeneration?.processGroupId ?? null,
               engineGeneration?.processGroupScope ?? null,
+              createdAtMs,
               workload,
               incarnation,
             ],
@@ -164,6 +257,7 @@ export function createDurableInferenceHolds(opts: {
       });
       if (inserted !== true) return undefined;
       return {
+        holdId: id,
         confirmCompletion: () =>
           withJournal(
             (db) =>
@@ -178,73 +272,58 @@ export function createDurableInferenceHolds(opts: {
       if (workload.trim().length === 0) return undefined;
       return withJournal((db) => {
         ensureHoldColumns(db);
-        const rows = db
-          .query<
-            {
-              engine_pid: number | null;
-              engine_birth_id: string | null;
-              engine_start_time_ms: number | null;
-              engine_executable: string | null;
-              engine_process_group_id: number | null;
-              engine_process_group_scope: string | null;
-            },
-            [string]
-          >(
-            `SELECT DISTINCT
-               engine_pid, engine_birth_id, engine_start_time_ms, engine_executable,
-               engine_process_group_id, engine_process_group_scope
-             FROM inference_holds WHERE workload = ?`,
-          )
-          .all(workload);
-        if (
-          rows.length === 0 ||
-          rows.some(
-            (row) =>
-              row.engine_pid === null ||
-              (row.engine_birth_id === null &&
-                row.engine_start_time_ms === null &&
-                row.engine_executable === null),
-          )
-        )
+        const records = holdRecords(readHoldRows(db, workload));
+        if (records.length === 0 || records.some((row) => row.generation === undefined)) {
           return undefined;
-        return rows.map((row) => ({
-          pid: row.engine_pid as number,
-          ...(row.engine_birth_id === null ? {} : { birthId: row.engine_birth_id }),
-          ...(row.engine_start_time_ms === null ? {} : { startTimeMs: row.engine_start_time_ms }),
-          ...(row.engine_executable === null ? {} : { executable: row.engine_executable }),
-          ...(row.engine_process_group_id === null
-            ? {}
-            : { processGroupId: row.engine_process_group_id }),
-          ...(row.engine_process_group_scope === null
-            ? {}
-            : { processGroupScope: row.engine_process_group_scope }),
-        }));
+        }
+        return [
+          ...new Map(
+            records.map((row) => [JSON.stringify(row.generation), row.generation]),
+          ).values(),
+        ].filter((generation): generation is GenerationRecord => generation !== undefined);
       });
     },
-    resolvePrior(workload, reason): InferenceHoldResolution | undefined {
-      if (workload.trim().length === 0 || reason.trim().length === 0) return undefined;
+    recordedHolds(workload): readonly InferenceHoldRecord[] | undefined {
+      if (workload.trim().length === 0) return undefined;
       return withJournal((db) => {
         ensureHoldColumns(db);
-        db.run(`
-          CREATE TABLE IF NOT EXISTS inference_hold_audit (
-            seq INTEGER PRIMARY KEY AUTOINCREMENT,
-            workload TEXT NOT NULL,
-            scope TEXT NOT NULL CHECK (scope IN ('prior')),
-            reason TEXT NOT NULL,
-            deleted INTEGER NOT NULL,
-            created_at_ms INTEGER NOT NULL
-          )
-        `);
+        const rows = readHoldRows(db, workload);
+        return rows.length === 0 ? undefined : holdRecords(rows);
+      });
+    },
+    resolvePrior(workload, reason, input): InferenceHoldResolution | undefined {
+      if (workload.trim().length === 0 || reason.trim().length === 0) return undefined;
+      const settledCurrent = new Set(
+        (input?.currentIncarnationHoldIds ?? []).filter((id) => id.length > 0),
+      );
+      return withJournal((db) => {
+        ensureHoldColumns(db);
+        ensureAuditTable(db);
         let resolution: InferenceHoldResolution | undefined;
         db.transaction(() => {
-          const deleted = db.run(
-            "DELETE FROM inference_holds WHERE workload = ? AND incarnation != ?",
-            [workload, incarnation],
-          ).changes;
+          const rows = readHoldRows(db, workload).filter(
+            (row) => row.incarnation !== incarnation || settledCurrent.has(row.hold_id),
+          );
+          let deleted = 0;
+          for (const row of rows) {
+            deleted += db.run("DELETE FROM inference_holds WHERE hold_id = ?", [
+              row.hold_id,
+            ]).changes;
+          }
+          const detail = JSON.stringify({
+            deletedRows: rows.map((row) => ({
+              hold_id: row.hold_id,
+              incarnation: row.incarnation,
+              engine_pid: row.engine_pid,
+              birth_id: row.engine_birth_id,
+              start_time: row.engine_start_time_ms,
+            })),
+            verification: input?.verification ?? null,
+          });
           db.run(
-            `INSERT INTO inference_hold_audit (workload, scope, reason, deleted, created_at_ms)
-             VALUES (?, 'prior', ?, ?, ?)`,
-            [workload, reason, deleted, Date.now()],
+            `INSERT INTO inference_hold_audit (workload, scope, reason, deleted, created_at_ms, detail)
+             VALUES (?, 'prior', ?, ?, ?, ?)`,
+            [workload, reason, deleted, Date.now(), detail],
           );
           const row = db.query<{ seq: number }, []>("SELECT last_insert_rowid() AS seq").get();
           resolution = { deleted, auditSeq: row?.seq ?? 0 };

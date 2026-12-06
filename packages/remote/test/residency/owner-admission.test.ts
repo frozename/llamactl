@@ -11,7 +11,16 @@ import {
 } from "@llamactl/core/residency/leases";
 import { expect, test } from "bun:test";
 
-import type { InferenceHoldReceipt } from "../../src/residency/inference-holds.js";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  createDurableInferenceHolds,
+  type InferenceHoldReceipt,
+  type InferenceHolds,
+} from "../../src/residency/inference-holds.js";
 import {
   createInferenceHoldRecovery,
   evidenceForInferenceHoldGenerations,
@@ -22,6 +31,7 @@ import { currentWorkerRpcHost } from "../../src/inference/procedures.js";
 import { createOmlxOwnerFetch } from "../../src/residency/omlx-owner-http.js";
 import { router } from "../../src/router.js";
 import { createOwnerAdmission } from "../../src/residency/owner-admission.js";
+import { openResidencyOperationStore } from "../../src/residency/store.js";
 import { startAgentServer } from "../../src/server/serve.js";
 
 const group = (
@@ -434,6 +444,7 @@ test.each([1, 2])(
         selectEngineTransport: () => transport,
         inferenceHolds: {
           begin: () => ({
+            holdId: "hold-detached-slots",
             confirmCompletion(): boolean {
               confirmed.resolve(true);
               return true;
@@ -503,6 +514,7 @@ test("an unconfirmed engine abort blocks unload through and after reader cancell
     inferenceHolds: {
       begin(): InferenceHoldReceipt {
         return {
+          holdId: "hold-abort",
           confirmCompletion: (): boolean => {
             settlements++;
             return true;
@@ -543,11 +555,80 @@ test("an unconfirmed engine abort blocks unload through and after reader cancell
     await Bun.sleep(0);
     expect(leases.commitUnload(drain.token)).toMatchObject({ ok: false, reason: "LeasesActive" });
     expect(gate.snapshot()).toMatchObject([
-      { executing: 0, fenced: true, fenceReason: "deadline", fenceWorkload: "granite" },
+      { executing: 0, fenced: true, fenceReason: "engine_signal", fenceWorkload: "granite" },
     ]);
     expect(settlements).toBe(0);
   } finally {
     cancelFinished.resolve(undefined);
+    gate.stop();
+    setResidencyLeaseRegistry(previous);
+  }
+});
+
+test("owner admission classifies a real dispatch deadline abort", async () => {
+  const gate = createOwnerAdmission([group(18200, 18210)]);
+  const held = heldResponse();
+  try {
+    const response = await gate.forward(
+      dispatch(18210, () => Promise.resolve(held.response), {
+        workload: "granite",
+        deadlineMs: Date.now() + 20,
+      }),
+    );
+    expect(response?.status).toBe(200);
+    await response!.text().catch(() => undefined);
+    for (let i = 0; i < 50 && gate.snapshot()[0]?.fenceReason === undefined; i++) {
+      await Bun.sleep(1);
+    }
+    expect(gate.snapshot()).toMatchObject([
+      { executing: 0, fenced: true, fenceReason: "deadline", fenceWorkload: "granite" },
+    ]);
+  } finally {
+    gate.stop();
+  }
+});
+
+test("owner admission classifies a group stop abort", async () => {
+  const gate = createOwnerAdmission([group(18200, 18210)]);
+  const held = heldResponse();
+  const response = await gate.forward(
+    dispatch(18210, () => Promise.resolve(held.response), { workload: "granite" }),
+  );
+  expect(response?.status).toBe(200);
+  const reading = response!.text().catch(() => undefined);
+  gate.stop();
+  await reading;
+  expect(gate.snapshot()).toMatchObject([
+    { executing: 0, fenced: true, fenceReason: "stopping", fenceWorkload: "granite" },
+  ]);
+});
+
+test("owner admission classifies a lease revocation abort", async () => {
+  const previous = getResidencyLeaseRegistry();
+  const leases = createResidencyLeases();
+  setResidencyLeaseRegistry(leases);
+  const gate = createOwnerAdmission([group(18200, 18210)]);
+  const held = heldResponse();
+  try {
+    const response = await gate.forward(
+      dispatch(18210, () => Promise.resolve(held.response), { workload: "granite" }),
+    );
+    expect(response?.status).toBe(200);
+    const reading = response!.text().catch(() => undefined);
+    const drain = leases.beginDrain("granite");
+    if (!drain.ok) throw new Error("fixture drain refused");
+    expect(leases.commitUnload(drain.token, { force: true, reason: "test" })).toMatchObject({
+      ok: true,
+      revoked: ["granite#1"],
+    });
+    await reading;
+    for (let i = 0; i < 50 && gate.snapshot()[0]?.fenceReason === undefined; i++) {
+      await Bun.sleep(1);
+    }
+    expect(gate.snapshot()).toMatchObject([
+      { executing: 0, fenced: true, fenceReason: "lease_revoked", fenceWorkload: "granite" },
+    ]);
+  } finally {
     gate.stop();
     setResidencyLeaseRegistry(previous);
   }
@@ -600,6 +681,7 @@ test("owner admission settles a durable hold only when the engine outcome is con
       begin(workload: string): InferenceHoldReceipt {
         events.push("hold:" + workload);
         return {
+          holdId: "hold-settle",
           confirmCompletion: (): boolean => {
             events.push("settle");
             return canSettle;
@@ -643,6 +725,7 @@ test("owner admission rechecks target ownership after recording a durable hold",
       begin(): InferenceHoldReceipt {
         ownsTarget = false;
         return {
+          holdId: "hold-ownership",
           confirmCompletion: (): boolean => {
             settled = true;
             return true;
@@ -883,6 +966,7 @@ test("a private transport selected after client cancellation never reaches the d
     inferenceHolds: {
       begin(): InferenceHoldReceipt {
         return {
+          holdId: "hold-private-transport",
           confirmCompletion(): boolean {
             settlements++;
             return true;
@@ -973,7 +1057,7 @@ function recoveryHolds(): RecoveryTestHolds {
   const calls: [string, string][] = [];
   return {
     resolveCalls: calls,
-    begin: () => ({ confirmCompletion: () => false }),
+    begin: () => ({ holdId: "hold-recovery", confirmCompletion: () => false }),
     state: () => "prior",
     recordedGenerations: () => [{ pid: 4242, birthId: "darwin:1:0" }],
     resolvePrior(workload, reason) {
@@ -984,10 +1068,30 @@ function recoveryHolds(): RecoveryTestHolds {
   };
 }
 
-async function fenceOwner(owner: ReturnType<typeof createOwnerAdmission>): Promise<void> {
+function durableHoldsFixture(): {
+  path: string;
+  holds: InferenceHolds;
+  cleanup: () => void;
+} {
+  const directory = mkdtempSync(join(tmpdir(), "llamactl-owner-inference-holds-"));
+  const path = join(directory, "transition.db");
+  openResidencyOperationStore({ path }).close();
+  return {
+    path,
+    holds: createDurableInferenceHolds({ path, verifyJournal: () => undefined }),
+    cleanup: () => {
+      rmSync(directory, { recursive: true, force: true });
+    },
+  };
+}
+
+async function fenceOwner(
+  owner: ReturnType<typeof createOwnerAdmission>,
+  port = 18200,
+): Promise<void> {
   const response = await owner.forward(
     dispatch(
-      18200,
+      port,
       () => {
         throw new Error("dial failed");
       },
@@ -1079,6 +1183,181 @@ test("verified idle slots resolve a prior inference hold and unfence the group",
     expect(owner.snapshot()).toMatchObject([{ fenced: false }]);
   } finally {
     owner.stop();
+  }
+});
+
+test("manual resolution deletes a settled current-incarnation hold and clears its fence", async () => {
+  const previous = getResidencyLeaseRegistry();
+  const leases = createResidencyLeases();
+  setResidencyLeaseRegistry(leases);
+  const fixture = durableHoldsFixture();
+  const generation = { pid: 4242, birthId: "darwin:1:0", startTimeMs: 1_700_000_000_000 };
+  const owner = createOwnerAdmission([group(18200, 18210)], {
+    inferenceHolds: fixture.holds,
+    readInferenceEngineGeneration: (workload) => (workload === "granite" ? generation : undefined),
+  });
+  const recovery = createInferenceHoldRecovery(
+    fixture.holds,
+    owner,
+    { inspectInferenceHoldGeneration: () => "unchanged" },
+    {
+      readSlots: () => Promise.resolve([{ id: 0, isProcessing: false }]),
+      sleep: () => Promise.resolve(),
+    },
+  );
+  try {
+    const held = heldResponse();
+    const response = await owner.forward(
+      dispatch(18200, () => Promise.resolve(held.response), {
+        workload: "granite",
+        deadlineMs: Date.now() + 20,
+      }),
+    );
+    expect(response?.status).toBe(200);
+    await response!.text().catch(() => undefined);
+    for (let i = 0; i < 50 && owner.snapshot()[0]?.fenced !== true; i++) await Bun.sleep(1);
+    expect(owner.snapshot()).toMatchObject([
+      { executing: 0, fenced: true, fenceReason: "deadline", fenceWorkload: "granite" },
+    ]);
+    expect(fixture.holds.state("granite")).toBe("current");
+
+    const resolved = await recovery.resolve({
+      workload: "granite",
+      reason: "operator verified idle",
+      endpointPort: 18200,
+    });
+    expect(resolved).toMatchObject({
+      ok: true,
+      outcome: "resolved",
+      holdsDeleted: 1,
+      fenceCleared: true,
+      verification: { idleReads: 3, engineGeneration: "unchanged" },
+    });
+    expect(fixture.holds.state("granite")).toBe("clear");
+    expect(owner.snapshot()).toMatchObject([{ fenced: false }]);
+
+    const db = new Database(fixture.path, { readonly: true });
+    try {
+      const audit = db
+        .query<
+          { detail: string | null },
+          []
+        >("SELECT detail FROM inference_hold_audit ORDER BY seq DESC LIMIT 1")
+        .get();
+      expect(audit?.detail).toBeString();
+      const detail = JSON.parse(audit!.detail!) as {
+        deletedRows: Record<string, unknown>[];
+        verification: Record<string, unknown>;
+      };
+      expect(detail.verification).toEqual({ engineGeneration: "unchanged", idleReads: 3 });
+      expect(detail.deletedRows).toHaveLength(1);
+      expect(detail.deletedRows[0]).toMatchObject({
+        engine_pid: 4242,
+        birth_id: "darwin:1:0",
+        start_time: 1_700_000_000_000,
+      });
+      expect(detail.deletedRows[0]?.["hold_id"]).toBeString();
+      expect(detail.deletedRows[0]?.["incarnation"]).toBeString();
+    } finally {
+      db.close();
+    }
+  } finally {
+    owner.stop();
+    fixture.cleanup();
+    setResidencyLeaseRegistry(previous);
+  }
+});
+
+test("manual resolution refuses while the current hold execution is in flight", async () => {
+  const previous = getResidencyLeaseRegistry();
+  const leases = createResidencyLeases();
+  setResidencyLeaseRegistry(leases);
+  const fixture = durableHoldsFixture();
+  const owner = createOwnerAdmission([group(18200, 18210)], {
+    inferenceHolds: fixture.holds,
+  });
+  const recovery = createInferenceHoldRecovery(
+    fixture.holds,
+    owner,
+    { inspectInferenceHoldGeneration: () => "unchanged" },
+    {
+      readSlots: () => Promise.resolve([{ id: 0, isProcessing: false }]),
+      sleep: () => Promise.resolve(),
+    },
+  );
+  try {
+    const held = heldResponse();
+    const response = await owner.forward(
+      dispatch(18200, () => Promise.resolve(held.response), { workload: "granite" }),
+    );
+    expect(response?.status).toBe(200);
+    expect(fixture.holds.state("granite")).toBe("current");
+
+    const resolved = await recovery.resolve({
+      workload: "granite",
+      reason: "operator verified idle",
+      endpointPort: 18200,
+    });
+    expect(resolved).toMatchObject({
+      ok: false,
+      outcome: "refused",
+      refusal: { reason: "execution_in_flight" },
+    });
+    expect(fixture.holds.state("granite")).toBe("current");
+
+    held.end();
+    await response!.text();
+    for (let i = 0; i < 50 && fixture.holds.state("granite") !== "clear"; i++) {
+      await Bun.sleep(1);
+    }
+    expect(fixture.holds.state("granite")).toBe("clear");
+  } finally {
+    owner.stop();
+    fixture.cleanup();
+    setResidencyLeaseRegistry(previous);
+  }
+});
+
+test("manual resolution reports not_cleared when another hold keeps the group fenced", async () => {
+  const previous = getResidencyLeaseRegistry();
+  const leases = createResidencyLeases();
+  setResidencyLeaseRegistry(leases);
+  const fixture = durableHoldsFixture();
+  const owner = createOwnerAdmission([group(18200, 18210)], {
+    inferenceHolds: fixture.holds,
+  });
+  const recovery = createInferenceHoldRecovery(
+    fixture.holds,
+    owner,
+    { inspectInferenceHoldGeneration: () => "unchanged" },
+    {
+      readSlots: () => Promise.resolve([{ id: 0, isProcessing: false }]),
+      sleep: () => Promise.resolve(),
+    },
+  );
+  try {
+    await fenceOwner(owner);
+    expect(fixture.holds.state("granite")).toBe("current");
+    expect(fixture.holds.begin("kapitsa", "metal")).toBeDefined();
+
+    const resolved = await recovery.resolve({
+      workload: "granite",
+      reason: "operator verified idle",
+      endpointPort: 18200,
+    });
+    expect(resolved).toMatchObject({
+      ok: false,
+      outcome: "not_cleared",
+      holdsDeleted: 1,
+      fenceCleared: false,
+    });
+    expect(fixture.holds.state("granite")).toBe("clear");
+    expect(fixture.holds.state("kapitsa")).toBe("current");
+    expect(owner.snapshot()).toMatchObject([{ fenced: true }]);
+  } finally {
+    owner.stop();
+    fixture.cleanup();
+    setResidencyLeaseRegistry(previous);
   }
 });
 
@@ -1300,11 +1579,55 @@ test("automatic unfence verifies every workload implicated in the group fence", 
   }
 });
 
-test("inference-hold recovery probes reachability without requiring llama.cpp slots on other engines", async () => {
+test("automatic unfence leaves an engine without verifiable slot state fenced", async () => {
+  const listener = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => new Response("ok"),
+  });
+  const port = listener.port!;
+  const holds = recoveryHolds();
+  let recovery!: ReturnType<typeof createInferenceHoldRecovery>;
+  const owner = createOwnerAdmission(
+    [{ ...group(port, port + 1), autoUnfence: { idleReads: 1, intervalMs: 1 } }],
+    {
+      onFenced: (groupName, workload) => {
+        void recovery?.handleFenced(groupName, workload);
+      },
+    },
+  );
+  let slotReads = 0;
+  recovery = createInferenceHoldRecovery(
+    holds,
+    owner,
+    {
+      inspectInferenceHoldGeneration: () => "unchanged",
+      readManagedEndpoint: () => ({ host: "127.0.0.1", port, engine: "omlx" }),
+    },
+    {
+      readSlots: () => {
+        slotReads++;
+        return Promise.resolve([{ id: 0, isProcessing: false }]);
+      },
+      sleep: () => Promise.resolve(),
+    },
+  );
+  try {
+    await fenceOwner(owner, port);
+    await Bun.sleep(20);
+    expect(owner.snapshot()).toMatchObject([{ fenced: true }]);
+    expect(slotReads).toBe(0);
+    expect(holds.resolveCalls).toEqual([]);
+  } finally {
+    owner.stop();
+    await listener.stop(true);
+  }
+});
+
+test("inference-hold recovery refuses an engine without verifiable slot state", async () => {
   const holds = recoveryHolds();
   const owner = createOwnerAdmission([group(18200, 18210)]);
   let slotReads = 0;
-  let probes = 0;
   const recovery = createInferenceHoldRecovery(
     holds,
     owner,
@@ -1317,10 +1640,6 @@ test("inference-hold recovery probes reachability without requiring llama.cpp sl
         slotReads++;
         return Promise.resolve([{ id: 0, isProcessing: false }]);
       },
-      probeEndpoint: () => {
-        probes++;
-        return Promise.resolve(true);
-      },
       sleep: () => Promise.resolve(),
     },
   );
@@ -1331,12 +1650,14 @@ test("inference-hold recovery probes reachability without requiring llama.cpp sl
       reason: "operator verified idle",
     });
     expect(resolved).toMatchObject({
-      ok: true,
-      outcome: "resolved",
-      fenceCleared: true,
-      verification: { idleReads: 0 },
+      ok: false,
+      outcome: "refused",
+      fenceCleared: false,
+      refusal: { reason: "idle_unverifiable" },
     });
-    expect({ slotReads, probes }).toEqual({ slotReads: 0, probes: 1 });
+    expect(slotReads).toBe(0);
+    expect(holds.resolveCalls).toEqual([]);
+    expect(owner.snapshot()).toMatchObject([{ fenced: true }]);
   } finally {
     owner.stop();
   }

@@ -137,6 +137,34 @@ test("residency resolve-inference-hold prints a verification refusal and exits n
   expect(stderr).toContain("EngineSlotBusy: slot 0 is still processing");
 });
 
+test("residency resolve-inference-hold reports an uncleared fence and exits nonzero", async () => {
+  const residency = await loadResidency();
+  const payload = {
+    ok: false,
+    outcome: "not_cleared",
+    workload: "gufo",
+    group: "metal",
+    holdsDeleted: 1,
+    fenceCleared: false,
+    error: "the execution group fence remains active",
+  };
+  const calls: string[] = [];
+  const inputs: unknown[] = [];
+  const rec = recordingClient(calls, inputs, payload);
+
+  const { result, stdout, stderr } = await withCapturedIo(() =>
+    residency.runResidency(
+      ["resolve-inference-hold", "gufo", "--reason", "verified idle", "--yes", "--node", "z13"],
+      rec.deps,
+    ),
+  );
+
+  expect(result).toBe(1);
+  expect(stdout).toBe("");
+  expect(stderr).toContain("not_cleared");
+  expect(stderr).toContain("the execution group fence remains active");
+});
+
 test("residency resolve-inference-hold refuses locally without --yes", async () => {
   const residency = await loadResidency();
   const calls: string[] = [];
