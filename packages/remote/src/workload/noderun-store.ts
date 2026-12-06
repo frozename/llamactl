@@ -165,6 +165,11 @@ export function shadowedNodeRunWarning(s: ShadowedNodeRunFile): string {
   return `NodeRun file '${s.file}' sets metadata.name '${s.name}', which '${s.shadowedBy}' already provides: admission, the residency planner, ranking and the controller read one NodeRun per metadata.name, so this file's spec.budget, spec.residency and spec.infra are ignored; merge it into '${s.shadowedBy}' and delete it`;
 }
 
+/** Part of #519 */
+export function invalidNodeRunWarning(entry: InvalidNodeRunFile): string {
+  return `NodeRun file '${entry.file}' (metadata.name '${entry.name ?? "?"}', spec.node '${entry.node ?? "?"}') failed validation: ${entry.error}. Its declared budget and residency policy are unavailable. Fix the file and re-apply it with llamactl apply -f`;
+}
+
 /**
  * Returns the NodeRun whose metadata.name matches `name` (Part of #519).
  * This is the by-name selection the residency knobs (router nodeRunResidency /

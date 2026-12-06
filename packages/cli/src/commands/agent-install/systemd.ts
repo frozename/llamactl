@@ -4,10 +4,12 @@ import { dirname, join } from "node:path";
 import {
   DEFAULT_UNITS,
   expandSpecifiers,
+  isIgnoredUnitLine,
   parseEnvFile,
   parseEnvironmentAssignments,
   parseSystemctlShow,
   readCgroupProcs,
+  unitFileLogicalLines,
 } from "../update/services.js";
 import {
   type BinarySource,
@@ -641,10 +643,6 @@ interface DropInServiceSettings {
   environmentFileValues: string[];
 }
 
-function isIgnoredUnitLine(line: string): boolean {
-  return line === "" || line.startsWith("#") || line.startsWith(";");
-}
-
 /** systemd.syntax(7): whitespace immediately before or after the "=" is ignored. */
 function splitUnitAssignment(line: string): { key: string; value: string } | null {
   const eq = line.indexOf("=");
@@ -659,36 +657,10 @@ function addDropInServiceSetting(settings: DropInServiceSettings, line: string):
   if (assignment.key === "EnvironmentFile") settings.environmentFileValues.push(assignment.value);
 }
 
-function endsWithContinuation(line: string): boolean {
-  let slashes = 0;
-  while (line.charAt(line.length - 1 - slashes) === "\\") slashes += 1;
-  return slashes % 2 === 1;
-}
-
-// systemd.syntax(7): a line ending in an odd number of backslashes continues on the next
-// physical line, and comment lines drop out even mid-continuation (#806).
-function dropInLogicalLines(text: string): string[] {
-  const lines: string[] = [];
-  let pending = "";
-  for (const raw of text.split("\n")) {
-    const physical = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-    const trimmed = physical.trim();
-    if (trimmed !== "" && isIgnoredUnitLine(trimmed)) continue;
-    if (endsWithContinuation(physical)) {
-      pending += `${physical.slice(0, -1)} `;
-      continue;
-    }
-    lines.push(pending + physical);
-    pending = "";
-  }
-  if (pending !== "") lines.push(pending);
-  return lines;
-}
-
 function parseDropInServiceSettings(text: string): DropInServiceSettings {
   const settings: DropInServiceSettings = { environmentValues: [], environmentFileValues: [] };
   let inService = false;
-  for (const raw of dropInLogicalLines(text)) {
+  for (const raw of unitFileLogicalLines(text)) {
     const line = raw.trim();
     if (isIgnoredUnitLine(line)) continue;
     if (/^\[[^\]]+\]$/.test(line)) {
