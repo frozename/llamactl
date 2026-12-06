@@ -310,7 +310,8 @@ function requireString(obj: Record<string, unknown>, key: string): string {
  * only; it never changes resolution. Parity targets: MCP `promotions.list`
  * (#1057), `bench.history` (#1064), `catalog.promote`/`catalog.promoteDelete`
  * (#1107), `workload.list` (#1081), `catalog.list` (#1133) and MCP
- * `server.status` (#1266) and MCP `workload.apply` dry-run (#1276).
+ * `server.status` (#1266), MCP `workload.apply` dry-run (#1276) and MCP
+ * `composite.apply` dry-run (#1404).
  */
 function stageFlag(
   stages: ReadonlyMap<string, string>,
@@ -360,6 +361,65 @@ function workloadApplyDryRunFlag(yaml: string): {
   const rel = dryRunManifestRel(yaml);
   if (rel === undefined) return {};
   return stageFlag(workloadRuntime.catalogQualificationStages(envMod.resolveEnv()), rel);
+}
+
+/**
+ * Part of #518: the qualificationStage rows for a composite.apply dry-run
+ * preview, mirroring MCP compositeWorkloadQualificationStages (#1404) and the
+ * `llamactl composite apply --dry-run` flag (#1339). Walks the returned
+ * manifest's `spec.workloads` in manifest order and flags every workload
+ * whose target is a rel at stage `experimental` or `degraded`; `name` is the
+ * workload's `spec.node`, mirroring `workloadRefName` in
+ * packages/remote/src/composite/schema.ts. Alias targets and other stages
+ * add nothing, and a missing or malformed manifest yields `[]` without
+ * resolving env. Signal only.
+ */
+function compositeDryRunRelTargets(result: unknown): { name: string; rel: string }[] {
+  const manifest = asRecord(asRecord(result)?.["manifest"]);
+  const spec = manifest === null ? null : asRecord(manifest["spec"]);
+  const workloads = spec === null ? undefined : spec["workloads"];
+  if (!Array.isArray(workloads)) return [];
+  const targets: { name: string; rel: string }[] = [];
+  for (const entry of workloads) {
+    const workload = asRecord(entry);
+    const target = workload === null ? null : asRecord(workload["target"]);
+    const node = workload?.["node"];
+    if (target?.["kind"] !== "rel" || typeof node !== "string") continue;
+    const value = target["value"];
+    if (typeof value === "string") targets.push({ name: node, rel: value });
+  }
+  return targets;
+}
+
+function compositeDryRunQualificationStages(
+  result: unknown,
+): { name: string; rel: string; qualificationStage: "experimental" | "degraded" }[] {
+  const targets = compositeDryRunRelTargets(result);
+  if (targets.length === 0) return [];
+  const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+  const flags: { name: string; rel: string; qualificationStage: "experimental" | "degraded" }[] =
+    [];
+  for (const { name, rel } of targets) {
+    const flag = stageFlag(stages, rel);
+    if (flag.qualificationStage !== undefined) {
+      flags.push({ name, rel, qualificationStage: flag.qualificationStage });
+    }
+  }
+  return flags;
+}
+
+async function runCompositeApply(
+  caller: Caller,
+  args: Record<string, unknown>,
+  dryRun: boolean,
+): Promise<unknown> {
+  const result = await caller.compositeApply({
+    manifestYaml: requireString(args, "manifestYaml"),
+    dryRun,
+  });
+  if (!dryRun || asRecord(result)?.["dryRun"] !== true) return result;
+  const flags = compositeDryRunQualificationStages(result);
+  return flags.length === 0 ? result : { ...result, workloadQualificationStages: flags };
 }
 
 function buildBenchHistoryInput(args: Record<string, unknown>): { rel?: string; limit?: number } {
@@ -631,11 +691,10 @@ async function executeMutationDryRunTool(
       // The composite procedure supports dry-run natively (it
       // returns `{ dryRun: true, manifest, order, impliedEdges }`)
       // so we just forward the flag — no synthesized preview at
-      // this layer.
-      return await caller.compositeApply({
-        manifestYaml: requireString(args, "manifestYaml"),
-        dryRun,
-      });
+      // this layer. Part of #518: the dry-run result is also
+      // annotated with workloadQualificationStages — see
+      // compositeDryRunQualificationStages.
+      return await runCompositeApply(caller, args, dryRun);
     case "llamactl.rag.pipeline.apply": {
       // Apply is idempotent — writing the spec.yaml is safe. Dry
       // run only parses + validates without touching disk.
