@@ -43,9 +43,9 @@ afterEach(() => {
 
 describe("fence rules", () => {
   test("a complete fence wins over braces in the surrounding prose", () => {
-    expect(extractJsonPayload('prose {"decoy": 1} ```json\n{"kept": 2}\n``` tail')).toEqual({
-      kept: 2,
-    });
+    // The fence holds no braces, so {"decoy": 1} is the brace slice and
+    // parses on its own; only fence-first ordering yields [1].
+    expect(extractJsonPayload('prose {"decoy": 1} ```json\n[1]\n``` tail')).toEqual([1]);
   });
 
   test("strips the json fence prefix case-insensitively and accepts a bare fence", () => {
@@ -54,7 +54,9 @@ describe("fence rules", () => {
   });
 
   test("a malformed fence never falls back to prose braces", () => {
-    expect(extractJsonPayload('prose {"decoy": 1} ```json\n{oops}\n```')).toBeNull();
+    // The fence holds no braces, so a brace-slice fallback would parse
+    // {"decoy": 1}; null proves the bad fence ends the search.
+    expect(extractJsonPayload('prose {"decoy": 1} ```json\nnot json\n```')).toBeNull();
   });
 
   test("an unterminated fence falls back to the brace slice", () => {
@@ -156,6 +158,10 @@ describe("schema rules", () => {
     expect(validateJsonAgainstSchema(null, obj)).toBe(false);
     expect(validateJsonAgainstSchema([], obj)).toBe(false);
     expect(validateJsonAgainstSchema({ a: 1 }, obj)).toBe(true);
+    // With no required keys, only the array guard rejects [].
+    const bare: JsonSchema = { type: "object" };
+    expect(validateJsonAgainstSchema([], bare)).toBe(false);
+    expect(validateJsonAgainstSchema({}, bare)).toBe(true);
   });
 });
 
