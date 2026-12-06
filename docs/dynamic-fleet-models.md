@@ -665,6 +665,28 @@ The structured key format remains available for reports consumed by
 operators and callers supplying their own verified key resolver. The
 `admit measure` RSS cache remains separate.
 
+### Arguments, output and refusals of admit calibrate and calibration-key
+
+Part of #522. `llamactl admit` with no arguments prints its usage on stdout and exits 2; `-h` or `--help` prints it and exits 0. The usage lists `admit calibrate` and `admit calibration-key` (`packages/cli/src/commands/admit.ts`).
+
+`llamactl admit calibrate <local-evidence.json>` takes exactly one argument. When that argument is `-h` or `--help` it prints its usage on stdout and exits 0; no argument, or more than one, prints the same usage on stderr and exits 2. An unreadable file or invalid JSON prints `admit calibrate: unable to read evidence (<error>)` and exits 2. A report that fails the schema prints `admit calibrate: invalid evidence (<details>)` and exits 2. The schema is strict at every level, so an unknown field in the report, `key`, `samples`, a sample or `options` is refused. The key is either the structured key or `{ managedLaunchDigest }` with 64 lowercase hex characters (`packages/cli/src/commands/admit-calibrate.ts`).
+
+A refusal prints `admit calibrate: <reason>` and exits 1 (`packages/core/src/resources/memory.ts`, `packages/fleet-supervisor/src/measured-memory.ts`). The four reasons:
+
+`invalid-key`: a blank (after trimming) `artifactRevision`, `engine`, `engineBuild` or `kvType`; a `draft` speculative mode with a blank `artifactRevision`; a non-positive or non-integer `ctx`, `prefillBatch` or `concurrency`; or a malformed digest.
+
+`invalid-input`: any of these. `minSamples` is not a safe integer of at least 1, or `overheadFraction` is not finite and >= 0. Any `ok` sample with a non-blank `source` has a negative or non-finite `processBytes`, `processDeviceBytes`, `sharedDeviceBytes` or `observedAtMs`; this check covers every such sample, including one that would otherwise be skipped for null `processBytes`. An explicit `disjoint` or `included` sample has null `processBytes`. An `included` sample's device bytes exceed `processBytes`. A disjoint sample's `processBytes` plus `processDeviceBytes` is not finite. The envelope (peak plus overhead) is not finite. A usable `ok` sample lacks an epoch-ms `observedAtMs` or carries a future one.
+
+`unknown-device`: a usable sample declares `unknown` accounting, or a disjoint sample (including a sample that omits `deviceAccounting`) has null `processDeviceBytes`.
+
+`insufficient-samples`: fewer usable samples than `minSamples`.
+
+Some samples are skipped rather than refused: those whose `status` is not `ok` or whose `source` is blank, and those with null `processBytes` and no `deviceAccounting`. A store write failure prints `admit calibrate: unable to record evidence (<error>)` and exits 1.
+
+On success it prints `Recorded <bytes> bytes in <path>`. Bytes is the envelope: the peak plus ceil(peak × overheadFraction). It prints `Kept existing calibration in <path>` (exit 0, nothing changed) when the stored row for the same key has a later measurement time (the latest usable sample's `observedAtMs`), or the same time with an equal or larger envelope. `--node` does not redirect `admit calibrate`: it always writes `measured-calibrations.sqlite` on the host that runs the command.
+
+`llamactl --node <owner> admit calibration-key <workload>` needs exactly one workload and an explicit `--node` other than `all`; the current context's default node does not count. Otherwise it prints `Usage: llamactl --node <owner> admit calibration-key <workload>` on stderr and exits 2. On success it prints the owner's result as one line of JSON on stdout and exits 0. Any failure prints `admit calibration-key: <message>` and exits 1, including the deadline `node '<node>' did not answer within <ms> ms`.
+
 ### Residency lifecycle states
 
 `packages/core/src/residency/lifecycle.ts` is pure and synchronous:
@@ -2329,6 +2351,32 @@ consumer only: it never changes routing or what the wet apply does.
 
 Covered by
 `packages/remote/test/ops-chat-workload-apply-dry-run-qualification.test.ts`.
+
+### Qualification flag in the Ops Chat composite.apply dry-run preview
+
+`llamactl.composite.apply` (`packages/remote/src/ops-chat/dispatch.ts`, Part of
+#518) forwards `dryRun` to the router's `compositeApply` procedure, which
+returns the parsed manifest plus the order and implied edges — no synthesized
+preview at the dispatch layer.
+
+On the dry-run result the dispatch adds a top-level
+`workloadQualificationStages` list of `{ name, rel, qualificationStage }`, in
+manifest order, one entry per workload whose target is a rel at stage
+`experimental` or `degraded`. `name` is the workload's `spec.node`. The stage
+comes from `catalogQualificationStages`: the catalog row's stage first, then
+every `applied` row, then every `pin` row, so `pin` rows win.
+
+An alias target is not flagged, and neither are workloads at other stages or
+unmapped rels; when nothing is flagged the key is omitted and the reply is
+returned unchanged. The wet run is untouched — the procedure result is passed
+through verbatim.
+
+The flag is a signal for the consumer only: it never changes routing or what
+the wet apply does. It mirrors `llamactl composite apply --dry-run` and the
+MCP tool.
+
+Covered by
+`packages/remote/test/ops-chat-composite-apply-dry-run-qualification.test.ts`.
 
 ### Reading `llamactl apply -f` output for a z13 template
 
