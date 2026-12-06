@@ -1,6 +1,13 @@
 import type { schemas } from "@llamactl/core";
 
-import { catalog, env as envMod, keepAlive, server, target as targetMod } from "@llamactl/core";
+import {
+  catalog,
+  env as envMod,
+  keepAlive,
+  server,
+  target as targetMod,
+  workloadRuntime,
+} from "@llamactl/core";
 import {
   defaultResidencyStorePath,
   type DirectLifecycleOpts,
@@ -46,6 +53,10 @@ Subcommands:
   status [--json]
       Report whether the supervisor is running and print its last
       state snapshot (target / model / state / restarts / backoff).
+      When the model rel's routing stage (catalog stage with
+      qualification pin/applied overrides, #518) is experimental or
+      degraded, a \`qualification=<stage>\` line follows \`model=\` and
+      --json carries \`qualificationStage\`. This is a signal only.
 
   worker <target> [--interval=<s>] [--max-backoff=<s>]
       Internal entry point run by \`start\` inside a detached bun
@@ -541,13 +552,28 @@ async function fetchKeepAliveStatus(): Promise<ReturnType<
   }
 }
 
-function printStatusHuman(status: ReturnType<typeof keepAlive.keepAliveStatus>): number {
+function statusStageFlag(status: ReturnType<typeof keepAlive.keepAliveStatus>): {
+  qualificationStage?: "experimental" | "degraded";
+} {
+  const model = status.state?.model;
+  if (typeof model !== "string" || model.length === 0) return {};
+  const stage = workloadRuntime.catalogQualificationStages(envMod.resolveEnv()).get(model);
+  return stage === "experimental" || stage === "degraded" ? { qualificationStage: stage } : {};
+}
+
+function printStatusHuman(
+  status: ReturnType<typeof keepAlive.keepAliveStatus>,
+  flag: { qualificationStage?: "experimental" | "degraded" },
+): number {
   process.stdout.write(
     `keep-alive: ${status.running ? `running (pid=${String(status.pid)})` : "stopped"}\n`,
   );
   if (status.state) {
     for (const [k, v] of Object.entries(status.state)) {
       process.stdout.write(`  ${k}=${String(v)}\n`);
+      if (k === "model" && flag.qualificationStage !== undefined) {
+        process.stdout.write(`  qualification=${flag.qualificationStage}\n`);
+      }
     }
   }
   return status.running ? 0 : 1;
@@ -560,11 +586,12 @@ async function runStatus(args: string[]): Promise<number> {
   const status = await fetchKeepAliveStatus();
   if (status === null) return 1;
 
+  const flag = statusStageFlag(status);
   if (parsed.json) {
-    process.stdout.write(`${JSON.stringify(status, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ ...status, ...flag }, null, 2)}\n`);
     return status.running ? 0 : 1;
   }
-  return printStatusHuman(status);
+  return printStatusHuman(status, flag);
 }
 
 function parsePositiveInt(raw: string): number | undefined {
