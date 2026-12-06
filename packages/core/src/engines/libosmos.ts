@@ -10,7 +10,8 @@
 // bind gate accept no other IPv4 loopback. Asset flags (--picks, --dspark)
 // must name existing paths inside the models dir (or absolute paths), and a
 // flag token is never taken as a flag value. --picks must be a regular file
-// and --dspark a directory, both checked at launch with symlinks followed.
+// and --dspark a directory, both checked before a prior host is reaped and
+// again at launch, with symlinks followed.
 // --budget takes a plain positive decimal GiB value or "auto", with no hex,
 // exponent, sign, leading zero or surrounding whitespace, the same
 // strictness as the integer flags. A declared
@@ -57,6 +58,7 @@ import {
   writeFileSync,
 } from "../safe-fs.js";
 import { ensureWorkloadRuntimeDir } from "../workloadRuntime.js";
+import { readGgufArchitecture } from "./gguf-architecture.js";
 import { gracefulShutdown, pollUntilModelIds } from "./lifecycle.js";
 
 const OWNED_FLAGS = new Set(["--config", "--host", "--port", "--engine"]);
@@ -76,6 +78,7 @@ const BUDGET_GIB_RE = /^(?:0|[1-9]\d*)(?:\.\d+)?$/;
 const INT_MAX = 10_000_000;
 const PACK_MAX_BYTES = 63;
 const SPLIT_SHARD_RE = /-(\d{5})-of-(\d{5})\.gguf$/;
+const OSMOS_DIALECT_ARCHITECTURES: readonly string[] = ["deepseek41", "qwen4exp"];
 const OS_READINESS: ModelHostReadiness = {
   path: "/health",
   expectStatus: 200,
@@ -232,7 +235,8 @@ function budgetError(value: string | undefined): string | null {
 }
 
 // normalize keeps a trailing separator, so "sub/../" is "./": the models dir
-// itself, which resolveAssetPath refuses at launch once the prior host is reaped.
+// itself, which the launch preflight refuses via resolveAssetPath before a
+// prior host is reaped.
 function assetFlagError(flag: string, value: string | undefined): string | null {
   if (value === undefined) return null;
   if (value.trim() === "") return `${flag} must not be empty`;
@@ -424,6 +428,16 @@ function resolveAssetPath(modelsDir: string, value: string, flag: string): strin
   return resolved;
 }
 
+// #557: osmos-api 934b51b9 tools/api/dialect.c kDialects serves only exact
+// architecture matches, and tools/api/main.c exits with "no chat dialect for
+// its architecture" on anything else. A header that cannot be read is unknown
+// and left to osmos-api.
+function modelArchitectureError(fullPath: string, rel: string): string | null {
+  const arch = readGgufArchitecture(fullPath);
+  if (arch === null || OSMOS_DIALECT_ARCHITECTURES.includes(arch)) return null;
+  return `libosmos requires a model whose GGUF general.architecture osmos-api has a chat dialect for (${OSMOS_DIALECT_ARCHITECTURES.join(", ")}): ${rel} declares ${JSON.stringify(arch)}`;
+}
+
 function resolveModelFile(modelsDir: string, rel: string): string {
   const root = resolve(modelsDir);
   const fullPath = resolve(root, rel);
@@ -433,6 +447,8 @@ function resolveModelFile(modelsDir: string, rel: string): string {
   if (!existsSync(fullPath) || !statSync(fullPath).isFile()) {
     throw new Error(`libosmos requires an existing model file: ${rel}`);
   }
+  const archError = modelArchitectureError(fullPath, rel);
+  if (archError !== null) throw new Error(archError);
   return fullPath;
 }
 
@@ -586,16 +602,24 @@ export function sanitizeLibosmosGreedyBody(body: Record<string, unknown>): strin
   return rewritten;
 }
 
-// #557: the model file is resolved under the boot-env models root before
-// startModelHost saves the manifest or reaps a prior host. Asset flags are not
-// checked here; prepareLaunch keeps its own checks.
+// #557: the model file and the --picks/--dspark assets are resolved under the
+// boot-env models root before startModelHost saves the manifest or reaps a
+// prior host; prepareLaunch re-checks all of them.
 function launchPreflightError(spec: ModelHostSpecForEngine, env: EngineBootEnv): string | null {
   const modelsDir = env.LLAMACTL_MODELS_DIR ?? env.LLAMA_CPP_MODELS;
   if (!modelsDir) return "libosmos requires LLAMACTL_MODELS_DIR or LLAMA_CPP_MODELS";
+  const parsed = parseAndValidate(spec.extraArgs);
+  if (!parsed.ok) return `libosmos: ${parsed.message}`;
   const model = spec.hostedModels[0];
   if (model === undefined) return "hostedModels must have exactly one entry";
   try {
     resolveModelFile(modelsDir, model.rel);
+    if (parsed.args.picks !== undefined) {
+      resolveAssetPath(modelsDir, parsed.args.picks, "--picks");
+    }
+    if (parsed.args.dspark !== undefined) {
+      resolveAssetPath(modelsDir, parsed.args.dspark, "--dspark");
+    }
   } catch (err) {
     return err instanceof Error ? err.message : String(err);
   }
