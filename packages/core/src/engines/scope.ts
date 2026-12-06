@@ -14,7 +14,7 @@
 import type { ChildProcess } from "node:child_process";
 
 import { randomBytes } from "node:crypto";
-import { isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 
 import type { CommandExpectation } from "../pidIdentity.js";
 
@@ -24,6 +24,7 @@ import {
   openSync,
   readFileSync,
   readSync,
+  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -559,14 +560,39 @@ function pendingFile(dir: string, stem: string): string {
   return join(dir, `${stem}.scope-pending`);
 }
 
+// The records are replaced atomically (same-dir temp file plus rename) because
+// the scoped launch's fallback gate and a concurrent stop read them from another
+// process, and a torn read parses as "no record".
+function replaceRecordFile(file: string, body: string): void {
+  const tmp = join(
+    dirname(file),
+    `.${basename(file)}.tmp-${String(process.pid)}-${randomBytes(6).toString("hex")}`,
+  );
+  try {
+    // "wx": never follow or reuse an existing path at the random temp name. A
+    // symlink planted at the record path itself is defeated by renameSync,
+    // which replaces the link instead of writing through it.
+    writeFileSync(tmp, body, { flag: "wx" });
+    renameSync(tmp, file);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // Best-effort cleanup; the original error is what matters.
+    }
+    throw err;
+  }
+}
+
 /**
  * A tombstone names the scope a teardown is already draining. A scoped launch
  * that sees a tombstone for its own unit must NOT fall back to a direct spawn —
  * the engine was deliberately stopped mid-handshake, and double-booting it is
- * exactly the defect the tombstone prevents.
+ * exactly the defect the tombstone prevents. Replaced atomically so a reader
+ * never observes a torn record.
  */
 export function writeScopeStop(dir: string, stem: string, unit: string): void {
-  writeFileSync(stopFile(dir, stem), JSON.stringify({ scopeUnit: unit }));
+  replaceRecordFile(stopFile(dir, stem), JSON.stringify({ scopeUnit: unit }));
 }
 
 export function scopeStopNames(dir: string, stem: string, unit: string): boolean {
@@ -578,9 +604,12 @@ export function scopeStopNames(dir: string, stem: string, unit: string): boolean
   }
 }
 
-/** The pending record names the wrapper pid + unit between spawn and handshake. */
+/**
+ * The pending record names the wrapper pid + unit between spawn and handshake.
+ * Replaced atomically so a concurrent stop never reads a torn record.
+ */
 export function writeScopePending(dir: string, stem: string, pid: number, unit: string): void {
-  writeFileSync(pendingFile(dir, stem), JSON.stringify({ pid, scopeUnit: unit }));
+  replaceRecordFile(pendingFile(dir, stem), JSON.stringify({ pid, scopeUnit: unit }));
 }
 
 export function readScopePending(
