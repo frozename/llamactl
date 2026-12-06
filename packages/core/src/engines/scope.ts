@@ -569,8 +569,9 @@ function replaceRecordFile(file: string, body: string): void {
     `.${basename(file)}.tmp-${String(process.pid)}-${randomBytes(6).toString("hex")}`,
   );
   try {
-    // "wx": never follow or reuse an existing path, so a symlink planted at the
-    // record path cannot redirect the write.
+    // "wx": never follow or reuse an existing path at the random temp name. A
+    // symlink planted at the record path itself is defeated by renameSync,
+    // which replaces the link instead of writing through it.
     writeFileSync(tmp, body, { flag: "wx" });
     renameSync(tmp, file);
   } catch (err) {

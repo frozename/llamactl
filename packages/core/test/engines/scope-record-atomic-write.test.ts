@@ -111,6 +111,24 @@ describe("scope record atomic replacement", () => {
     }
   });
 
+  test("a failed rename removes the temp file and rethrows", () => {
+    const stopDir = dirFor("stop-rename-fails");
+    mkdirSync(join(stopDir, `${LLAMA_STEM}.scope-stop`));
+    expect(() => {
+      writeScopeStop(stopDir, LLAMA_STEM, UNIT_A);
+    }).toThrow();
+    expect(readdirSync(stopDir).filter((name) => name.includes(".tmp-"))).toEqual([]);
+    expect(readdirSync(stopDir)).toEqual([`${LLAMA_STEM}.scope-stop`]);
+
+    const pendingDir = dirFor("pending-rename-fails");
+    mkdirSync(join(pendingDir, `${HOST_STEM}.scope-pending`));
+    expect(() => {
+      writeScopePending(pendingDir, HOST_STEM, 4242, UNIT_A);
+    }).toThrow();
+    expect(readdirSync(pendingDir).filter((name) => name.includes(".tmp-"))).toEqual([]);
+    expect(readdirSync(pendingDir)).toEqual([`${HOST_STEM}.scope-pending`]);
+  });
+
   test("writers do not create a missing directory", () => {
     const absentStopRoot = join(root, "absent-stop");
     const absentStop = join(absentStopRoot, "deeper");
