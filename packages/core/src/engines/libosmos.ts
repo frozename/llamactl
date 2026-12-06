@@ -25,7 +25,9 @@
 // file and a rename, so it is never written through a symlink or hard link
 // and a concurrent capacity reader never sees a torn config. A `.osmos` that
 // is already a symlink or non-directory at launch is refused before anything
-// is chmodded or written. A concurrent swap after that check is out of scope.
+// is chmodded or written, and this check also runs read-only in the launch
+// preflight, before the manifest is saved or a prior host is reaped.
+// A concurrent swap after that check is out of scope.
 // osmos-api serves the model through an `osmos-serve` it execs from the
 // directory of its own resolved binary, so that sibling must be an executable
 // regular file beside the real `osmos-api` before a host is accepted. osmos-api
@@ -57,7 +59,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "../safe-fs.js";
-import { ensureWorkloadRuntimeDir } from "../workloadRuntime.js";
+import { ensureWorkloadRuntimeDir, workloadRuntimeDir } from "../workloadRuntime.js";
 import { readGgufArchitecture } from "./gguf-architecture.js";
 import { gracefulShutdown, pollUntilModelIds } from "./lifecycle.js";
 
@@ -98,14 +100,23 @@ interface ParsedOsArgs {
 type ParseStep = { ok: true; consumed: boolean } | { ok: false; message: string };
 type ParseOutcome = { ok: true; args: ParsedOsArgs } | { ok: false; message: string };
 
-function runtimeHome(env: EngineBootEnv): string {
+/** Non-creating path function: computes the .osmos home without any side effects. */
+function runtimeHomePath(env: EngineBootEnv): string {
   if (env.workloadName) {
     const runtime = env.LLAMACTL_RUNTIME_DIR
       ? join(env.LLAMACTL_RUNTIME_DIR, "workloads", env.workloadName)
-      : ensureWorkloadRuntimeDir(resolveEnv(), { name: env.workloadName });
+      : workloadRuntimeDir(resolveEnv(), { name: env.workloadName });
     return join(runtime, ".osmos");
   }
   return join(env.LLAMACTL_RUNTIME_DIR ?? resolveEnv().LOCAL_AI_RUNTIME_DIR, ".osmos");
+}
+
+/** Creating version: ensures the workload runtime dir exists when needed, then returns the path. */
+function runtimeHome(env: EngineBootEnv): string {
+  if (env.workloadName && !env.LLAMACTL_RUNTIME_DIR) {
+    ensureWorkloadRuntimeDir(resolveEnv(), { name: env.workloadName });
+  }
+  return runtimeHomePath(env);
 }
 
 function splitToken(raw: string): { token: string; hasInline: boolean; inline: string } {
@@ -488,6 +499,32 @@ function buildOsmosConfig(
   return cfg;
 }
 
+/** Shared refusal message for symlinked or non-directory runtime dirs. */
+function osmosDirRefusalMessage(home: string): string {
+  return `libosmos refuses a symlinked or non-directory runtime dir: ${home}`;
+}
+
+/** Read-only check for a bad .osmos runtime dir. Returns null if OK, or an error message if invalid.
+ *  Never creates, modifies or writes anything. */
+function osmosHomeError(home: string): string | null {
+  let st;
+  try {
+    st = lstatSync(home);
+  } catch (error) {
+    // ENOENT means prepareLaunch will create it, so that's OK.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
+    }
+    // Any other error (e.g., ENOTDIR) should be reported.
+    return error instanceof Error ? error.message : String(error);
+  }
+  // Refuse symlinks and non-directories.
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    return osmosDirRefusalMessage(home);
+  }
+  return null;
+}
+
 function ensureOsmosHome(home: string): void {
   let st;
   try {
@@ -498,7 +535,7 @@ function ensureOsmosHome(home: string): void {
     st = lstatSync(home);
   }
   if (st.isSymbolicLink() || !st.isDirectory()) {
-    throw new Error(`libosmos refuses a symlinked or non-directory runtime dir: ${home}`);
+    throw new Error(osmosDirRefusalMessage(home));
   }
   chmodSync(home, 0o700);
 }
@@ -604,7 +641,8 @@ export function sanitizeLibosmosGreedyBody(body: Record<string, unknown>): strin
 
 // #557: the model file and the --picks/--dspark assets are resolved under the
 // boot-env models root before startModelHost saves the manifest or reaps a
-// prior host; prepareLaunch re-checks all of them.
+// prior host; prepareLaunch re-checks all of them. The .osmos runtime dir is
+// also checked read-only here, matching the order in writeOsmosJson.
 function launchPreflightError(spec: ModelHostSpecForEngine, env: EngineBootEnv): string | null {
   const modelsDir = env.LLAMACTL_MODELS_DIR ?? env.LLAMA_CPP_MODELS;
   if (!modelsDir) return "libosmos requires LLAMACTL_MODELS_DIR or LLAMA_CPP_MODELS";
@@ -614,6 +652,11 @@ function launchPreflightError(spec: ModelHostSpecForEngine, env: EngineBootEnv):
   if (model === undefined) return "hostedModels must have exactly one entry";
   try {
     resolveModelFile(modelsDir, model.rel);
+    // Check .osmos runtime dir after resolving the model but before checking assets,
+    // matching the order in writeOsmosJson: model, ensureOsmosHome, then assets.
+    const home = runtimeHomePath(env);
+    const homeErr = osmosHomeError(home);
+    if (homeErr !== null) return homeErr;
     if (parsed.args.picks !== undefined) {
       resolveAssetPath(modelsDir, parsed.args.picks, "--picks");
     }
