@@ -270,6 +270,17 @@ const consoleResidencyStatus = z.object({
     .object({
       scope: servingProcess,
       present: z.boolean(),
+      // Part of #284: an unreadable store's error reaches the console
+      // (residencyStoreNotice in packages/app/src/console/workloads-scope.ts)
+      // with the store path, every occurrence of its ancestor directories
+      // (with the rest of that path token) and every other absolute path
+      // token redacted, so an unreadable store no longer looks idle. A path
+      // token starts at any `/` not preceded by a letter or digit, so text
+      // such as `MB /s` is over-redacted by design (fail closed). Known
+      // limit: a child segment with a space below an ancestor (e.g.
+      // `/Users/Jane Doe/My Models/x`) leaks the text after that space
+      // (`Models/x`); the home name itself stays redacted.
+      error: z.string().min(1).optional().catch(undefined),
       nonterminal: displayRows(
         z.object({
           operationId: residencyOperationId,
@@ -295,9 +306,94 @@ const consoleResidencyStatus = z.object({
     .optional(),
 });
 
+// A path token ends at whitespace or one of these closing/punctuation chars,
+// so paths wrapped in brackets, backticks, angle brackets, braces, parens or
+// quotes, or followed by `,` or `;`, are cut at the wrapper.
+const PATH_END_CHARS = "\\s\\]`>})'\",;";
+const PATH_END = new RegExp(`[${PATH_END_CHARS}]`);
+
+// Any `/` (or `~/`) not preceded by a letter or digit starts a path token, so
+// `[`, backtick, `<`, `{`, `(`, quotes, `=` and `:` all start one while `I/O`
+// does not. This fails closed: unit text such as `MB /s` is redacted too.
+const ABSOLUTE_PATH_TOKEN = new RegExp(`(?<![A-Za-z0-9])~?/[^${PATH_END_CHARS}]+`, "g");
+
+// A path token that ends right where an ancestor occurrence starts, e.g. the
+// `/private` in `/private/Users/Jane Doe/x`.
+const PATH_TOKEN_BEFORE = new RegExp(`(?<![A-Za-z0-9])~?/[^${PATH_END_CHARS}]*$`);
+
+// Plain one-segment ancestors (`/`, `/Users`, `/tmp`) are never matched as
+// exact strings; ABSOLUTE_PATH_TOKEN still covers them. A one-segment
+// ancestor containing whitespace or a PATH_END char (`/Jane Doe`) is, since
+// ABSOLUTE_PATH_TOKEN would cut it short.
+const MIN_ANCESTOR_SEGMENTS = 2;
+
+// Replaces every occurrence of `ancestor`, wherever it appears (no start
+// boundary), together with the rest of its path token: anything after it up
+// to whitespace or a PATH_END char, and a path token directly before it (so
+// `/private/Users/Jane Doe/x` becomes one `[redacted]`). A sibling sharing
+// only a name prefix (`residency2/x`) or a path below it is therefore
+// redacted whole, and trailing `.`/`;`/`]` punctuation after a bare ancestor
+// is handled.
+function redactAncestorTokens(error: string, ancestor: string): string {
+  let out = "";
+  let from = 0;
+  for (let at = error.indexOf(ancestor); at !== -1; at = error.indexOf(ancestor, from)) {
+    let end = at + ancestor.length;
+    while (end < error.length && !PATH_END.test(error.charAt(end))) end++;
+    const before = PATH_TOKEN_BEFORE.exec(error.slice(from, at));
+    const start = before === null ? at : from + before.index;
+    out += error.slice(from, start) + REDACTED;
+    from = end;
+  }
+  return out + error.slice(from);
+}
+
+// The store path's ancestor directories, longest first. Matched as exact
+// strings they cover paths with spaces, commas or other PATH_END chars that
+// ABSOLUTE_PATH_TOKEN would cut short (e.g. `/Users/Jane Doe/.llamactl`).
+function storePathAncestors(storePath: string): string[] {
+  if (!storePath.startsWith("/")) return [];
+  const segments = storePath.split("/");
+  const ancestors: string[] = [];
+  for (let end = segments.length - 1; end > MIN_ANCESTOR_SEGMENTS; end--) {
+    ancestors.push(segments.slice(0, end).join("/"));
+  }
+  const first = segments[1];
+  if (segments.length > MIN_ANCESTOR_SEGMENTS && first !== undefined && PATH_END.test(first)) {
+    ancestors.push(`/${first}`);
+  }
+  return ancestors;
+}
+
+function redactStoreError(error: string, storePath: string | undefined): string {
+  if (storePath !== undefined && storePath !== "") {
+    error = error.replaceAll(storePath, REDACTED);
+    for (const ancestor of storePathAncestors(storePath)) {
+      error = redactAncestorTokens(error, ancestor);
+    }
+  }
+  return error.replaceAll(ABSOLUTE_PATH_TOKEN, REDACTED);
+}
+
 function projectResidencyStatus(out: unknown): unknown {
+  // The store's own path never survives parsing; capture it first so the
+  // read error can be redacted against it (#284).
+  let storePath: string | undefined;
+  if (isRecord(out) && isRecord(out["store"]) && typeof out["store"]["path"] === "string") {
+    storePath = out["store"]["path"];
+  }
   const parsed = consoleResidencyStatus.safeParse(out);
-  return parsed.success ? redactDeep(parsed.data) : null;
+  if (!parsed.success) return null;
+  const data = parsed.data;
+  const store = data.store;
+  if (store !== undefined) {
+    if (typeof store.error === "string") {
+      store.error = redactStoreError(store.error, storePath);
+    } else {
+      delete store.error;
+    }
+  }
+  return redactDeep(data);
 }
 
 export const CONSOLE_ALLOWLIST: Record<string, ConsoleAllowlistEntry> = {
