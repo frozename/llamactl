@@ -48,6 +48,8 @@ async function defaultFetcher(
     clearTimeout(timeout);
   }
   if (!res.ok) {
+    // #367: release the unread error body instead of leaving the transfer running.
+    await res.body?.cancel().catch(() => undefined);
     throw new Error(`infra fetch: ${url} returned ${String(res.status)}`);
   }
   return new Uint8Array(await res.arrayBuffer());
