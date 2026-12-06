@@ -100,6 +100,7 @@ describe("#521 perf host reader failure reasons", () => {
       "`I/O reader failed: EACCES: permission denied, open '/proc/<pid>/io'`",
       "reports an empty source",
       "status-only form",
+      "An invalid sample wins over a null sample whatever its position, so a null start sample with an invalid end sample records the invalid-sample reason.",
     ]) {
       expect(sec, needle).toContain(needle);
     }

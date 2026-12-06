@@ -207,6 +207,16 @@ describe("runPerfSuite invalid reader samples", () => {
     expectBothSsdMetrics(rows, unavailableMetric(ioInvalidReason(io1)));
   });
 
+  test("I2b a fractional write count alone in the end sample invalidates both ssd metrics", async () => {
+    const io0 = { readBytes: 1000, writeBytes: 10 };
+    const io1 = { readBytes: 5000, writeBytes: 30.5 };
+
+    const { rows, ioCalls } = await runIoScenario(io0, io1);
+
+    expect(ioCalls).toBe(2);
+    expectBothSsdMetrics(rows, unavailableMetric(ioInvalidReason(io1)));
+  });
+
   test("I3 the invalid start sample wins when both samples are invalid", async () => {
     const io0 = { readBytes: Number.NaN, writeBytes: 1 };
     const io1 = { readBytes: 2, writeBytes: Number.POSITIVE_INFINITY };
@@ -236,6 +246,15 @@ describe("runPerfSuite invalid reader samples", () => {
 
     expect(ioCalls).toBe(2);
     expectBothSsdMetrics(rows, unavailableMetric("I/O reader returned no sample"));
+  });
+
+  test("I5b an invalid end sample wins over a null start sample", async () => {
+    const io1 = { readBytes: -5, writeBytes: 30 };
+
+    const { rows, ioCalls } = await runIoScenario(null, io1);
+
+    expect(ioCalls).toBe(2);
+    expectBothSsdMetrics(rows, unavailableMetric(ioInvalidReason(io1)));
   });
 
   test("I6 guard: non-negative safe integer counters record their deltas", async () => {

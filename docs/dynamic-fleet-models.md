@@ -4455,7 +4455,9 @@ and one returning a sample whose counts are not non-negative safe integers
 records `I/O reader returned an invalid sample (read_bytes <read>,
 write_bytes <write>); I/O byte counts must be non-negative safe integers`,
 chosen in `ioReaderReason`. A failure wins over an invalid sample, and the
-start sample wins over the end sample. When both samples are valid but
+start sample wins over the end sample. An invalid sample wins over a null
+sample whatever its position, so a null start sample with an invalid end
+sample records the invalid-sample reason. When both samples are valid but
 either counter is smaller at the end than at the start, `runIoPhase`
 records both SSD metrics as unavailable with `I/O counters decreased
 between the start and end samples (read_bytes <start> -> <end>, write_bytes
