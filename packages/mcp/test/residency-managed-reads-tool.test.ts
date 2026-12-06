@@ -7,13 +7,14 @@ import {
   configSchema,
   createNodeClient,
   noderunStore,
+  router,
   startManagedAgentServer,
   tls,
   workloadStore,
 } from "@llamactl/remote";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -408,6 +409,43 @@ test(
       const parsed = resultOf(result) as Record<string, unknown>;
       expect("nativeGenerations" in parsed).toBe(false);
       expect(residencyStatusInputs(requests)).toHaveLength(ownerReads);
+    });
+  },
+  TEST_TIMEOUT_MS,
+);
+
+// The local path builds its caller via router.createCaller({}) at call time,
+// and this process has no managed owner, so the forwarded key changes nothing
+// observable in the real result. A recording caller pins the input instead.
+test(
+  "G5: local status forwards includeGenerations to the local procedure",
+  async () => {
+    await withOwnerFixture(async ({ client }) => {
+      const recorded: unknown[] = [];
+      const spy = spyOn(router, "createCaller").mockImplementation(((): {
+        residencyStatus: (input: unknown) => Promise<unknown>;
+      } => ({
+        residencyStatus: (input: unknown): Promise<unknown> => {
+          recorded.push(input);
+          return Promise.resolve({ recorded: recorded.length });
+        },
+      })) as unknown as typeof router.createCaller);
+      try {
+        const withKey = await client.callTool({
+          name: STATUS_TOOL,
+          arguments: { node: NODE, includeGenerations: true },
+        });
+        const withoutKey = await client.callTool({
+          name: STATUS_TOOL,
+          arguments: { node: NODE, includeGenerations: false },
+        });
+
+        expect(resultOf(withKey)).toEqual({ recorded: 1 });
+        expect(resultOf(withoutKey)).toEqual({ recorded: 2 });
+        expect(recorded).toEqual([{ node: NODE, includeGenerations: true }, { node: NODE }]);
+      } finally {
+        spy.mockRestore();
+      }
     });
   },
   TEST_TIMEOUT_MS,
