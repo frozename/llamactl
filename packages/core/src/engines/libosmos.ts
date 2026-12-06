@@ -61,7 +61,7 @@ import {
 } from "../safe-fs.js";
 import { ensureWorkloadRuntimeDir, workloadRuntimeDir } from "../workloadRuntime.js";
 import { readGgufArchitecture } from "./gguf-architecture.js";
-import { gracefulShutdown, pollUntilModelIds } from "./lifecycle.js";
+import { gracefulShutdownGroup, pollUntilModelIds } from "./lifecycle.js";
 
 const OWNED_FLAGS = new Set(["--config", "--host", "--port", "--engine"]);
 const OS_FLAGS = new Set([
@@ -756,7 +756,14 @@ export const libosmosEngine: EngineAdapter = {
     };
   },
 
+  // #557: osmos 934b51b9 — tools/api/engine.c:156 fork()s osmos-serve and
+  // :161 runs prctl(PR_SET_PDEATHSIG, SIGTERM) before :163 execv. There is no
+  // setsid/setpgid, so osmos-serve stays in osmos-api's group. tools/api/main.c
+  // installs no SIGTERM handler, so osmos-api exits at once while osmos-serve,
+  // which holds the GPU weights, may still be exiting or ignoring TERM. A stop
+  // must therefore wait for the whole group. If osmos-serve ever calls setsid,
+  // this needs a pid-tracked teardown instead.
   async teardown(pid, identity) {
-    await gracefulShutdown(pid, undefined, identity);
+    await gracefulShutdownGroup(pid, undefined, identity);
   },
 };
