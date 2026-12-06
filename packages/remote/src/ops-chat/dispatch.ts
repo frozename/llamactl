@@ -15,11 +15,14 @@ import {
   residencyControlInput,
   type ResidencyControlResult,
 } from "../residency/managed-operator-control.js";
+import { nodeRunKnobScopeWarnings } from "../residency/procedures.js";
 import {
   MANAGED_PROFILE_PROTOCOL_VERSION,
   RESIDENCY_APPLY_PROFILE_TOOL,
   residencyApplyProfileToolInput,
 } from "../residency/profile-protocol.js";
+import { nodeRunInertKnobWarnings } from "../workload/noderun-schema.js";
+import { listNodeRuns } from "../workload/noderun-store.js";
 import { parseManifestYaml } from "../workload/store.js";
 import { appendOpsChatAudit, hashArguments } from "./audit.js";
 
@@ -361,6 +364,50 @@ function workloadApplyDryRunFlag(yaml: string): {
   const rel = dryRunManifestRel(yaml);
   if (rel === undefined) return {};
   return stageFlag(workloadRuntime.catalogQualificationStages(envMod.resolveEnv()), rel);
+}
+
+/**
+ * Part of #519: the knob-scope and inert-knob warnings for a workload.apply
+ * dry-run preview, mirroring the warning rules of MCP workload.apply
+ * (#1318/#1395). Unlike MCP, which validates the manifest first, Ops Chat
+ * reads the unvalidated manifest off the raw spec (schema defaults enabled
+ * true, gateway false); warnings come from the dispatching process's local
+ * NodeRun store, and an unreadable store or unparseable YAML yields no
+ * warnings. Advisory top-level fields only — `wouldApply` and the wet path
+ * never carry them, and nothing is refused.
+ */
+function workloadApplyDryRunKnobWarnings(yaml: string): {
+  knobScopeWarnings?: string[];
+  inertKnobWarnings?: string[];
+} {
+  let parsed: unknown;
+  try {
+    parsed = parseManifestYaml(yaml);
+  } catch {
+    return {};
+  }
+  const record = asRecord(parsed);
+  if (record === null) return {};
+  const spec = asRecord(record["spec"]);
+  const node = spec?.["node"];
+  if (spec === null || typeof node !== "string" || node === "") return {};
+  const kind = record["kind"];
+  const counted =
+    spec["enabled"] !== false &&
+    (kind === "ModelRun" ? spec["gateway"] !== true : kind === "ModelHost");
+  if (!counted) return {};
+  try {
+    const runs = listNodeRuns();
+    const knobScopeWarnings = nodeRunKnobScopeWarnings(node, runs);
+    const selected = runs.find((run) => run.metadata.name === node);
+    const inertKnobWarnings = selected !== undefined ? nodeRunInertKnobWarnings(selected) : [];
+    return {
+      ...(knobScopeWarnings.length > 0 ? { knobScopeWarnings } : {}),
+      ...(inertKnobWarnings.length > 0 ? { inertKnobWarnings } : {}),
+    };
+  } catch {
+    return {};
+  }
 }
 
 /**
@@ -738,11 +785,18 @@ async function executeMutationDryRunTool(
       // workloadApply validates + applies + persists; it has no native
       // dry-run, so the preview reports the manifest byte length. Part of
       // #518: the dry-run preview also carries qualificationStage off
-      // catalogQualificationStages() — see workloadApplyDryRunFlag.
+      // catalogQualificationStages() — see workloadApplyDryRunFlag. Part of
+      // #519: the dry-run preview also carries the top-level knobScopeWarnings
+      // and inertKnobWarnings lists — see workloadApplyDryRunKnobWarnings.
+      // The wet path never carries either field.
       const yaml = requireString(args, "yaml");
       if (dryRun) {
         const flag = workloadApplyDryRunFlag(yaml);
-        return { dryRun: true, wouldApply: { bytes: yaml.length, ...flag } };
+        return {
+          dryRun: true,
+          wouldApply: { bytes: yaml.length, ...flag },
+          ...workloadApplyDryRunKnobWarnings(yaml),
+        };
       }
       return await dryRunOr(
         dryRun,
