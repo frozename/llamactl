@@ -1,6 +1,8 @@
 // Part of #284 (DF-11): the console residencyStatus projection carries an unreadable store's error, with paths redacted.
 
 import { describe, expect, test } from "bun:test";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { CONSOLE_ALLOWLIST } from "../../src/console/allowlist.js";
 
@@ -25,6 +27,9 @@ type ResidencyWire = {
 
 const P = "/sensitive/home/.llamactl/residency/operations.sqlite";
 const SCOPE = "serving-process";
+// A home directory with a space: ABSOLUTE_PATH_TOKEN alone stops at the space.
+const SPACED_HOME = join(tmpdir(), "Jane Doe");
+const SPACED_RESIDENCY = join(SPACED_HOME, ".llamactl", "residency");
 
 const wire = (value: unknown): ResidencyWire | null =>
   JSON.parse(JSON.stringify(value)) as ResidencyWire | null;
@@ -136,6 +141,54 @@ describe("console residencyStatus store error projection (#284)", () => {
 
     expect(projected).not.toBeNull();
     expect(projected?.store?.error).toBe("file is not a database.");
+  });
+
+  test("S1: a store path whose basename has a space is redacted whole", () => {
+    const storePath = join(SPACED_RESIDENCY, "operations copy.sqlite");
+    const projected = project(
+      erroredInput(`unable to open ${storePath}: disk I/O error`, storePath),
+    );
+
+    expect(projected).not.toBeNull();
+    expect(projected?.store?.error).toBe("unable to open [redacted]: disk I/O error");
+    expect(JSON.stringify(projected)).not.toContain("Doe");
+    expect(JSON.stringify(projected)).not.toContain("copy.sqlite");
+  });
+
+  test("S2: a store path with a colon and a comma is redacted whole", () => {
+    const storePath = join(SPACED_RESIDENCY, "ops:main,v2.sqlite");
+    const projected = project(erroredInput(`open ${storePath} failed`, storePath));
+
+    expect(projected).not.toBeNull();
+    expect(projected?.store?.error).toBe("open [redacted] failed");
+    expect(JSON.stringify(projected)).not.toContain("main,v2");
+  });
+
+  test("S3: the parent directory of a spaced store path is redacted whole", () => {
+    const storePath = join(SPACED_RESIDENCY, "operations.sqlite");
+    const projected = project(
+      erroredInput(`cannot create directory ${SPACED_RESIDENCY}`, storePath),
+    );
+
+    expect(projected).not.toBeNull();
+    expect(projected?.store?.error).toBe("cannot create directory [redacted]");
+    expect(JSON.stringify(projected)).not.toContain("Doe");
+  });
+
+  test("S4: a spaced home directory and paths below it are redacted whole", () => {
+    const storePath = join(SPACED_RESIDENCY, "operations.sqlite");
+    const llamactlHome = join(SPACED_HOME, ".llamactl");
+    const projected = project(
+      erroredInput(
+        `EACCES: permission denied, mkdir '${llamactlHome}' (see ${join(SPACED_HOME, "notes.txt")})`,
+        storePath,
+      ),
+    );
+
+    expect(projected).not.toBeNull();
+    expect(projected?.store?.error).toBe(
+      "EACCES: permission denied, mkdir '[redacted]' (see [redacted])",
+    );
   });
 
   test("G1: a healthy store keeps nonterminal rows without an error key", () => {
