@@ -451,7 +451,12 @@ describe("readAgentUnitCgroup with a fake systemctl on PATH (#806)", () => {
   });
 
   test("P4: a not-found unit or an empty ControlGroup returns null", () => {
-    const files = new Map([[PROCS_PATH, "100\n200\n"]]);
+    // The root cgroup.procs is readable too, so an empty ControlGroup that
+    // slipped past the guard would read it and return a probe.
+    const files = new Map([
+      [PROCS_PATH, "100\n200\n"],
+      ["/sys/fs/cgroup/cgroup.procs", "1\n2\n"],
+    ]);
     const variants = [
       ["LoadState=not-found", "KillMode=mixed", "MainPID=100", `ControlGroup=${LIVE_CGROUP}`],
       ["LoadState=loaded", "KillMode=mixed", "MainPID=100", "ControlGroup="],
