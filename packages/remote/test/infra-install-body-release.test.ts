@@ -96,6 +96,87 @@ describe("installInfraPackage response bodies", () => {
   });
 
   // Part of #367
+  test("keeps the status error when cancelling the body rejects", async () => {
+    let cancelCalled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(c): void {
+        c.enqueue(new TextEncoder().encode("not found"));
+      },
+      cancel(): Promise<void> {
+        cancelCalled = true;
+        return Promise.reject(new Error("cancel exploded"));
+      },
+    });
+    globalThis.fetch = (() =>
+      Promise.resolve(new Response(body, { status: 404 }))) as unknown as typeof globalThis.fetch;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const result = await installInfraPackage({
+        pkg: "llama-cpp",
+        version: "b4500",
+        tarballUrl: "https://pkgs.example.com/llama-cpp/b4500.tar.gz",
+        sha256: ANY_SHA,
+        base,
+        extractor: noopExtractor,
+      });
+      // Let a swallowed (or unswallowed) cancel rejection surface.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.reason).toBe("fetch-failed");
+      expect(result.error).toContain("returned 404");
+      expect(cancelCalled).toBe(true);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  // Part of #367
+  test("does not wait for a body cancel that never settles", async () => {
+    let cancelCalled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(c): void {
+        c.enqueue(new TextEncoder().encode("not found"));
+      },
+      cancel(): Promise<void> {
+        cancelCalled = true;
+        return new Promise<void>(() => undefined);
+      },
+    });
+    globalThis.fetch = (() =>
+      Promise.resolve(new Response(body, { status: 404 }))) as unknown as typeof globalThis.fetch;
+
+    const outcome = await Promise.race([
+      installInfraPackage({
+        pkg: "llama-cpp",
+        version: "b4500",
+        tarballUrl: "https://pkgs.example.com/llama-cpp/b4500.tar.gz",
+        sha256: ANY_SHA,
+        base,
+        extractor: noopExtractor,
+      }),
+      new Promise<"hung">((resolve) =>
+        setTimeout(() => {
+          resolve("hung");
+        }, 500),
+      ),
+    ]);
+
+    expect(outcome).not.toBe("hung");
+    if (outcome === "hung" || outcome.ok) throw new Error("expected a fetch failure");
+    expect(outcome.reason).toBe("fetch-failed");
+    expect(outcome.error).toContain("returned 404");
+    expect(cancelCalled).toBe(true);
+  });
+
+  // Part of #367
   test("still installs a successful response body to completion", async () => {
     globalThis.fetch = (() =>
       Promise.resolve(

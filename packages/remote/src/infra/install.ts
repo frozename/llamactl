@@ -49,7 +49,10 @@ async function defaultFetcher(
   }
   if (!res.ok) {
     // #367: release the unread error body instead of leaving the transfer running.
-    await res.body?.cancel().catch(() => undefined);
+    // Fire-and-forget: the fetch timeout is already cleared, so awaiting a cancel()
+    // that never settles would hang the install, and a rejecting cancel() must not
+    // replace the status error below.
+    void res.body?.cancel().catch(() => undefined);
     throw new Error(`infra fetch: ${url} returned ${String(res.status)}`);
   }
   return new Uint8Array(await res.arrayBuffer());
