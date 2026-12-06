@@ -1341,6 +1341,82 @@ with its columns padded, and it uses the `gen=`, `prompt=` and `tuned=` field na
 A legacy-only match prints `mode=legacy ctx=legacy`. Rows with no tuned record follow a blank
 line and `missing_benchmarks:`, printed without the gen, prompt or tuned fields.
 
+### Reading `llamactl bench preset` output and refusals
+
+Part of #522. `llamactl bench preset` (`packages/cli/src/commands/bench.ts`) takes
+`[target] [auto|text|vision] [--json]`, sweeps three tuned llama-bench profiles against the
+target, and records the winning profile as this node's tuned launch record.
+
+The arguments go through `parseBenchRunArgs`, the same left-to-right parser `bench vision`
+shares, so `-h` or `--help` prints the whole `llamactl bench` usage, `--json` selects JSON,
+and any other `--` argument prints `Unknown flag: <flag>` — all exactly as the
+"Reading `llamactl bench vision` output and refusals" section below describes; see it rather
+than re-deriving the rules here. The first positional is the
+target and defaults to `current`, resolved by `resolveTarget` (`packages/core/src/target.ts`).
+The second positional is the mode and defaults to `auto`; a third positional is ignored. Any
+other mode prints `Unknown bench mode: <mode>` on stderr and exits 1, before the
+exclusive-group gate and before any `--node` dispatch.
+
+In core, `benchPreset` (`packages/core/src/bench/runner.ts`) returns the first of these
+errors, in this order: `Unknown bench target: <target>`; `Model file not found: <path>`;
+`llama-bench binary not found: <bin>`, where `<bin>` is `llama-bench` under `$LLAMA_CPP_BIN` —
+here the model file is checked before the binary, the reverse of `bench vision`; and
+`Bench preset aborted` when the run's abort signal has already fired at the check before each
+profile's spawn, which only the remote `benchPresetRun` path can produce because the local path
+passes `benchPreset` no signal. The injected launch gate is then re-checked before every profile: a group peer
+admitted mid-sweep refuses the later profiles, and a refused sweep writes no tuned record and
+no history row even if earlier profiles succeeded. That in-sweep refusal comes back as a core
+error, so it prints without the `bench preset: ` prefix and gains the `{"error": ...}` JSON
+form under `--json`, while the CLI's own pre-gate refusal prints `bench preset: <refusal>` on
+stderr even under `--json`. Last is `No successful benchmark profiles for <rel>`, which fires
+only when all three profiles exit non-zero.
+
+The three profiles run in order: `default`, `throughput` and `conservative`. Each is one
+llama-bench process with `-m <model>`, `-pg 256,64`, `-r 1`, `-ngl 999`, the profile's
+`benchProfileArgs` (`packages/core/src/bench/launchArgs.ts`: default `-fa 1 -b 2048 -ub 512`,
+throughput `-fa 1 -b 4096 -ub 1024`, conservative `-fa 0 -b 1024 -ub 256`) and `-o jsonl`. Note that
+the mode does not change the argv: it only labels and keys the record. With `auto` the mode comes
+from `defaultModeForRel` (`packages/core/src/bench/mode.ts`): the Qwen3.5-27B lock to text,
+then a local mmproj sibling means vision, then a catalog class of multimodal means vision,
+otherwise text. `parseBenchJsonlStats` reads `gen_ts` from the first JSONL row with n_gen > 0
+and `prompt_ts` from the first row with n_prompt > 0 and n_gen 0, and gives "-1" when a value
+is missing.
+
+The winner is picked on gen tokens per second: `gen_ts` is compared after being rounded to the
+nearest integer, ties on gen_ts break on prompt_ts (also rounded), and the earlier profile
+keeps an exact tie. Note that a profile that exits 0 with no parsable row still counts as a
+success with `-1`, which means a sweep whose processes all exit 0 always writes a record.
+
+Everything the sweep prints goes to the command's own stderr: a `-- profile=<profile> --`
+header, the `$ <command>` line, every llama-bench stdout and stderr line, then either
+`-- profile=<profile> gen_ts=<gen_ts> prompt_ts=<prompt_ts> --` or
+`-- profile=<profile> failed (code=<n>) --`.
+
+On success the text output is three lines on stdout, in this order:
+`Saved tuned launch profile for <rel>`,
+`machine=<machine> mode=<mode> ctx=<ctx> build=<build>` and
+`profile=<profile> gen_tps=<gen_ts> prompt_tps=<prompt_ts>`, and the command exits 0. Note
+that the text labels read `gen_tps` and `prompt_tps` while the values are the `gen_ts` and
+`prompt_ts` fields. `--json` prints the whole result instead, including `bestProfile` and
+`attempts` — the per-profile profile, gen_ts, prompt_ts, code and success. Errors print on
+stderr as text, or as `{"error": ...}` on stdout under `--json`, and both exit 1.
+
+`writeBenchProfile` (`packages/core/src/bench/runner.ts`) upserts `llama-bench-profiles.tsv`
+under `$LOCAL_AI_RUNTIME_DIR` (the path comes from `benchProfileFile` in
+`packages/core/src/bench/store.ts`), keyed by machine, rel, mode, ctx and build, with nine columns:
+machine, rel, mode, ctx, build, profile, gen_ts, prompt_ts and updated_at. ctx is part of the
+key, unlike `bench-vision.tsv`, so a re-run at another ctx adds a row rather than updating
+one. The writer always also appends a ten-column row to `llama-bench-history.tsv` ending in
+the winner's `serverProfileArgs` server flags, which is what `bench history` lists.
+
+With `--node` on a non-local node, the CLI subscribes to the agent's `benchPresetRun`
+procedure (`packages/remote/src/router.ts`) instead of running core in this process, and
+`auto` is not sent: mode is omitted from the input and the agent defaults it there. The agent
+runs the same gate, passes its signal and the gate to `benchPreset`, throws any refusal or
+core error as a stream error, and emits `done-preset` with the result when it succeeds. The
+CLI turns any throw into one line, `bench preset: remote call to '<node>' failed: <message>`
+on stderr, and exits 1 with no JSON even under `--json`.
+
 ### Reading `llamactl bench vision` output and refusals
 
 Part of #522. `llamactl bench vision` (`packages/cli/src/commands/bench.ts`) takes
@@ -2347,7 +2423,10 @@ rel, keeps the plain `bytes` preview. The wet path is untouched.
 
 An `experimental` rel is served only on an exact model pin, and a `degraded`
 one is served but ranked behind healthy routes. The key is a signal for the
-consumer only: it never changes routing or what the wet apply does.
+consumer only: it never changes routing or what the wet apply does. The #519
+NodeRun knob warnings (`knobScopeWarnings`, `inertKnobWarnings`) are separate
+top-level fields beside `wouldApply` (see docs/dynamic-residency.md) and never
+change `wouldApply`.
 
 Covered by
 `packages/remote/test/ops-chat-workload-apply-dry-run-qualification.test.ts`.
