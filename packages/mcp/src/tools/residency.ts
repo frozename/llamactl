@@ -241,14 +241,15 @@ async function managedProfile(
 }
 
 // #284 (DF-11): the read-only projection of the residencyProfiles query. The
-// input is `{ node }` only, so it can never switch a profile or touch a workload.
+// input is `{ node, managed? }` and the call forwards only `{ node }`, so it
+// still can never switch a profile or touch a workload.
 function registerResidencyProfiles(server: McpServer): void {
   server.registerTool(
     "llamactl.residency.profiles",
     {
       title: "Node residency profiles",
       description:
-        "Read-only. Mirrors the remote residencyProfiles query: lists the residency profiles (valid --to targets for llamactl.residency.plan / applyProfile) declared on `node`'s ModelRun and ModelHost manifests via llamactl.io/residency-profiles, each with its member workloads (kind, protected, disabled), plus pinned unannotated workloads and duplicate workload ids. It parses manifests only: it never reads the residency store, never probes processes and never starts, stops or loads a workload.",
+        "Read-only. Mirrors the remote residencyProfiles query: lists the residency profiles (valid --to targets for llamactl.residency.plan / applyProfile) declared on `node`'s ModelRun and ModelHost manifests via llamactl.io/residency-profiles, each with its member workloads (kind, protected, disabled), plus pinned unannotated workloads and duplicate workload ids. It parses manifests only: it never reads the residency store, never probes processes and never starts, stops or loads a workload. With `managed: true` the call goes to the authenticated managed agent named by `node` through kubeconfig. A node that is not a pinned authenticated agent, or one that cannot be reached, returns `isError` with reason `ManagedOwnerUnavailable` and a `detail` carrying the error message.",
       inputSchema: {
         node: z
           .string()
@@ -256,10 +257,26 @@ function registerResidencyProfiles(server: McpServer): void {
           .describe(
             "Name of the node whose ModelRun/ModelHost manifests declare the residency profiles.",
           ),
+        managed: z
+          .boolean()
+          .optional()
+          .describe(
+            "List the profiles declared on the named authenticated managed owner's own manifests (the --to targets llamactl.residency.plan / applyProfile accept with managed: true) instead of this MCP process's manifests.",
+          ),
       },
       annotations: { readOnlyHint: true },
     },
-    async (input) => {
+    async (input, { signal }) => {
+      if (input.managed === true) {
+        try {
+          const client = getAuthenticatedAgentClientByName(input.node);
+          return toTextContent(
+            await client.residencyProfiles.query({ node: input.node }, { signal }),
+          );
+        } catch (error) {
+          return managedOwnerUnavailable(input.node, error);
+        }
+      }
       const caller = router.createCaller({});
       return toTextContent(await caller.residencyProfiles({ node: input.node }));
     },
