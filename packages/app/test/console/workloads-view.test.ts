@@ -71,12 +71,23 @@ const residencyCalls: unknown[] = [];
 const stopCalls: unknown[] = [];
 const invalidatedKeys: string[] = [];
 let queryResults: Record<string, unknown> = {};
+const queryErrors = new Set<string>();
 let consoleNode = CONSOLE_NODE;
 
 function queryResult(procedure: string, input: unknown, enabled: unknown): Record<string, unknown> {
   if (procedure === "workloadDescribe") describeCalls.push({ input, enabled });
   if (procedure === "serverStatus") statusCalls.push(input);
   if (procedure === "residencyStatus") residencyCalls.push(input);
+  if (queryErrors.has(procedure)) {
+    return {
+      data: undefined,
+      error: { message: "connect ECONNREFUSED /Users/x/.llamactl/agent.sock" },
+      isError: true,
+      isLoading: false,
+      isPending: false,
+      isSuccess: false,
+    };
+  }
   return {
     data: queryResults[procedure],
     error: null,
@@ -215,6 +226,7 @@ beforeEach(() => {
   renderedButtons.length = 0;
   renderedInputs.length = 0;
   consoleNode = CONSOLE_NODE;
+  queryErrors.clear();
   queryResults = { workloadList: ROWS };
 });
 
@@ -276,6 +288,16 @@ function rowIds(markup: string): string[] {
   return [...markup.matchAll(/data-testid="console-workload-row-([^"]+)"/g)]
     .map((m) => m[1] ?? "")
     .sort();
+}
+
+function noticeInner(markup: string): string | null {
+  const marker = 'data-testid="console-residency-unavailable-notice"';
+  const start = markup.indexOf(marker);
+  if (start === -1) return null;
+  const openEnd = markup.indexOf(">", start);
+  const closeIndex = markup.indexOf("</", openEnd);
+  if (openEnd === -1 || closeIndex === -1) return null;
+  return markup.slice(openEnd + 1, closeIndex);
 }
 
 // Walks the un-rendered element tree WorkloadsView returns and reports
@@ -551,6 +573,76 @@ describe("workloads view (#410 P5a-3b)", () => {
     expect(rowBlock(markup, "qwen")).toContain("Running");
     expect(rowBlock(markup, "qwen")).toContain("Residency: Unknown");
     expect(rowBlock(markup, "qwen")).not.toContain("Residency: Ready");
+  });
+
+  test("V-U1: a residency query error renders the sanitized unavailable notice", () => {
+    queryErrors.add("residencyStatus");
+
+    const markup = renderView({ view: "workloads" });
+
+    expect(noticeInner(markup)).toBe(
+      "Residency status unavailable: the node did not answer the status request",
+    );
+    expect(markup).not.toContain("ECONNREFUSED");
+    expect(markup).not.toContain("/Users/x");
+  });
+
+  test("V-U2: a null residency payload renders the no-displayable-status notice", () => {
+    queryResults["residencyStatus"] = null;
+
+    const markup = renderView({ view: "workloads" });
+
+    expect(markup).toContain(
+      "Residency status unavailable: the node returned no displayable status",
+    );
+  });
+
+  test("V-U3: a payload for another node renders the wrong-node notice while rows stay Unknown", () => {
+    queryResults["residencyStatus"] = {
+      node: "remote1",
+      lifecycle: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [{ model: "qwen", state: "ready" }],
+      },
+    };
+
+    const markup = renderView({ view: "workloads" });
+
+    expect(markup).toContain("Residency status unavailable: the status answered for another node");
+    expect(rowBlock(markup, "qwen")).toContain("Residency: Unknown");
+  });
+
+  test("V-U4: an unavailable lifecycle section renders the lifecycle notice", () => {
+    queryResults["residencyStatus"] = {
+      node: "local",
+      lifecycle: {
+        status: "unavailable",
+        scope: "serving-process",
+        reason: "StoreUnreadable",
+      },
+    };
+
+    const markup = renderView({ view: "workloads" });
+
+    expect(markup).toContain(
+      "Residency lifecycle unavailable on this node; workload rows show Unknown",
+    );
+  });
+
+  test("V-U5: a healthy local lifecycle renders no unavailable notice", () => {
+    queryResults["residencyStatus"] = {
+      node: "local",
+      lifecycle: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [{ model: "qwen", state: "ready" }],
+      },
+    };
+
+    const markup = renderView({ view: "workloads" });
+
+    expect(markup).not.toContain('data-testid="console-residency-unavailable-notice"');
   });
 
   test("oMLX inventory is shown separately from coordinator readiness", () => {
