@@ -439,7 +439,12 @@ describe("applyResidencyProfile catalog residency-group realpath rels", () => {
   });
 
   test("G4: a padded residency-group label wins over an uncatalogued aliased rel", async () => {
-    saveRun("code-b", "code", { label: `  ${GROUP}  `, target: GLM_DIR_ALIAS });
+    // The alias resolves to a real file no catalog row names, even after the
+    // realpath fallback, so only the trimmed label can supply the group.
+    const realModels = join(tmp, "real-models");
+    writeEmptyFile(join(realModels, UNCAT));
+    symlinkSync(join(realModels, "org"), join(realModels, "uncat-alias"), "dir");
+    saveRun("code-b", "code", { label: `  ${GROUP}  `, target: "uncat-alias/repo/run.gguf" });
     const logs: string[] = [];
 
     const result = await apply(planFor(), logs);
