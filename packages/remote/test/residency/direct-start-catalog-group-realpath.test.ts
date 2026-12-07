@@ -444,6 +444,18 @@ describe("direct start catalog residency-group realpaths", () => {
     expectPeerReady();
   });
 
+  test("G3b: an ungrouped lexical catalog row decides before the realpath row for a ModelHost", () => {
+    writeCustomCatalog([["alias-ungrouped", DIR_ALIAS, "{}"]]);
+    writeHost("glm-host-lexical-row", DIR_ALIAS);
+
+    expect(
+      directResidencyGroup("no-such-host", undefined, { inlineRel: DIR_ALIAS }),
+    ).toBeUndefined();
+    expect(
+      directResidencyGroup("glm-host-lexical-row", undefined, { inlineRel: undefined }),
+    ).toBeUndefined();
+  });
+
   test("G4: residency-group labels win over the realpath catalog row", async () => {
     const hostName = "glm-host-labelled-alias";
     const runName = "glm-run-labelled-alias";
