@@ -178,6 +178,7 @@ describe("#522 bench schedule add output and plan refusals", () => {
     const sec = section();
     for (const needle of [
       "bench schedule add: unknown perf suite 'perf-bogus' (known: perf-quick, perf-full)",
+      "unknown perf suite '<suite>' (known: perf-quick, perf-full)",
       "PERF_SUITE_IDS",
       "validateSuiteArgs",
       "lastError",

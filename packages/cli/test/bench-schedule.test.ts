@@ -1219,6 +1219,16 @@ describe("#521 scheduled suite id", () => {
     expect(stderr).not.toContain("unknown perf suite");
     expect(calls.add).toHaveLength(0);
   });
+
+  test("add kind preset refuses an empty --suite= before calling benchScheduleAdd", async () => {
+    const calls = installSuiteAddCaller();
+    const { result, stderr } = await captureProcessStreams(() =>
+      benchCmd.runBench([...ADD_PREFIX, "--kind", "preset", "--suite="]),
+    );
+    expect(result).toBe(1);
+    expect(stderr).toContain("bench schedule add: --suite is only valid when kind is 'suite'");
+    expect(calls.add).toHaveLength(0);
+  });
 });
 
 describe("#521 scheduled suite slots", () => {

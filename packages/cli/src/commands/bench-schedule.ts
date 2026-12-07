@@ -696,7 +696,7 @@ function validateSuiteArgs(
   if (kind === "suite" && !suite) {
     return "--suite is required when kind is 'suite'";
   }
-  if (kind !== "suite" && suite) {
+  if (kind !== "suite" && suite !== undefined) {
     return "--suite is only valid when kind is 'suite'";
   }
   if (
