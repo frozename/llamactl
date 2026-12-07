@@ -65,8 +65,10 @@ default 10 s query / 30 s mutate node RPC deadlines for that node; it is read
 once at controller start.
 
 A reconcile error is logged to stderr once per distinct message, again
-every 10 minutes while it persists, and once on recovery. On Linux the
-controller reads its own cgroup's memory.events each pass; when oom_kill
+every 10 minutes while it persists, and once on recovery. For this comparison,
+an evict refusal under minResidencySeconds or switchCooldownSeconds counts as
+the same message while only its countdown changes. On Linux the controller
+reads its own cgroup's memory.events each pass; when oom_kill
 rises and a local ModelHost engine is found dead, it logs the OOM kill
 and records an OOMKilled condition (see 'llamactl describe workload').
 
@@ -206,14 +208,34 @@ function stamp(nowMs: number): string {
 }
 
 /**
+ * Fold the changing countdown seconds in the two residency-policy evict
+ * refusal phrases (#519) so they compare as one recurring reconcile error.
+ * The threshold and eviction victim stay in the key, so a changed policy or
+ * victim is still a new message.
+ */
+export function reconcileErrorKey(message: string): string {
+  return message
+    .replaceAll(
+      /(it has been ready for )\d+(s, under the node's minResidencySeconds of \d+; retry in )\d+(s)/g,
+      "$1<n>$2<n>$3",
+    )
+    .replaceAll(
+      /(the node's last profile switch was )\d+(s ago, under the node's switchCooldownSeconds of \d+; retry in )\d+(s)/g,
+      "$1<n>$2<n>$3",
+    );
+}
+
+/**
  * Turn one pass's reports into log lines. A reconcile error goes to stderr
- * as a WARN the first time it is seen and whenever its message changes, is
- * repeated as a reminder at most every `reminderMs` while it persists, and is
- * closed by one recovery line; in between it is counted, not printed. Healthy
- * reports keep their per-pass stdout line; a `skipped-external` row names the
- * managing controller and the label, and an idle-held row names the hold, the
- * annotation stamped on it and the `release-idle` verb that clears it. A
- * workload missing from the pass (deleted) drops out of the state silently.
+ * as a WARN the first time it is seen and whenever its message changes, except
+ * that a residency-policy refusal whose only change is its countdown is not a
+ * new message. It is repeated as a reminder at most every `reminderMs` while
+ * it persists, and is closed by one recovery line; in between it is counted,
+ * not printed. Healthy reports keep their per-pass stdout line; a
+ * `skipped-external` row names the managing controller and the label, and an
+ * idle-held row names the hold, the annotation stamped on it and the
+ * `release-idle` verb that clears it. A workload missing from the pass
+ * (deleted) drops out of the state silently.
  */
 export function reduceReconcileReportLog(
   state: ReconcileErrorLog,
@@ -235,12 +257,12 @@ export function reduceReconcileReportLog(
       lines.push({ stream: "stdout", text: `${ts} ${label}: ${reportOutcome(r)}` });
       continue;
     }
-    if (prev?.message !== r.error) {
+    if (prev === undefined || reconcileErrorKey(prev.message) !== reconcileErrorKey(r.error)) {
       nextState.set(label, { message: r.error, firstSeenMs: nowMs, lastLoggedMs: nowMs, count: 1 });
       lines.push({ stream: "stderr", text: `${ts} WARN ${label}: ${r.action} error=${r.error}` });
       continue;
     }
-    const entry = { ...prev, count: prev.count + 1 };
+    const entry = { ...prev, message: r.error, count: prev.count + 1 };
     if (nowMs - prev.lastLoggedMs >= reminderMs) {
       entry.lastLoggedMs = nowMs;
       const since = new Date(prev.firstSeenMs).toISOString();
