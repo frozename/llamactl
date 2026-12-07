@@ -53,6 +53,35 @@ function managedOwnerUnavailable(
   return { ...toTextContent({ reason: "ManagedOwnerUnavailable", node, detail }), isError: true };
 }
 
+// #284 (DF-11): the cancel (or its dry-run preview) sent to the authenticated
+// managed agent named by `node` instead of this MCP process's controller
+// registry, so it reaches switches the owner process started.
+async function managedCancelOperation(
+  node: string | undefined,
+  operationId: string,
+  dryRun: boolean,
+  signal: AbortSignal,
+): Promise<ReturnType<typeof toTextContent> & { isError?: true }> {
+  if (node === undefined) {
+    return {
+      ...toTextContent({
+        reason: "ManagedOwnerUnavailable",
+        detail: "managed: true requires node",
+      }),
+      isError: true,
+    };
+  }
+  try {
+    const client = getAuthenticatedAgentClientByName(node);
+    const result = dryRun
+      ? await client.residencyCancelOperationPreview.query({ operationId }, { signal })
+      : await client.residencyCancelOperation.mutate({ operationId, confirm: true }, { signal });
+    return { ...toTextContent(result), ...(result.ok ? {} : { isError: true }) };
+  } catch (error) {
+    return managedOwnerUnavailable(node, error);
+  }
+}
+
 function registerResidencyControl(server: McpServer): void {
   server.registerTool(
     RESIDENCY_CONTROL_TOOL,
@@ -360,7 +389,7 @@ function registerResidencyCancelOperation(server: McpServer): void {
     {
       title: "Cancel an in-flight residency profile switch",
       description:
-        "Mirrors the remote residencyCancelOperation mutation. The id comes from llamactl.residency.applyProfile (operationId / busy.operationId / inFlightOperationId) or residency status. Returns cancel-requested / not-found / already-terminal / not-owned-by-this-process. cancel-requested means the abort was delivered and the switch stops at its next step boundary; the recorded outcome lives on the operation. It is process-local: it reaches only switches running in this MCP server process. `confirm: true` is required. `dryRun: true` previews the cancel without `confirm` through the read-only residencyCancelOperationPreview query: it returns would-request-cancel / not-found / already-terminal / not-owned-by-this-process with `dryRun: true` (isError unless would-request-cancel) and never delivers the abort.",
+        "Mirrors the remote residencyCancelOperation mutation. The id comes from llamactl.residency.applyProfile (operationId / busy.operationId / inFlightOperationId) or residency status. Returns cancel-requested / not-found / already-terminal / not-owned-by-this-process. cancel-requested means the abort was delivered and the switch stops at its next step boundary; the recorded outcome lives on the operation. It is process-local: it reaches only switches running in this MCP server process. `confirm: true` is required. `dryRun: true` previews the cancel without `confirm` through the read-only residencyCancelOperationPreview query: it returns would-request-cancel / not-found / already-terminal / not-owned-by-this-process with `dryRun: true` (isError unless would-request-cancel) and never delivers the abort. With `managed: true` and `node` the preview or cancel goes to the authenticated managed agent named by `node` through kubeconfig; a missing, non-agent or unreachable node returns `isError` with reason `ManagedOwnerUnavailable`.",
       inputSchema: {
         operationId: z.string().min(1).describe("Id of the in-flight profile-switch operation."),
         confirm: z.boolean().default(false).describe("Must be true to request the cancel."),
@@ -370,12 +399,32 @@ function registerResidencyCancelOperation(server: McpServer): void {
           .describe(
             "Preview what the cancel would answer without delivering the abort; confirm is not required.",
           ),
+        managed: z
+          .boolean()
+          .optional()
+          .describe(
+            "Send the cancel (or the dryRun preview) to the authenticated managed owner named by node, which runs switches started by llamactl.residency.applyProfile with managed: true, instead of this MCP process.",
+          ),
+        node: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Authenticated managed agent to cancel on; required with managed: true."),
       },
       annotations: { destructiveHint: true, readOnlyHint: false },
     },
-    async (input) => {
-      const { operationId, confirm, dryRun } = input;
+    async ({ operationId, confirm, dryRun, managed, node }, { signal }) => {
       if (dryRun) {
+        if (managed === true) {
+          const managedResult = await managedCancelOperation(node, operationId, true, signal);
+          appendAudit({
+            server: SERVER_SLUG,
+            tool: "llamactl.residency.cancelOperation",
+            input: { operationId, dryRun: true, managed: true, node },
+            dryRun: true,
+          });
+          return managedResult;
+        }
         const caller = router.createCaller({});
         const result = await caller.residencyCancelOperationPreview({ operationId });
         appendAudit({
@@ -397,6 +446,16 @@ function registerResidencyCancelOperation(server: McpServer): void {
             },
           ],
         };
+      }
+      if (managed === true) {
+        const managedResult = await managedCancelOperation(node, operationId, false, signal);
+        appendAudit({
+          server: SERVER_SLUG,
+          tool: "llamactl.residency.cancelOperation",
+          input: { operationId, managed: true, node },
+          dryRun: false,
+        });
+        return managedResult;
       }
       const caller = router.createCaller({});
       const result = await caller.residencyCancelOperation({ operationId, confirm: true });
