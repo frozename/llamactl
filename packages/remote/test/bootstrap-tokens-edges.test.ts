@@ -43,6 +43,22 @@ function writeRecord(name: string, record: unknown): void {
   writeFileSync(join(dir, name), stringify(record), "utf8");
 }
 
+// A schema-valid, already-expired and used record: only the `.yaml` filter keeps
+// listing and prune from picking it up when it sits in a non-.yaml file.
+function expiredUsedRecord(nodeName: string): Record<string, unknown> {
+  return {
+    apiVersion: "llamactl/v1",
+    kind: "BootstrapToken",
+    nodeName,
+    tokenHash: sha(nodeName),
+    centralUrl: "https://c.lan",
+    createdAt: new Date(T.getTime() - 7_200_000).toISOString(),
+    expiresAt: new Date(T.getTime() - 3_600_000).toISOString(),
+    used: true,
+    usedAt: new Date(T.getTime() - 5_400_000).toISOString(),
+  };
+}
+
 describe("E1: hash-prefix collision does not resolve", () => {
   test("forged file with same 8-char prefix but wrong tokenHash is not-found and untouched", () => {
     const plaintext = "collision-probe";
@@ -146,7 +162,7 @@ describe("E5: default TTL is 15 minutes", () => {
 });
 
 describe("E6: prune boundary and skipped files", () => {
-  test("prune removes only expired tokens and leaves junk alone", () => {
+  test("prune removes only expired .yaml tokens and leaves junk and non-.yaml records alone", () => {
     const a = generateBootstrapToken({
       nodeName: "keep",
       centralUrl: "https://c.lan",
@@ -162,7 +178,7 @@ describe("E6: prune boundary and skipped files", () => {
       now: () => T,
     });
     writeRecord("junk.yaml", { not: ["valid"] });
-    writeRecord("notes.txt", "x");
+    writeRecord("notes.txt", expiredUsedRecord("not-a-yaml-file"));
 
     const later = new Date(T.getTime() + 60_000);
     const removed = pruneBootstrapTokens({ dir, now: () => later });
@@ -175,7 +191,7 @@ describe("E6: prune boundary and skipped files", () => {
 });
 
 describe("E7: listing edges", () => {
-  test("absent dir lists []; junk is skipped", () => {
+  test("absent dir lists []; junk and valid non-.yaml records are skipped", () => {
     expect(listBootstrapTokens(join(dir, "absent"))).toEqual([]);
     const { token, path } = generateBootstrapToken({
       nodeName: "listed",
@@ -184,7 +200,7 @@ describe("E7: listing edges", () => {
       now: () => T,
     });
     writeRecord("junk.yaml", { not: ["valid"] });
-    writeRecord("notes.txt", "x");
+    writeRecord("notes.txt", expiredUsedRecord("not-a-yaml-file"));
     const listed = listBootstrapTokens(dir);
     expect(listed).toHaveLength(1);
     expect(listed[0]?.path).toBe(path);
