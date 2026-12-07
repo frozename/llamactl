@@ -34,6 +34,7 @@ const DOC_NEEDLES = [
   "`no workloads assigned to node <node>; pass --name <workload>`",
   "`<LOCAL_AI_RUNTIME_DIR>/workloads/<workload>/llama-server.log`",
   "the usage text calls it the server.log file",
+  "the command prints the last N lines (default 50)",
   "A missing log file prints nothing and exits 0, as does `--lines=0`.",
   "the final 1 MiB of the file (`SERVER_LOG_BACKFILL_WINDOW_BYTES`)",
   "polls the file every 200 ms",
