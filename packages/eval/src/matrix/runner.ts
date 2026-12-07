@@ -450,9 +450,9 @@ function recordBootError(
   return cellsWritten;
 }
 
-/** #521: a cell where every corpus row failed inference is stored unscored,
- *  never as a scored 0; only the first inference error's first line lands
- *  on the cell. */
+/** #521: a cell where no corpus rows are scored — because inference failed
+ *  every row or the corpus yielded no rows — is stored unscored, never as a
+ *  scored 0; inference failures store only the first error's first line. */
 function recordAllRowsFailedCell(
   opts: RunMatrixOpts,
   model: ModelSpec,
@@ -481,6 +481,13 @@ function recordAllRowsFailedCell(
     finished_at: finished,
     host_machine: os.hostname(),
   });
+}
+
+/** #521: the reason stored on a cell whose corpus loaded but yielded no rows. */
+function emptyCorpusReason(corpusErrors: number): string {
+  return corpusErrors > 0
+    ? `every corpus line failed to parse as JSON (${String(corpusErrors)})`
+    : "corpus has no rows";
 }
 
 async function runWorkloadCell(
@@ -541,6 +548,19 @@ async function runWorkloadCell(
         finished_at: new Date().toISOString(),
         host_machine: os.hostname(),
       });
+      return;
+    }
+    if (rows.length === 0) {
+      recordAllRowsFailedCell(
+        opts,
+        model,
+        workload,
+        runId,
+        started,
+        new Date().toISOString(),
+        emptyCorpusReason(corpusErrors),
+        corpusErrors,
+      );
       return;
     }
     const result = await runWorkloadRows(model, workload, rows, concurrency, runId, opts.db);
