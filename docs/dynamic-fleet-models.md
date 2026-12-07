@@ -4718,7 +4718,7 @@ Provenance in a matrix report.
 
 A matrix cell is unscored when its `n_rows` is 0 or less.
 
-The matrix runner writes such a cell in three cases. When a model or judge
+The matrix runner writes such a cell in four cases. When a model or judge
 boot fails or is refused, including a pre-launch gate refusal,
 `recordBootError` stores `n_rows` 0, `primary_metric_value` 0, `errors`
 1 and `per_class_metrics_json` `{"error":"<reason>"}`. The reason is
@@ -4728,6 +4728,14 @@ boot fails or is refused, including a pre-launch gate refusal,
 When a corpus fails to load, `runWorkloadCell` stores `n_rows` 0,
 `primary_metric_value` -1 and `per_class_metrics_json`
 `{"error":"corpus_load_failed"}` (verify
+`packages/eval/src/matrix/runner.ts`).
+When the corpus file loads but yields no rows, `runWorkloadCell` sends no
+inference request and stores `n_rows` 0, `primary_metric_value` 0,
+`errors` = corpus parse errors, and `per_class_metrics_json`
+`{"error":"corpus has no rows"}` for an empty corpus, or
+`{"error":"every corpus line failed to parse as JSON (<n>)"}` when all
+<n> lines fail JSON.parse. The cell therefore reads `no rows scored
+(corpus has no rows)` and not a bare `no rows scored` (verify
 `packages/eval/src/matrix/runner.ts`).
 When every corpus row fails inference (each chat request throws, e.g.
 `HTTP <status>: <body>`), `runWorkloadCell` stores `n_rows` 0,
