@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { BUILTIN_CATALOG } from "../../core/src/catalog.js";
 import { type Caller, dispatchOpsChatTool } from "../src/ops-chat/dispatch.js";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "../src/safe-fs.js";
 import {
@@ -12,6 +13,7 @@ import {
 import { parseNodeRun } from "../src/workload/noderun-store.js";
 
 const MANIFEST_YAML = "kind: Composite\n";
+const EXP_REL = "GLM-5.3-Flash-a4e3s-j2ipper/5716e483/GLM-5.3-Flash-a4e3s-00001-of-00004.gguf";
 
 const originalEnv = { ...process.env };
 let root = "";
@@ -50,7 +52,7 @@ type CompositeWorkload = {
   node: string;
   enabled?: boolean;
   gateway?: boolean;
-  target: { kind: "alias"; value: string };
+  target: { kind: "alias" | "rel"; value: string };
 };
 
 type DryRunReply = {
@@ -85,11 +87,14 @@ function makeFakeCaller(handlers: Record<string, unknown>, calls: RecordedCall[]
 
 function compositeWorkload(
   node: string,
-  options: { enabled?: boolean; gateway?: boolean } = {},
+  options: { enabled?: boolean; gateway?: boolean; rel?: string } = {},
 ): CompositeWorkload {
   return {
     node,
-    target: { kind: "alias", value: "plain" },
+    target:
+      options.rel !== undefined
+        ? { kind: "rel", value: options.rel }
+        : { kind: "alias", value: "plain" },
     ...(options.enabled !== undefined ? { enabled: options.enabled } : {}),
     ...(options.gateway !== undefined ? { gateway: options.gateway } : {}),
   };
@@ -239,6 +244,20 @@ describe("Ops Chat composite.apply dry-run NodeRun knob warnings", () => {
     expectCompositeApplyCall(calls, true);
   });
 
+  test("R4b: knob-scope warnings are sorted by metadata.name, not by workload node order", async () => {
+    const zz = misScopedNodeRun("zz-knobs");
+    const gpu2 = misScopedNodeRun("gpu2");
+    writeNodeRun(zz.yaml);
+    writeNodeRun(gpu2.yaml);
+    const reply = dryRunResult([compositeWorkload("zz-knobs"), compositeWorkload("gpu2")]);
+
+    const { res, calls } = await dispatchCompositeApply(reply);
+
+    expect(res.ok).toBe(true);
+    expect(res.result).toEqual({ ...reply, knobScopeWarnings: [gpu2.warning, zz.warning] });
+    expectCompositeApplyCall(calls, true);
+  });
+
   test("R5: inert-knob warnings are selected by metadata.name and sorted", async () => {
     const zz = inertNodeRun("zz");
     const aa = inertNodeRun("aa");
@@ -276,6 +295,7 @@ describe("Ops Chat composite.apply dry-run NodeRun knob warnings", () => {
   test("G1: a disabled, gateway or auto workload keeps the reply by identity", async () => {
     writeNodeRun(inertNodeRun("gpu1").yaml);
     writeNodeRun(misScopedNodeRun("gpu1-knobs").yaml);
+    writeNodeRun(inertNodeRun("auto").yaml);
     const workloads = [
       compositeWorkload("gpu1", { enabled: false }),
       compositeWorkload("gpu1", { gateway: true }),
@@ -290,6 +310,31 @@ describe("Ops Chat composite.apply dry-run NodeRun knob warnings", () => {
       expect(res.result).toBe(reply);
       expectCompositeApplyCall(calls, true);
     }
+  });
+
+  test("R7: knob warnings precede workloadQualificationStages", async () => {
+    const entry = BUILTIN_CATALOG.find((candidate) => candidate.rel === EXP_REL);
+    expect(entry?.qualification?.stage).toBe("experimental");
+    const inert = inertNodeRun("gpu1");
+    writeNodeRun(inert.yaml);
+    const reply = dryRunResult([compositeWorkload("gpu1", { rel: EXP_REL })]);
+
+    const { res, calls } = await dispatchCompositeApply(reply);
+
+    expect(res.ok).toBe(true);
+    expect(res.result).toEqual({
+      ...reply,
+      inertKnobWarnings: inert.warnings,
+      workloadQualificationStages: [
+        { name: "gpu1", rel: EXP_REL, qualificationStage: "experimental" },
+      ],
+    });
+    expect(Object.keys(res.result as Record<string, unknown>)).toEqual([
+      ...Object.keys(reply),
+      "inertKnobWarnings",
+      "workloadQualificationStages",
+    ]);
+    expectCompositeApplyCall(calls, true);
   });
 
   test("G2: a wet run passes the compositeApply result through verbatim", async () => {
