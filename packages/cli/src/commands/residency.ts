@@ -228,6 +228,7 @@ export function renderResidencyStatus(s: ResidencyRenderInput, nowMs: number = D
   lines.push(`Policy:     ${s.policy.present ? JSON.stringify(s.policy.residency) : "none"}`);
   pushEffectivePolicyLine(lines, s.effectivePolicy);
   pushWarningLines(lines, s.knobScopeWarnings);
+  pushWarningLines(lines, s.shadowedNodeRunWarnings);
   pushWarningLines(lines, s.invalidNodeRunWarnings);
   pushWarningLines(lines, s.inertKnobWarnings);
   lines.push(`Budget:     ${s.budget.memoryGiB.toFixed(1)} GiB (source: ${s.budget.source})`);
