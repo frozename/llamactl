@@ -6,16 +6,28 @@ import {
   config,
   configSchema,
   createNodeClient,
+  noderunStore,
   startManagedAgentServer,
   tls,
+  workloadStore,
 } from "@llamactl/remote";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { expect, test } from "bun:test";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "../src/safe-fs.js";
+import { __setResidencyApplyProfileStepsForTests } from "../../remote/src/residency/apply-profile.js";
+import { openResidencyOperationStore } from "../../remote/src/residency/store.js";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "../src/safe-fs.js";
 import { buildMcpServer } from "../src/server.js";
 
 const TOOL = "llamactl.residency.cancelOperation";
@@ -371,6 +383,136 @@ test(
       });
       const refusal = { reason: "ManagedOwnerUnavailable", detail: "managed: true requires node" };
       expect(cancelAuditLines(auditDir).map((line) => line["result"])).toEqual([refusal, refusal]);
+    });
+  },
+  TEST_TIMEOUT_MS,
+);
+
+// Seeds a profile switch on the managed owner with no victims: selecting
+// profile code only starts the stopped code-b within NODE's budget. The owner's
+// preflight compiles code-b's launch, so the fixture provides a model file and
+// a stub engine binary; the seamed start step never runs either. Returns the
+// env restore for the llama.cpp paths it sets.
+function seedOwnerSwitch(): () => void {
+  const workloadsDir = process.env["LLAMACTL_WORKLOADS_DIR"];
+  if (workloadsDir === undefined) throw new Error("fixture workloads dir unset");
+  const root = dirname(workloadsDir);
+  const values = {
+    LLAMA_CPP_MODELS: join(root, "models"),
+    LLAMA_CPP_CACHE: join(root, "cache"),
+    LLAMA_CPP_LOGS: join(root, "logs"),
+    LLAMA_CPP_USE_TUNED_ARGS: "false",
+    LLAMACTL_UNIFIED_PROXY: "0",
+  };
+  const previous = Object.keys(values).map((key) => [key, process.env[key]] as const);
+  Object.assign(process.env, values);
+  mkdirSync(values.LLAMA_CPP_MODELS, { recursive: true });
+  writeFileSync(join(values.LLAMA_CPP_MODELS, "code-b.gguf"), "synthetic model");
+  const binary = join(root, "llama-server");
+  writeFileSync(binary, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  noderunStore.saveNodeRun(
+    noderunStore.parseNodeRun(`
+apiVersion: llamactl/v1
+kind: NodeRun
+metadata: { name: ${NODE} }
+spec: { node: ${NODE}, budget: { memoryGiB: 24 } }
+`),
+    workloadsDir,
+  );
+  workloadStore.saveWorkload(
+    workloadStore.parseWorkload(`
+apiVersion: llamactl/v1
+kind: ModelRun
+metadata:
+  name: code-b
+  annotations: { llamactl.io/residency-profiles: code }
+spec:
+  node: ${NODE}
+  enabled: true
+  target: { kind: rel, value: code-b.gguf }
+  binary: ${binary}
+  endpoint: { host: 127.0.0.1, port: 1 }
+  resources: { expectedMemoryGiB: 12 }
+status: { phase: Stopped, lastTransitionTime: "2026-01-01T00:00:00.000Z" }
+`),
+    workloadsDir,
+  );
+  return () => {
+    for (const [key, value] of previous) {
+      if (value === undefined) Reflect.deleteProperty(process.env, key);
+      else process.env[key] = value;
+    }
+  };
+}
+
+function nonterminalOperationId(): string {
+  const storePath = process.env["LLAMACTL_RESIDENCY_STORE"];
+  if (storePath === undefined) throw new Error("fixture residency store unset");
+  const store = openResidencyOperationStore({ path: storePath });
+  try {
+    return store.listNonterminal()[0]?.operationId ?? "";
+  } finally {
+    store.close();
+  }
+}
+
+test(
+  "MC10: a managed cancel of an owned in-flight switch is not an error",
+  async () => {
+    await withOwnerFixture(async ({ client }) => {
+      const restoreSeed = seedOwnerSwitch();
+      const entered = Promise.withResolvers<undefined>();
+      const release = Promise.withResolvers<undefined>();
+      __setResidencyApplyProfileStepsForTests({
+        stop: () => Promise.resolve({ ok: true }),
+        start: async () => {
+          entered.resolve(undefined);
+          await release.promise;
+          return { ok: true };
+        },
+      });
+      const applyP = client.callTool({
+        name: "llamactl.residency.applyProfile",
+        arguments: { node: NODE, to: "code", managed: true, dryRun: false, confirm: true },
+      });
+      try {
+        await Promise.race([
+          entered.promise,
+          applyP.then((early) => {
+            throw new Error(`switch settled before its start step: ${textOf(early)}`);
+          }),
+        ]);
+        const operationId = nonterminalOperationId();
+        expect(operationId).not.toBe("");
+
+        const preview = await client.callTool({
+          name: TOOL,
+          arguments: { operationId, dryRun: true, managed: true, node: NODE },
+        });
+        expect(preview.isError).not.toBe(true);
+        expect(resultOf(preview)).toMatchObject({
+          ok: true,
+          dryRun: true,
+          outcome: "would-request-cancel",
+          operationId,
+        });
+
+        const wet = await client.callTool({
+          name: TOOL,
+          arguments: { operationId, confirm: true, managed: true, node: NODE },
+        });
+        expect(wet.isError).not.toBe(true);
+        expect(resultOf(wet)).toMatchObject({
+          ok: true,
+          outcome: "cancel-requested",
+          operationId,
+        });
+      } finally {
+        release.resolve(undefined);
+        await applyP.catch(() => undefined);
+        __setResidencyApplyProfileStepsForTests(null);
+        restoreSeed();
+      }
     });
   },
   TEST_TIMEOUT_MS,
