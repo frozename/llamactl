@@ -466,6 +466,22 @@ function compositeDryRunQualificationStages(
   return compositeManifestQualificationStages(asRecord(result)?.["manifest"]);
 }
 
+/**
+ * Part of #518: a composite.get result with `workloadQualificationStages`
+ * added when any rel-targeted workload is at stage `experimental` or
+ * `degraded`. A null result and an unflagged manifest pass through unchanged.
+ */
+function compositeGetWithQualificationStages<T extends object>(
+  result: T | null,
+):
+  | T
+  | null
+  | (T & { workloadQualificationStages: ReturnType<typeof compositeManifestQualificationStages> }) {
+  if (result === null) return result;
+  const flags = compositeManifestQualificationStages(result);
+  return flags.length === 0 ? result : { ...result, workloadQualificationStages: flags };
+}
+
 async function runCompositeApply(
   caller: Caller,
   args: Record<string, unknown>,
@@ -621,15 +637,13 @@ async function executeReadTool(
       });
     case "llamactl.composite.list":
       return await caller.compositeList();
-    case "llamactl.composite.get": {
+    case "llamactl.composite.get":
       // #518: mirrors MCP composite.get (#1459) and the composite.apply dry
       // run — signal only; the procedure, the stored manifest and routing
       // stay untouched.
-      const result = await caller.compositeGet({ name: requireString(args, "name") });
-      if (result === null) return result;
-      const flags = compositeManifestQualificationStages(result);
-      return flags.length === 0 ? result : { ...result, workloadQualificationStages: flags };
-    }
+      return compositeGetWithQualificationStages(
+        await caller.compositeGet({ name: requireString(args, "name") }),
+      );
     case "llamactl.rag.bench":
       // Read-only — bench only calls ragSearch under the hood,
       // doesn't write anywhere. No dry-run branch makes sense
