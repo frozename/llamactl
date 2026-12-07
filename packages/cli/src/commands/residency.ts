@@ -10,10 +10,13 @@
 // dry-run profile switch: it routes one residencyPlan.query and renders budget
 // source, victims, replacements, protected workloads or a refusal reason; a
 // refusal is a successful dry-run answer and exits 0, never starting, stopping,
-// loading or writing the store. profiles is the read-only manifest read-out of
-// the declared --to targets: it lists each residency profile's members (with
-// their protected/disabled flags), the pinned workloads and any duplicate
-// workload names on the node, without ever opening the store.
+// loading or writing the store. With --managed, status and plan read the named
+// authenticated managed agent (pinned HTTPS or tunnel) and refuse with
+// ManagedOwnerUnavailable instead of answering from this process. profiles is
+// the read-only manifest read-out of the declared --to targets: it lists each
+// residency profile's members (with their protected/disabled flags), the pinned
+// workloads and any duplicate workload names on the node, without ever opening
+// the store.
 // apply-profile is the dry-run-by-default profile switch (wired: it records an
 // operation and stops/starts workloads when run with --execute --yes).
 // cancel-operation requests an abort of one of those in-flight switches by
@@ -52,8 +55,8 @@ import { withNodeQueryDeadline } from "./workload.js";
 const USAGE = `Usage: llamactl residency <subcommand>
 
 Subcommands:
-  status --node <name> [--json [--include-generations]]   Read-only residency status: NodeRun policy, memory budget, the serving process's residency store, its per-model lifecycle rows and exclusive-group violations, its per-workload lease/drain state, its bound sessions (refs, idle-timeout expiry), the advisory idle-eviction window, and the read-only ranking read-out (resident preference, resident set and drain charges). Never wakes a model or mutates state. With --include-generations, the JSON includes verified generations from a managed owner.
-  plan --node <name> --to <profile> [--from <profile>] [--json]   Read-only dry-run profile switch: budget source, victims, replacements, protected workloads or refusal. Never starts, stops, loads or writes the store.
+  status --node <name> [--json [--include-generations]] [--managed]   Read-only residency status: NodeRun policy, memory budget, the serving process's residency store, its per-model lifecycle rows and exclusive-group violations, its per-workload lease/drain state, its bound sessions (refs, idle-timeout expiry), the advisory idle-eviction window, and the read-only ranking read-out (resident preference, resident set and drain charges). Never wakes a model or mutates state. With --include-generations, the JSON includes verified generations from a managed owner. With --managed, reads the named authenticated managed agent (pinned HTTPS or tunnel) and refuses with ManagedOwnerUnavailable instead of answering from this process.
+  plan --node <name> --to <profile> [--from <profile>] [--json] [--managed]   Read-only dry-run profile switch: budget source, victims, replacements, protected workloads or refusal. Never starts, stops, loads or writes the store. With --managed, reads the named authenticated managed agent (pinned HTTPS or tunnel) and refuses with ManagedOwnerUnavailable instead of answering from this process; it is the read-only preview of apply-profile --managed.
   profiles --node <name> [--json]   Read-only listing of declared residency profiles (the --to targets for plan/apply-profile), their members (protected/disabled), pinned workloads and duplicate names. Manifests only; never reads the store, wakes a model or mutates.
   apply-profile --node <name> --to <profile> [--from <profile>] [--managed] [--json]   Dry-run by default. Use --managed on a managed owner. Add --execute --yes to run the switch and record an operation.
   load <workload> --node <name> [--execute --yes] [--json]   Preview loading an enabled workload on its managed owner. Execution uses the owner admission and readiness gates.
@@ -65,9 +68,9 @@ Subcommands:
   release-session <sessionId> --yes [--force] [--node <name>] [--json] [--dry-run]   Operator release of one session binding by id: drops only the binding; the DF-05 leases of in-flight requests stay held, so LeasesActive still fences their stop. An idle binding drops; an in-flight binding refuses unless --force is given. Requires --yes. Add --dry-run (in place of --yes) for a read-only preview via one residencyReleaseSessionPreview query: what the release would answer (released / SessionInFlight / SessionNotFound / Unavailable / SessionsUnknown); it never drops the binding.
 
 Example:
-  llamactl residency status --node <name> [--json]
+  llamactl residency status --node <name> [--json] [--managed]
   llamactl residency status --node <name> --json --include-generations
-  llamactl residency plan --node <name> --to <profile> [--json]
+  llamactl residency plan --node <name> --to <profile> [--json] [--managed]
   llamactl residency profiles --node <name> [--json]
   llamactl residency apply-profile --node <name> --to <profile> [--from <profile>] [--managed] [--execute --yes]
   llamactl residency cancel-operation <operationId> --yes
@@ -578,13 +581,38 @@ export function formatRefusalRetry(retryAfterMs: number | null | undefined): str
   return formatMs(Math.ceil(retryAfterMs));
 }
 
+// #284 (DF-11): a managed read answers from the named authenticated managed
+// owner, never from this process; when that owner cannot be named or reached,
+// refuse with ManagedOwnerUnavailable rather than fall back to a local answer.
+function reportManagedOwnerUnavailable(
+  verb: "status" | "plan",
+  node: string,
+  err: unknown,
+  json: boolean,
+): number {
+  if (json) {
+    process.stdout.write(
+      `${JSON.stringify({ reason: "ManagedOwnerUnavailable", node }, null, 2)}\n`,
+    );
+  } else {
+    process.stderr.write(`residency ${verb}: ManagedOwnerUnavailable: ${(err as Error).message}\n`);
+  }
+  return 1;
+}
+
 type StatusFlags =
-  | { json: boolean; node: string | undefined; includeGenerations: boolean }
+  | {
+      json: boolean;
+      node: string | undefined;
+      includeGenerations: boolean;
+      managed: boolean;
+    }
   | { exit: number };
 
 function parseStatusArgs(args: string[]): StatusFlags {
   let json = false;
   let includeGenerations = false;
+  let managed = false;
   let node: string | undefined;
   let i = 0;
   while (i < args.length) {
@@ -592,6 +620,10 @@ function parseStatusArgs(args: string[]): StatusFlags {
     switch (arg) {
       case "--json":
         json = true;
+        i += 1;
+        continue;
+      case "--managed":
+        managed = true;
         i += 1;
         continue;
       case "--include-generations":
@@ -625,7 +657,7 @@ function parseStatusArgs(args: string[]): StatusFlags {
     process.stderr.write("residency status: --include-generations requires --json\n");
     return { exit: 1 };
   }
-  return { json, node, includeGenerations };
+  return { json, node, includeGenerations, managed };
 }
 
 async function runResidencyStatus(args: string[], deps: ResidencyDeps): Promise<number> {
@@ -641,7 +673,11 @@ async function runResidencyStatus(args: string[], deps: ResidencyDeps): Promise<
     return 1;
   }
   try {
-    const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
+    const client =
+      deps.getNodeClientByName?.(node) ??
+      (parsed.managed
+        ? getAuthenticatedAgentClientByName(node, getGlobals())
+        : getNodeClientByName(node));
     const status = await withNodeQueryDeadline(node, () =>
       client.residencyStatus.query(
         parsed.includeGenerations ? { node, includeGenerations: true } : { node },
@@ -654,6 +690,9 @@ async function runResidencyStatus(args: string[], deps: ResidencyDeps): Promise<
     process.stdout.write(renderResidencyStatus(status, (deps.now?.() ?? new Date()).getTime()));
     return 0;
   } catch (err) {
+    if (parsed.managed) {
+      return reportManagedOwnerUnavailable("status", node, err, parsed.json);
+    }
     process.stderr.write(`residency status: ${(err as Error).message}\n`);
     return 1;
   }
@@ -817,6 +856,7 @@ interface MutablePlanFlags {
   node: string | undefined;
   to: string;
   from: string | undefined;
+  managed: boolean;
 }
 
 type PlanFlags = MutablePlanFlags | { exit: number };
@@ -825,6 +865,10 @@ function applyPlanArg(args: string[], i: number, flags: MutablePlanFlags): ArgSt
   const arg = required(args[i]);
   if (arg === "--json") {
     flags.json = true;
+    return { consumed: 1 };
+  }
+  if (arg === "--managed") {
+    flags.managed = true;
     return { consumed: 1 };
   }
   if (arg === "-h" || arg === "--help") {
@@ -852,7 +896,13 @@ function applyPlanArg(args: string[], i: number, flags: MutablePlanFlags): ArgSt
 }
 
 function parsePlanArgs(args: string[]): PlanFlags {
-  const flags: MutablePlanFlags = { json: false, node: undefined, to: "", from: undefined };
+  const flags: MutablePlanFlags = {
+    json: false,
+    node: undefined,
+    to: "",
+    from: undefined,
+    managed: false,
+  };
   let i = 0;
   while (i < args.length) {
     const step = applyPlanArg(args, i, flags);
@@ -997,7 +1047,11 @@ async function runResidencyPlan(args: string[], deps: ResidencyDeps): Promise<nu
   const from = parsed.from;
 
   try {
-    const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
+    const client =
+      deps.getNodeClientByName?.(node) ??
+      (parsed.managed
+        ? getAuthenticatedAgentClientByName(node, getGlobals())
+        : getNodeClientByName(node));
     const input = { node, to, ...(from !== undefined ? { from } : {}) };
     const plan = await withNodeQueryDeadline(node, () => client.residencyPlan.query(input));
     if (parsed.json) {
@@ -1007,6 +1061,9 @@ async function runResidencyPlan(args: string[], deps: ResidencyDeps): Promise<nu
     process.stdout.write(renderResidencyPlan({ node, to, from: from ?? null }, plan));
     return 0;
   } catch (err) {
+    if (parsed.managed) {
+      return reportManagedOwnerUnavailable("plan", node, err, parsed.json);
+    }
     process.stderr.write(`residency plan: ${(err as Error).message}\n`);
     return 1;
   }
