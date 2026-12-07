@@ -19,6 +19,7 @@ import type { Fetcher, FetcherContext } from "../types.js";
  * URLs (`git@host:org/repo.git`) bypass the injection because their
  * auth is per-user SSH config, not a token.
  */
+import { readStderrHead } from "../../../cli/adapter.js";
 import { mkdtempSync, rmSync } from "../../../safe-fs.js";
 import { GitSourceSpecSchema } from "../schema.js";
 import { looksBinary, RAG_FILE_MAX_BYTES, readFileUnderCap } from "./filesystem.js";
@@ -105,7 +106,7 @@ export const gitFetcher: Fetcher = {
     try {
       const cloneUrl = resolveCloneUrl(spec, ctx);
       const cloneArgs = buildCloneArgs(spec, cloneUrl, tmp);
-      const cloneResult = await runGit(cloneArgs, { cwd: process.cwd() });
+      const cloneResult = await runGit(cloneArgs, { cwd: process.cwd(), env: ctx.env });
       if (!cloneResult.ok) {
         ctx.log({
           level: "error",
@@ -144,14 +145,21 @@ export const gitFetcher: Fetcher = {
   },
 };
 
+/** Only the first 64 KiB of a git child's stderr is retained; the rest
+ *  is drained and dropped so the child never stalls on a full pipe.
+ *  Part of #367; same bound as CLI_STDERR_MAX_BYTES. */
+export const RAG_GIT_STDERR_MAX_BYTES = 64 * 1024;
+
 interface GitResult {
   ok: boolean;
-  stdout: string;
   stderr: string;
   code: number;
 }
 
-async function runGit(args: string[], opts: { cwd: string }): Promise<GitResult> {
+async function runGit(
+  args: string[],
+  opts: { cwd: string; env: NodeJS.ProcessEnv },
+): Promise<GitResult> {
   // Prefer Bun.spawn; fall back to node:child_process for non-Bun
   // test runs. Most llamactl test runs use Bun, but keep both paths
   // compiling for portability.
@@ -159,30 +167,40 @@ async function runGit(args: string[], opts: { cwd: string }): Promise<GitResult>
   if (BunGlobal?.spawn) {
     const proc = BunGlobal.spawn(["git", ...args], {
       cwd: opts.cwd,
-      stdout: "pipe",
+      env: opts.env,
+      stdout: "ignore",
       stderr: "pipe",
     });
-    const [stdout, stderr] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
+    const [stderr, code] = await Promise.all([
+      readStderrHead(proc.stderr as ReadableStream<Uint8Array>, RAG_GIT_STDERR_MAX_BYTES),
+      proc.exited,
     ]);
-    const code = await proc.exited;
-    return { ok: code === 0, stdout, stderr, code };
+    return { ok: code === 0, stderr, code };
   }
   // Fallback for plain Node.
   const { spawn } = await import("node:child_process");
   return await new Promise<GitResult>((resolvePromise) => {
-    const child = spawn("git", args, { cwd: opts.cwd });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (b: Buffer) => {
-      stdout += b.toString();
+    const child = spawn("git", args, {
+      cwd: opts.cwd,
+      env: opts.env,
+      stdio: ["ignore", "ignore", "pipe"],
     });
+    const chunks: Buffer[] = [];
+    let retained = 0;
     child.stderr.on("data", (b: Buffer) => {
-      stderr += b.toString();
+      // Keep consuming (and discarding) past the cap so the child
+      // never stalls on a full pipe.
+      if (retained >= RAG_GIT_STDERR_MAX_BYTES) return;
+      const remaining = RAG_GIT_STDERR_MAX_BYTES - retained;
+      chunks.push(b.length > remaining ? b.subarray(0, remaining) : b);
+      retained += b.length;
     });
     child.on("close", (code) => {
-      resolvePromise({ ok: code === 0, stdout, stderr, code: code ?? 1 });
+      resolvePromise({
+        ok: code === 0,
+        stderr: Buffer.concat(chunks).toString(),
+        code: code ?? 1,
+      });
     });
   });
 }
