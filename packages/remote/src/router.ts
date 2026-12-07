@@ -189,7 +189,14 @@ import {
   readResidencyStoreSnapshot,
 } from "./residency/store.js";
 import { readFleetSnapshotOrLocalRoutes } from "./routes/fleet.js";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "./safe-fs.js";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "./safe-fs.js";
 import { searchLogs } from "./search/logs.js";
 import { resolveDefaultRagNode } from "./search/rag-node.js";
 import { searchSessions } from "./search/sessions.js";
@@ -211,6 +218,7 @@ import {
   estimateWorkloadMemoryGiB,
 } from "./workload/admission.js";
 import * as workloadApplyMod from "./workload/apply.js";
+import { readBoundedJson, readBoundedTextPrefix } from "./workload/bounded-json.js";
 import { CompositeOwnershipSchema } from "./workload/gateway-catalog/schema.js";
 import { inferenceObservations } from "./workload/inference-observations.js";
 import { liveLockHolder } from "./workload/lock.js";
@@ -234,6 +242,11 @@ import {
   type ModelRunStatus,
 } from "./workload/schema.js";
 import * as workloadStoreMod from "./workload/store.js";
+
+// #367: probe and models bodies are released and capped so the control
+// process never buffers an unbounded peer reply.
+const NODE_FACTS_MAX_BODY_BYTES = 1024 * 1024;
+const NODE_MODELS_MAX_BODY_BYTES = 8 * 1024 * 1024;
 
 // #216: when a local ModelHost is applied through the router and a live
 // controller holds the workloads dir, validate + persist the manifest and
@@ -1277,7 +1290,10 @@ function directModelRunStartOpts(
  * collapse to the canonical rel; a spelling that escapes the root keeps its raw
  * form. Serves the agent keep-alive gate too, mirroring the CLI's
  * `keepAliveGateRel` (#1125), and the direct-start residency-group fallback
- * below (#517).
+ * below (#517). Both launch gates fall back to the real path under the real
+ * models root (`agentLaunchRealRel`) after the lexical candidates miss, and a
+ * real path escaping the root is ignored, mirroring the CLI's
+ * `keepAliveRealRel` (#1425) and `evalSandboxLaunchRealRel` (#1338).
  */
 function agentBenchGateRel(rel: string): string {
   const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
@@ -1286,6 +1302,26 @@ function agentBenchGateRel(rel: string): string {
   return canon !== "" && canon !== ".." && !canon.startsWith(`..${sep}`) && !isAbsolute(canon)
     ? canon
     : rel;
+}
+
+// #517: the target spelling with symlinks resolved on both sides, relative to
+// the real models root, or null when either side fails to resolve or the real
+// path escapes the root. This is the path core bench and the keep-alive worker
+// actually open. Same rule as the CLI's `keepAliveRealRel` (#1425) and
+// `evalSandboxLaunchRealRel` (#1338); root is `resolveEnv`'s LLAMA_CPP_MODELS.
+function agentLaunchRealRel(rel: string): string | null {
+  const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
+  if (!root) return null;
+  try {
+    const realRoot = realpathSync(resolvePath(root));
+    const real = realpathSync(resolvePath(join(root, rel)));
+    const out = relative(realRoot, real);
+    return out !== "" && out !== ".." && !out.startsWith(`..${sep}`) && !isAbsolute(out)
+      ? out
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -1307,19 +1343,34 @@ function directStartGroupRels(rel: string): string[] {
  * before the catalog lookup and delegates to `exclusiveGroupLaunchRefusal` with
  * the local store, so the refusal names the canonical rel. A canonical spelling
  * that misses still falls back to the raw spelling, so a custom catalog row keyed
- * on the raw form matches. An unresolvable target or a rel with no catalog row
- * returns null, so the bench launches as before; a node with no store file
- * launches as before.
+ * on the raw form matches. After both lexical spellings miss, the real path
+ * under the real models root (`agentLaunchRealRel`) is consulted, and a real
+ * path escaping the root is ignored, mirroring the CLI's `keepAliveRealRel`
+ * (#1425) and `evalSandboxLaunchRealRel` (#1338). An unresolvable target or a
+ * rel with no catalog row returns null, so the bench launches as before; a
+ * node with no store file launches as before.
  */
 function benchLaunchRefusal(target: string): string | null {
   const rel = targetMod.resolveTarget(target);
   if (rel === null) return null;
   const gateRel = agentBenchGateRel(rel);
-  for (const candidate of gateRel === rel ? [rel] : [gateRel, rel]) {
+  const candidates = gateRel === rel ? [rel] : [gateRel, rel];
+  for (const candidate of candidates) {
     const entry = catalog.findByRel(candidate);
     if (entry) {
       return exclusiveGroupLaunchRefusal({
         id: candidate,
+        group: entry.residencyGroup,
+        storePath: defaultResidencyStorePath(),
+      });
+    }
+  }
+  const real = agentLaunchRealRel(rel);
+  if (real !== null && !candidates.includes(real)) {
+    const entry = catalog.findByRel(real);
+    if (entry) {
+      return exclusiveGroupLaunchRefusal({
+        id: real,
         group: entry.residencyGroup,
         storePath: defaultResidencyStorePath(),
       });
@@ -1339,18 +1390,35 @@ function benchLaunchRefusal(target: string): string | null {
  * stays the raw `<target>`, because the worker records its row under that target
  * and the fenced start that follows adopts or walks it. Callers run this after
  * their duplicate-supervisor checks, so ignoring that row never hides a live
- * supervisor. An unresolvable target, an uncatalogued rel, or a missing store
- * file returns null, so the supervisor spawns as before.
+ * supervisor. After both lexical spellings miss, the real path under the real
+ * models root (`agentLaunchRealRel`) is consulted, and a real path escaping the
+ * root is ignored, mirroring the CLI's `keepAliveRealRel` (#1425) and
+ * `evalSandboxLaunchRealRel` (#1338). An unresolvable target, an uncatalogued
+ * rel, or a missing store file returns null, so the supervisor spawns as
+ * before.
  */
 function keepAliveStartRefusal(target: string): string | null {
   const rel = targetMod.resolveTarget(target);
   if (rel === null) return null;
   const gateRel = agentBenchGateRel(rel);
-  for (const candidate of gateRel === rel ? [rel] : [gateRel, rel]) {
+  const candidates = gateRel === rel ? [rel] : [gateRel, rel];
+  for (const candidate of candidates) {
     const entry = catalog.findByRel(candidate);
     if (entry) {
       return exclusiveGroupLaunchRefusal({
         id: candidate,
+        group: entry.residencyGroup,
+        storePath: defaultResidencyStorePath(),
+        ignoreModel: target,
+      });
+    }
+  }
+  const real = agentLaunchRealRel(rel);
+  if (real !== null && !candidates.includes(real)) {
+    const entry = catalog.findByRel(real);
+    if (entry) {
+      return exclusiveGroupLaunchRefusal({
+        id: real,
         group: entry.residencyGroup,
         storePath: defaultResidencyStorePath(),
         ignoreModel: target,
@@ -2019,11 +2087,17 @@ async function probeNodeFacts(opts: {
   );
   if (!res.ok) {
     throw new Error(
-      `probe HTTP ${String(res.status)}: ${(await res.text().catch(() => "")).slice(0, 200)}`,
+      `probe HTTP ${String(res.status)}: ${(await readBoundedTextPrefix(res, 4096)).slice(0, 200)}`,
     );
   }
   // tRPC v11 GET-procedure responses wrap the payload as { result: { data: ... } }.
-  const body = (await res.json()) as { result?: { data?: nodeFactsMod.NodeFacts } };
+  const read = await readBoundedJson(res, NODE_FACTS_MAX_BODY_BYTES);
+  if (!read.ok) {
+    throw new Error(
+      `probe response unreadable: over ${String(NODE_FACTS_MAX_BODY_BYTES)} bytes or not JSON`,
+    );
+  }
+  const body = read.value as { result?: { data?: nodeFactsMod.NodeFacts } };
   if (!body.result?.data) {
     throw new Error("probe response missing result.data");
   }
@@ -3361,12 +3435,20 @@ export const router = t.router({
         },
       );
       if (!r.ok) {
+        await r.body?.cancel().catch(() => undefined);
         throw new TRPCError({
           code: "INTERNAL_SERVER_ERROR",
           message: `remote /v1/models ${String(r.status)}`,
         });
       }
-      return { node: input.name, kind, ...projectModelsBody(await r.json(), includeDeclared) };
+      const read = await readBoundedJson(r, NODE_MODELS_MAX_BODY_BYTES);
+      if (!read.ok) {
+        throw new TRPCError({
+          code: "INTERNAL_SERVER_ERROR",
+          message: `remote /v1/models body unreadable: over ${String(NODE_MODELS_MAX_BODY_BYTES)} bytes or not JSON`,
+        });
+      }
+      return { node: input.name, kind, ...projectModelsBody(read.value, includeDeclared) };
     }),
 
   /**

@@ -107,10 +107,16 @@ async function probeOne(
   const startedAt = now();
   try {
     const res = await fetchImpl(url, { signal: ctl.signal });
+    // Latency stays time-to-headers: capture it before touching the body.
     const latencyMs = now() - startedAt;
+    const ok = res.ok;
+    const status = res.status;
+    // The status is all the probe uses; cancelling the unread body stops
+    // each healer tick from leaving the transfer running (#367).
+    await res.body?.cancel().catch(() => undefined);
     return {
-      state: res.ok ? "healthy" : "unhealthy",
-      status: res.status,
+      state: ok ? "healthy" : "unhealthy",
+      status,
       latencyMs,
     };
   } catch (err) {
