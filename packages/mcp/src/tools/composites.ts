@@ -101,6 +101,20 @@ function compositeWorkloadQualificationStages(
   return flagged;
 }
 
+// Part of #518: best-effort, advisory re-read of the stored manifest for the
+// destroy dry run; any read/parse failure yields no flags rather than an error.
+async function compositeDestroyDryRunQualificationStages(
+  name: string,
+): Promise<ReturnType<typeof compositeWorkloadQualificationStages>> {
+  try {
+    const manifest = await router.createCaller({}).compositeGet({ name });
+    if (manifest === null) return [];
+    return compositeWorkloadQualificationStages(manifest.spec.workloads);
+  } catch {
+    return [];
+  }
+}
+
 function compareStrings(a: string, b: string): number {
   if (a < b) return -1;
   if (a > b) return 1;
@@ -211,7 +225,7 @@ function registerCompositeDestroy(server: McpServer): void {
     {
       title: "Destroy a Composite",
       description:
-        "Tear down every component of a previously-applied Composite, walking the dependency DAG in reverse. `dryRun: true` returns the teardown order without touching the runtime. Wet-run removes containers + rag-node kubeconfig entries and deletes the on-disk composite YAML unless the node stop fence refuses a workload stop (`LeasesActive`, `DrainInProgress`, `SessionsActive` or `SessionsUnknown`). In that case the YAML is kept with status `Degraded`, and the tool returns `isError` with code `destroy_refused`. A refusal never releases sessions; the overrides are `llamactl residency release-session` and `llamactl residency force-unload`. Destructive. Pass `purgeVolumes: true` for a full reset that also reaps anonymous docker volumes — storage is preserved by default.",
+        "Tear down every component of a previously-applied Composite, walking the dependency DAG in reverse. `dryRun: true` returns the teardown order without touching the runtime. Wet-run removes containers + rag-node kubeconfig entries and deletes the on-disk composite YAML unless the node stop fence refuses a workload stop (`LeasesActive`, `DrainInProgress`, `SessionsActive` or `SessionsUnknown`). In that case the YAML is kept with status `Degraded`, and the tool returns `isError` with code `destroy_refused`. A refusal never releases sessions; the overrides are `llamactl residency release-session` and `llamactl residency force-unload`. Destructive. Pass `purgeVolumes: true` for a full reset that also reaps anonymous docker volumes — storage is preserved by default. For each workload whose target is a rel (not an alias) at routing stage experimental or degraded (catalog stage with qualification pin/applied overrides, #518), the `dryRun: true` result also carries a top-level `workloadQualificationStages` list of `{ name, rel, qualificationStage }` in manifest order, where name is the workload's node, the same shape as composite.get and the composite.apply dry run. It is omitted when no workload is flagged, and the wet run carries no such field. The list is a signal only and never changes routing or what the destroy does.",
       inputSchema: {
         name: z.string().min(1).describe("metadata.name of the composite."),
         dryRun: z.boolean().default(false),
@@ -274,7 +288,11 @@ function registerCompositeDestroy(server: McpServer): void {
                 purgedVolumes: (result as { purgedVolumes?: boolean }).purgedVolumes ?? false,
               },
       });
-      return toTextContent(result);
+      if (!("dryRun" in result && result.dryRun)) return toTextContent(result);
+      const flags = await compositeDestroyDryRunQualificationStages(input.name);
+      return toTextContent(
+        flags.length > 0 ? { ...result, workloadQualificationStages: flags } : result,
+      );
     },
   );
 }
