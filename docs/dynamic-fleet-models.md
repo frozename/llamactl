@@ -3493,8 +3493,12 @@ source is read. When no later source gives a ratio, `spec_acceptance` records
 or
 `engine reported <accepted> accepted draft tokens of <drafted> drafted; an accepted draft token count must be a non-negative integer`.
 A later source that reports zero drafted tokens or a ratio above 1 still
-records that reason. A payload with no numeric drafted count in any source
-records `engine reports no draft acceptance`.
+records that reason. A source that reports an accepted count but leaves its
+drafted count absent or null also gives no ratio, the next source is read,
+and when no later source gives a ratio it records `engine reported
+<accepted> accepted draft tokens but no drafted token count`. A payload with
+no numeric drafted count in any source and no accepted-only source records
+`engine reports no draft acceptance`.
 
 `decode_tps` needs at least 2 completion tokens from the decode stream
 (`runDecodePhase`, `packages/eval/src/perf/runner.ts`). One generated token has
