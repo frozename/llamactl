@@ -46,6 +46,9 @@ const C_SENTENCES = [
   "`Number.parseInt`",
   "A limit of 0 or a negative limit prints one entry",
   "a non-numeric limit prints the whole journal",
+  "`5x` reads 5 and `2.9` reads 2",
+  "a flag in last position reads as absent",
+  "An empty `--type` means no filter",
 ];
 
 const D_SENTENCES = [
@@ -64,6 +67,11 @@ const D_SENTENCES = [
   "a stack trace and a non-zero exit",
   "`--node requires a value`",
   "exits 1 before journal-tail runs",
+  "or that is JSON `null`, is kept without them",
+  "There is no JSON form.",
+  "The global `--node`, `-n`, `--context` and `--cluster-config` (the keys of `GLOBAL_FLAG_FIELDS`) are removed by `extractGlobalFlags`",
+  "`-n` is the short form of `--node`, not a count: `-n 5` takes 5 as a node name",
+  "A trailing global `--node`, `-n`, `--context` or `--cluster-config` with no value is refused",
 ];
 
 describe("#522 fleet journal-tail arguments and output", () => {
@@ -147,6 +155,14 @@ describe("#522 fleet journal-tail arguments and output", () => {
     );
     expect(binSrc, "process.exit(1);").toContain("process.exit(1);");
     expect(dispatcherSrc, "requires a value").toContain("requires a value`);");
+    for (const needle of [
+      '"--node": "nodeName",',
+      '"-n": "nodeName",',
+      '"--context": "contextName",',
+      '"--cluster-config": "configPath",',
+    ]) {
+      expect(enclosingBody(dispatcherSrc, "const GLOBAL_FLAG_FIELDS"), needle).toContain(needle);
+    }
     expect(journalSrc, "DEV_STORAGE base").toContain(
       'process.env["DEV_STORAGE"] ?? `${homedir()}/.llamactl`',
     );

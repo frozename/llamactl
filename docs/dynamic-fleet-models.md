@@ -4882,9 +4882,12 @@ defaults to 20 when it is absent or empty, and its value goes through
 negative limit prints one entry, and a non-numeric limit prints the whole
 journal. An empty `--type` means no filter. `--help`, `-h`, other flags and
 positionals after journal-tail are ignored and the tail is printed. The
-global `--node` and `--context` are removed by `extractGlobalFlags` in
+global `--node`, `-n`, `--context` and `--cluster-config` (the keys of
+`GLOBAL_FLAG_FIELDS`) are removed by `extractGlobalFlags` in
 `packages/cli/src/dispatcher.ts`, so `--node <name>` still reads this
-machine's journal and never selects a remote journal.
+machine's journal and never selects a remote journal. `-n` is the short form
+of `--node`, not a count: `-n 5` takes 5 as a node name and the limit stays
+at its default, so use `--limit 5` instead.
 
 A missing journal prints nothing and exits 0. Otherwise the whole file is
 read at once with `readFileSync`. Blank lines are skipped. Every other line
@@ -4900,9 +4903,9 @@ a missing kind, and the trimmed original line as raw. There is no JSON form.
 The command exits 0 when the journal is missing or readable. A `--journal`
 path that exists but cannot be read (a directory, or no permission) makes
 `readFileSync` throw uncaught, which ends in a stack trace and a non-zero
-exit. A trailing global `--node` or `--context` with no value is refused with
-`--node requires a value` (or the `--context` equivalent), and the CLI exits
-1 before journal-tail runs.
+exit. A trailing global `--node`, `-n`, `--context` or `--cluster-config`
+with no value is refused with `--node requires a value` (or the same message
+naming that flag), and the CLI exits 1 before journal-tail runs.
 
 Coverage: `packages/fleet-supervisor/test/journalSchema.test.ts`.
 
