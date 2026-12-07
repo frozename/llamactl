@@ -788,7 +788,9 @@ async function executeMutationDryRunTool(
       // catalogQualificationStages() — see workloadApplyDryRunFlag. Part of
       // #519: the dry-run preview also carries the top-level knobScopeWarnings
       // and inertKnobWarnings lists — see workloadApplyDryRunKnobWarnings.
-      // The wet path never carries either field.
+      // The wet path never carries either field. Part of #519: a wet apply
+      // the NodeRun residency policy refused maps to `apply_refused` — see
+      // opsChatResidencyPolicyRefusal.
       const yaml = requireString(args, "yaml");
       if (dryRun) {
         const flag = workloadApplyDryRunFlag(yaml);
@@ -994,6 +996,17 @@ const APPLY_FENCE_REASONS = new Set([
   "EvictSessionUnknown",
 ]);
 
+// The NodeRun spec.residency evict gates written by checkEvictMinResidency
+// and checkEvictSwitchCooldown in packages/remote/src/workload/apply.ts.
+// They are not stop-fence refusals, so they stay out of APPLY_FENCE_REASONS
+// and opsChatStopRefusal (Part of #519).
+const EVICT_RESIDENCY_POLICY_REASONS = new Set([
+  "EvictMinResidency",
+  "EvictMinResidencyUnknown",
+  "EvictCooldown",
+  "EvictCooldownUnknown",
+]);
+
 function conditionSuffix(message: unknown): string {
   return typeof message === "string" && message !== "" ? `: ${message}` : "";
 }
@@ -1075,6 +1088,31 @@ export function opsChatStopRefusal(
     };
   }
 
+  return null;
+}
+
+/**
+ * #519: the workloadApply residency-policy evict refusals (the NodeRun
+ * spec.residency gates) map to the same `apply_refused` envelope MCP's
+ * workloadApplyToolResult writes, so the wet apply reads as a failed run.
+ */
+export function opsChatResidencyPolicyRefusal(
+  name: OpsChatToolName,
+  result: unknown,
+): { code: string; message: string } | null {
+  if (name !== "llamactl.workload.apply") return null;
+  const record = asRecord(result);
+  if (record === null) return null;
+  const status = asRecord(record["status"]);
+  for (const condition of recordEntries(status?.["conditions"])) {
+    if (condition["status"] !== "False") continue;
+    const reason = condition["reason"];
+    if (typeof reason !== "string" || !EVICT_RESIDENCY_POLICY_REASONS.has(reason)) continue;
+    return {
+      code: "apply_refused",
+      message: `workloadApply refused by the residency policy (${reason})${conditionSuffix(condition["message"])}`,
+    };
+  }
   return null;
 }
 
@@ -1197,7 +1235,8 @@ export async function dispatchOpsChatTool(
 
     const refusal =
       residencyToolRefusal(input.name, input.arguments, result) ??
-      opsChatStopRefusal(input.name, input.arguments, result);
+      opsChatStopRefusal(input.name, input.arguments, result) ??
+      opsChatResidencyPolicyRefusal(input.name, result);
     if (refusal !== null) {
       return {
         ok: false,
