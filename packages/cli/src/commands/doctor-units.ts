@@ -12,7 +12,9 @@
  * and a path with any other specifier is skipped. It joins backslash
  * line continuations the way systemd does before parsing keys.
  * The agent check also reads `systemctl --user show-environment` when
- * the unit itself leaves LLAMACTL_ENGINE_SCOPE unset.
+ * the unit itself leaves LLAMACTL_ENGINE_SCOPE unset. The live agent
+ * cgroup check additionally reads `systemctl --user show` and
+ * cgroup.procs, whose process list is a point-in-time snapshot.
  */
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
@@ -26,8 +28,17 @@ import {
   expandSpecifiers,
   parseEnvFile,
   parseEnvironmentAssignments,
+  parseSystemctlShow,
+  readCgroupProcs,
   unitFileLogicalLines,
 } from "./update/services.js";
+
+export interface AgentUnitCgroup {
+  killMode: string | null;
+  mainPid: number | null;
+  cgroup: string;
+  procs: number[];
+}
 
 export interface UnitOomProbeOptions {
   platform: NodeJS.Platform;
@@ -43,6 +54,12 @@ export interface UnitOomProbeOptions {
    * the probe reading nothing but the unit files.
    */
   managerEnvironment?: () => string | null;
+  /**
+   * Live agent unit state from `systemctl --user show` plus its
+   * cgroup.procs. When it is left unset, the probe reads only the unit
+   * files. The process list is a point-in-time snapshot of cgroup.procs.
+   */
+  agentUnitCgroup?: () => AgentUnitCgroup | null;
 }
 
 export function defaultUnitDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -58,6 +75,7 @@ export function defaultUnitProbeOptions(
     platform,
     unitDir: defaultUnitDir(env),
     managerEnvironment: readManagerEnvironment,
+    agentUnitCgroup: () => readAgentUnitCgroup(DEFAULT_UNITS.systemd.agent),
   };
 }
 
@@ -239,6 +257,60 @@ export function readManagerEnvironment(): string | null {
   }
 }
 
+function readFileOrNull(path: string): string | null {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function showAgentUnit(unit: string): Record<string, string> | null {
+  try {
+    const probe = spawnSync(
+      "systemctl",
+      [
+        "--user",
+        "show",
+        "-p",
+        "LoadState",
+        "-p",
+        "KillMode",
+        "-p",
+        "MainPID",
+        "-p",
+        "ControlGroup",
+        unit,
+      ],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    return probe.status === 0 ? parseSystemctlShow(probe.stdout) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readAgentUnitCgroup(
+  unit: string,
+  readFile: (path: string) => string | null = readFileOrNull,
+): AgentUnitCgroup | null {
+  const shown = showAgentUnit(unit);
+  if (shown === null) return null;
+  if (shown["LoadState"] !== "loaded") return null;
+  const cgroup = shown["ControlGroup"] ?? "";
+  if (cgroup === "") return null;
+  const procs = readCgroupProcs(cgroup, readFile);
+  if (procs === null) return null;
+  const pid = Number.parseInt(shown["MainPID"] ?? "", 10);
+  const killMode = shown["KillMode"] ?? "";
+  return {
+    killMode: killMode === "" ? null : killMode,
+    mainPid: Number.isFinite(pid) && pid > 0 ? pid : null,
+    cgroup,
+    procs,
+  };
+}
+
 /** show-environment prints KEY=value lines; a later line replaces an earlier one. */
 function managerEngineScope(text: string): string | undefined {
   let value: string | undefined;
@@ -413,6 +485,43 @@ function killModeCheckResult(
     message: `${unit} KillMode=${eff.raw} (${eff.source}): the controller never launches model hosts in their own systemd scopes, so stopping or restarting it kills every host it started (#806)`,
     fix,
   };
+}
+
+// Must match killsChildren in update/services.ts exactly; the K1 parity
+// test pins this: an unknown mode counts as killing.
+function killsAgentCgroup(killMode: string | null): boolean {
+  return killMode !== null && killMode !== "process" && killMode !== "none";
+}
+
+function agentCgroupStrays(probe: AgentUnitCgroup): number[] {
+  if (!killsAgentCgroup(probe.killMode)) return [];
+  return probe.procs.filter((pid) => probe.mainPid === null || pid !== probe.mainPid);
+}
+
+function agentCgroupCheckResult(
+  unit: string,
+  probe: AgentUnitCgroup,
+  strays: number[],
+  unitDir: string,
+): CheckResult {
+  return {
+    system: "units",
+    status: "warn",
+    message: `${unit} KillMode=${String(probe.killMode)} (systemctl --user show) and its cgroup ${probe.cgroup} holds ${String(strays.length)} process(es) besides its main process (pid ${strays.join(", ")}): stopping or restarting the agent kills them, and 'llamactl update' refuses until they are gone (#806)`,
+    fix: `stop those workloads and start them again so each engine relaunches in its own systemd scope (an unchanged re-apply adopts the running engine and does not move it; check LLAMACTL_ENGINE_SCOPE and the user bus first), or add ${join(unitDir, unit + ".d", "killmode.conf")} with [Service] KillMode=process, then systemctl --user daemon-reload before the next stop or restart; this is a point-in-time read of cgroup.procs, so re-run llamactl doctor to confirm before acting`,
+  };
+}
+
+export function checkAgentUnitCgroup(opts: UnitOomProbeOptions): CheckResult[] {
+  if (opts.platform !== "linux") return [];
+  const unitDir = opts.unitDir;
+  const unit = DEFAULT_UNITS.systemd.agent;
+  if (listUnitSources(unitDir, unit).length === 0) return [];
+  const probe = opts.agentUnitCgroup?.();
+  if (probe === null || probe === undefined) return [];
+  const strays = agentCgroupStrays(probe);
+  if (strays.length === 0) return [];
+  return [agentCgroupCheckResult(unit, probe, strays, unitDir)];
 }
 
 export function checkUnitOomScores(opts: UnitOomProbeOptions): CheckResult[] {
