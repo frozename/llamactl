@@ -3814,7 +3814,12 @@ reads `total_slots` from `GET <url>/props` with a 5-second timeout
 fails the run: an HTTP error, a fetch failure or a body without a
 positive integer `total_slots` leaves the count unknown, and c2 and c4
 are recorded `unavailable` with the probe's reason followed by `; pass
---slots <n> to measure c2/c4`. For `omlx`, `gufo` and `kapitsa` the
+--slots <n> to measure c2/c4`. The probe's reason names the body's cause:
+`returned a non-JSON body: <error>` when the body does not parse as JSON,
+`carried no total_slots` when the field is absent or the body is not a
+JSON object, and `carried total_slots <value>, not a positive integer`
+with the JSON value it carried (such as `0`, `1.5` or `"4"`). For
+`omlx`, `gufo` and `kapitsa` the
 reason is `engine '<engine>' does not advertise a llama-server GET /props
 slot count; pass --slots <n> to measure c2/c4`. With a known count below
 a level, that level is recorded `unavailable` as `engine slots <n> <
