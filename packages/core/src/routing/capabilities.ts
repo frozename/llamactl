@@ -281,24 +281,28 @@ function bodyRequestsLlamaServerStructuredOutput(body: Record<string, unknown>):
   return jsonSchema !== undefined && jsonSchema !== null;
 }
 
+function requestsFormat(format: unknown): boolean {
+  return isRecord(format) && typeof format["type"] === "string" && format["type"] !== "text";
+}
+
 function bodyRequestsStructuredOutput(body: Record<string, unknown>): boolean {
   // llama-server accepts top-level `grammar` (GBNF) and `json_schema` on
   // /v1/chat/completions as constrained decoding. A route without
   // structuredOutput (libosmos: osmos-api never reads them) must be rejected
-  // so unified routing falls through to a llamacpp arm. Part of #557.
+  // so unified routing falls through to a llamacpp arm. Anthropic Messages
+  // carries structured output as output_config.format (the deprecated
+  // output_format has the same shape), and osmos-api 934b51b9 request.c never
+  // reads it, so the libosmos legacy gate (openaiProxy libosmosCapabilityRefusal
+  // passes the raw Anthropic body) and unified routing refuse it or fall
+  // through. Part of #557.
   if (bodyRequestsLlamaServerStructuredOutput(body)) return true;
-  const format = body["response_format"];
-  if (isRecord(format)) {
-    const type = format["type"];
-    if (typeof type === "string" && type !== "text") return true;
-  }
+  if (requestsFormat(body["response_format"])) return true;
   // Responses API nests the format under text.format.
   const text = body["text"];
-  if (isRecord(text) && isRecord(text["format"])) {
-    const type = text["format"]["type"];
-    if (typeof type === "string" && type !== "text") return true;
-  }
-  return false;
+  if (isRecord(text) && requestsFormat(text["format"])) return true;
+  if (requestsFormat(body["output_format"])) return true;
+  const outputConfig = body["output_config"];
+  return isRecord(outputConfig) && requestsFormat(outputConfig["format"]);
 }
 
 function bodyRequestsSession(body: Record<string, unknown>): boolean {
