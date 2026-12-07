@@ -283,8 +283,8 @@ function registerResidencyProfiles(server: McpServer): void {
   );
 }
 
-// #519: the read-only projection of residencyEvictIdle's dry run. The input is
-// deliberately `{ node }` only and the call passes just `{ node }`, so a stray
+// #519: the read-only projection of residencyEvictIdle's dry run. The input
+// is `{ node, managed? }` and both paths pass `{ node }` only, so a stray
 // `targets` argument can never turn this preview into the wet eviction.
 function registerResidencyEvictIdle(server: McpServer): void {
   server.registerTool(
@@ -292,16 +292,32 @@ function registerResidencyEvictIdle(server: McpServer): void {
     {
       title: "Idle eviction preview (dry run)",
       description:
-        "Read-only. Mirrors the dry run of the remote residencyEvictIdle mutation: it takes `node` only and never sends targets, so it never stamps the idle hold or stops a workload; the wet run stays `llamactl residency evict-idle --node <name> --yes`, which stamps the durable llamactl.io/idle-evicted-at hold first. Returns the idle-evict window and one row per ready resident (would-evict with kind, or skipped NotDue / MinResidency / SessionsActive / SessionsUnknown); a NotDue or MinResidency row whose window is still ahead carries dueAtMs, the earliest instant it could be evicted, or ok:false with Disabled, NotServingNode, LeasesUnavailable, StoreUnreadable or LifecycleUnreadable. It is process-local: it reads the lease registry, session registry and node-local residency store of the MCP server's own process. `ok` and `ok:false` results carry `knobScopeWarnings`: the `nodeRunKnobScopeMismatch` text for each mis-scoped NodeRun named `node` or with spec.node `node`; the key is omitted when there are none.",
+        "Read-only. Mirrors the dry run of the remote residencyEvictIdle mutation: it takes `node` and an optional `managed` flag and never sends targets, so it never stamps the idle hold or stops a workload; the wet run stays `llamactl residency evict-idle --node <name> --yes`, which stamps the durable llamactl.io/idle-evicted-at hold first. Returns the idle-evict window and one row per ready resident (would-evict with kind, or skipped NotDue / MinResidency / SessionsActive / SessionsUnknown); a NotDue or MinResidency row whose window is still ahead carries dueAtMs, the earliest instant it could be evicted, or ok:false with Disabled, NotServingNode, LeasesUnavailable, StoreUnreadable or LifecycleUnreadable. Without `managed` it is process-local: it reads the lease registry, session registry and node-local residency store of the MCP server's own process. `ok` and `ok:false` results carry `knobScopeWarnings`: the `nodeRunKnobScopeMismatch` text for each mis-scoped NodeRun named `node` or with spec.node `node`; the key is omitted when there are none. With `managed: true` the call goes to the authenticated managed agent named by `node` through kubeconfig and previews that owner's own dry run, still with `node` only. A node that is not a pinned authenticated agent, or one that cannot be reached, returns `isError` with reason `ManagedOwnerUnavailable` and a `detail` carrying the error message.",
       inputSchema: {
         node: z
           .string()
           .min(1)
           .describe("Name of the NodeRun / serving node to preview idle eviction for."),
+        managed: z
+          .boolean()
+          .optional()
+          .describe(
+            "Preview idle eviction on the named authenticated managed owner (its own window, lease registry and residency store) instead of this MCP process's local view.",
+          ),
       },
       annotations: { readOnlyHint: true },
     },
-    async (input) => {
+    async (input, { signal }) => {
+      if (input.managed === true) {
+        try {
+          const client = getAuthenticatedAgentClientByName(input.node);
+          return toTextContent(
+            await client.residencyEvictIdle.mutate({ node: input.node }, { signal }),
+          );
+        } catch (error) {
+          return managedOwnerUnavailable(input.node, error);
+        }
+      }
       const caller = router.createCaller({});
       return toTextContent(await caller.residencyEvictIdle({ node: input.node }));
     },
