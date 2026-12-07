@@ -4689,7 +4689,13 @@ invalid field refuses as `invalid ModelSpec`, not as quarantined.
 
 Only then comes `--models points to an empty list (<path>); nothing to bench`,
 and then `refusing to run quarantined models spec <path>`, which lists each
-quarantined entry with its reason.
+quarantined entry with its reason. Last, `assertUniqueModelNames` refuses
+`refusing to run models spec <path>: duplicate model names <names>` when two
+entries share a `name`, listing each repeated name once in first-appearance
+order; names are compared exactly, so `m1` and `M1` are distinct. Matrix cells,
+row details and provenance are keyed by run id and model name, so without this
+refusal a later entry, such as the same GGUF named once per engine, would
+overwrite an earlier entry's results in the db.
 
 Next `resolveWorkloads` refuses `unknown workload: <name>` for a name the
 matrix does not know, then
