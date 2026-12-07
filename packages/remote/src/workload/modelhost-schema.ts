@@ -330,6 +330,64 @@ function omlxNativeIssues(spec: {
       ];
 }
 
+// #557: the first --budget token's parsed GiB value, or undefined when absent,
+// malformed ("auto", hex, exponent, whitespace, a flag-as-value) or
+// non-positive — those refusals stay with the libosmos adapter's validateSpec,
+// which owns the flag grammar.
+const BUDGET_GIB_RE = /^(?:0|[1-9]\d*)(?:\.\d+)?$/;
+
+function firstBudgetRaw(extraArgs: readonly string[]): string | undefined {
+  for (let i = 0; i < extraArgs.length; i += 1) {
+    const token = extraArgs[i];
+    if (token === undefined) continue;
+    if (token === "--budget") {
+      const value = extraArgs[i + 1];
+      return value !== undefined && !value.startsWith("--") ? value : "";
+    }
+    if (token.startsWith("--budget=")) return token.slice("--budget=".length);
+  }
+  return undefined;
+}
+
+function libosmosBudgetGiB(extraArgs: readonly string[]): number | undefined {
+  const raw = firstBudgetRaw(extraArgs);
+  if (raw === undefined) return undefined;
+  const gib = Number(raw);
+  return BUDGET_GIB_RE.test(raw) && Number.isFinite(gib) && gib > 0 ? gib : undefined;
+}
+
+// #557: osmos-serve holds the --budget GiB of experts and dense weights in GPU
+// memory (osmos 934b51b9 tools/serve/main.c), so residency admission must not
+// charge less than that budget. The charge is the larger of residentGiB and
+// expectedMemoryGiB when both are declared; auto, malformed and undeclared
+// cases are left to the adapter. Disabled manifests carry no admission charge,
+// which lets committed-disabled runtime arms be tuned before they are enabled.
+function libosmosBudgetIssues(spec: {
+  engine: string;
+  enabled: boolean;
+  resources?:
+    | { expectedMemoryGiB?: number | undefined; residentGiB?: number | undefined }
+    | undefined;
+  extraArgs: readonly string[];
+}): { path: PropertyKey[]; message: string }[] {
+  if (spec.engine !== "libosmos" || !spec.enabled) return [];
+  const { residentGiB, expectedMemoryGiB } = spec.resources ?? {};
+  const charge =
+    residentGiB !== undefined && expectedMemoryGiB !== undefined
+      ? Math.max(residentGiB, expectedMemoryGiB)
+      : (residentGiB ?? expectedMemoryGiB);
+  if (charge === undefined) return [];
+  const raw = firstBudgetRaw(spec.extraArgs);
+  const budget = libosmosBudgetGiB(spec.extraArgs);
+  if (raw === undefined || budget === undefined || budget <= charge) return [];
+  return [
+    {
+      path: ["extraArgs"],
+      message: `libosmos --budget ${raw} GiB exceeds the declared memory charge of ${String(charge)} GiB (the larger of resources.residentGiB and resources.expectedMemoryGiB): osmos-serve holds the --budget weights in GPU memory, so admission must reserve at least that much`,
+    },
+  ];
+}
+
 export const ModelHostSpecSchema = z
   .object({
     // Engine selection. The registry in packages/core/src/engines/ holds
@@ -429,11 +487,14 @@ export const ModelHostSpecSchema = z
         }
       }
     }
+    // #557: osmos 934b51b9 tools/serve/main.c — "--budget: GiB of experts and
+    // dense weights in GPU memory"; residentGiB is the admission charge.
     const issues = [
       ...apiKeyRefIssues(spec),
       ...hostedModelOmlxIssues(spec.engine, spec.hostedModels),
       ...(cacheIssue === undefined ? [] : [cacheIssue]),
       ...omlxNativeIssues(spec),
+      ...libosmosBudgetIssues(spec),
     ];
     for (const issue of issues) {
       ctx.addIssue({ code: "custom", ...issue });
