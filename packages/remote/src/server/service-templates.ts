@@ -309,6 +309,8 @@ END {
   if (scopeset) {
     if (scope == "off") {
       print "off"
+    } else if (scope == "require") {
+      print "require"
     } else {
       print "set"
     }
@@ -412,6 +414,12 @@ function envFileScopeLines(): string[] {
     "                  KM_FSCOPE_FILE=$KM_FPATH",
     "                  KM_FSCOPE_FROM=$KM_DROPIN",
     "                  ;;",
+    "                require)",
+    "                  KM_FSCOPE=require",
+    "                  KM_FSCOPE_SET=1",
+    "                  KM_FSCOPE_FILE=$KM_FPATH",
+    "                  KM_FSCOPE_FROM=$KM_DROPIN",
+    "                  ;;",
     "                set)",
     "                  KM_FSCOPE=set",
     "                  KM_FSCOPE_SET=1",
@@ -478,6 +486,46 @@ function managerOffRefusalBlock(): string[] {
     '      echo "llamactl install-agent: refusing KillMode=mixed: LLAMACTL_ENGINE_SCOPE=off (set in the systemd user manager environment; see systemctl --user show-environment) makes engines fall back to a direct spawn inside the agent cgroup, and the unit\'s stop would kill them; clear it with systemctl --user unset-environment LLAMACTL_ENGINE_SCOPE or reinstall with killMode=process" >&2',
     "      exit 1",
     "    fi",
+    "  fi",
+  ];
+}
+
+/** Warns, without refusing, when KillMode=mixed leaves the engine scope
+ *  optional (#806), mirroring the install-systemd warning #1501 adds to
+ *  `llamactl update`: with the scope unset or set to anything but exactly
+ *  `require` (no trim, no case folding), an engine whose systemd scope cannot
+ *  be set up falls back to a direct spawn inside the agent cgroup, where the
+ *  unit's next stop, restart or crash kills it. Resolution follows systemd's
+ *  precedence: EnvironmentFile= beats Environment=, drop-ins beat the user
+ *  manager environment. Never exits — the install goes ahead and the operator
+ *  sees the warning on stderr. printf, not echo, so a path or value carried
+ *  in the state text is not escape-interpreted. */
+function scopeRequireWarningBlock(): string[] {
+  return [
+    '  KM_RSCOPE=""',
+    "  KM_RSCOPE_SET=0",
+    '  KM_RSCOPE_STATE=""',
+    '  if [ "$KM_SHOW_OK" != 1 ]; then',
+    '    KM_RSCOPE_STATE="unchecked (systemctl --user show failed)"',
+    '  elif [ "$KM_FSCOPE_SET" = 1 ]; then',
+    "    KM_RSCOPE=$KM_FSCOPE",
+    "    KM_RSCOPE_SET=1",
+    '    KM_RSCOPE_STATE="not set to require (set by EnvironmentFile $KM_FSCOPE_FILE from drop-in $KM_FSCOPE_FROM)"',
+    '  elif [ "$KM_SCOPE_SET" = 1 ]; then',
+    "    KM_RSCOPE=$KM_SCOPE",
+    "    KM_RSCOPE_SET=1",
+    '    KM_RSCOPE_STATE="not set to require (set by drop-in $KM_SCOPE_FROM)"',
+    '  elif [ "$KM_MSCOPE_SET" = 1 ]; then',
+    "    KM_RSCOPE=$KM_MSCOPE",
+    "    KM_RSCOPE_SET=1",
+    '    KM_RSCOPE_STATE="not set to require (set in the systemd user manager environment)"',
+    "  else",
+    '    KM_RSCOPE_STATE="unset"',
+    "  fi",
+    '  if [ "$KM_SHOW_OK" = 1 ] && [ "$KM_RSCOPE_SET" = 1 ] && [ "$KM_RSCOPE" = "require" ]; then',
+    "    :",
+    "  else",
+    "    printf '%s\\n' \"llamactl install-agent: warning: KillMode=mixed with LLAMACTL_ENGINE_SCOPE $KM_RSCOPE_STATE lets an engine whose systemd scope cannot be set up fall back to a direct spawn inside the agent cgroup, where the unit's next stop, restart or crash kills it; set LLAMACTL_ENGINE_SCOPE=require in a unit drop-in or with systemctl --user set-environment to refuse such a launch instead\" >&2",
     "  fi",
   ];
 }
@@ -637,6 +685,12 @@ function dropInScopeBlock(): string {
  * unconditionally: a host whose systemctl cannot show the unit keeps the first
  * check's pass-through instead.
  *
+ * The first check also warns, without refusing, when the unit's environment
+ * leaves LLAMACTL_ENGINE_SCOPE anything other than exactly `require`: a
+ * fallback engine would die with the unit's next stop. The warning goes to
+ * stderr after every refusal has passed, and the install proceeds (see
+ * scopeRequireWarningBlock).
+ *
  * Both modes record in KM_SEEN whether the unit was loaded with a non-empty
  * ControlGroup. `recheck: true` mirrors checkKillModeCgroupRecheck in
  * `agent install-systemd`: same rule from fresh unit state, and a unit that was
@@ -670,6 +724,7 @@ export function renderSystemdKillModeGuard(opts: {
   const dropInCheck = recheck ? "" : `${dropInScopeBlock()}\n`;
   const managerCheck = recheck ? "" : `${managerEnvCheckBlock().join("\n")}\n`;
   const managerOffRefusal = recheck ? "" : `${managerOffRefusalBlock().join("\n")}\n`;
+  const scopeWarning = recheck ? "" : `${scopeRequireWarningBlock().join("\n")}\n`;
   return `# #806 phase 4: KillMode=mixed kills every process in the unit's cgroup.
 # Refuse the install while anything other than the agent runs in there.
 LLAMACTL_KM_UNIT='${unitName}'
@@ -710,5 +765,5 @@ ${managerCheck}${dropInCheck}${managerOffRefusal}  if [ "$LLAMACTL_KM_LOAD" = "l
       exit 1
     fi
 ${unloadedBranch}  fi
-${missingSystemctlBranch}fi`;
+${scopeWarning}${missingSystemctlBranch}fi`;
 }

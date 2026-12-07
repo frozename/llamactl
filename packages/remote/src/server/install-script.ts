@@ -19,8 +19,10 @@
  * registers. The first guard also checks systemd-listed drop-ins and the
  * systemd user manager environment — the manager read runs only when the unit
  * show succeeded, unlike `agent install-systemd`, which reads it
- * unconditionally. A refusal exits the script: at the first check nothing has been
- * written or registered, at the second the node stays registered and the
+ * unconditionally. The first guard also warns, without refusing, unless
+ * LLAMACTL_ENGINE_SCOPE resolves to exactly `require`. A refusal exits the
+ * script: at the first check nothing has been written or registered, at the
+ * second the node stays registered and the
  * existing unit keeps its KillMode. The re-check fails closed: a unit that was
  * loaded at the first check and cannot be re-read afterwards (a failed show, a
  * not-found unit, an empty ControlGroup, or no systemctl at all) is refused
@@ -53,7 +55,8 @@ export interface GenerateInstallScriptOptions {
   /** systemd KillMode for the rendered unit. #806 phase 4: mixed is safe only
    *  while every engine runs in its own systemd scope; the rendered script
    *  guards the cgroup before the download and again before the unit write.
-   *  Defaults to process. */
+   *  The first guard warns, without refusing, unless LLAMACTL_ENGINE_SCOPE
+   *  resolves to exactly `require`. Defaults to process. */
   killMode?: "process" | "mixed";
   /** cgroup mount root, forwarded to the KillMode=mixed guard. Internal / test
    *  seam — handleInstallScript never reads it from the query string.
