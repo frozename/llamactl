@@ -307,7 +307,9 @@ END {
   if (nl == 1) envconsume("\n")
   if (envvaluestate()) envpush(state == VALUESTATE)
   if (scopeset) {
-    if (scope == "off") {
+    if (scope == "require") {
+      print "require"
+    } else if (scope == "off") {
       print "off"
     } else {
       print "set"
@@ -406,6 +408,12 @@ function envFileScopeLines(): string[] {
     "                exit 1",
     "              fi",
     '              case "$KM_FRES" in',
+    "                require)",
+    "                  KM_FSCOPE=require",
+    "                  KM_FSCOPE_SET=1",
+    "                  KM_FSCOPE_FILE=$KM_FPATH",
+    "                  KM_FSCOPE_FROM=$KM_DROPIN",
+    "                  ;;",
     "                off)",
     "                  KM_FSCOPE=off",
     "                  KM_FSCOPE_SET=1",
@@ -462,6 +470,37 @@ function managerEnvCheckBlock(): string[] {
     "    done <<KM_MENV_EOF",
     "$KM_MENV",
     "KM_MENV_EOF",
+    "  fi",
+  ];
+}
+
+/** First-check-only warning for an effective LLAMACTL_ENGINE_SCOPE that is not
+ *  exactly `require` (#806): KillMode=mixed then lets an engine whose systemd
+ *  scope cannot be set up fall back to a direct spawn inside the agent cgroup,
+ *  where the unit's next stop, restart or crash kills it. Resolves the scope in
+ *  systemd's order — EnvironmentFile beats drop-in Environment= beats the
+ *  manager environment — and warns on stderr without exiting. Rendered only for
+ *  the first check, after every refusal has passed, so a refused install never
+ *  carries warning text. Every variable is assigned before use, keeping the
+ *  fragment safe under `set -eu`. */
+function engineScopeRequireWarningBlock(): string[] {
+  return [
+    '  if [ "$KM_SHOW_OK" = 1 ]; then',
+    '    KM_WSCOPE=""',
+    '    KM_WSTATE="unset"',
+    '    if [ "$KM_FSCOPE_SET" = 1 ]; then',
+    '      KM_WSCOPE="$KM_FSCOPE"',
+    '      KM_WSTATE="not require (set by EnvironmentFile $KM_FSCOPE_FILE from drop-in $KM_FSCOPE_FROM)"',
+    '    elif [ "$KM_SCOPE_SET" = 1 ]; then',
+    '      KM_WSCOPE="$KM_SCOPE"',
+    '      KM_WSTATE="not require (set by drop-in $KM_SCOPE_FROM)"',
+    '    elif [ "$KM_MSCOPE_SET" = 1 ]; then',
+    '      KM_WSCOPE="$KM_MSCOPE"',
+    '      KM_WSTATE="not require (set by systemd user manager environment)"',
+    "    fi",
+    '    if [ "$KM_WSCOPE" != "require" ]; then',
+    '      echo "llamactl install-agent: warning: KillMode=mixed with LLAMACTL_ENGINE_SCOPE ${KM_WSTATE} lets an engine whose systemd scope cannot be set up fall back to a direct spawn inside the agent cgroup, where the unit\'s next stop, restart or crash kills it; set LLAMACTL_ENGINE_SCOPE=require (for example Environment=LLAMACTL_ENGINE_SCOPE=require in a llamactl-agent.service drop-in) to refuse such a launch instead" >&2',
+    "    fi",
     "  fi",
   ];
 }
@@ -648,7 +687,9 @@ function dropInScopeBlock(): string {
  *
  * Safe under `set -eu`: every variable is assigned before use and every
  * command that can fail is guarded. Exits 1 on a refusal, otherwise falls
- * through.
+ * through. The first check also warns on stderr, without exiting, when the
+ * resolved LLAMACTL_ENGINE_SCOPE is not exactly `require`; the re-check does
+ * not repeat the warning.
  */
 export function renderSystemdKillModeGuard(opts: {
   unitName: string;
@@ -670,6 +711,7 @@ export function renderSystemdKillModeGuard(opts: {
   const dropInCheck = recheck ? "" : `${dropInScopeBlock()}\n`;
   const managerCheck = recheck ? "" : `${managerEnvCheckBlock().join("\n")}\n`;
   const managerOffRefusal = recheck ? "" : `${managerOffRefusalBlock().join("\n")}\n`;
+  const scopeWarning = recheck ? "" : `${engineScopeRequireWarningBlock().join("\n")}\n`;
   return `# #806 phase 4: KillMode=mixed kills every process in the unit's cgroup.
 # Refuse the install while anything other than the agent runs in there.
 LLAMACTL_KM_UNIT='${unitName}'
@@ -710,5 +752,5 @@ ${managerCheck}${dropInCheck}${managerOffRefusal}  if [ "$LLAMACTL_KM_LOAD" = "l
       exit 1
     fi
 ${unloadedBranch}  fi
-${missingSystemctlBranch}fi`;
+${scopeWarning}${missingSystemctlBranch}fi`;
 }
