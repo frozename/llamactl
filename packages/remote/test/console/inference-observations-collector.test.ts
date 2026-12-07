@@ -1287,3 +1287,56 @@ test("C10: libosmos capacity refuses osmos.json paths of 4096 UTF-8 bytes", asyn
     expect(requireWorkload(observations, `osmos-c10-${suffix}`).capacity).toBeNull();
   }
 });
+
+// Part of #557
+test("F1: libosmos capacity refuses integral max_context, parallel and max_tokens written as float literals", async () => {
+  useTempRuntime();
+  // osmos-api 934b51b9: tools/api/config.c needs JSON_INT for max_context,
+  // parallel and max_tokens, and src/text/json.c makes any literal with a
+  // fraction or an exponent a JSON_FLOAT.
+  const variants = [
+    ["context-fraction", '{"pack":"p","model":"/m/p.gguf","max_context":65536.0,"parallel":2}'],
+    [
+      "context-lower-exponent",
+      '{"pack":"p","model":"/m/p.gguf","max_context":6.5536e4,"parallel":2}',
+    ],
+    [
+      "context-upper-exponent",
+      '{"pack":"p","model":"/m/p.gguf","max_context":65536E0,"parallel":2}',
+    ],
+    ["parallel-fraction", '{"pack":"p","model":"/m/p.gguf","max_context":65536,"parallel":2.0}'],
+    ["parallel-exponent", '{"pack":"p","model":"/m/p.gguf","max_context":65536,"parallel":2e0}'],
+    [
+      "max-tokens-fraction",
+      '{"pack":"p","model":"/m/p.gguf","max_context":65536,"parallel":2,"max_tokens":4096.0}',
+    ],
+  ] as const;
+  for (const [suffix, content] of variants) {
+    writeOsmosConfig(`osmos-f1-${suffix}`, content);
+    fixture.routes.push(libosmosRoute(`osmos-f1-${suffix}`));
+  }
+
+  const observations = await inferenceObservations();
+
+  for (const [suffix] of variants) {
+    expect(requireWorkload(observations, `osmos-f1-${suffix}`).capacity).toBeNull();
+  }
+});
+
+test("F2: libosmos capacity keeps plain integer literals and float budgets", async () => {
+  useTempRuntime();
+  // config.c num() accepts a JSON_FLOAT for budget_gib and drafted_budget_gib;
+  // a string that only looks like a float is not a number.
+  writeOsmosConfig(
+    "osmos-f2-valid-literals",
+    '{"pack":"p","model":"/m/p.gguf","title":"max_context 65536.0","budget_gib":80.0,"drafted_budget_gib":1e2,"max_context":65536,"parallel":2,"max_tokens":4096}',
+  );
+  fixture.routes = [libosmosRoute("osmos-f2-valid-literals")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-f2-valid-literals").capacity).toEqual({
+    slots: 2,
+    context: 65536,
+  });
+});

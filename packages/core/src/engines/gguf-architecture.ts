@@ -1,11 +1,20 @@
 // GGUF architecture reader for the libosmos adapter.
 // osmos-api 934b51b9 tools/api/main.c reads general.architecture from the
 // model file's own header (gguf_header) and dialect.c serves only exact
-// matches. Null means unknown, and the caller must not refuse on it.
+// matches. Null still means unknown (unreadable, truncated or past the
+// 1 MiB scan) and the caller must not refuse on it. A header read to its
+// end with no string general.architecture yields GGUF_ARCHITECTURE_NONE,
+// because osmos-api exits on it.
 
 import { closeSync, openSync, readSync } from "../safe-fs.js";
 
 const GGUF_ARCH_SCAN_BYTES = 1 << 20;
+
+// The architecture osmos-api 934b51b9 tools/api/main.c reports ("no chat
+// dialect for its architecture (none)") when a readable header carries no
+// string general.architecture. It is never a dialect, so the libosmos
+// adapter refuses it.
+export const GGUF_ARCHITECTURE_NONE = "(none)";
 
 interface Cursor {
   buf: Buffer;
@@ -92,7 +101,7 @@ function skipValue(cursor: Cursor, type: number): boolean {
   return takeBytes(cursor, BigInt(width)) !== null;
 }
 
-type KvRead = { kind: "skip" } | { kind: "found"; arch: string | null } | { kind: "invalid" };
+type KvRead = { kind: "skip" } | { kind: "found"; arch: string } | { kind: "invalid" };
 
 function readKv(cursor: Cursor): KvRead {
   const key = readString(cursor);
@@ -100,7 +109,10 @@ function readKv(cursor: Cursor): KvRead {
   const type = readU32(cursor);
   if (type === null) return { kind: "invalid" };
   if (key === "general.architecture") {
-    return { kind: "found", arch: type === 8 ? readString(cursor) : null };
+    if (type !== 8) return { kind: "found", arch: GGUF_ARCHITECTURE_NONE };
+    // A truncated string value stays unknown; G7 depends on it.
+    const arch = readString(cursor);
+    return arch === null ? { kind: "invalid" } : { kind: "found", arch };
   }
   return skipValue(cursor, type) ? { kind: "skip" } : { kind: "invalid" };
 }
@@ -113,7 +125,7 @@ function readArchitecture(cursor: Cursor): string | null {
     if (outcome.kind === "skip") continue;
     return outcome.kind === "found" ? outcome.arch : null;
   }
-  return null;
+  return GGUF_ARCHITECTURE_NONE;
 }
 
 function parseHeader(buf: Buffer): string | null {
