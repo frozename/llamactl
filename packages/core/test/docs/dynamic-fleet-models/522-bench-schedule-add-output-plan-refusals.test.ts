@@ -81,6 +81,11 @@ describe("#522 bench schedule add output and plan refusals", () => {
       "bench schedule add: --every is required",
       "bench schedule add: --mode must be",
     ]);
+    expectIncreasingOrder(sec, [
+      "--suite is only valid when kind is 'suite'`, then the suite id check,",
+      "then the suite id check, then the `--engine` checks,",
+      "then the `--engine` checks, then the slots,",
+    ]);
   });
 
   test("help and success output", () => {
@@ -187,10 +192,12 @@ describe("#522 bench schedule add output and plan refusals", () => {
       "bench-schedules.yaml",
       "perf-quick",
       "perf-full",
+      "add again with a valid suite.",
     ]) {
       expect(sec, needle).toContain(needle);
     }
     expect(sec).not.toContain("Neither the CLI nor the router checks");
+    expect(sec).not.toContain("add again with a valid preset");
   });
 
   test("cites existing paths and placement", () => {

@@ -4131,7 +4131,7 @@ declared-field checks, then `resolvePerfSuite`, before any endpoint work.
 (`packages/eval/src/perf/suites.ts`), and `runWithOutcome`
 (`packages/remote/src/bench/scheduleLoop.ts`) stores that text in the
 schedule's `lastError`. Use `bench schedule rm` and add again with a valid
-preset.
+suite.
 
 Coverage: `packages/cli/test/bench-schedule.test.ts`.
 
