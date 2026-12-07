@@ -4855,6 +4855,57 @@ readable; the unreadable-journal case above is the exception.
 Coverage: `packages/cli/test/supervisor-status.test.ts` and
 `packages/fleet-supervisor/test/status-reader.test.ts`.
 
+### Reading `llamactl fleet journal-tail` output and arguments
+
+Part of #522.
+
+Usage: `llamactl fleet journal-tail [--journal <path>] [--type <kind>] [--limit <n>]`.
+The command prints the tail of the fleet-supervisor journal that
+`supervisor serve` and `supervisor tick` append to, as a built-in
+alternative to the jq filter in the swap-observations section. It is wired by
+`runFleetJournalTail` and `readJournalEntries` in
+`packages/cli/src/commands/fleet.ts`. The default journal path comes from
+`defaultFleetJournalPath` in `packages/fleet-supervisor/src/journal.ts`:
+`$DEV_STORAGE/fleet-supervisor/journal.jsonl`, or
+`~/.llamactl/fleet-supervisor/journal.jsonl` when DEV_STORAGE is unset. The
+fleet usage lists journal-tail, but the top-level `llamactl --help` text does
+not list journal-tail (`packages/cli/src/bin.ts`).
+
+The flags are all parsed by `parseFlagValue` in
+`packages/cli/src/commands/fleet.ts`. Only the separate-token form works:
+`--journal=<path>` (and likewise `--type=`/`--limit=`) is silently ignored,
+so the default journal is read. The first
+occurrence of a flag wins. The next token is taken as the value even when it
+starts with `--`, and a flag in last position reads as absent. `--limit`
+defaults to 20 when it is absent or empty, and its value goes through
+`Number.parseInt`, so `5x` reads 5 and `2.9` reads 2. A limit of 0 or a
+negative limit prints one entry, and a non-numeric limit prints the whole
+journal. An empty `--type` means no filter. `--help`, `-h`, other flags and
+positionals after journal-tail are ignored and the tail is printed. The
+global `--node` and `--context` are removed by `extractGlobalFlags` in
+`packages/cli/src/dispatcher.ts`, so `--node <name>` still reads this
+machine's journal and never selects a remote journal.
+
+A missing journal prints nothing and exits 0. Otherwise the whole file is
+read at once with `readFileSync`. Blank lines are skipped. Every other line
+is trimmed. A line that parses as JSON supplies its `ts`, `kind` and `node`;
+a line that is not JSON, or that is JSON `null`, is kept without them. The
+`--type` filter is a strict equality on `kind` and runs before the limit, so
+the output is the last N matching entries in file order. Lines that are not
+JSON never match a `--type`, not even `--type unknown`.
+
+Each entry prints as one stdout line in the form
+`<ts> <kind> <node> <raw>`, with `-` for a missing ts or node, `unknown` for
+a missing kind, and the trimmed original line as raw. There is no JSON form.
+The command exits 0 when the journal is missing or readable. A `--journal`
+path that exists but cannot be read (a directory, or no permission) makes
+`readFileSync` throw uncaught, which ends in a stack trace and a non-zero
+exit. A trailing global `--node` or `--context` with no value is refused with
+`--node requires a value` (or the `--context` equivalent), and the CLI exits
+1 before journal-tail runs.
+
+Coverage: `packages/fleet-supervisor/test/journalSchema.test.ts`.
+
 ### Running the eval matrix for an arm
 
 Run the matrix from the repo root with
