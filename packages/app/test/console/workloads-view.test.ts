@@ -498,6 +498,40 @@ describe("workloads view (#410 P5a-3b)", () => {
     expect(markup).toContain("metal · 1 active · 2 queued · oldest 185 ms · fenced");
   });
 
+  test("lease activity counts extend draining rows while idle rows stay bare", () => {
+    queryResults["residencyStatus"] = {
+      node: "local",
+      lifecycle: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [
+          { model: "qwen", state: "ready" },
+          { model: "big", state: "ready" },
+        ],
+      },
+      leases: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [
+          { workload: "big", phase: "draining", epoch: 1, activeLeaseCount: 2, waiters: 1 },
+          { workload: "qwen", phase: "open", epoch: 1, activeLeaseCount: 0, waiters: 0 },
+        ],
+        auditCount: 0,
+        recentAudit: [],
+      },
+    };
+
+    const markup = renderView({ view: "workloads" });
+    const qwenRow = rowBlock(markup, "qwen");
+
+    expect(rowBlock(markup, "big")).toContain(
+      "Residency: Draining · 2 active requests · 1 waiting",
+    );
+    expect(qwenRow).toContain("Residency: Ready");
+    expect(qwenRow).not.toContain("active request");
+    expect(qwenRow).not.toContain("waiting");
+  });
+
   test("managed claims label exact workload rows only when the ledger is available", () => {
     const fixture = (ledger: "available" | "unavailable"): Record<string, unknown> => ({
       node: "local",
