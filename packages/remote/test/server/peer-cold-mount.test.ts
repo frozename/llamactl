@@ -7,7 +7,8 @@
 //    matches any bearer instead of only the peer cold bindings; M5 the
 //    owner-required guard (tls / noAuth / cold / launch admission) is
 //    dropped; M6 undefined or empty managedPeerColdCredentials no
-//    longer short-circuits to undefined.
+//    longer short-circuits to undefined; M7 the distinctness check
+//    passes when any (rather than every) peer credential is distinct.
 //
 // Every request here is a GET on the resolve route: the inner peer
 // cold handler answers 404 peer_protocol_unavailable for non-POST
@@ -54,7 +55,6 @@ test("absent or empty peer cold bindings mount nothing (M6)", () => {
   const bare = {
     tls: undefined,
     managedLaunchAdmission: undefined,
-    cold: undefined,
   };
   expect(mountFor(baseOptions({ ...bare, managedPeerColdCredentials: undefined }), undefined)).toBe(
     undefined,
@@ -64,26 +64,30 @@ test("absent or empty peer cold bindings mount nothing (M6)", () => {
   );
 });
 
-const ownerCases: { readonly label: string; readonly opts: StartAgentOptions }[] = [
-  { label: "tls undefined", opts: baseOptions({ tls: undefined }) },
-  { label: "noAuth true", opts: baseOptions({ noAuth: true }) },
-  {
-    label: "cold undefined",
-    opts: baseOptions(),
-  },
+const ownerCold = {} as unknown as ColdOwnerAdmission;
+
+const ownerCases: {
+  readonly label: string;
+  readonly opts: StartAgentOptions;
+  readonly cold: ColdOwnerAdmission | undefined;
+}[] = [
+  { label: "tls undefined", opts: baseOptions({ tls: undefined }), cold: ownerCold },
+  { label: "noAuth true", opts: baseOptions({ noAuth: true }), cold: ownerCold },
+  { label: "cold undefined", opts: baseOptions(), cold: undefined },
   {
     label: "managedLaunchAdmission undefined",
     opts: baseOptions({ managedLaunchAdmission: undefined }),
+    cold: ownerCold,
   },
   {
     label: "ownerNodeId is another node",
     opts: baseOptions({ managedLaunchAdmission: { ownerNodeId: "node-b" } }),
+    cold: ownerCold,
   },
 ];
 
-for (const { label, opts } of ownerCases) {
+for (const { label, opts, cold } of ownerCases) {
   test(`owner required when ${label} (M5)`, () => {
-    const cold = label === "cold undefined" ? undefined : ({} as unknown as ColdOwnerAdmission);
     expect(() => preparePeerColdHandler(opts, NODE, cold)).toThrow("ManagedPeerColdOwnerRequired");
   });
 }
@@ -141,6 +145,17 @@ for (const { label, opts } of conflictCases) {
     expect(() => mountFor(opts)).toThrow("ManagedPeerColdCredentialConflict");
   });
 }
+
+test("only the second of two peer credentials colliding fails prepare (M7)", () => {
+  const opts = baseOptions({
+    managedPeerColdCredentials: [
+      { name: "gateway-1", tokenHash: hashToken("peer-token"), models: ["fixture/model.gguf"] },
+      { name: "gateway-2", tokenHash: hashToken("peer-token-2"), models: ["fixture/model.gguf"] },
+    ],
+    bearerTokens: () => [{ name: "operator", tokenHash: hashToken("peer-token-2") }],
+  });
+  expect(() => mountFor(opts)).toThrow("ManagedPeerColdCredentialConflict");
+});
 
 test("distinct privileged hashes let prepare succeed (M1, M2)", () => {
   const mount = mountFor(
