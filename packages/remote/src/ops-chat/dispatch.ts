@@ -668,6 +668,31 @@ async function runServerStopDryRun(
   );
 }
 
+/**
+ * Part of #518: mirrors MCP composite.destroy (#1486) and
+ * `llamactl composite destroy --dry-run` (#1477); signal only.
+ */
+async function runCompositeDestroy(
+  caller: Caller,
+  args: Record<string, unknown>,
+  dryRun: boolean,
+): Promise<unknown> {
+  const name = requireString(args, "name");
+  const result = await caller.compositeDestroy({
+    name,
+    dryRun,
+    purgeVolumes: (args["purgeVolumes"] as boolean | undefined) ?? false,
+  });
+  if (!dryRun || asRecord(result)?.["dryRun"] !== true) return result;
+  let flags: ReturnType<typeof compositeDryRunQualificationStages>;
+  try {
+    flags = compositeDryRunQualificationStages({ manifest: await caller.compositeGet({ name }) });
+  } catch {
+    flags = [];
+  }
+  return flags.length === 0 ? result : { ...result, workloadQualificationStages: flags };
+}
+
 async function executeMutationDryRunTool(
   caller: Caller,
   name: MutationDryRunToolName,
@@ -935,11 +960,9 @@ async function executeMutationDestructiveTool(
       // natively — forward the flag. `purgeVolumes` is the
       // operator-initiated opt-in for wiping storage alongside
       // the container; default false so re-apply is data-safe.
-      return await caller.compositeDestroy({
-        name: requireString(args, "name"),
-        dryRun,
-        purgeVolumes: (args["purgeVolumes"] as boolean | undefined) ?? false,
-      });
+      // Part of #518: the dry-run result is also annotated with
+      // workloadQualificationStages — see runCompositeDestroy.
+      return await runCompositeDestroy(caller, args, dryRun);
     case "llamactl.rag.pipeline.remove": {
       const payload = { name: requireString(args, "name") };
       return await dryRunOr(
