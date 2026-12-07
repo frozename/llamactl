@@ -276,6 +276,54 @@ describe("#522 delete workload arguments, output and refusals", () => {
     ]);
   });
 
+  test("every behaviour sentence is pinned verbatim", () => {
+    expect(RAW, "missing section").toBeDefined();
+
+    const runDeleteBody = enclosingBody(WL, "export async function runDelete(");
+    expect(runDeleteBody).toContain("`delete: ${(err as Error).message}\\n`");
+    expect(enclosingBody(STORE, "export function defaultWorkloadsDir(")).toContain(
+      'join(base, "workloads")',
+    );
+
+    expectDocNeedles([
+      "`runDelete` takes the first two arguments as kind and name, and `parseDeleteArgs` parses only what follows them; it runs before the kind check.",
+      "Within those arguments, `--keep-running` and `--force` are flags, and `-h` or `--help` prints the usage on stdout and exits 0.",
+      "Anything else, a second positional included, prints `delete: unknown argument <arg>` on stderr and exits 1, and the first bad argument wins.",
+      "Because parsing comes first, `delete workload <name> --help` prints help even when the name does not exist.",
+      "A bare `delete workload --help` reads `--help` as the name and exits 1 with `delete: workload manifest not found: <workloads-dir>/--help.yaml`.",
+      "A missing or unknown kind, or a missing name, prints the usage on stderr and exits 1; that includes `llamactl delete --help`.",
+      "`delete noderun <name>` (or `noderuns`) is a separate kind.",
+      "It prints `deleted noderun/<name>`, or `delete: noderun <name> not found` and exits 1.",
+      "It is not gated by the managed marker.",
+      "For the workload kind, before any manifest is read, the CLI checks its own `LOCAL_AI_RUNTIME_DIR` for a `managed-residency-v1` file (`hasManagedRuntimeMarker`).",
+      "If the file is present, the CLI prints `delete: ManagedWorkloadRetirementRequired` and exits 1; any lstat error other than ENOENT also counts as present.",
+      "The manifest is `<name>.yaml` under `LLAMACTL_WORKLOADS_DIR`, or under `workloads` in the llamactl home when the variable is unset.",
+      "ModelHosts share that directory.",
+      "An absent file is refused as `delete: workload manifest not found: <path>`.",
+      "A manifest that fails schema parsing is refused with `delete: ` plus the parser message.",
+      "Unless `--keep-running`, the ModelRun path queries serverStatus on the manifest's `spec.node`, bounded by a deadline: the node's `rpcTimeouts.queryMs` in the kubeconfig, else 10 s.",
+      "When the node reports state up and the running rel equals the manifest's target, the CLI calls the agent's serverStop procedure (the one `server stop` uses) with a 5 s grace and prints `stopped server on node <node>`.",
+      "Up with a different rel prints `skipped stop: node <node> is running a different rel (<rel>)` (`unknown` when the rel is absent) and leaves that server alone; any other state prints nothing.",
+      "A refused stop keeps the manifest and exits 1:",
+      "where the reason is one of LeasesActive, DrainInProgress, SessionsActive or SessionsUnknown and `: <ids>` is dropped when the list is empty;",
+      "manifest preserved. Retry, or pass --force to delete anyway (its server may keep running).` and exits 1.",
+      "With `--force`, a missed deadline — like any other failure of the status or stop call, including serverStop throwing — only prints `warning: failed to reach node <node>: <message>` on stderr, and the delete continues.",
+      "Then rpc-server workers are stopped in reverse spec order with a 3 s grace: each success prints `stopped rpc-server on worker <node>` and a failure prints `warning: failed to stop rpc-server on <node>: <message>`, which is best effort and does not stop the delete.",
+      "Then the manifest is removed and the CLI prints `deleted modelrun/<name>` with exit 0.",
+      "`--keep-running` skips both the server stop and the worker stops.",
+      "Unless `--keep-running`, the ModelHost path calls modelHostStop on `spec.node` with no deadline.",
+      "where `<reason>` is the reply's error or `stop refused`, and exits 1.",
+      "Success prints `stopped modelhost on node <node>`; a thrown call prints `warning: failed to reach node <node>: <message>` and continues.",
+      "Then the workload's runtime dir under the CLI machine's runtime dir is removed, then the manifest goes, and the CLI prints `deleted modelhost/<name>`.",
+      "`--keep-running` skips the stop and keeps the runtime dir.",
+      "The store delete removes the manifest file and, for a ModelHost, its controller history (#308).",
+      "A file that vanished between the load and the delete prints `delete: workload '<name>' not found in store` and exits 1.",
+      "`--node` neither redirects nor is refused: every stop goes to the manifest's `spec.node`.",
+      "Operator note: an exit 0 after a warning never proves the engine is down; check with `llamactl residency status --node <node>`.",
+      "To exit a window, prefer `llamactl disable` (step 9) over delete, which also drops the manifest.",
+    ]);
+  });
+
   test("cited paths are exactly the pinned implementation files", () => {
     expect(RAW, "missing section").toBeDefined();
 
