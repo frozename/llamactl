@@ -25,6 +25,7 @@ import { nodeRunInertKnobWarnings } from "../workload/noderun-schema.js";
 import { listNodeRuns } from "../workload/noderun-store.js";
 import { parseManifestYaml } from "../workload/store.js";
 import { appendOpsChatAudit, hashArguments } from "./audit.js";
+import { compositeDryRunKnobWarnings } from "./composite-knob-warnings.js";
 
 type PresetName = presets.PresetName;
 
@@ -465,8 +466,20 @@ async function runCompositeApply(
     dryRun,
   });
   if (!dryRun || asRecord(result)?.["dryRun"] !== true) return result;
+  const warnings = compositeDryRunKnobWarnings(result);
   const flags = compositeDryRunQualificationStages(result);
-  return flags.length === 0 ? result : { ...result, workloadQualificationStages: flags };
+  if (
+    warnings.knobScopeWarnings === undefined &&
+    warnings.inertKnobWarnings === undefined &&
+    flags.length === 0
+  ) {
+    return result;
+  }
+  return {
+    ...result,
+    ...warnings,
+    ...(flags.length > 0 ? { workloadQualificationStages: flags } : {}),
+  };
 }
 
 function buildBenchHistoryInput(args: Record<string, unknown>): { rel?: string; limit?: number } {
@@ -740,7 +753,9 @@ async function executeMutationDryRunTool(
       // so we just forward the flag — no synthesized preview at
       // this layer. Part of #518: the dry-run result is also
       // annotated with workloadQualificationStages — see
-      // compositeDryRunQualificationStages.
+      // compositeDryRunQualificationStages. Part of #519: the dry-run
+      // result also carries knobScopeWarnings / inertKnobWarnings — see
+      // compositeDryRunKnobWarnings.
       return await runCompositeApply(caller, args, dryRun);
     case "llamactl.rag.pipeline.apply": {
       // Apply is idempotent — writing the spec.yaml is safe. Dry

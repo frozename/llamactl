@@ -2510,9 +2510,10 @@ comes from `catalogQualificationStages`: the catalog row's stage first, then
 every `applied` row, then every `pin` row, so `pin` rows win.
 
 An alias target is not flagged, and neither are workloads at other stages or
-unmapped rels; when nothing is flagged the key is omitted and the reply is
-returned unchanged. The wet run is untouched — the procedure result is passed
-through verbatim.
+unmapped rels; when nothing is flagged the key is omitted, and the NodeRun
+`knobScopeWarnings` / `inertKnobWarnings` (Part of #519, see
+docs/dynamic-residency.md) are added independently. The wet run is untouched —
+the procedure result is passed through verbatim.
 
 The flag is a signal for the consumer only: it never changes routing or what
 the wet apply does. It mirrors `llamactl composite apply --dry-run` and the
