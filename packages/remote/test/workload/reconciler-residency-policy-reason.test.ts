@@ -12,7 +12,7 @@ import { resolveEnv } from "@llamactl/core/env";
 // instead of the generic ApplyFailed. At the pinned base the evict gates in
 // apply.ts already refuse correctly, but reconcileModelRun drops the refusal
 // reason (only admission reasons ride the report) and hostApplyFailureExtra
-// falls back to "ApplyFailed" — so R1-R6 fail by assertion at the base while
+// falls back to "ApplyFailed" — so R1-R8 fail by assertion at the base while
 // the G1-G4 guards (refusals outside the policy, disabled gates, the M7
 // BudgetExceeded path and the apply.ts wording the parser depends on) pass at
 // base and must keep passing after the fix.
@@ -709,6 +709,66 @@ describe("#519 reconcile residency policy reasons", () => {
       }
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  // Mutation pinned: dropping the EvictCooldownUnknown arm from either the
+  // ModelRun reason set or the refusal-text parser leaves an unreadable
+  // switch store visible only as free text.
+  test("R7: an unreadable switch store fails a ModelRun evict closed with EvictCooldownUnknown", async () => {
+    await inReconcileCase(async ({ tmp, workloadsDir, client, stops, starts }) => {
+      const storePath = join(tmp, "unreadable-ops.sqlite");
+      process.env["LLAMACTL_NODE_NAME"] = "local";
+      process.env["LLAMACTL_RESIDENCY_STORE"] = storePath;
+      writeFileSync(storePath, "not sqlite");
+      expect("error" in readResidencyStoreSnapshot(storePath)).toBe(true);
+      saveNodeRunPolicy(workloadsDir, "local", {
+        node: "local",
+        memoryGiB: 64,
+        switchCooldownSeconds: 3600,
+      });
+      const result = await reconcileB(workloadsDir, client);
+      expect(stops).toEqual([]);
+      expect(starts).toEqual([]);
+      const report = reportOf(result, "b");
+      expect(residencyPolicyReason(report)).toBe("EvictCooldownUnknown");
+      expect(report?.error ?? "").toContain(
+        "its node's last profile switch could not be verified (",
+      );
+    });
+  });
+
+  // Mutation pinned: the same unreadable store under a local ModelHost
+  // replacement records EvictCooldownUnknown on the report and as the
+  // ReconcileError reason, not ApplyFailed.
+  test("R8: an unreadable switch store fails a local ModelHost replacement closed with EvictCooldownUnknown", async () => {
+    await inHostReconcileCase(
+      async ({ tmp, workloadsDir, binary, client, stops, starts, hostStops, hostStarts }) => {
+        const storePath = join(tmp, "unreadable-ops.sqlite");
+        process.env["LLAMACTL_NODE_NAME"] = "local";
+        process.env["LLAMACTL_RESIDENCY_STORE"] = storePath;
+        writeFileSync(storePath, "not sqlite");
+        expect("error" in readResidencyStoreSnapshot(storePath)).toBe(true);
+        saveNodeRunPolicy(workloadsDir, "local", {
+          node: "local",
+          memoryGiB: 64,
+          switchCooldownSeconds: 3600,
+        });
+        saveModelHost(mkModelHostManifest("host-b", "a", binary), workloadsDir);
+        const result = await reconcileHostB(workloadsDir, client);
+        const report = reportOf(result, "host-b");
+        expect(residencyPolicyReason(report)).toBe("EvictCooldownUnknown");
+        expect(report?.error ?? "").toContain(
+          "its node's last profile switch could not be verified (",
+        );
+        expect(reconcileErrorReason(localHostReconcileError("host-b"))).toBe(
+          "EvictCooldownUnknown",
+        );
+        expect(stops).toEqual([]);
+        expect(starts).toEqual([]);
+        expect(hostStops).toEqual([]);
+        expect(hostStarts).toEqual([]);
+      },
+    );
   });
 
   // Guard: a refusal outside the residency policy must never carry the new

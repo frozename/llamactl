@@ -72,7 +72,7 @@ import {
 
 /** #519: the typed reasons the apply's residency gates (minResidencySeconds /
  *  switchCooldownSeconds) refuse an evict, including their fail-closed
- *  Unknown arms. Mirrors THROWN_EVICT_WHY_PATTERNS in packages/mcp. */
+ *  Unknown arms. */
 export type ResidencyPolicyEvictReason =
   | "EvictMinResidency"
   | "EvictMinResidencyUnknown"
@@ -883,7 +883,8 @@ function caughtHostError(err: unknown): HostReportExtra {
 const HOST_EVICT_REFUSAL_RE =
   /^refusing to evict '[^']*': ([\s\S]*); no eviction, stop, or start was attempted$/;
 
-// Mirrors THROWN_EVICT_WHY_PATTERNS in packages/mcp/src/tools/mutations.ts.
+// The single definition of the why texts; packages/mcp maps thrown apply
+// errors through residencyPolicyReasonFromEvictRefusal instead of a copy.
 const HOST_EVICT_WHY_PATTERNS: readonly [RegExp, ResidencyPolicyEvictReason][] = [
   [
     /^it has been ready for \d+s, under the node's minResidencySeconds of \d+; retry in \d+s$/,
@@ -898,8 +899,11 @@ const HOST_EVICT_WHY_PATTERNS: readonly [RegExp, ResidencyPolicyEvictReason][] =
 ];
 
 /** #519: the typed residency-policy reason inside a refusing-to-evict
- *  message, or undefined when the refusal is outside the residency gates. */
-function hostResidencyPolicyReason(error: string): ResidencyPolicyEvictReason | undefined {
+ *  message, or undefined when the refusal is outside the residency gates.
+ *  Shared with the MCP workloadApply thrown-refusal mapping. */
+export function residencyPolicyReasonFromEvictRefusal(
+  error: string,
+): ResidencyPolicyEvictReason | undefined {
   const match = HOST_EVICT_REFUSAL_RE.exec(error);
   const why = match?.[1];
   if (why === undefined) return undefined;
@@ -925,7 +929,7 @@ function hostApplyFailureExtra(result: ApplyManifestOutcome, foundDead: boolean)
     };
   }
   const policyReason =
-    result.reason === undefined ? hostResidencyPolicyReason(result.error) : undefined;
+    result.reason === undefined ? residencyPolicyReasonFromEvictRefusal(result.error) : undefined;
   return {
     error: { reason: result.reason ?? policyReason ?? "ApplyFailed", message: result.error },
     foundDead,
