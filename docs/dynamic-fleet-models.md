@@ -4967,6 +4967,65 @@ empty value, or another `--` flag where its value should be exits 1 with
 every model, and a valueless `--db` no longer reads the default store.
 `--models ,,` still means no model filter.
 
+### Reading matrix diff output, arguments and exit codes
+
+Part of #522. The matrix diff has no llamactl subcommand: `llamactl eval` has
+the `run`, `report`, `leaderboard`, `perf` and `perf-diff` subcommands
+(`runEval`, `packages/cli/src/commands/eval.ts`), and none of them runs it.
+Run it from the repo root as
+`bun packages/eval/src/matrix/diff.ts [--db <path>] [--models <m1,m2,...>] [--workloads <w1,w2,...>] [--format md|csv|json] [--all-runs]`.
+It takes no positional argument and has no help flag, so `--help` exits 1 with
+`diff: unknown flag '--help'` (see Matrix diff flag refusals).
+
+`--db` defaults to `packages/eval/results/matrix.db`, the same default as the
+matrix run's `--out-db`, and that path is relative to the working directory.
+The db is opened read-only, so a diff never writes to it.
+
+`--models` and `--workloads` are comma-separated lists. Each name is trimmed
+and empty names are dropped. Each list keeps only cells whose `model_name` or
+`workload_name` matches a listed name exactly, and when both are given a cell
+must match both. Without a list, every model or workload in the db is kept.
+Names are not checked against the matrix's known workloads, so a misspelt
+name just matches nothing.
+
+`--format` defaults to `md`. Any other value than `md`, `csv` or `json` exits 1
+with `diff: --format must be md|csv|json, got: <value>`. This check runs after
+the flag-scan refusals.
+
+Order and exit codes (`main`, `packages/eval/src/matrix/diff.ts`): argument
+refusals print on stderr and exit 1. Next, a db path that does not exist exits
+1 with `diff: db not found at <path>`, using the path as given. When the
+filters leave no cell, it prints `diff: no cells matched the filter` on
+stderr, nothing on stdout, and exits 2. Otherwise it prints the table on
+stdout and exits 0. It is a side-by-side listing, not a regression gate: it
+computes no verdicts and never exits 3, unlike the perf diff in Comparing perf
+runs for an arm. Without `--all-runs` it keeps the latest cell per model and
+workload by `started_at`, as stated in Unscored matrix cells for an arm, and
+`--all-runs` keeps every cell.
+
+Markdown, the default. The header row is
+`| Workload | Model | n | Metric | Value | tps | p50_ms | err |`. Rows are
+sorted by workload name. Within a workload, scored cells come first by
+descending `primary_metric_value`, and ties and unscored cells go by model
+name. Value prints with four decimals, tps with two decimals and p50_ms with
+no decimals. Text cells go through `mdCell` (`packages/eval/src/matrix/md-cell.ts`),
+which folds line breaks into one space and escapes backslashes and pipes. The
+`Unavailable cells:` block described in Unscored matrix cells for an arm
+follows the table. The Markdown table has no run id column.
+
+CSV. The header is
+`workload,model,n,metric,value,tps,p50_ms,errors,run_id,started_at`, and rows
+are in load order (newest `started_at` first), not in the Markdown sort. A
+field containing a comma, a double quote, a CR or an LF is quoted, with inner
+quotes doubled (`csvField`, `packages/eval/src/matrix/diff.ts`). Number
+formatting is the same as Markdown.
+
+JSON. `--format json` prints `JSON.stringify(cells, null, 2)`, one array in
+load order. Each object has `run_id`, `model_name`, `workload_name`, `n_rows`,
+`primary_metric_name`, `primary_metric_value`, `throughput_tps`,
+`latency_p50_ms`, `errors` and `started_at`, plus `unavailable_reason` on an
+unscored cell only, as described in Unscored matrix cells for an arm.
+
 ### Provenance in a matrix report
 
 Every matrix run collects provenance for each model through `collectEvalProvenance` and stores it in the `matrix_provenance` table (`insertMatrixProvenance`, `packages/eval/src/matrix/store.ts`). The markdown report written with `--report md` or `--report both` ends with a `## Provenance` section (`renderMarkdownReport`, `packages/eval/src/matrix/report.ts`). It is loaded from that table for the report's run, or for every run with `--report-all-runs` (`writeReport`, `packages/eval/src/matrix/cli.ts`). Its table is headed `| Run | Model | Field | Value |` and lists one row per field, in the order of `PERF_PROVENANCE_DIFF_FIELDS` (`packages/eval/src/perf/diff.ts`). A null field renders `unavailable (<reason>)` with the reason recorded in `provenance.unavailable`, or `unavailable (not recorded)` when the row holds none; it never renders a guessed value. An empty `flags` list renders `(none)`. A model that has cells in the report but no provenance row, for example because provenance collection failed, gets a single `(all)` row reading `unavailable (not recorded)`. The section follows `## Unavailable cells` and `## Per-workload winner`, so it comes after the unscored-cell lines described in Unscored matrix cells for an arm. The runner collects provenance before it boots the model, so a model whose cells are unscored because its boot failed or was refused still has a provenance row. The CSV report carries no provenance.
