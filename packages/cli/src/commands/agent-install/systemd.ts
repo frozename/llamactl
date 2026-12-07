@@ -854,8 +854,8 @@ function checkKillModeEnvFiles(
   parsed: InstallSystemdFlags,
   dropIns: KillModeDropIn[],
   managerBase: EngineScopeSetting | undefined,
-): string | null {
-  if (parsed.killMode !== "mixed") return null;
+): { problem: string | null; scope: EngineScopeSetting | undefined } {
+  if (parsed.killMode !== "mixed") return { problem: null, scope: undefined };
   const parsedDropIns: ParsedKillModeDropIn[] = dropIns.map((dropIn) => ({
     path: dropIn.path,
     settings: parseDropInServiceSettings(dropIn.text),
@@ -864,14 +864,60 @@ function checkKillModeEnvFiles(
     resolveEnvironmentFiles(parsed, parsedDropIns),
     dropInSpecifiers(deps),
   );
-  if (!files.ok) return unresolvedEnvironmentFileRefusal(files.raw, files.dropInPath);
+  if (!files.ok) {
+    return {
+      problem: unresolvedEnvironmentFileRefusal(files.raw, files.dropInPath),
+      scope: undefined,
+    };
+  }
   const scope = applyEnvironmentFiles(
     deps,
     resolveEnvironmentScope(parsed, parsedDropIns, managerBase),
     files.files,
   );
-  if (scope?.value !== "off" || scope.source.kind === "env-flag") return null;
-  return engineScopeRefusal(scope.source);
+  if (scope?.value !== "off" || scope.source.kind === "env-flag") {
+    return { problem: null, scope };
+  }
+  return { problem: engineScopeRefusal(scope.source), scope };
+}
+
+// #806: how the warning names where the resolved LLAMACTL_ENGINE_SCOPE came from.
+function engineScopeSourceLabel(source: EngineScopeSource): string {
+  switch (source.kind) {
+    case "env-flag":
+      return "--env";
+    case "manager-environment":
+      return "systemd user manager environment";
+    case "env-file":
+      return `--env-file ${source.path}`;
+    case "drop-in-environment":
+      return `drop-in ${source.path}`;
+    case "drop-in-environment-file":
+      return `EnvironmentFile ${source.file} from drop-in ${source.dropInPath}`;
+  }
+}
+
+// #806: --kill-mode=mixed only protects engines when scopes are required; a
+// value that is not exactly "require" (mirroring engineScopeOptIn in
+// commands/agent.ts — no trim, no case folding) still lets a failed scope
+// fall back to a direct spawn the unit's next stop, restart or crash kills.
+function warnEngineScopeNotRequired(
+  deps: InstallLaunchdDeps,
+  parsed: InstallSystemdFlags,
+  scope: EngineScopeSetting | undefined,
+): void {
+  if (parsed.killMode !== "mixed") return;
+  if (scope?.value === "require") return;
+  const state =
+    scope === undefined
+      ? "unset"
+      : `set to ${JSON.stringify(scope.value)} (${engineScopeSourceLabel(scope.source)})`;
+  deps.stderr(
+    `agent install-systemd: warning: --kill-mode=mixed with LLAMACTL_ENGINE_SCOPE ${state} ` +
+      "lets an engine whose systemd scope cannot be set up fall back to a direct spawn inside " +
+      "the agent cgroup, where the unit's next stop, restart or crash kills it; pass " +
+      "--env=LLAMACTL_ENGINE_SCOPE=require to refuse such a launch instead\n",
+  );
 }
 
 interface InstallGuardResult {
@@ -910,17 +956,21 @@ function checkInstallGuard(
           value: managerEnvironmentResult.value,
           source: { kind: "manager-environment" },
         };
-  const envProblem = checkKillModeEnvFiles(deps, parsed, dropInsResult.dropIns, managerBase);
-  if (envProblem !== null) {
-    deps.stderr(`agent install-systemd: ${envProblem}\n`);
+  const envResult = checkKillModeEnvFiles(deps, parsed, dropInsResult.dropIns, managerBase);
+  if (envResult.problem !== null) {
+    deps.stderr(`agent install-systemd: ${envResult.problem}\n`);
     return { exitCode: 1, unitLoaded: false };
   }
-  if (parsed.dryRun) return { exitCode: null, unitLoaded: false };
+  if (parsed.dryRun) {
+    warnEngineScopeNotRequired(deps, parsed, envResult.scope);
+    return { exitCode: null, unitLoaded: false };
+  }
   const guard = checkKillModeCgroup(deps, parsed, targets);
   if (guard.problem !== null) {
     deps.stderr(`agent install-systemd: ${guard.problem}\n`);
     return { exitCode: 1, unitLoaded: guard.loaded };
   }
+  warnEngineScopeNotRequired(deps, parsed, envResult.scope);
   return { exitCode: null, unitLoaded: guard.loaded };
 }
 
