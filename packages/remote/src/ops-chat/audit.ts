@@ -67,7 +67,6 @@ function readAuditTailWindow(fd: number): string | null {
     total += bytesRead;
   }
   if (start === 0) return buf.subarray(0, total).toString("utf8");
-  if (buf[0] === 0x0a) return buf.subarray(1, total).toString("utf8");
   const newlineIndex = buf.indexOf(0x0a);
   if (newlineIndex === -1) return null;
   return buf.subarray(newlineIndex + 1, total).toString("utf8");

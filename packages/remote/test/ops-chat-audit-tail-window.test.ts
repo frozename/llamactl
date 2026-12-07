@@ -91,6 +91,20 @@ describe("ops-chat audit tail byte window", () => {
     expect(tools).toEqual(["b"]);
   });
 
+  test("drops a partial first window line even when its suffix parses as JSON", () => {
+    const oldLine = line("old");
+    const tornPrefix = '{"ts":"t","to';
+    const innerLine = line("partial");
+    const bLine = line("b");
+    const aTargetBytes = WINDOW - Buffer.byteLength(`${innerLine}\n\n${bLine}\n`);
+    const aLine = paddedLine("a", aTargetBytes);
+    expect(Buffer.byteLength(`${innerLine}\n${aLine}\n${bLine}\n`)).toBe(WINDOW);
+    writeFileSync(path, `${oldLine}\n${tornPrefix}${innerLine}\n${aLine}\n${bLine}\n`, "utf8");
+
+    const tools = audit.readOpsChatAudit({ path, limit: 5 }).entries.map((e) => e.tool);
+    expect(tools).toEqual(["b", "a"]);
+  });
+
   test("regression: returns the newest 500 small entries from a file larger than the window", () => {
     const lines: string[] = [];
     for (let i = 0; i < 40_000; i += 1) {
