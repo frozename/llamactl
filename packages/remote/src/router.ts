@@ -1070,8 +1070,12 @@ function residencyPlanFor(
 // Only a start passes `start` (#517): an unlabelled start then falls back to
 // the catalog `residencyGroup` of its first hosted rel, the inline rel winning
 // over the stored rel, with the canonical rel looked up first and the raw
-// spelling as the fallback (#1151); no row under either spelling means no
-// group. Stops pass no `start` and keep the label-only group.
+// spelling as the fallback (#1151). When both lexical spellings miss, the real
+// path under the real models root (`agentLaunchRealRel`) is looked up, mirroring
+// the launch gates; a real path escaping the root or a dangling symlink stays
+// unmapped, and a lexical row still decides first even when it carries no
+// residencyGroup. No row under any spelling means no group. Stops pass no
+// `start` and keep the label-only group.
 export function directResidencyGroup(
   workload: string,
   labels: Readonly<Record<string, string>> | undefined,
@@ -1103,7 +1107,8 @@ export function directResidencyGroup(
         return entry.residencyGroup;
       }
     }
-    return undefined;
+    const real = agentLaunchRealRel(rel);
+    return real === null ? undefined : catalog.findByRel(real)?.residencyGroup;
   } catch {
     return undefined;
   }
@@ -1238,9 +1243,12 @@ function directModelRunOpts(workload: string): DirectLifecycleOpts {
 
 // The catalog residencyGroup of the rel resolveTarget returns for a ModelRun
 // start's target (#517), with the canonical rel looked up first and the raw
-// spelling as the fallback (#1151); an unresolvable target, a rel with no row
-// under either spelling or a throwing resolver means no group, so a start never
-// aborts on it.
+// spelling as the fallback (#1151). When both lexical spellings miss, the real
+// path under the real models root (`agentLaunchRealRel`) is looked up, mirroring
+// the launch gates; a real path escaping the root or a dangling symlink stays
+// unmapped, and a lexical row still decides first even when it carries no
+// residencyGroup. An unresolvable target, a rel with no row under any spelling
+// or a throwing resolver means no group, so a start never aborts on it.
 function catalogTargetGroup(target: string, pinnedRel?: string): string | undefined {
   try {
     const resolved = pinnedRel ?? targetMod.resolveTarget(target);
@@ -1248,7 +1256,9 @@ function catalogTargetGroup(target: string, pinnedRel?: string): string | undefi
     const rel = directStartGroupRels(resolved).find(
       (candidate) => catalog.findByRel(candidate) !== null,
     );
-    return rel === undefined ? undefined : catalog.findByRel(rel)?.residencyGroup;
+    if (rel !== undefined) return catalog.findByRel(rel)?.residencyGroup;
+    const real = agentLaunchRealRel(resolved);
+    return real === null ? undefined : catalog.findByRel(real)?.residencyGroup;
   } catch {
     return undefined;
   }
@@ -1284,10 +1294,11 @@ function directModelRunStartOpts(
  * collapse to the canonical rel; a spelling that escapes the root keeps its raw
  * form. Serves the agent keep-alive gate too, mirroring the CLI's
  * `keepAliveGateRel` (#1125), and the direct-start residency-group fallback
- * below (#517). Both launch gates fall back to the real path under the real
- * models root (`agentLaunchRealRel`) after the lexical candidates miss, and a
- * real path escaping the root is ignored, mirroring the CLI's
- * `keepAliveRealRel` (#1425) and `evalSandboxLaunchRealRel` (#1338).
+ * below (#517). Both launch gates and the direct-start group fallback fall back
+ * to the real path under the real models root (`agentLaunchRealRel`) after the
+ * lexical candidates miss, and a real path escaping the root is ignored,
+ * mirroring the CLI's `keepAliveRealRel` (#1425) and
+ * `evalSandboxLaunchRealRel` (#1338).
  */
 function agentBenchGateRel(rel: string): string {
   const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
@@ -1303,6 +1314,7 @@ function agentBenchGateRel(rel: string): string {
 // path escapes the root. This is the path core bench and the keep-alive worker
 // actually open. Same rule as the CLI's `keepAliveRealRel` (#1425) and
 // `evalSandboxLaunchRealRel` (#1338); root is `resolveEnv`'s LLAMA_CPP_MODELS.
+// The direct-start group fallback uses the same realpath fallback.
 function agentLaunchRealRel(rel: string): string | null {
   const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
   if (!root) return null;
@@ -1322,7 +1334,9 @@ function agentLaunchRealRel(rel: string): string | null {
  * Catalog lookup order for a direct-start residency-group fallback (#517),
  * mirroring the gates above (#1151): the canonical spelling under
  * `LLAMA_CPP_MODELS` first, so the builtin row a raw spelling hides wins, then
- * the raw spelling, so a custom row keyed on that form still matches.
+ * the raw spelling, so a custom row keyed on that form still matches. After
+ * both miss, the group fallback consults the real path under the real models
+ * root (`agentLaunchRealRel`), the same realpath fallback the gates use.
  * residency/coordinator.ts profileGroupRels is a module-private copy of this
  * pair for the profile-switch planner; keep the two in sync.
  */
