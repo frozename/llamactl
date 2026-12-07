@@ -15,7 +15,7 @@ import { expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { mkdtempSync, rmSync } from "../src/safe-fs.js";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "../src/safe-fs.js";
 import { buildMcpServer } from "../src/server.js";
 
 const TOOL = "llamactl.residency.cancelOperation";
@@ -74,7 +74,23 @@ type OwnerFixture = {
   client: Client;
   seen: string[];
   cfg: ReturnType<typeof configSchema.freshConfig>;
+  auditDir: string;
 };
+
+function auditLines(auditDir: string): Record<string, unknown>[] {
+  if (!existsSync(auditDir)) return [];
+  const out: Record<string, unknown>[] = [];
+  for (const f of readdirSync(auditDir).filter((name) => name.startsWith("llamactl-"))) {
+    for (const line of readFileSync(join(auditDir, f), "utf8").trim().split("\n")) {
+      if (line) out.push(JSON.parse(line) as Record<string, unknown>);
+    }
+  }
+  return out;
+}
+
+function cancelAuditLines(auditDir: string): Record<string, unknown>[] {
+  return auditLines(auditDir).filter((line) => line["tool"] === TOOL);
+}
 
 async function withOwnerFixture(run: (fixture: OwnerFixture) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "llamactl-managed-cancel-"));
@@ -130,7 +146,7 @@ async function withOwnerFixture(run: (fixture: OwnerFixture) => Promise<void>): 
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await server.connect(serverTransport);
     await client.connect(clientTransport);
-    await run({ client, seen, cfg });
+    await run({ client, seen, cfg, auditDir: join(dir, "audit") });
   } finally {
     await client.close();
     await server.close();
@@ -243,8 +259,31 @@ test(
         arguments: { operationId: "op-missing", dryRun: true, managed: true },
       });
       expect(result.isError).toBe(true);
-      const parsed = resultOf(result) as { reason?: unknown };
-      expect(parsed.reason).toBe("ManagedOwnerUnavailable");
+      expect(resultOf(result)).toEqual({
+        reason: "ManagedOwnerUnavailable",
+        detail: "managed: true requires node",
+      });
+      expect(seen.some((pathname) => pathname.startsWith("/trpc/residencyCancelOperation"))).toBe(
+        false,
+      );
+    });
+  },
+  TEST_TIMEOUT_MS,
+);
+
+test(
+  "MC5b: managed wet cancel refuses a missing node before any owner call",
+  async () => {
+    await withOwnerFixture(async ({ client, seen }) => {
+      const result = await client.callTool({
+        name: TOOL,
+        arguments: { operationId: "op-missing", confirm: true, managed: true },
+      });
+      expect(result.isError).toBe(true);
+      expect(resultOf(result)).toEqual({
+        reason: "ManagedOwnerUnavailable",
+        detail: "managed: true requires node",
+      });
       expect(seen.some((pathname) => pathname.startsWith("/trpc/residencyCancelOperation"))).toBe(
         false,
       );
@@ -283,6 +322,55 @@ test(
       });
       expect(result.isError).toBe(true);
       expect(residencyProcedureCount(seen, "residencyCancelOperationPreview")).toBe(remoteReads);
+    });
+  },
+  TEST_TIMEOUT_MS,
+);
+
+test(
+  "MC8: managed dry-run and wet cancel audit the owner result",
+  async () => {
+    await withOwnerFixture(async ({ client, auditDir }) => {
+      const preview = await client.callTool({
+        name: TOOL,
+        arguments: { operationId: "op-missing", dryRun: true, managed: true, node: NODE },
+      });
+      const wet = await client.callTool({
+        name: TOOL,
+        arguments: { operationId: "op-missing", confirm: true, managed: true, node: NODE },
+      });
+      const lines = cancelAuditLines(auditDir);
+      expect(lines).toHaveLength(2);
+      expect(lines[0]).toMatchObject({
+        dryRun: true,
+        input: { operationId: "op-missing", dryRun: true, managed: true, node: NODE },
+      });
+      expect(lines[0]?.["result"]).toEqual(resultOf(preview));
+      expect(lines[1]).toMatchObject({
+        dryRun: false,
+        input: { operationId: "op-missing", managed: true, node: NODE },
+      });
+      expect(lines[1]?.["result"]).toEqual(resultOf(wet));
+      expect(lines[1]?.["result"]).toMatchObject({ outcome: "not-found" });
+    });
+  },
+  TEST_TIMEOUT_MS,
+);
+
+test(
+  "MC9: a missing node is audited with its refusal as result",
+  async () => {
+    await withOwnerFixture(async ({ client, auditDir }) => {
+      await client.callTool({
+        name: TOOL,
+        arguments: { operationId: "op-missing", dryRun: true, managed: true },
+      });
+      await client.callTool({
+        name: TOOL,
+        arguments: { operationId: "op-missing", confirm: true, managed: true },
+      });
+      const refusal = { reason: "ManagedOwnerUnavailable", detail: "managed: true requires node" };
+      expect(cancelAuditLines(auditDir).map((line) => line["result"])).toEqual([refusal, refusal]);
     });
   },
   TEST_TIMEOUT_MS,

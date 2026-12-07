@@ -45,29 +45,34 @@ function missingProcedure(error: unknown): boolean {
 // The managed read tools report every owner failure (resolution, transport,
 // abort or an owner-side error) as ManagedOwnerUnavailable; `detail` carries the
 // underlying error message so the cause is not lost.
+function managedOwnerUnavailablePayload(
+  node: string,
+  error: unknown,
+): { reason: "ManagedOwnerUnavailable"; node: string; detail: string } {
+  const detail = error instanceof Error ? error.message : String(error);
+  return { reason: "ManagedOwnerUnavailable", node, detail };
+}
+
 function managedOwnerUnavailable(
   node: string,
   error: unknown,
 ): ReturnType<typeof toTextContent> & { isError: true } {
-  const detail = error instanceof Error ? error.message : String(error);
-  return { ...toTextContent({ reason: "ManagedOwnerUnavailable", node, detail }), isError: true };
+  return { ...toTextContent(managedOwnerUnavailablePayload(node, error)), isError: true };
 }
 
 // #284 (DF-11): the cancel (or its dry-run preview) sent to the authenticated
 // managed agent named by `node` instead of this MCP process's controller
-// registry, so it reaches switches the owner process started.
+// registry, so it reaches switches the owner process started. It returns the
+// parsed payload so the tool can audit it as `result` before rendering it.
 async function managedCancelOperation(
   node: string | undefined,
   operationId: string,
   dryRun: boolean,
   signal: AbortSignal,
-): Promise<ReturnType<typeof toTextContent> & { isError?: true }> {
+): Promise<{ payload: unknown; isError: boolean }> {
   if (node === undefined) {
     return {
-      ...toTextContent({
-        reason: "ManagedOwnerUnavailable",
-        detail: "managed: true requires node",
-      }),
+      payload: { reason: "ManagedOwnerUnavailable", detail: "managed: true requires node" },
       isError: true,
     };
   }
@@ -76,10 +81,17 @@ async function managedCancelOperation(
     const result = dryRun
       ? await client.residencyCancelOperationPreview.query({ operationId }, { signal })
       : await client.residencyCancelOperation.mutate({ operationId, confirm: true }, { signal });
-    return { ...toTextContent(result), ...(result.ok ? {} : { isError: true }) };
+    return { payload: result, isError: !result.ok };
   } catch (error) {
-    return managedOwnerUnavailable(node, error);
+    return { payload: managedOwnerUnavailablePayload(node, error), isError: true };
   }
+}
+
+function managedCancelContent(managed: {
+  payload: unknown;
+  isError: boolean;
+}): ReturnType<typeof toTextContent> & { isError?: true } {
+  return { ...toTextContent(managed.payload), ...(managed.isError ? { isError: true } : {}) };
 }
 
 function registerResidencyControl(server: McpServer): void {
@@ -389,7 +401,7 @@ function registerResidencyCancelOperation(server: McpServer): void {
     {
       title: "Cancel an in-flight residency profile switch",
       description:
-        "Mirrors the remote residencyCancelOperation mutation. The id comes from llamactl.residency.applyProfile (operationId / busy.operationId / inFlightOperationId) or residency status. Returns cancel-requested / not-found / already-terminal / not-owned-by-this-process. cancel-requested means the abort was delivered and the switch stops at its next step boundary; the recorded outcome lives on the operation. It is process-local: it reaches only switches running in this MCP server process. `confirm: true` is required. `dryRun: true` previews the cancel without `confirm` through the read-only residencyCancelOperationPreview query: it returns would-request-cancel / not-found / already-terminal / not-owned-by-this-process with `dryRun: true` (isError unless would-request-cancel) and never delivers the abort. With `managed: true` and `node` the preview or cancel goes to the authenticated managed agent named by `node` through kubeconfig; a missing, non-agent or unreachable node returns `isError` with reason `ManagedOwnerUnavailable`.",
+        "Mirrors the remote residencyCancelOperation mutation. The id comes from llamactl.residency.applyProfile (operationId / busy.operationId / inFlightOperationId) or residency status. Returns cancel-requested / not-found / already-terminal / not-owned-by-this-process. cancel-requested means the abort was delivered and the switch stops at its next step boundary; the recorded outcome lives on the operation. Without `managed` it is process-local: it reaches only switches running in this MCP server process. `confirm: true` is required. `dryRun: true` previews the cancel without `confirm` through the read-only residencyCancelOperationPreview query: it returns would-request-cancel / not-found / already-terminal / not-owned-by-this-process with `dryRun: true` (isError unless would-request-cancel) and never delivers the abort. With `managed: true` and `node` the preview or cancel goes to the authenticated managed agent named by `node` through kubeconfig; a missing, non-agent or unreachable node returns `isError` with reason `ManagedOwnerUnavailable`.",
       inputSchema: {
         operationId: z.string().min(1).describe("Id of the in-flight profile-switch operation."),
         confirm: z.boolean().default(false).describe("Must be true to request the cancel."),
@@ -422,8 +434,9 @@ function registerResidencyCancelOperation(server: McpServer): void {
             tool: "llamactl.residency.cancelOperation",
             input: { operationId, dryRun: true, managed: true, node },
             dryRun: true,
+            result: managedResult.payload,
           });
-          return managedResult;
+          return managedCancelContent(managedResult);
         }
         const caller = router.createCaller({});
         const result = await caller.residencyCancelOperationPreview({ operationId });
@@ -454,8 +467,9 @@ function registerResidencyCancelOperation(server: McpServer): void {
           tool: "llamactl.residency.cancelOperation",
           input: { operationId, managed: true, node },
           dryRun: false,
+          result: managedResult.payload,
         });
-        return managedResult;
+        return managedCancelContent(managedResult);
       }
       const caller = router.createCaller({});
       const result = await caller.residencyCancelOperation({ operationId, confirm: true });
