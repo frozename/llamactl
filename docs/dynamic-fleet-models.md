@@ -3504,7 +3504,7 @@ When the stream's completion-token count is below 2 or not finite,
 tokens; the decode stream produced <n>`, and the engine's rate is not stored.
 `ttft_ms` and `spec_acceptance` are still read from the same stream.
 
-`decode_tps` is read by `normaliseDecodeTps` (`packages/eval/src/perf/normalise.ts`) from llama.cpp `timings.predicted_per_second`, then `usage.completion_tokens_per_second`, then `usage.completion_tokens` divided by `usage.gufo.decode_ms`. The first source that gives a positive rate is stored. A rate field that is present but is not a positive number gives no rate, and the next source is read. A present `usage.gufo.decode_ms` whose value or `usage.completion_tokens` is missing or not a positive number gives no rate either. When no source gives a rate, `decode_tps` records `unavailable` with the first such reason: `engine reported <field> <value>; a decode rate must be a positive number` or `engine reported usage.gufo.decode_ms <ms> and usage.completion_tokens <tokens>; deriving a decode rate needs both to be positive numbers`, where a missing value reads `absent`. A payload with no rate field and no `usage.gufo.decode_ms` records `engine reports no decode rate`; a field whose value is null counts as missing.
+`decode_tps` is read by `normaliseDecodeTps` (`packages/eval/src/perf/normalise.ts`) from llama.cpp `timings.predicted_per_second`, then `usage.completion_tokens_per_second`, then `usage.completion_tokens` divided by `usage.gufo.decode_ms`. The first source that gives a positive rate is stored. A rate field that is present but is not a positive number gives no rate, and the next source is read. A present `usage.gufo.decode_ms` whose value or `usage.completion_tokens` is missing or not a positive number gives no rate either. When no source gives a rate, `decode_tps` records `unavailable` with the first such reason: `engine reported <field> <value>; a decode rate must be a positive number` or `engine reported usage.gufo.decode_ms <ms> and usage.completion_tokens <tokens>; deriving a decode rate needs both to be positive numbers`, where a missing value reads `absent`. A positive `usage.completion_tokens` that is not a whole number, or that is too large to be exact, gives no rate either and records `engine reported usage.completion_tokens <tokens>; deriving a decode rate needs a positive integer completion token count`. Prefill rates apply the same rule to `usage.prompt_tokens` with `usage.gufo.prefill_ms`, recording `engine reported usage.prompt_tokens <tokens>; deriving a prefill rate needs a positive integer prompt token count`, and to the prompt-token count of the time-to-first-token fallback, recording `time to first token <ms> ms for <tokens> prompt tokens; deriving a prefill rate needs a positive integer prompt token count`. A payload with no rate field and no `usage.gufo.decode_ms` records `engine reports no decode rate`; a field whose value is null counts as missing.
 
 `--binary` gives the engine version, the engine commit and the `binary_sha256`.
 A `--version` line of `version: 0 (unknown)`, which llama.cpp prints for a build without git metadata, records `engine_version` null with the reason "engine --version reported version 0, the placeholder llama.cpp prints for a build without git metadata" instead of the placeholder `0`.
@@ -4966,6 +4966,65 @@ empty value, or another `--` flag where its value should be exits 1 with
 `diff: --all-runs takes no value`. So a mistyped `--model` no longer diffs
 every model, and a valueless `--db` no longer reads the default store.
 `--models ,,` still means no model filter.
+
+### Reading matrix diff output, arguments and exit codes
+
+Part of #522. The matrix diff has no llamactl subcommand: `llamactl eval` has
+the `run`, `report`, `leaderboard`, `perf` and `perf-diff` subcommands
+(`runEval`, `packages/cli/src/commands/eval.ts`), and none of them runs it.
+Run it from the repo root as
+`bun packages/eval/src/matrix/diff.ts [--db <path>] [--models <m1,m2,...>] [--workloads <w1,w2,...>] [--format md|csv|json] [--all-runs]`.
+It takes no positional argument and has no help flag, so `--help` exits 1 with
+`diff: unknown flag '--help'` (see Matrix diff flag refusals).
+
+`--db` defaults to `packages/eval/results/matrix.db`, the same default as the
+matrix run's `--out-db`, and that path is relative to the working directory.
+The db is opened read-only, so a diff never writes to it.
+
+`--models` and `--workloads` are comma-separated lists. Each name is trimmed
+and empty names are dropped. Each list keeps only cells whose `model_name` or
+`workload_name` matches a listed name exactly, and when both are given a cell
+must match both. Without a list, every model or workload in the db is kept.
+Names are not checked against the matrix's known workloads, so a misspelt
+name just matches nothing.
+
+`--format` defaults to `md`. Any other value than `md`, `csv` or `json` exits 1
+with `diff: --format must be md|csv|json, got: <value>`. This check runs after
+the flag-scan refusals.
+
+Order and exit codes (`main`, `packages/eval/src/matrix/diff.ts`): argument
+refusals print on stderr and exit 1. Next, a db path that does not exist exits
+1 with `diff: db not found at <path>`, using the path as given. When the
+filters leave no cell, it prints `diff: no cells matched the filter` on
+stderr, nothing on stdout, and exits 2. Otherwise it prints the table on
+stdout and exits 0. It is a side-by-side listing, not a regression gate: it
+computes no verdicts and never exits 3, unlike the perf diff in Comparing perf
+runs for an arm. Without `--all-runs` it keeps the latest cell per model and
+workload by `started_at`, as stated in Unscored matrix cells for an arm, and
+`--all-runs` keeps every cell.
+
+Markdown, the default. The header row is
+`| Workload | Model | n | Metric | Value | tps | p50_ms | err |`. Rows are
+sorted by workload name. Within a workload, scored cells come first by
+descending `primary_metric_value`, and ties and unscored cells go by model
+name. Value prints with four decimals, tps with two decimals and p50_ms with
+no decimals. Text cells go through `mdCell` (`packages/eval/src/matrix/md-cell.ts`),
+which folds line breaks into one space and escapes backslashes and pipes. The
+`Unavailable cells:` block described in Unscored matrix cells for an arm
+follows the table. The Markdown table has no run id column.
+
+CSV. The header is
+`workload,model,n,metric,value,tps,p50_ms,errors,run_id,started_at`, and rows
+are in load order (newest `started_at` first), not in the Markdown sort. A
+field containing a comma, a double quote, a CR or an LF is quoted, with inner
+quotes doubled (`csvField`, `packages/eval/src/matrix/diff.ts`). Number
+formatting is the same as Markdown.
+
+JSON. `--format json` prints `JSON.stringify(cells, null, 2)`, one array in
+load order. Each object has `run_id`, `model_name`, `workload_name`, `n_rows`,
+`primary_metric_name`, `primary_metric_value`, `throughput_tps`,
+`latency_p50_ms`, `errors` and `started_at`, plus `unavailable_reason` on an
+unscored cell only, as described in Unscored matrix cells for an arm.
 
 ### Provenance in a matrix report
 
