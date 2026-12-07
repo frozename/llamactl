@@ -4554,8 +4554,11 @@ for a throw and `GTT reader returned no sample` for a null observation, and
 `gttObservationReason` names a non-ok observation `GTT reader returned no
 sample (status: <status>)`, or `GTT reader returned no sample (status:
 <status>, source: <source>)` when the observation names a source; an
-observation with status ok and an invalid `usedBytes` is named with its
-`usedBytes` value. The first failure message comes from
+observation with status ok whose `usedBytes` is not a non-negative safe
+integer (null, negative, fractional, non-finite or above
+`Number.MAX_SAFE_INTEGER`) is named with its `usedBytes` value, so
+`peak_gtt_bytes` is never recorded as a fractional or unsafe byte count; a
+`usedBytes` of 0 is a measured zero and records 0. The first failure message comes from
 `readerErrorMessage`, which passes a thrown `Error`'s message through and
 stringifies anything else. An ok GTT sample from any phase still wins over
 a failed one (`peakGttMetric`, `packages/eval/src/perf/runner.ts`). Absent
