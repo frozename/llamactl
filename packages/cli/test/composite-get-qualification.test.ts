@@ -1,6 +1,6 @@
 // Part of #518
-import { catalog, qualificationOverrides } from "@llamactl/core";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { catalog, qualificationOverrides, workloadRuntime } from "@llamactl/core";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -290,6 +290,29 @@ describe("composite get qualification notes (#518)", () => {
 
     expect(res.code).toBe(0);
     expect(res.stderr).toBe("");
+  });
+
+  test("G6: a qualification-stage read failure keeps exit 0, stdout and empty stderr", async () => {
+    saveComposite(q518Manifest(), compositesDir);
+    const baseline = await getComposite("q518");
+    expect(baseline.code).toBe(0);
+
+    const stagesSpy = spyOn(workloadRuntime, "catalogQualificationStages").mockImplementation(
+      () => {
+        throw new Error("q518 catalog read failure");
+      },
+    );
+    try {
+      const res = await getComposite("q518");
+
+      expect(stagesSpy).toHaveBeenCalled();
+      expect(res.code).toBe(0);
+      expect(res.stdout).toBe(baseline.stdout);
+      expect(res.stdout).toContain("name: q518");
+      expect(res.stderr).toBe("");
+    } finally {
+      stagesSpy.mockRestore();
+    }
   });
 
   test("G5: a missing composite keeps the not-found error unchanged", async () => {
