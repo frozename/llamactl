@@ -4,9 +4,13 @@
  * refuse to touch `launch` without a complete authority, must stay silent
  * on schema-invalid input, must clean up its temp file when the rename
  * fails (M10 witness, W6), and the read path must reject non-private
- * bases, symlinks, hard links, oversized files, non-regular files and
- * schema drift. The proof section pins the canonical-HMAC contract
- * independently of the production code path.
+ * bases and files (group-only and world-only permission bits alike),
+ * symlinks, hard links, oversized files and schema drift. R8 pins the
+ * outcome for a directory at the receipt path; the read path's
+ * `!stat.isFile()` check is defense in depth that R8 does not isolate,
+ * because the nlink and EISDIR guards reject a directory on their own.
+ * The proof section pins the canonical-HMAC contract independently of
+ * the production code path.
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash, createHmac } from "node:crypto";
@@ -171,9 +175,12 @@ describe("omlx owner launch receipt", () => {
 
   test("W4: a non-private base refuses the write; a missing base stays silent", () => {
     const base = privateDir();
-    chmodSync(base, 0o750);
-    writeVerifiedOmlxOwnerLaunchReceipt(base, launch, apiKey, authority);
-    expect(readdirSync(base)).toEqual([]);
+    // Group bits and world-only bits must each be refused on their own.
+    for (const mode of [0o750, 0o705]) {
+      chmodSync(base, mode);
+      writeVerifiedOmlxOwnerLaunchReceipt(base, launch, apiKey, authority);
+      expect(readdirSync(base)).toEqual([]);
+    }
     // Positive control: the same write lands once the base is private again.
     chmodSync(base, 0o700);
     writeVerifiedOmlxOwnerLaunchReceipt(base, launch, apiKey, authority);
@@ -225,9 +232,13 @@ describe("omlx owner launch receipt", () => {
     expect(readOmlxOwnerLaunchReceipt(base)).toEqual(validReceipt());
   });
 
-  test("R2: a group-readable receipt is rejected until tightened to 0600", () => {
+  test("R2: a group- or world-readable receipt is rejected until tightened to 0600", () => {
     const base = privateDir();
     writeRaw(base, validReceipt(), 0o640);
+    expect(readOmlxOwnerLaunchReceipt(base)).toBeUndefined();
+    // World-only bits must be rejected even with no group bits set.
+    chmodSync(join(base, NAME), 0o604);
+    expect(statSync(join(base, NAME)).mode & 0o777).toBe(0o604);
     expect(readOmlxOwnerLaunchReceipt(base)).toBeUndefined();
     chmodSync(join(base, NAME), 0o600);
     expect(readOmlxOwnerLaunchReceipt(base)).toBeDefined();
@@ -237,6 +248,10 @@ describe("omlx owner launch receipt", () => {
     const base = privateDir();
     writeRaw(base, validReceipt());
     chmodSync(base, 0o755);
+    expect(readOmlxOwnerLaunchReceipt(base)).toBeUndefined();
+    // World-only bits must be rejected even with no group bits set.
+    chmodSync(base, 0o705);
+    expect(statSync(base).mode & 0o777).toBe(0o705);
     expect(readOmlxOwnerLaunchReceipt(base)).toBeUndefined();
     chmodSync(base, 0o700);
     expect(readOmlxOwnerLaunchReceipt(base)).toBeDefined();
@@ -292,6 +307,9 @@ describe("omlx owner launch receipt", () => {
     expect(readOmlxOwnerLaunchReceipt(base)).toBeUndefined();
   });
 
+  // Pins the outcome only: removing the `!stat.isFile()` check still passes,
+  // since the nlink !== 1 check and the EISDIR read error reject a directory
+  // too. isFile stays as defense in depth for other non-regular files.
   test("R8: a directory at the receipt path is rejected", () => {
     const base = privateDir();
     mkdirSync(join(base, NAME), { mode: 0o700 });
