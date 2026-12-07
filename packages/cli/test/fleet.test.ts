@@ -84,10 +84,11 @@ function captureStderr<T>(fn: () => Promise<T>): Promise<{ result: T; out: strin
 
 describe("fleet command", () => {
   test("fleet snapshot prints local node latest snapshot JSON", async () => {
+    const entry = snap("local", 2048, 100);
     const { result, out } = await captureStdout(() =>
       runFleet(["snapshot"], {
         // eslint-disable-next-line @typescript-eslint/require-await -- Async signature mirrors the command or client interface.
-        readLocalSnapshot: async () => snap("local", 2048, 100),
+        readLocalSnapshot: async () => entry,
         readPeers: () => [],
         // eslint-disable-next-line @typescript-eslint/require-await -- Async signature mirrors the command or client interface.
         fetchPeerSnapshot: async () => null,
@@ -98,6 +99,8 @@ describe("fleet command", () => {
     const parsed = JSON.parse(out.trim()) as { kind: string; node: string };
     expect(parsed.kind).toBe("fleet-snapshot");
     expect(parsed.node).toBe("local");
+    // One compact JSON line, not pretty-printed.
+    expect(out).toBe(`${JSON.stringify(entry)}\n`);
   });
 
   test("fleet snapshot --all prints table with expected columns", async () => {
@@ -120,10 +123,16 @@ describe("fleet command", () => {
 
   test("fleet status prints one summary line per node", async () => {
     const peers = [{ id: "mac-mini", endpoint: "https://mac-mini" }];
+    // The local row is named after the snapshot's own node field, and the workload
+    // count includes workloads that are not reachable.
+    const local = snap("mac-studio", 200, 3000);
+    const firstWorkload = local.workloads[0];
+    if (!firstWorkload) throw new Error("fixture has no workload");
+    local.workloads.push({ ...firstWorkload, name: "w2", reachable: false });
     const { result, out } = await captureStdout(() =>
       runFleet(["status"], {
         // eslint-disable-next-line @typescript-eslint/require-await -- Async signature mirrors the command or client interface.
-        readLocalSnapshot: async () => snap("local", 200, 3000),
+        readLocalSnapshot: async () => local,
         readPeers: () => peers,
         // eslint-disable-next-line @typescript-eslint/require-await -- Async signature mirrors the command or client interface.
         fetchPeerSnapshot: async () => snap("mac-mini", 3000, 90),
@@ -131,10 +140,20 @@ describe("fleet command", () => {
     );
 
     expect(result).toBe(0);
-    expect(out).toContain("local:");
-    expect(out).toContain("mac-mini:");
-    const lines = out.trim().split("\n").filter(Boolean);
-    expect(lines.length).toBe(2);
+    expect(out).toBe(
+      "mac-mini: free_mb=3000 compressor_mb=90 workloads=1 pressure=NORMAL\n" +
+        "mac-studio: free_mb=200 compressor_mb=3000 workloads=2 pressure=HIGH\n",
+    );
+  });
+
+  test("an unknown subcommand prints the refusal and usage to stderr and exits 1", async () => {
+    const { result, out: stderr } = await captureStderr(() =>
+      captureStdout(() => runFleet(["help"], {})),
+    );
+    expect(result.result).toBe(1);
+    expect(stderr).toContain("Unknown fleet subcommand: help");
+    expect(stderr).toContain("Usage: llamactl fleet <subcommand>");
+    expect(result.out).toBe("");
   });
 
   test("fleet snapshot exits non-zero when local snapshot is missing", async () => {
