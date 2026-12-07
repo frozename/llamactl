@@ -171,7 +171,12 @@ interface EvictCallLog {
 // residencyStatus is controlled per test. The residencyStatus member does not
 // exist on WorkloadClient at the pinned base, so the object is cast — the
 // cases fail by assertion on the missing CLI line, never by a type error.
-function stubEvictClient(residency: () => Promise<unknown>): EvictCallLog {
+// With incomingUp, the incoming 'b' is instead already up and matching its
+// manifest, so evictRefusalResult takes its matched-server branch.
+function stubEvictClient(
+  residency: () => Promise<unknown>,
+  opts: { incomingUp?: boolean } = {},
+): EvictCallLog {
   const log: EvictCallLog = { stops: [], starts: [], residencyQueries: [] };
   __setWorkloadTestSeams({
     getNodeClientByName: () =>
@@ -179,27 +184,38 @@ function stubEvictClient(residency: () => Promise<unknown>): EvictCallLog {
         serverStatus: {
           query: ({ workload }: { workload: string }): Promise<unknown> =>
             Promise.resolve(
-              workload === "victim"
+              workload === "b" && opts.incomingUp === true
                 ? {
                     state: "up",
                     rel: "fake-org/fake-model.gguf",
                     extraArgs: [],
-                    pid: 4242,
+                    pid: 4343,
                     host: "127.0.0.1",
-                    port: 8311,
-                    binary: null,
-                    endpoint: "http://127.0.0.1:8311",
-                  }
-                : {
-                    state: "down",
-                    rel: null,
-                    extraArgs: [],
-                    pid: null,
-                    host: null,
-                    port: null,
+                    port: 8322,
                     binary: null,
                     endpoint: "http://127.0.0.1:8322",
-                  },
+                  }
+                : workload === "victim"
+                  ? {
+                      state: "up",
+                      rel: "fake-org/fake-model.gguf",
+                      extraArgs: [],
+                      pid: 4242,
+                      host: "127.0.0.1",
+                      port: 8311,
+                      binary: null,
+                      endpoint: "http://127.0.0.1:8311",
+                    }
+                  : {
+                      state: "down",
+                      rel: null,
+                      extraArgs: [],
+                      pid: null,
+                      host: null,
+                      port: null,
+                      binary: null,
+                      endpoint: "http://127.0.0.1:8322",
+                    },
             ),
         },
         serverStop: {
@@ -392,6 +408,30 @@ test("R5: --json keeps the residency-policy refusal line off stdout", async () =
   expect(code).toBe(1);
   expect(stdout).toBe("");
   expect(stderr).toContain(policyRefusedLine("EvictMinResidencyUnknown"));
+  expect(log.stops).toEqual([]);
+  expect(log.starts).toEqual([]);
+});
+
+test("R6: a matched running server names the policy reason from its EvictRefused condition", async () => {
+  writeNodeRunFile({ minResidencySeconds: 3600 });
+  writeVictimFile();
+  const bPath = writeModelRunFile("b", 8322, 1);
+  const log = stubEvictClient(() => Promise.reject(new Error("agent offline")), {
+    incomingUp: true,
+  });
+
+  const { result: code, stderr } = await withCapturedIo(() =>
+    runApply(["-f", bPath, "--evict", "victim"]),
+  );
+
+  expect(code).toBe(1);
+  expect(stderr).toContain("apply: refusing to evict 'victim'");
+  const policyLine = policyRefusedLine("EvictMinResidencyUnknown");
+  expect(stderr).toContain(policyLine);
+  expect(stderr.indexOf(policyLine)).toBeGreaterThan(
+    stderr.indexOf("apply: refusing to evict 'victim'"),
+  );
+  expect(stderr).not.toContain("apply: admission refused");
   expect(log.stops).toEqual([]);
   expect(log.starts).toEqual([]);
 });
