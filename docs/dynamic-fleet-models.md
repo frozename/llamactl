@@ -1531,10 +1531,16 @@ header, the `$ <command>` line, every llama-bench stdout and stderr line, then e
 `-- profile=<profile> gen_ts=<gen_ts> prompt_ts=<prompt_ts> --` or
 `-- profile=<profile> failed (code=<n>) --`.
 
-On success the text output is three lines on stdout, in this order:
+On success the text output prints three lines on stdout, in this order:
 `Saved tuned launch profile for <rel>`,
 `machine=<machine> mode=<mode> ctx=<ctx> build=<build>` and
-`profile=<profile> gen_tps=<gen_ts> prompt_tps=<prompt_ts>`, and the command exits 0. Note
+`profile=<profile> gen_tps=<gen_ts> prompt_tps=<prompt_ts>`, and the command exits 0. When the
+saved rel's routing stage (the catalog stage with qualification pin/applied overrides,
+`catalogQualificationStages`) is `experimental` or `degraded`, a fourth line
+`qualification=<stage>` follows, and `--json` then also carries `qualificationStage`.
+The stage is read from the catalog and overrides file of the machine running the CLI, even
+with `--node`, and it is a signal only: an experimental rel is served only on an exact model
+pin, and a degraded one is ranked behind healthy routes. Note
 that the text labels read `gen_tps` and `prompt_tps` while the values are the `gen_ts` and
 `prompt_ts` fields. `--json` prints the whole result instead, including `bestProfile` and
 `attempts` — the per-profile profile, gen_ts, prompt_ts, code and success. Errors print on
@@ -1619,10 +1625,16 @@ then the file has to exist, which is the `LOCAL_AI_BENCH_IMAGE=<path>: file not 
 above; otherwise it is a 1x1 PNG written once to `bench-assets/reference-1x1.png` under
 `$LOCAL_AI_RUNTIME_DIR` and reused by every later run.
 
-On success the text output is three lines on stdout: `Saved vision bench record for <rel>`,
+On success the text output prints three lines on stdout: `Saved vision bench record for <rel>`,
 `machine=<machine> rel=<rel> ctx=<ctx> build=<build>` and
 `load_ms=<load_ms> image_encode_ms=<image_encode_ms> prompt_tps=<prompt_tps> gen_tps=<gen_tps>`,
-and the command exits 0. `--json` prints the whole result instead, which carries those four
+and the command exits 0. When the saved rel's routing stage (the catalog stage with
+qualification pin/applied overrides, `catalogQualificationStages`) is `experimental` or
+`degraded`, a fourth line `qualification=<stage>` follows. The stage is read from the catalog
+and overrides file of the machine running the CLI, even with `--node`, and it is a signal
+only: an experimental rel is served only on an exact model pin, and a degraded one is ranked
+behind healthy routes. `--json` prints the whole result plus `qualificationStage` when that
+flag applies, which carries those four
 timings plus the JSON keys `mmproj` and `image`, so the projector and the image the run
 actually used are readable without re-deriving them.
 

@@ -60,11 +60,25 @@ Subcommands:
                             Sweep llama-bench across the three canonical
                             profiles (default / throughput / conservative) and
                             save the fastest as the tuned record for the
-                            target. --json emits the structured result.
+                            target. --json emits the structured result. When
+                            the saved rel's routing stage (catalog stage with
+                            qualification pin/applied overrides, #518) is
+                            experimental or degraded, a final
+                            'qualification=<stage>' line follows and --json
+                            carries qualificationStage. The stage is read from
+                            this machine's catalog and overrides file, also
+                            with --node. Signal only.
 
   vision <target> [--json]  Run the real multimodal bench via llama-mtmd-cli
                             on the target's mmproj sibling and record the
                             timings into bench-vision.tsv. --json emits JSON.
+                            When the saved rel's routing stage (catalog stage
+                            with qualification pin/applied overrides, #518) is
+                            experimental or degraded, a final
+                            'qualification=<stage>' line follows and --json
+                            carries qualificationStage. The stage is read from
+                            this machine's catalog and overrides file, also
+                            with --node. Signal only.
 
   schedule <list|add|rm|toggle|status|kick|run>
                             Recurring benches stored on the control plane.
@@ -289,6 +303,21 @@ function compareTunedRows(a: { tuned: Tuned }, b: { tuned: Tuned }): number {
  */
 function qualificationFlag(stage: string | undefined): string | null {
   return stage === "experimental" || stage === "degraded" ? stage : null;
+}
+
+/**
+ * The saved-rel stage read for the bench preset and vision reports (#518). A
+ * broken catalog or overrides file must never turn a saved bench into exit 1,
+ * so any throw degrades to no flag.
+ */
+function savedRelQualification(rel: string): string | null {
+  try {
+    return qualificationFlag(
+      workloadRuntime.catalogQualificationStages(envMod.resolveEnv()).get(rel),
+    );
+  } catch {
+    return null;
+  }
 }
 
 export function qualificationSuffix(row: bench.BenchCompareRow): string {
@@ -523,8 +552,11 @@ function reportPresetResult(
     else process.stderr.write(`${result.error}\n`);
     return 1;
   }
+  const stage = savedRelQualification(result.rel);
   if (json) {
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    process.stdout.write(
+      `${JSON.stringify(stage === null ? result : { ...result, qualificationStage: stage }, null, 2)}\n`,
+    );
     return 0;
   }
   process.stdout.write(`Saved tuned launch profile for ${result.rel}\n`);
@@ -534,6 +566,7 @@ function reportPresetResult(
   process.stdout.write(
     `profile=${result.bestProfile} gen_tps=${result.gen_ts} prompt_tps=${result.prompt_ts}\n`,
   );
+  if (stage !== null) process.stdout.write(`qualification=${stage}\n`);
   return 0;
 }
 
@@ -594,8 +627,11 @@ function reportVisionResult(
     else process.stderr.write(`${result.error}\n`);
     return 1;
   }
+  const stage = savedRelQualification(result.rel);
   if (json) {
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    process.stdout.write(
+      `${JSON.stringify(stage === null ? result : { ...result, qualificationStage: stage }, null, 2)}\n`,
+    );
     return 0;
   }
   process.stdout.write(`Saved vision bench record for ${result.rel}\n`);
@@ -605,6 +641,7 @@ function reportVisionResult(
   process.stdout.write(
     `load_ms=${result.load_ms} image_encode_ms=${result.image_encode_ms} prompt_tps=${result.prompt_tps} gen_tps=${result.gen_tps}\n`,
   );
+  if (stage !== null) process.stdout.write(`qualification=${stage}\n`);
   return 0;
 }
 
