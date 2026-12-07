@@ -1722,6 +1722,34 @@ Coverage is `packages/cli/test/server-status-qualification.test.ts`,
 `packages/mcp/test/server-status-qualification-tool.test.ts` and
 `packages/remote/test/ops-chat-server-status-qualification.test.ts`.
 
+### Arguments, output and refusals of server status
+
+Part of #522. `llamactl server status [--name <workload>] [--json]` (`runStatus` in `packages/cli/src/commands/server.ts`) reports whether llama-server answers for one workload and which pid llamactl tracks for it. The probe is `serverStatus` in `packages/core/src/server.ts`. A local dispatch calls it in process. The CLI instead calls the agent's `serverStatus` procedure (`packages/remote/src/router.ts`) when the effective node (`--node`/`-n`, or the context's default node) is not local. It starts and stops nothing. The only files it removes are a recorded pid proven gone or recycled, and a stale state file from an earlier launch.
+
+`--node` (or `-n`), `--context` and `--cluster-config` are global flags. `extractGlobalFlags` in `packages/cli/src/dispatcher.ts` strips them before `runStatus` reads argv. The argv is read left to right and the first error wins. `--json` selects JSON output. `--name <workload>` and `--name=<workload>` name the workload. A missing or empty value prints `server status: --name requires a value` and exits 1. The value after a spaced `--name` is taken as is, so `--name --json` names a workload called `--json`. `-h` or `--help` prints the whole `llamactl server` usage on stdout and exits 0, but only when no earlier argument was refused. Any other argument starting with `--`, a bare `--` included, prints `Unknown flag: <flag>` with no `server status:` prefix and exits 1. Any other argument prints `Unexpected argument '<arg>'; use --name <workload>` and exits 1. That covers a single-dash argument such as `-x` and a workload name given without `--name`. Every refusal goes to stderr before any probe or remote call.
+
+Without `--name`, `resolveWorkloadName` (`packages/cli/src/commands/_workload-resolve.ts`) picks the workload. Locally, a single live workload wins, then a single known workload. For a remote node, it reads this machine's manifest store and picks the single workload whose `spec.node` is that node. When it cannot pick one, it prints `server status: <message>` on stderr and exits 1 before any probe. `<message>` is one of `no live workloads; pass --name <workload>`, `multiple workloads live (<names>); pass --name <workload>`, `multiple workloads on this node (<names>); pass --name <workload>`, or, for a remote node, `no workloads assigned to node <node>; pass --name <workload>`. A failed remote call prints `server status: remote call to '<node>' failed: <message>` on stderr and exits 1. `<node>` is the `--node` value and reads empty (`''`) when the node comes from the context's default node.
+
+Text output is one `key=value` line per field, in this order:
+
+- `state=up` or `state=down`;
+- `endpoint=<url>`;
+- `advertised=<url>` only when the advertised endpoint differs from `endpoint`;
+- `pid=<pid>` or `pid=none`;
+- `http=<code>` or `http=unreachable`;
+- `rel=<rel>` only when the status carries a rel, followed by the `qualification=<stage>` line described above;
+- last, `foreign=port held by pid <pid|unknown> — not the recorded server (llamactl owns no route)` when a process llamactl did not record answers for the workload.
+
+Text output has no identity line. When the recorded pid cannot be verified it reads `pid=none`, only `--json` shows `"identityUnknown": true`, and such a server may still be resident.
+
+`--json` prints the status object indented two spaces. The object has `state`, `endpoint`, `advertisedEndpoint`, `pid`, `health` (`httpCode`, `reachable`), `listenerPid`, `foreign` and `identityUnknown`. It also has the state-file fields `rel`, `extraArgs`, `startedAt`, `host`, `port`, `binary` and `tunedProfile`, plus `qualificationStage` for a flagged rel.
+
+`state` is `up` when `/health` answers 200 or a verified pid is tracked, and `down` otherwise. The command exits 0 for `up` and 1 for `down`, in both forms. The `foreign` and `qualification` lines never change the exit code: the exit code follows `state` alone. A `foreign=` line can therefore appear with either exit code.
+
+`llamactl server` with no subcommand prints the usage on stdout and exits 1. `help`, `-h` and `--help` print it and exit 0. Any other subcommand prints `Unknown server subcommand: <subcommand>`, a blank line and the usage, all on stderr, and exits 1.
+
+Coverage: `packages/cli/test/server.test.ts` and `packages/cli/test/server-status-qualification.test.ts`.
+
 ### Reading the qualification flag in keep-alive status
 
 Part of #522. `llamactl keep-alive status [--json]` reports whether the keep-alive supervisor is running and prints its last state snapshot. The supervisor flag comes from #518, PR #1434. Locally the command reads `keepAliveStatus` in `packages/core/src/keepAlive.ts`. With a node selected it calls the agent's `keepAliveStatus` procedure. If that remote call fails, it prints `keep-alive status: remote call to '<node>' failed: <message>` on stderr and exits 1.
