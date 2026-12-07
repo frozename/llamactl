@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createSecretResolver } from "../../src/config/secret.js";
-import { mkdtempSync, rmSync, writeFileSync } from "../../src/safe-fs.js";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "../../src/safe-fs.js";
 
 let tmp = "";
 
@@ -72,16 +72,32 @@ describe("tilde expansion honours env HOME and only leading ~", () => {
   });
 
   test("~user paths are NOT expanded even when HOME holds a matching file", () => {
-    writeFileSync(join(tmp, "victim"), "must-not-be-read");
-    const resolver = createSecretResolver({ env: { HOME: tmp } });
+    // A `~` not followed by `/` or end-of-string must stay literal. If the
+    // expansion lost its `(?=$|\/)` guard, `~root/victim` would become
+    // `${HOME}root/victim` — plant a file exactly there so that mutation
+    // would read it instead of throwing.
+    const home = join(tmp, "home");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(join(tmp, "homeroot"), { recursive: true });
+    writeFileSync(join(tmp, "homeroot", "victim"), "must-not-be-read");
+    const resolver = createSecretResolver({ env: { HOME: home } });
     expect(() => resolver.resolve("~root/victim")).toThrow(/does not exist/);
   });
 
   test("tilde in the middle of a path stays literal", () => {
-    writeFileSync(join(tmp, "~"), "nope");
-    writeFileSync(join(tmp, "mid"), "nope");
-    const resolver = createSecretResolver({ env: { HOME: tmp } });
-    expect(() => resolver.resolve("file:mid/~/x")).toThrow(/does not exist/);
+    // The literal path holds the sentinel. If the expansion were unanchored,
+    // the mid-path `~` would be replaced with HOME — plant a decoy at that
+    // mutated path so the wrong file would be read.
+    const home = join(tmp, "home");
+    mkdirSync(home, { recursive: true });
+    const literalDir = join(tmp, "mid", "~");
+    mkdirSync(literalDir, { recursive: true });
+    writeFileSync(join(literalDir, "x"), "literal-sentinel\n");
+    const mutatedDir = `${join(tmp, "mid")}/${home}`;
+    mkdirSync(mutatedDir, { recursive: true });
+    writeFileSync(join(mutatedDir, "x"), "expanded-decoy\n");
+    const resolver = createSecretResolver({ env: { HOME: home } });
+    expect(resolver.resolve(`file:${tmp}/mid/~/x`)).toBe("literal-sentinel");
   });
 
   test("absolute paths are used as-is", () => {
