@@ -370,3 +370,73 @@ test(
   },
   TEST_TIMEOUT_MS,
 );
+
+test(
+  "MR8: managed confirm passes the owner's refusals through as isError",
+  async () => {
+    await withOwnerFixture(async ({ client, reg }) => {
+      const missing = await client.callTool({
+        name: TOOL,
+        arguments: { sessionId: "s-missing", confirm: true, managed: true, node: NODE },
+      });
+
+      expect(missing.isError).toBe(true);
+      expect(resultOf(missing)).toMatchObject({
+        ok: false,
+        reason: "SessionNotFound",
+        sessionId: "s-missing",
+      });
+
+      reg.acquire("s-1", WORKLOAD);
+      const inFlight = await client.callTool({
+        name: TOOL,
+        arguments: { sessionId: "s-1", confirm: true, managed: true, node: NODE },
+      });
+
+      expect(inFlight.isError).toBe(true);
+      expect(resultOf(inFlight)).toMatchObject({
+        ok: false,
+        reason: "SessionInFlight",
+        sessionId: "s-1",
+      });
+      expect(reg.activeSessions(WORKLOAD)).toEqual(["s-1"]);
+    });
+  },
+  TEST_TIMEOUT_MS,
+);
+
+test(
+  "MR9: managed dry-run passes the owner's refusals through as isError",
+  async () => {
+    await withOwnerFixture(async ({ client, reg }) => {
+      const missing = await client.callTool({
+        name: TOOL,
+        arguments: { sessionId: "s-missing", dryRun: true, managed: true, node: NODE },
+      });
+
+      expect(missing.isError).toBe(true);
+      expect(resultOf(missing)).toMatchObject({
+        ok: false,
+        dryRun: true,
+        reason: "SessionNotFound",
+        sessionId: "s-missing",
+      });
+
+      reg.acquire("s-1", WORKLOAD);
+      const inFlight = await client.callTool({
+        name: TOOL,
+        arguments: { sessionId: "s-1", dryRun: true, managed: true, node: NODE },
+      });
+
+      expect(inFlight.isError).toBe(true);
+      expect(resultOf(inFlight)).toMatchObject({
+        ok: false,
+        dryRun: true,
+        reason: "SessionInFlight",
+        sessionId: "s-1",
+      });
+      expect(reg.activeSessions(WORKLOAD)).toEqual(["s-1"]);
+    });
+  },
+  TEST_TIMEOUT_MS,
+);
