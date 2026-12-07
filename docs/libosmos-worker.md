@@ -98,6 +98,18 @@ anything:
   are checked with symlinks followed before the manifest is saved or a prior
   host is reaped, and again at launch before `osmos.json` is replaced.
 
+osmos-api runs osmos-serve with its own env. With `OSMOS_SLOT_KEEP` set,
+osmos-serve keeps conversations in `OSMOS_SLOT_DIR`, by default a `slots`
+folder beside the model's shards in the shared models root, and prunes another
+model/build identity's slots at start, so arms of the same rel would delete
+each other's kept conversations. The adapter therefore points `OSMOS_SLOT_DIR`
+at the workload's `.osmos/slots` and leaves `OSMOS_SLOT_KEEP` to the manifest.
+Because spec.env is merged after engine overrides, a `spec.env`
+`OSMOS_SLOT_DIR` still wins. The kept-slot store (up to `OSMOS_SLOT_GB`, 16 GiB by
+default) therefore counts against the runtime dir's disk, so a manifest that
+wants it on another volume or smaller sets `OSMOS_SLOT_DIR` and
+`OSMOS_SLOT_GB` in `spec.env`.
+
 ## Readiness
 
 The built-in gate is GET /health returning 200 with `{"status":"ok"}`, because
@@ -147,6 +159,11 @@ The capability gate rejects the libosmos arm for anything outside that surface,
 so unified routing falls through to another arm of the same rel — a `llamacpp`
 arm, where one is deployed — for embeddings, token counting and structured
 output.
+
+Anthropic Messages requests count too: an `output_config.format`, or the
+deprecated top-level `output_format`, whose `type` is a string other than
+`text` needs structured output, so the libosmos arm refuses it with
+`unsupported-structured-output` instead of letting osmos-api ignore the schema.
 
 osmos-api serves no other POST endpoint, so the proxy refuses any other endpoint
 a request names for a libosmos route — `/v1/completions` or
