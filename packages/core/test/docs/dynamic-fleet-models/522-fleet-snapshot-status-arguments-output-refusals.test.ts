@@ -159,12 +159,55 @@ describe("#522 fleet snapshot and fleet status arguments, output and refusals", 
     expect(schemaSrc, "local node endpoint").toContain('LOCAL_NODE_ENDPOINT = "inproc://local"');
   });
 
-  test("F5: strict comparisons and exit codes are documented", () => {
+  test("F5: strict pressure bounds and per-form exit codes are documented", () => {
     expect(section.length, "section present").toBeGreaterThan(0);
 
-    expect(section, "lower bound wording").toContain("below 512");
-    expect(section, "upper bound wording").toContain("above 2048");
-    expect(section, "failure exit").toContain("exits 1");
-    expect(section, "success exit").toContain("exits 0");
+    for (const sentence of [
+      "`HIGH` when free_mb is below 512 or compressor_mb is above 2048, and `NORMAL` otherwise.",
+      "The comparisons are strict, so exactly 512 MB free or exactly 2048 MB of compressor reads `NORMAL` here; the supervisor loop's own pressure breach uses inclusive bounds.",
+      "Bare `llamactl fleet` prints the usage on stdout and exits 1.",
+      "`-h` or `--help` as the subcommand prints the usage on stdout and exits 0.",
+      "prints `Unknown fleet subcommand: <subcommand>` and then the usage on stderr, and exits 1;",
+      "The command prints that entry as one compact JSON line on stdout and exits 0.",
+      "prints `fleet snapshot: no local fleet-snapshot entry found` on stderr and exits 1.",
+      "A 204 reply leaves that peer out; any other non-200 status throws `peer <id> returned <status>`.",
+      "Peers are fetched together, so one failing peer fails the whole command: no rows print and the CLI exits non-zero with that error.",
+      "Both exit 0 even with no rows: `--all` then prints only the header and `status` prints nothing.",
+    ]) {
+      expect(section, sentence.slice(0, 80)).toContain(sentence);
+    }
+
+    for (const needle of [
+      'if (s.node_mem.free_mb < DEFAULT_PRESSURE_THRESHOLDS.headroomMinMb) return "HIGH";',
+      'if (s.node_mem.compressor_mb > DEFAULT_PRESSURE_THRESHOLDS.compressorWarnMb) return "HIGH";',
+      "return sub ? 0 : 1;",
+      "await Promise.all(",
+      "if (s) rows.push(toRow(peer.id, s));",
+    ]) {
+      expect(fleetSrc, needle).toContain(needle);
+    }
+  });
+
+  test("F6: journal path, entry selection and ignored global flags are documented", () => {
+    expect(section.length, "section present").toBeGreaterThan(0);
+
+    for (const sentence of [
+      "the fallback applies only when DEV_STORAGE is unset, so an empty DEV_STORAGE reads `/fleet-supervisor/journal.jsonl`.",
+      "the entry with the greatest `ts` wins with no filter on its `node` field;",
+      "called with no arguments, so the global `--context` and `--cluster-config` flags are ignored",
+    ]) {
+      expect(section, sentence.slice(0, 80)).toContain(sentence);
+    }
+
+    expect(journalSrc, "DEV_STORAGE fallback is nullish").toContain(
+      'process.env["DEV_STORAGE"] ?? `${homedir()}/.llamactl`',
+    );
+    expect(snapshotReaderSrc, "greatest ts wins").toContain(
+      "if (latest === null || entry.ts > latest.ts) latest = entry;",
+    );
+    expect(snapshotReaderSrc, "no node filter").not.toContain(".node");
+    expect(peersSrc, "listPeers loads the default config").toContain(
+      "const config = loadConfig(undefined,",
+    );
   });
 });

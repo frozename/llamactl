@@ -972,13 +972,16 @@ like any other unknown subcommand, prints `Unknown fleet subcommand:
 `serve` gets the same refusal. The journal-tail and aggregator serve
 subcommands are not covered here.
 
-A bare `snapshot` reads the local node's latest entry from the supervisor
-journal through `readLatestFleetSnapshotFromJournal` (`packages/fleet-supervisor/src/snapshot-reader.ts`)
+A bare `snapshot` reads the latest entry from the local supervisor journal
+through `readLatestFleetSnapshotFromJournal` (`packages/fleet-supervisor/src/snapshot-reader.ts`)
 at `defaultFleetJournalPath` (`packages/fleet-supervisor/src/journal.ts`).
 The journal is `$DEV_STORAGE/fleet-supervisor/journal.jsonl`, or
-`~/.llamactl/fleet-supervisor/journal.jsonl` when DEV_STORAGE is unset; no
-flag selects another journal. Only `fleet-snapshot` entries with a string `ts`
-count, and the greatest `ts` wins; malformed lines are skipped. The command
+`~/.llamactl/fleet-supervisor/journal.jsonl` when DEV_STORAGE is unset; the
+fallback applies only when DEV_STORAGE is unset, so an empty DEV_STORAGE reads
+`/fleet-supervisor/journal.jsonl`. No flag selects another journal. Only
+`fleet-snapshot` entries with a string `ts` count, and the entry with the
+greatest `ts` wins with no filter on its `node` field; malformed lines are
+skipped. The command
 prints that entry as one compact JSON line on stdout and exits 0. A missing
 journal, or a journal with no such entry, prints
 `fleet snapshot: no local fleet-snapshot entry found` on stderr and exits 1.
@@ -987,7 +990,8 @@ journal, or a journal with no such entry, prints
 `--all` and `status` build the same rows. The local row is named by the
 snapshot's own `node` field; when there is no local snapshot it is silently
 left out. Peer rows come from `listPeers` (`packages/core/src/config/peers.ts`),
-called with no arguments, so they are the current context's cluster nodes that
+called with no arguments, so the global `--context` and `--cluster-config`
+flags are ignored and the peers are the current context's cluster nodes that
 pass all three filters: the kind is `agent` (the default when kind is unset),
 the endpoint is an https URL, and the node is not the local node — it is not
 named `local` and its endpoint is not `inproc://local`. A node with an http
