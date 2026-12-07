@@ -212,7 +212,9 @@ function admitMeasureRealRel(modelRel: string, modelsDir: string): string | null
   if (!modelsDir) return null;
   try {
     const realRoot = realpathSync(resolve(modelsDir));
-    // The same file the ModelRun branch launches as `${modelsDir}/${modelRel}`.
+    // Resolves the rel under the models root for both the ModelRun target and
+    // the ModelHost first hosted rel, the same rule as profileRealRel in
+    // packages/remote/src/residency/coordinator.ts (#1466).
     const real = realpathSync(resolve(join(modelsDir, modelRel)));
     const r = relative(realRoot, real);
     return r !== "" && r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r) ? r : null;
@@ -230,11 +232,12 @@ function admitMeasureRealRel(modelRel: string, modelsDir: string): string | null
 // LLAMA_CPP_MODELS first (#517) and keep the raw spelling as a fallback, which
 // matches the agent's modelhost.ts modelHostResidencyGroup and router.ts
 // directStartGroupRels for ModelHost first hosted rels. Only when every lexical
-// candidate misses does the ModelRun branch fall back to the realpath of the
-// launched file under the real models root (#517, admitMeasureRealRel, passed
-// in as realRel), so a lexical row wins even when its residencyGroup is
-// undefined. yaml.parse can yield non-string label values, and the normalizer
-// trims what it reads, so the record is filtered to strings first.
+// candidate misses do the ModelRun and the oMLX ModelHost branches fall back to
+// the realpath of the launched file under the real models root (#517,
+// admitMeasureRealRel, passed in as realRel), so a lexical row wins even when
+// its residencyGroup is undefined. yaml.parse can yield non-string label
+// values, and the normalizer trims what it reads, so the record is filtered to
+// strings first.
 function resolveResidencyGroup(
   meta: Record<string, unknown>,
   rels: readonly string[],
@@ -322,7 +325,12 @@ function readLaunchConfig(target: string, manifestPath: string): LaunchConfig | 
     launchArgs = ["serve", modelRel, ...extraArgs];
     healthPath = "/v1/models";
     timeoutSecs = (spec["timeoutSeconds"] as number | undefined) ?? 60;
-    residencyGroup = resolveResidencyGroup(meta, admitMeasureResidencyRels(modelRel, modelsDir));
+    // #517: same realpath fallback as the ModelRun branch, for the first hosted rel.
+    residencyGroup = resolveResidencyGroup(
+      meta,
+      admitMeasureResidencyRels(modelRel, modelsDir),
+      admitMeasureRealRel(modelRel, modelsDir) ?? undefined,
+    );
   } else {
     return { error: `admit measure: unsupported manifest kind '${kind ?? "none"}'` };
   }
