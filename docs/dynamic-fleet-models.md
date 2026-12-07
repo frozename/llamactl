@@ -4523,29 +4523,44 @@ the run exits 1 with
 
 ### Host reader failures for an arm
 
-When a host reader is present but produces no sample, `runPerfSuite`
-(packages/eval/src/perf/runner.ts) records why, and the metric is never
-recorded as 0. The I/O reasons live in `runIoPhase`
+When a host reader is present but does not produce a valid sample,
+`runPerfSuite` (packages/eval/src/perf/runner.ts) records why, and the
+metric is never recorded as 0. The I/O reasons live in `runIoPhase`
 (`packages/eval/src/perf/runner.ts`): a reader that throws at the start or
-the end sample records `I/O reader failed: <message>` (the start sample
-wins), and a present reader that returns null or an invalid sample at
-either point records `I/O reader returned no sample`. When both samples are valid but either counter is smaller at the end than at the start, `runIoPhase` records both SSD metrics as unavailable with `I/O counters decreased between the start and end samples (read_bytes <start> -> <end>, write_bytes <start> -> <end>); the sampled process likely restarted`, because per-process counters never decrease; equal start and end counters record 0, since that is a measured zero delta. Peak RSS works the
-same way through `readPeakRss` and `runMemoryPhase`: a throwing peak-RSS
-reader records `peak-RSS reader failed: <message>`, and a present
-reader returning null or a non-positive number records
-`peak-RSS reader returned no sample`. For GTT, `readPeakGtt`
-records `GTT reader failed: <message>` for a throw and `GTT reader
-returned no sample` for a null observation, and `gttObservationReason`
-names a non-ok observation `GTT reader returned no sample (status:
-<status>)`, or `GTT reader returned no sample
-(status: <status>, source: <source>)` when the observation names a source;
-an observation with status ok and an invalid `usedBytes` is named with its
-`usedBytes` value. The
-first failure message comes from `readerErrorMessage`, which passes a
-thrown `Error`'s message through and stringifies anything else. An ok GTT
-sample from any phase still wins over a failed one (`peakGttMetric`,
-`packages/eval/src/perf/runner.ts`). Absent readers keep their
-caller-named reasons, as described in Capturing evidence for an arm.
+the end sample records `I/O reader failed: <message>`; a present reader
+that returns null at either point records `I/O reader returned no sample`;
+and one returning a sample whose counts are not non-negative safe integers
+records `I/O reader returned an invalid sample (read_bytes <read>,
+write_bytes <write>); I/O byte counts must be non-negative safe integers`,
+chosen in `ioReaderReason`. A failure wins over an invalid sample, and the
+start sample wins over the end sample. An invalid sample wins over a null
+sample whatever its position, so a null start sample with an invalid end
+sample records the invalid-sample reason. When both samples are valid but
+either counter is smaller at the end than at the start, `runIoPhase`
+records both SSD metrics as unavailable with `I/O counters decreased
+between the start and end samples (read_bytes <start> -> <end>, write_bytes
+<start> -> <end>); the sampled process likely restarted`, because
+per-process counters never decrease; equal start and end counters record 0,
+since that is a measured zero delta. Peak RSS works the same way through
+`readPeakRss` and `runMemoryPhase`: a throwing peak-RSS reader records
+`peak-RSS reader failed: <message>`, a reader returning null records
+`peak-RSS reader returned no sample`, and one returning anything other
+than a positive safe integer records `peak-RSS reader returned
+<value>; a peak RSS must be a positive safe integer byte count`, chosen in
+`peakRssReason`. Like the GTT `usedBytes` case, the reason names the
+returned value, so the metric is never recorded as 0 or as a fractional
+byte count. For GTT, `readPeakGtt` records `GTT reader failed: <message>`
+for a throw and `GTT reader returned no sample` for a null observation, and
+`gttObservationReason` names a non-ok observation `GTT reader returned no
+sample (status: <status>)`, or `GTT reader returned no sample (status:
+<status>, source: <source>)` when the observation names a source; an
+observation with status ok and an invalid `usedBytes` is named with its
+`usedBytes` value. The first failure message comes from
+`readerErrorMessage`, which passes a thrown `Error`'s message through and
+stringifies anything else. An ok GTT sample from any phase still wins over
+a failed one (`peakGttMetric`, `packages/eval/src/perf/runner.ts`). Absent
+readers keep their caller-named reasons, as described in Capturing evidence
+for an arm.
 
 On Linux the shipped `createPerfHostReaders`
 (packages/eval/src/perf/readers.ts) lets a failed /proc read reject with the
@@ -4554,8 +4569,11 @@ read error, so `eval perf` records `I/O reader failed: <message>` or
 engine running as another user that reads
 `I/O reader failed: EACCES: permission denied, open '/proc/<pid>/io'`. /proc
 text it cannot parse still resolves null and records
-`I/O reader returned no sample` or `peak-RSS reader returned no sample`. On
-macOS, `createPerfHostReaders` rejects on a non-zero `proc_pid_rusage` return,
+`I/O reader returned no sample` or `peak-RSS reader returned no sample`. A
+parseable `VmHWM: 0 kB` resolves 0 and therefore records `peak-RSS reader
+returned 0; a peak RSS must be a positive safe integer byte count`, not the
+no-sample reason. On macOS, `createPerfHostReaders` rejects on a non-zero
+`proc_pid_rusage` return,
 so `eval perf` records
 `I/O reader failed: proc_pid_rusage(<pid>, RUSAGE_INFO_V2) returned <rc>` or
 `peak-RSS reader failed: proc_pid_rusage(<pid>, RUSAGE_INFO_V4) returned <rc>`;
