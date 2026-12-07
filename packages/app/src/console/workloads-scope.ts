@@ -243,7 +243,7 @@ export function workloadManagedClaimOf(
 }
 
 // Part of #284: the busy read-out — in-flight request leases and queued
-// waiters from the serving process's lease registry — so a Running or Ready
+// waiters from the serving process's lease registry — so a Ready or Draining
 // row with traffic is not read as idle. Null when the lease data is absent or
 // unavailable, when the workload has no lease row, or when there is no activity.
 export function workloadLeaseActivityOf(

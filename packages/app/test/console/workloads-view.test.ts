@@ -519,13 +519,25 @@ describe("workloads view (#410 P5a-3b)", () => {
         auditCount: 0,
         recentAudit: [],
       },
+      managed: {
+        ownerNodeId: "local",
+        ledger: "available",
+        profile: { kind: "selected", profile: "interactive" },
+        budgetGiB: 24,
+        claims: [{ workload: "big", kind: "ModelRun", state: "resident", allocationGiB: 4 }],
+        execution: null,
+      },
+      omlxNative: {
+        scope: "serving-process",
+        workloads: [{ workload: "big", mode: "native" }],
+      },
     };
 
     const markup = renderView({ view: "workloads" });
     const qwenRow = rowBlock(markup, "qwen");
 
     expect(rowBlock(markup, "big")).toContain(
-      "Residency: Draining · 2 active requests · 1 waiting",
+      "Residency: Draining · 2 active requests · 1 waiting · Managed resident · 4.0 GiB · Native mode",
     );
     expect(qwenRow).toContain("Residency: Ready");
     expect(qwenRow).not.toContain("active request");
