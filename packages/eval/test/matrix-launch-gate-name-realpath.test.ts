@@ -17,6 +17,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "../s
 
 const GLM_REL = "GLM-5.3-Flash-AJ-GGUF/AJ-IQ2_XXS/GLM-5.3-Flash-AJ-IQ2_XXS-00001-of-00002.gguf";
 const GROUP = "z13-large-gpu";
+const UNDECLARED_GROUP = "undeclared-custom-group";
 const NOW = 1_000_000_000;
 const ENV_KEYS = [
   "LLAMA_CPP_MODELS",
@@ -264,6 +265,29 @@ describe("matrix launch gate name realpath fallback (#517)", () => {
 
     expect(catalog.findByRel(name)?.residencyGroup).toBe(GROUP);
     expect(launchGateRefusal(name, gguf)).toBe(refusedFor(name));
+  });
+
+  test("G3m a group-less raw row decides the judge-held group before the realpath fallback", () => {
+    const dir = tempDir();
+    seedOccupiedStore(dir);
+    const { gguf, name } = seedDirectoryLinkFixture(dir);
+    writeCustomRows(dir, [{ rel: name }]);
+
+    expect(catalog.findByRel(name)).not.toBeNull();
+    expect(catalog.findByRel(name)?.residencyGroup).toBeUndefined();
+    expect(catalog.findByRel(GLM_REL)?.residencyGroup).toBe(GROUP);
+    expect(matrixExclusiveGroup(glmSpec(gguf, name))).toBeNull();
+  });
+
+  test("G4m a raw custom row decides the judge-held group before the realpath fallback", () => {
+    const dir = tempDir();
+    seedOccupiedStore(dir);
+    const { gguf, name } = seedRootAliasFixture(dir);
+    writeCustomRows(dir, [{ rel: name, residencyGroup: UNDECLARED_GROUP }]);
+
+    expect(catalog.findByRel(name)?.residencyGroup).toBe(UNDECLARED_GROUP);
+    expect(catalog.findByRel(GLM_REL)?.residencyGroup).toBe(GROUP);
+    expect(matrixExclusiveGroup(glmSpec(gguf, name))).toBeNull();
   });
 
   test("G5 an uncatalogued real file reached through a symlinked name launches", () => {
