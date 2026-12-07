@@ -314,7 +314,7 @@ function requireString(obj: Record<string, unknown>, key: string): string {
  * (#1057), `bench.history` (#1064), `catalog.promote`/`catalog.promoteDelete`
  * (#1107), `workload.list` (#1081), `catalog.list` (#1133) and MCP
  * `server.status` (#1266), MCP `workload.apply` dry-run (#1276) and MCP
- * `composite.apply` dry-run (#1404).
+ * `composite.apply` dry-run (#1404), MCP `composite.get` (#1459).
  */
 function stageFlag(
   stages: ReadonlyMap<string, string>,
@@ -411,19 +411,14 @@ function workloadApplyDryRunKnobWarnings(yaml: string): {
 }
 
 /**
- * Part of #518: the qualificationStage rows for a composite.apply dry-run
- * preview, mirroring MCP compositeWorkloadQualificationStages (#1404) and the
- * `llamactl composite apply --dry-run` flag (#1339). Walks the returned
- * manifest's `spec.workloads` in manifest order and flags every workload
- * whose target is a rel at stage `experimental` or `degraded`; `name` is the
- * workload's `spec.node`, mirroring `workloadRefName` in
- * packages/remote/src/composite/schema.ts. Alias targets and other stages
- * add nothing, and a missing or malformed manifest yields `[]` without
- * resolving env. Signal only.
+ * Part of #518: the rel-targeting workloads of a bare composite manifest,
+ * walking `spec.workloads` in manifest order. Only entries with a string
+ * `spec.node` and a rel target carrying a string value count; alias targets
+ * and malformed entries are skipped. Shared by the composite.apply dry run
+ * (#1404) and composite.get (#1459).
  */
-function compositeDryRunRelTargets(result: unknown): { name: string; rel: string }[] {
-  const manifest = asRecord(asRecord(result)?.["manifest"]);
-  const spec = manifest === null ? null : asRecord(manifest["spec"]);
+function compositeManifestRelTargets(manifest: unknown): { name: string; rel: string }[] {
+  const spec = asRecord(asRecord(manifest)?.["spec"]);
   const workloads = spec === null ? undefined : spec["workloads"];
   if (!Array.isArray(workloads)) return [];
   const targets: { name: string; rel: string }[] = [];
@@ -438,10 +433,20 @@ function compositeDryRunRelTargets(result: unknown): { name: string; rel: string
   return targets;
 }
 
-function compositeDryRunQualificationStages(
-  result: unknown,
+/**
+ * Part of #518: the qualificationStage rows for a composite.apply dry-run
+ * preview, mirroring MCP compositeWorkloadQualificationStages (#1404) and the
+ * `llamactl composite apply --dry-run` flag (#1339). Flags every workload
+ * whose target is a rel at stage `experimental` or `degraded`; `name` is the
+ * workload's `spec.node`, mirroring `workloadRefName` in
+ * packages/remote/src/composite/schema.ts. Alias targets and other stages
+ * add nothing, and a missing or malformed manifest yields `[]` without
+ * resolving env. Signal only.
+ */
+function compositeManifestQualificationStages(
+  manifest: unknown,
 ): { name: string; rel: string; qualificationStage: "experimental" | "degraded" }[] {
-  const targets = compositeDryRunRelTargets(result);
+  const targets = compositeManifestRelTargets(manifest);
   if (targets.length === 0) return [];
   const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
   const flags: { name: string; rel: string; qualificationStage: "experimental" | "degraded" }[] =
@@ -453,6 +458,12 @@ function compositeDryRunQualificationStages(
     }
   }
   return flags;
+}
+
+function compositeDryRunQualificationStages(
+  result: unknown,
+): { name: string; rel: string; qualificationStage: "experimental" | "degraded" }[] {
+  return compositeManifestQualificationStages(asRecord(result)?.["manifest"]);
 }
 
 async function runCompositeApply(
@@ -604,10 +615,15 @@ async function executeReadTool(
       });
     case "llamactl.composite.list":
       return await caller.compositeList();
-    case "llamactl.composite.get":
-      return await caller.compositeGet({
-        name: requireString(args, "name"),
-      });
+    case "llamactl.composite.get": {
+      // #518: mirrors MCP composite.get (#1459) and the composite.apply dry
+      // run — signal only; the procedure, the stored manifest and routing
+      // stay untouched.
+      const result = await caller.compositeGet({ name: requireString(args, "name") });
+      if (result === null) return result;
+      const flags = compositeManifestQualificationStages(result);
+      return flags.length === 0 ? result : { ...result, workloadQualificationStages: flags };
+    }
     case "llamactl.rag.bench":
       // Read-only — bench only calls ragSearch under the hood,
       // doesn't write anywhere. No dry-run branch makes sense
