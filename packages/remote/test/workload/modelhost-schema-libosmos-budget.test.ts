@@ -123,6 +123,17 @@ describe("ModelHost libosmos --budget admission charge", () => {
     }
   });
 
+  test("G7: accepts an over-budget host while it is disabled, refuses it once enabled", () => {
+    // Kills: dropping the !spec.enabled exemption in libosmosBudgetIssues
+    const manifest = libosmosHost(["--budget", "120"], { residentGiB: 100 });
+    expectAccepted({ ...manifest, spec: { ...manifest.spec, enabled: false } });
+    expectBudgetRefusal({ ...manifest, spec: { ...manifest.spec, enabled: true } }, [
+      "--budget",
+      "120",
+      "100",
+    ]);
+  });
+
   test("G6: accepts --budget on llamacpp because the rule is libosmos-only", () => {
     const manifest = libosmosHost(["--budget", "500"], { residentGiB: 1 }, "llamacpp");
     manifest.spec.binary = "/opt/llama/bin/llama-server";

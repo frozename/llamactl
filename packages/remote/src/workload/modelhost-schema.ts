@@ -331,7 +331,8 @@ function omlxNativeIssues(spec: {
 }
 
 // #557: the first --budget token's parsed GiB value, or undefined when absent,
-// malformed ("auto", hex, exponent, whitespace, a flag-as-value) or
+// malformed ("auto", hex, exponent, whitespace, a flag-as-value — none of
+// which BUDGET_GIB_RE matches) or
 // non-positive — those refusals stay with the libosmos adapter's validateSpec,
 // which owns the flag grammar.
 const BUDGET_GIB_RE = /^(?:0|[1-9]\d*)(?:\.\d+)?$/;
@@ -342,7 +343,7 @@ function firstBudgetRaw(extraArgs: readonly string[]): string | undefined {
     if (token === undefined) continue;
     if (token === "--budget") {
       const value = extraArgs[i + 1];
-      return value !== undefined && !value.startsWith("--") ? value : "";
+      return value ?? "";
     }
     if (token.startsWith("--budget=")) return token.slice("--budget=".length);
   }
