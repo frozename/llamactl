@@ -2,8 +2,10 @@
 import { resolveEnv } from "@llamactl/core/env";
 import * as probeActual from "@llamactl/core/probe";
 import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import type { LocalModelRunResidentProof } from "../../src/residency/local-modelrun-cold-owner.js";
 
@@ -278,6 +280,60 @@ describe("managed cold launch receipts", () => {
     writeFileSync(fixture.receiptPath, receiptBody());
     const control = await openReceipts(fixture, ["enabled"]);
     expect(control.readResident("enabled")).toBeDefined();
+  });
+
+  test("open refuses a receipt whose generation moves during the listener probe", async () => {
+    const fixture = makeFixture();
+    writeReceipt(fixture, receiptBody());
+    stub = (port: number, pid: number): string[] | null => {
+      fixture.generations.set(`enabled|${DIGEST}`, {
+        pid: 4242,
+        runtimeGeneration: OTHER_GENERATION,
+      });
+      return port === 18080 && pid === 4242 ? ["127.0.0.1:18080"] : null;
+    };
+    const { readResident } = await openReceipts(fixture, ["enabled"]);
+    // The generation is back to the receipt's, so only the post-probe recheck
+    // at open can have kept this receipt out of the verified set.
+    fixture.generations.set(`enabled|${DIGEST}`, { pid: 4242, runtimeGeneration: GENERATION });
+    expect(readResident("enabled")).toBeUndefined();
+    // Positive control: a probe that leaves the generation alone verifies.
+    stub = defaultStub();
+    const control = await openReceipts(fixture, ["enabled"]);
+    expect(control.readResident("enabled")).toBeDefined();
+  });
+
+  test("open refuses a receipt path that is a FIFO without blocking (O_NONBLOCK)", () => {
+    const fixture = makeFixture();
+    execFileSync("mkfifo", [fixture.receiptPath]);
+    // A blocking open of a FIFO with no writer never returns, and a sync block
+    // defeats bun's per-test timer, so the probe runs in a child process with
+    // a hard timeout: a hang becomes a kill and a failed assertion.
+    const moduleUrl = new URL("../../src/server/managed-cold-launch-receipts.ts", import.meta.url);
+    const script = `
+      const { resolveEnv } = await import("@llamactl/core/env");
+      const { openColdLaunchReceipts } = await import(process.argv[1]);
+      const resolved = resolveEnv({ ...process.env, LOCAL_AI_RUNTIME_DIR: process.argv[2] });
+      const receipts = await openColdLaunchReceipts(resolved, "${OWNER}", ["enabled"], () => ({
+        pid: 4242,
+        runtimeGeneration: "${GENERATION}",
+      }));
+      process.stdout.write(receipts.readResident("enabled") === undefined ? "absent" : "present");
+    `;
+    const child = spawnSync(
+      process.execPath,
+      ["-e", script, fileURLToPath(moduleUrl), join(fixture.dir, "runtime")],
+      {
+        cwd: fileURLToPath(new URL("../..", import.meta.url)),
+        encoding: "utf8",
+        timeout: 15_000,
+        killSignal: "SIGKILL",
+      },
+    );
+    expect(child.signal).toBeNull();
+    expect(child.status).toBe(0);
+    expect(child.stdout).toBe("absent");
+    expect(statSync(fixture.receiptPath).isFIFO()).toBe(true);
   });
 
   test("readResident rechecks the receipt bytes, generation and presence live", async () => {
