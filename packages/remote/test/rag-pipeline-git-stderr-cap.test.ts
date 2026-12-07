@@ -4,7 +4,12 @@ import { join } from "node:path";
 
 import type { FetcherContext, RawDoc } from "../src/rag/pipeline/types.js";
 
-import { gitFetcher } from "../src/rag/pipeline/fetchers/git.js";
+import {
+  createStderrHeadCollector,
+  gitFetcher,
+  RAG_GIT_STDERR_MAX_BYTES,
+  runGitViaChildProcess,
+} from "../src/rag/pipeline/fetchers/git.js";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "../src/safe-fs.js";
 
 // Mirrors the source constant this regression pins.
@@ -83,5 +88,74 @@ describe("gitFetcher stderr cap", () => {
           event.msg.includes("FAKESSH: tiny diagnostic"),
       ),
     ).toBe(true);
+  });
+});
+
+describe("createStderrHeadCollector", () => {
+  const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
+
+  test("keeps output under the cap whole", () => {
+    const collector = createStderrHeadCollector(16);
+    collector.push(bytes("abc"));
+    collector.push(bytes("def"));
+    expect(collector.text()).toBe("abcdef");
+  });
+
+  test("slices the chunk that crosses the cap and drops everything after", () => {
+    const collector = createStderrHeadCollector(7);
+    collector.push(bytes("abcde"));
+    collector.push(bytes("fghij"));
+    collector.push(bytes("klmno"));
+    expect(collector.text()).toBe("abcdefg");
+  });
+
+  test("drops chunks once exactly at the cap", () => {
+    const collector = createStderrHeadCollector(4);
+    collector.push(bytes("abcd"));
+    collector.push(bytes("e"));
+    expect(collector.text()).toBe("abcd");
+  });
+});
+
+describe("runGitViaChildProcess (node:child_process path)", () => {
+  function cloneArgs(): string[] {
+    return [
+      "clone",
+      "--depth=1",
+      "--quiet",
+      "--",
+      "ssh://git@127.0.0.1:1/acme/docs.git",
+      join(tmp, "out"),
+    ];
+  }
+
+  function gitEnv(scriptPath: string): NodeJS.ProcessEnv {
+    return {
+      ...process.env,
+      GIT_SSH_COMMAND: scriptPath,
+      GIT_SSH_VARIANT: "ssh",
+      GIT_TERMINAL_PROMPT: "0",
+    };
+  }
+
+  test("retains exactly the first 64 KiB of a flooding child's stderr", async () => {
+    expect(RAG_GIT_STDERR_MAX_BYTES).toBe(CAP);
+    const result = await runGitViaChildProcess(cloneArgs(), { cwd: tmp, env: gitEnv(bigSsh) });
+
+    expect(result.ok).toBe(false);
+    expect(result.code).not.toBe(0);
+    expect(result.stderr.startsWith("FAKESSH:")).toBe(true);
+    expect(result.stderr).toContain("x".repeat(1024));
+    expect(Buffer.byteLength(result.stderr)).toBe(CAP);
+  });
+
+  test("passes the caller's env to the child", async () => {
+    const result = await runGitViaChildProcess(cloneArgs(), {
+      cwd: tmp,
+      env: gitEnv(smallSsh),
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.stderr).toContain("FAKESSH: tiny diagnostic");
   });
 });

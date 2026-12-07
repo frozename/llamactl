@@ -150,7 +150,7 @@ export const gitFetcher: Fetcher = {
  *  Part of #367; same bound as CLI_STDERR_MAX_BYTES. */
 export const RAG_GIT_STDERR_MAX_BYTES = 64 * 1024;
 
-interface GitResult {
+export interface GitResult {
   ok: boolean;
   stderr: string;
   code: number;
@@ -178,6 +178,39 @@ async function runGit(
     return { ok: code === 0, stderr, code };
   }
   // Fallback for plain Node.
+  return await runGitViaChildProcess(args, opts);
+}
+
+/** Byte-capped stderr accumulator. `push` every chunk the child
+ *  writes: chunks past the cap are consumed and dropped (so the child
+ *  never stalls on a full pipe), and `text()` returns at most
+ *  `maxBytes` bytes of the head. */
+export function createStderrHeadCollector(maxBytes: number): {
+  push: (chunk: Uint8Array) => void;
+  text: () => string;
+} {
+  const chunks: Uint8Array[] = [];
+  let retained = 0;
+  return {
+    push(chunk: Uint8Array): void {
+      if (retained >= maxBytes) return;
+      const remaining = maxBytes - retained;
+      chunks.push(chunk.length > remaining ? chunk.subarray(0, remaining) : chunk);
+      retained += chunk.length;
+    },
+    text(): string {
+      return Buffer.concat(chunks).toString();
+    },
+  };
+}
+
+/** `node:child_process` spawn path of `runGit`, used when `Bun.spawn`
+ *  is unavailable. Exported so the Node path is exercised directly by
+ *  tests (Bun provides `node:child_process` too). */
+export async function runGitViaChildProcess(
+  args: string[],
+  opts: { cwd: string; env: NodeJS.ProcessEnv },
+): Promise<GitResult> {
   const { spawn } = await import("node:child_process");
   return await new Promise<GitResult>((resolvePromise) => {
     const child = spawn("git", args, {
@@ -185,20 +218,14 @@ async function runGit(
       env: opts.env,
       stdio: ["ignore", "ignore", "pipe"],
     });
-    const chunks: Buffer[] = [];
-    let retained = 0;
+    const stderr = createStderrHeadCollector(RAG_GIT_STDERR_MAX_BYTES);
     child.stderr.on("data", (b: Buffer) => {
-      // Keep consuming (and discarding) past the cap so the child
-      // never stalls on a full pipe.
-      if (retained >= RAG_GIT_STDERR_MAX_BYTES) return;
-      const remaining = RAG_GIT_STDERR_MAX_BYTES - retained;
-      chunks.push(b.length > remaining ? b.subarray(0, remaining) : b);
-      retained += b.length;
+      stderr.push(b);
     });
     child.on("close", (code) => {
       resolvePromise({
         ok: code === 0,
-        stderr: Buffer.concat(chunks).toString(),
+        stderr: stderr.text(),
         code: code ?? 1,
       });
     });
