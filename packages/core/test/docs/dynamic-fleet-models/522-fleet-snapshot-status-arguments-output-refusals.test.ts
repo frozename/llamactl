@@ -182,7 +182,9 @@ describe("#522 fleet snapshot and fleet status arguments, output and refusals", 
       'if (s.node_mem.compressor_mb > DEFAULT_PRESSURE_THRESHOLDS.compressorWarnMb) return "HIGH";',
       "return sub ? 0 : 1;",
       "await Promise.all(",
+      "const s = await deps.fetchPeerSnapshot(peer);",
       "if (s) rows.push(toRow(peer.id, s));",
+      'const all = rest.includes("--all");',
     ]) {
       expect(fleetSrc, needle).toContain(needle);
     }

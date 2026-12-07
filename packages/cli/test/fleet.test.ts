@@ -150,6 +150,57 @@ describe("fleet command", () => {
     expect(result).toBe(1);
     expect(out).toContain("no local fleet-snapshot entry found");
   });
+
+  test("fleet status and snapshot --all exit 0 with no rows", async () => {
+    const deps = {
+      // eslint-disable-next-line @typescript-eslint/require-await -- Async signature mirrors the command or client interface.
+      readLocalSnapshot: async (): Promise<FleetSnapshotEntry | null> => null,
+      readPeers: (): { id: string; endpoint: string }[] => [],
+      // eslint-disable-next-line @typescript-eslint/require-await -- Async signature mirrors the command or client interface.
+      fetchPeerSnapshot: async (): Promise<FleetSnapshotEntry | null> => null,
+    };
+
+    const status = await captureStdout(() => runFleet(["status"], deps));
+    expect(status.result).toBe(0);
+    expect(status.out).toBe("");
+
+    const table = await captureStdout(() => runFleet(["snapshot", "--all"], deps));
+    expect(table.result).toBe(0);
+    expect(table.out).toBe("node | free_mb | compressor_mb | workloads | pressure\n");
+  });
+
+  test("fleet status rejects with nothing on stdout when one peer fetch fails", async () => {
+    const peers = [
+      { id: "mac-mini", endpoint: "https://mac-mini" },
+      { id: "m4-pro", endpoint: "https://m4-pro" },
+    ];
+    let out = "";
+    const orig = process.stdout.write.bind(process.stdout);
+    process.stdout.write = (chunk: string | Uint8Array): true => {
+      out += typeof chunk === "string" ? chunk : String(chunk);
+      return true;
+    };
+    let rejected: unknown = null;
+    try {
+      await runFleet(["status"], {
+        // eslint-disable-next-line @typescript-eslint/require-await -- Async signature mirrors the command or client interface.
+        readLocalSnapshot: async () => snap("local", 2048, 100),
+        readPeers: () => peers,
+        fetchPeerSnapshot: async (peer) => {
+          if (peer.id === "m4-pro") throw new Error("peer m4-pro returned 503");
+          return await Promise.resolve(snap(peer.id, 3000, 90));
+        },
+      });
+    } catch (err) {
+      rejected = err;
+    } finally {
+      process.stdout.write = orig;
+    }
+
+    expect(rejected).toBeInstanceOf(Error);
+    expect((rejected as Error).message).toBe("peer m4-pro returned 503");
+    expect(out).toBe("");
+  });
 });
 
 const NOW = (): Date => new Date("2026-10-26T10:00:00.000Z");
