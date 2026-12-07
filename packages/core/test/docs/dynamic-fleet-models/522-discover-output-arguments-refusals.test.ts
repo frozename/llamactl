@@ -16,6 +16,7 @@ function section(): string {
 
 const cliSrc = readOrEmpty(join(REPO, "packages/cli/src/commands/discover.ts"));
 const envSrc = readOrEmpty(join(REPO, "packages/core/src/env.ts"));
+const discoverySrc = readOrEmpty(join(REPO, "packages/core/src/discovery.ts"));
 
 const CITED_PATHS = [
   "packages/cli/src/commands/discover.ts",
@@ -230,6 +231,17 @@ describe("#522 llamactl discover output, arguments and refusals", () => {
       "repo",
     ]);
     expectAscending(s, ["fit score", "downloads", "repo"]);
+    expectNeedles(s, [
+      "(excellent > good > fair > poor > unknown)",
+      "then by downloads descending",
+      "then by repo ascending",
+    ]);
+
+    expectNeedles(discoverySrc, [
+      "if (b.fitScore !== a.fitScore) return b.fitScore - a.fitScore;",
+      "if (b.downloads !== a.downloads) return b.downloads - a.downloads;",
+      "return a.repo.localeCompare(b.repo);",
+    ]);
 
     expectNeedles(cliSrc, [
       "padRight(row.class, 11)",
@@ -239,6 +251,8 @@ describe("#522 llamactl discover output, arguments and refusals", () => {
       "padRight(row.estimatedSize, 10)",
       "padRight(row.visionStatus, 11)",
       '"  no-discovery-results\\n"',
+      "`             file=${row.file} downloads=",
+      "`             try: llama-candidate-test ${row.repo}\\n`",
     ]);
   });
 
