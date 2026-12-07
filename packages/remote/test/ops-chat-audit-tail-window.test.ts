@@ -105,6 +105,20 @@ describe("ops-chat audit tail byte window", () => {
     expect(tools).toEqual(["b", "a"]);
   });
 
+  test("returns no entries when the window and its lead byte hold no newline", () => {
+    writeFileSync(path, `${line("old")}\n${"x".repeat(WINDOW)}123`, "utf8");
+
+    expect(audit.readOpsChatAudit({ path, limit: 5 }).entries).toEqual([]);
+  });
+
+  test("drops an unterminated window that is a valid entry suffix of a longer line", () => {
+    const oldLine = line("old");
+    const aLine = paddedLine("a", WINDOW);
+    writeFileSync(path, `${oldLine}\n{"torn${aLine}`, "utf8");
+
+    expect(audit.readOpsChatAudit({ path, limit: 5 }).entries).toEqual([]);
+  });
+
   test("regression: returns the newest 500 small entries from a file larger than the window", () => {
     const lines: string[] = [];
     for (let i = 0; i < 40_000; i += 1) {
