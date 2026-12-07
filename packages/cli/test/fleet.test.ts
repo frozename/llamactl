@@ -146,6 +146,46 @@ describe("fleet command", () => {
     );
   });
 
+  test("fleet status and snapshot ignore extra arguments, including --help", async () => {
+    const entry = snap("local", 2048, 100);
+    const deps = {
+      // eslint-disable-next-line @typescript-eslint/require-await -- Async signature mirrors the command or client interface.
+      readLocalSnapshot: async (): Promise<FleetSnapshotEntry | null> => entry,
+      readPeers: (): { id: string; endpoint: string }[] => [
+        { id: "mac-mini", endpoint: "https://mac-mini" },
+      ],
+      // eslint-disable-next-line @typescript-eslint/require-await -- Async signature mirrors the command or client interface.
+      fetchPeerSnapshot: async (): Promise<FleetSnapshotEntry | null> => snap("mac-mini", 3000, 90),
+    };
+    const statusLines =
+      "local: free_mb=2048 compressor_mb=100 workloads=1 pressure=NORMAL\n" +
+      "mac-mini: free_mb=3000 compressor_mb=90 workloads=1 pressure=NORMAL\n";
+
+    const plain = await captureStdout(() => runFleet(["status"], deps));
+    expect(plain.result).toBe(0);
+    expect(plain.out).toBe(statusLines);
+
+    const extra = await captureStdout(() => runFleet(["status", "--json", "extra"], deps));
+    expect(extra.result).toBe(0);
+    expect(extra.out).toBe(statusLines);
+
+    const statusHelp = await captureStdout(() => runFleet(["status", "--help"], deps));
+    expect(statusHelp.result).toBe(0);
+    expect(statusHelp.out).toBe(statusLines);
+
+    const snapshotHelp = await captureStdout(() => runFleet(["snapshot", "--help"], deps));
+    expect(snapshotHelp.result).toBe(0);
+    expect(snapshotHelp.out).toBe(`${JSON.stringify(entry)}\n`);
+
+    const snapshotExtra = await captureStdout(() => runFleet(["snapshot", "extra", "--all"], deps));
+    expect(snapshotExtra.result).toBe(0);
+    expect(snapshotExtra.out).toBe(
+      "node | free_mb | compressor_mb | workloads | pressure\n" +
+        "local | 2048 | 100 | 1 | NORMAL\n" +
+        "mac-mini | 3000 | 90 | 1 | NORMAL\n",
+    );
+  });
+
   test("an unknown subcommand prints the refusal and usage to stderr and exits 1", async () => {
     const { result, out: stderr } = await captureStderr(() =>
       captureStdout(() => runFleet(["help"], {})),
