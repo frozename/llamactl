@@ -10,13 +10,13 @@
 // dry-run profile switch: it routes one residencyPlan.query and renders budget
 // source, victims, replacements, protected workloads or a refusal reason; a
 // refusal is a successful dry-run answer and exits 0, never starting, stopping,
-// loading or writing the store. With --managed, status and plan read the named
-// authenticated managed agent (pinned HTTPS or tunnel) and refuse with
-// ManagedOwnerUnavailable instead of answering from this process. profiles is
-// the read-only manifest read-out of the declared --to targets: it lists each
-// residency profile's members (with their protected/disabled flags), the pinned
-// workloads and any duplicate workload names on the node, without ever opening
-// the store.
+// loading or writing the store. status, plan and profiles take --managed; with
+// it, they read the named authenticated managed agent (pinned HTTPS or tunnel)
+// and refuse with ManagedOwnerUnavailable instead of answering from this
+// process. profiles is the read-only manifest read-out of the declared --to
+// targets: it lists each residency profile's members (with their
+// protected/disabled flags), the pinned workloads and any duplicate workload
+// names on the node, without ever opening the store.
 // apply-profile is the dry-run-by-default profile switch (wired: it records an
 // operation and stops/starts workloads when run with --execute --yes).
 // cancel-operation requests an abort of one of those in-flight switches by
@@ -57,7 +57,7 @@ const USAGE = `Usage: llamactl residency <subcommand>
 Subcommands:
   status --node <name> [--json [--include-generations]] [--managed]   Read-only residency status: NodeRun policy, memory budget, the serving process's residency store, its per-model lifecycle rows and exclusive-group violations, its per-workload lease/drain state, its bound sessions (refs, idle-timeout expiry), the advisory idle-eviction window, and the read-only ranking read-out (resident preference, resident set and drain charges). Never wakes a model or mutates state. With --include-generations, the JSON includes verified generations from a managed owner. With --managed, reads the named authenticated managed agent (pinned HTTPS or tunnel) and refuses with ManagedOwnerUnavailable instead of answering from this process.
   plan --node <name> --to <profile> [--from <profile>] [--json] [--managed]   Read-only dry-run profile switch: budget source, victims, replacements, protected workloads or refusal. Never starts, stops, loads or writes the store. With --managed, reads the named authenticated managed agent (pinned HTTPS or tunnel) and refuses with ManagedOwnerUnavailable instead of answering from this process; it is the read-only preview of apply-profile --managed.
-  profiles --node <name> [--json]   Read-only listing of declared residency profiles (the --to targets for plan/apply-profile), their members (protected/disabled), pinned workloads and duplicate names. Manifests only; never reads the store, wakes a model or mutates.
+  profiles --node <name> [--json] [--managed]   Read-only listing of declared residency profiles (the --to targets for plan/apply-profile), their members (protected/disabled), pinned workloads and duplicate names. Manifests only; never reads the store, wakes a model or mutates. With --managed, reads the named authenticated managed agent (pinned HTTPS or tunnel) and refuses with ManagedOwnerUnavailable instead of answering from this process; it lists the --to targets apply-profile --managed accepts.
   apply-profile --node <name> --to <profile> [--from <profile>] [--managed] [--json]   Dry-run by default. Use --managed on a managed owner. Add --execute --yes to run the switch and record an operation.
   load <workload> --node <name> [--execute --yes] [--json]   Preview loading an enabled workload on its managed owner. Execution uses the owner admission and readiness gates.
   unload <workload> --node <name> [--wait-seconds <1-60>] [--execute --yes] [--json]   Preview stopping an idle, unprotected workload on its managed owner. A wait drains active leases before stopping. Execution leaves the desired manifest enabled, so eligible workloads can load again.
@@ -71,7 +71,7 @@ Example:
   llamactl residency status --node <name> [--json] [--managed]
   llamactl residency status --node <name> --json --include-generations
   llamactl residency plan --node <name> --to <profile> [--json] [--managed]
-  llamactl residency profiles --node <name> [--json]
+  llamactl residency profiles --node <name> [--json] [--managed]
   llamactl residency apply-profile --node <name> --to <profile> [--from <profile>] [--managed] [--execute --yes]
   llamactl residency cancel-operation <operationId> --yes
   llamactl residency force-unload <workload> --reason <text> --yes
@@ -585,7 +585,7 @@ export function formatRefusalRetry(retryAfterMs: number | null | undefined): str
 // owner, never from this process; when that owner cannot be named or reached,
 // refuse with ManagedOwnerUnavailable rather than fall back to a local answer.
 function reportManagedOwnerUnavailable(
-  verb: "status" | "plan",
+  verb: "status" | "plan" | "profiles",
   node: string,
   err: unknown,
   json: boolean,
@@ -961,32 +961,40 @@ export function renderResidencyProfiles(view: ResidencyProfilesView): string {
   return `${lines.join("\n")}\n`;
 }
 
-type ProfilesFlags = { json: boolean; node: string | undefined } | { exit: number };
+type ProfilesFlags =
+  | { json: boolean; node: string | undefined; managed: boolean }
+  | { exit: number };
 
 function parseProfilesArgs(args: string[]): ProfilesFlags {
   let json = false;
+  let managed = false;
   let node: string | undefined;
   let i = 0;
   while (i < args.length) {
     const arg = required(args[i]);
-    if (arg === "--json") {
-      json = true;
-      i += 1;
-      continue;
-    }
-    if (arg === "-h" || arg === "--help") {
-      process.stdout.write(USAGE);
-      return { exit: 0 };
-    }
-    if (arg === "--node") {
-      const value = args[i + 1];
-      if (value === undefined) {
-        process.stderr.write("residency profiles: --node requires a value\n");
-        return { exit: 1 };
+    switch (arg) {
+      case "--json":
+        json = true;
+        i += 1;
+        continue;
+      case "--managed":
+        managed = true;
+        i += 1;
+        continue;
+      case "-h":
+      case "--help":
+        process.stdout.write(USAGE);
+        return { exit: 0 };
+      case "--node": {
+        const value = args[i + 1];
+        if (value === undefined) {
+          process.stderr.write("residency profiles: --node requires a value\n");
+          return { exit: 1 };
+        }
+        node = value;
+        i += 2;
+        continue;
       }
-      node = value;
-      i += 2;
-      continue;
     }
     if (arg.startsWith("--node=")) {
       node = arg.slice("--node=".length);
@@ -996,7 +1004,7 @@ function parseProfilesArgs(args: string[]): ProfilesFlags {
     process.stderr.write(`residency profiles: unknown argument ${arg}\n`);
     return { exit: 1 };
   }
-  return { json, node };
+  return { json, node, managed };
 }
 
 async function runResidencyProfiles(args: string[], deps: ResidencyDeps): Promise<number> {
@@ -1012,7 +1020,11 @@ async function runResidencyProfiles(args: string[], deps: ResidencyDeps): Promis
     return 1;
   }
   try {
-    const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
+    const client =
+      deps.getNodeClientByName?.(node) ??
+      (parsed.managed
+        ? getAuthenticatedAgentClientByName(node, getGlobals())
+        : getNodeClientByName(node));
     const view = await withNodeQueryDeadline(node, () => client.residencyProfiles.query({ node }));
     if (parsed.json) {
       process.stdout.write(`${JSON.stringify(view, null, 2)}\n`);
@@ -1021,6 +1033,9 @@ async function runResidencyProfiles(args: string[], deps: ResidencyDeps): Promis
     process.stdout.write(renderResidencyProfiles(view));
     return 0;
   } catch (err) {
+    if (parsed.managed) {
+      return reportManagedOwnerUnavailable("profiles", node, err, parsed.json);
+    }
     process.stderr.write(`residency profiles: ${(err as Error).message}\n`);
     return 1;
   }

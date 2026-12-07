@@ -705,6 +705,34 @@ Output has three forms. `--json` wins over `--quiet`. When both are given, the J
 
 `--node` is ignored: `extractGlobalFlags` strips it in `packages/cli/src/dispatcher.ts` before `runAdmit` sees argv, and the check reads the local manifest and local memory regardless. To let the check use real measurements, run `admit measure` first; it fills the RSS cache described in [Recording a measured memory envelope](dynamic-fleet-models.md#recording-a-measured-memory-envelope).
 
+### Arguments, output and refusals of admit measure
+
+Part of #522. `llamactl admit measure <workload-name-or-yaml-path> [flags]` (`packages/cli/src/commands/admit-measure.ts`, dispatched from `runAdmit` in `packages/cli/src/commands/admit.ts`) launches the workload's engine on a sandbox port bound to 127.0.0.1, samples its RSS, stops it, and writes the result to the measured-memory cache that the admit check reads. The `llamactl admit` usage does not list `admit measure`. It has its own usage.
+
+With no arguments it prints its usage on stdout and exits 2; when the first argument is `-h` or `--help` it prints the same usage and exits 0. Only the first argument is checked for help. The flags are `--port=<n>`, `--steady-state-seconds=<n>` (default 30) and `--samples=<n>` (default 6). Only the `=` forms are read; any other argument, including `--port 18000` with a space or an unknown flag, is silently ignored. A later repeat overwrites an earlier one. Values are read with parseInt, so `--port=18000abc` reads 18000.
+
+Refusals run in this order. A `--port` value that is not an integer from 1 to 65535, including an empty `--port=` (got: NaN), prints `admit measure: invalid --port value (must be a positive integer 1–65535, got: <value>)` on stderr and exits 2. `--steady-state-seconds` and `--samples` are not validated. A `--samples` value of 0, a negative value or one that is not a number collects no sample, so the run launches the engine and then fails with the no-samples line below.
+
+A target that does not end in `.yaml` must match `^[a-zA-Z0-9][a-zA-Z0-9._-]*$` and contain no `..`. Otherwise it prints `admit measure: invalid workload name: <target>` on stderr and exits 2. A `.yaml` target is always accepted. The manifest path follows the same rule as the admit check: a `.yaml` target is a path, anything else reads `templates/workloads/<target>.yaml`. An unreadable file prints `admit measure: cannot read <path>: <message>` on stderr and exits 2. Invalid YAML, or an empty document, is not caught. The parse or property error escapes the command instead of printing an `admit measure:` line. This differs from the admit check.
+
+A ModelRun whose `spec.extraArgs` carries a model-source flag prints a message beginning `admit measure: ModelRun spec.extraArgs cannot carry <flag>;` and exits 2. The flags are `-m`, `--model`, `-mu`, `--model-url`, `-hf`, `-hfr`, `--hf-repo`, `-dr` and `--docker-repo`. A `--` flag also matches in its `=<value>` form and with underscores in place of hyphens. The check runs after the port and host flags are stripped. The rest of the message names `spec.target`, the #517 group gate and the measured-memory key. ModelHost `extraArgs` are not checked.
+
+A kind other than ModelRun or ModelHost prints `admit measure: unsupported manifest kind '<kind>'`, with `'none'` when the kind is missing. A ModelHost whose `spec.engine` is not `omlx` prints `admit measure: unsupported ModelHost engine '<engine>'`. An oMLX ModelHost without `spec.binary` prints `admit measure: ModelHost spec.binary is required`. The model-source, kind, engine and binary refusals all print on stderr and exit 2.
+
+For a ModelRun, the sandbox command is `spec.binary` (default `llama-server`) with `--model <LLAMA_CPP_MODELS>/<spec.target.value>`. When `LLAMA_CPP_MODELS` is unset it uses the bare rel. Then come `spec.extraArgs` with `--port`, `-p` and `--host` and their values removed (and the `--port=`/`--host=` forms removed), then `--port <port> --host 127.0.0.1`. The health path is `/health`. For an oMLX ModelHost, the command is `<spec.binary> serve <spec.hostedModels[0].rel>` plus the stripped extraArgs and the same port and loopback-host suffix. The health path is `/v1/models`. The health timeout is `spec.timeoutSeconds` (default 60), polled once a second. The cache key is `<spec.target.value>::` for a ModelRun and `<spec.hostedModels[0].rel>::` for a ModelHost. These are the same keys the admit check reads. The workload name is `metadata.name`, falling back to the target.
+
+Before every attempt it runs the read-only exclusive-group gate (`exclusiveGroupLaunchRefusal`, `packages/remote/src/residency/direct-lifecycle.ts`) against the local residency store. A refusal prints `admit measure: <refusal>` and exits 1. See [Residency states and exclusion](#residency-states-and-exclusion) for the wording. Without `--port` it scans upward for a free 127.0.0.1 port from a random start between 18000 and 18499 (18000 plus `Math.floor(Math.random() * 500)`), trying the start port through start+1000 inclusive, which is 1001 ports, and makes up to 3 attempts. With `--port` it makes one attempt on that port without checking that the port is free.
+
+On success stdout is `launching: <binary> ... --port <port>`, then `waiting for health at <url> (pid <pid>, timeout <s>s)...`, `sampling RSS over <s>s (<n> samples)...` and `terminating sandbox...`, then a blank line, `measured: <name>`, and indented `model key:`, `peak RSS:` / `mean RSS:` (MiB, one decimal), `samples:` and `cached:` lines. It exits 0. RSS comes from `ps -o rss= -p <pid>`. The first sample is taken immediately, then one every max(1000, round(seconds×1000/samples)) ms. When `--steady-state-seconds` is not a number, that interval is NaN and the samples are taken back to back. Sampling stops early if the process exits, and a reading that is not positive is skipped.
+
+The `cached:` line shows the value of `LLAMACTL_MEASURED_MEMORY_PATH` when set and the literal `~/.llamactl/measured-memory.json` otherwise. When the variable is unset, the file actually written is `$HOME/.llamactl/measured-memory.json`, or `/tmp/.llamactl/measured-memory.json` when `HOME` is also unset (`measuredMemoryCachePath` in `packages/fleet-supervisor/src/measured-memory.ts`); when it is set, the cache writer uses that override.
+
+Launch failures exit 1. A health timeout prints `admit measure: Health check timed out after <ms>ms: <url>`. It is followed by `admit measure: process exited before health check passed` when the process had exited; that case is retried while attempts remain and no `--port` was given. Otherwise it is followed by `admit measure: health check failed`, which is not retried. Either line is followed by `  launch stderr (tail):` and the last 8 non-empty stderr lines when there are any. A failed free-port scan prints `admit measure: No free port found in range <a>–<b>` and is retried while attempts remain. The other fatal launch messages are `admit measure: failed to spawn process (no PID)` and `admit measure: no RSS samples collected (process may have exited too early)`. If SIGTERM does not stop the engine within 10 s, it sends SIGKILL and warns `admit measure: process did not exit cleanly (SIGKILL sent)`.
+
+`writeMeasuredMemoryCache` (`packages/fleet-supervisor/src/measured-memory.ts`) merges the entry under its key, replacing an earlier entry for that key and keeping the others. A missing or invalid file starts a fresh map. The entry carries `workloadName`, `measuredAt`, `rssMeanMb`, `rssPeakMb`, `sampleCount`, `engineKind` (`llama.cpp` or `oMLX`) and `binary`. The admit check uses only `rssPeakMb`.
+
+`--node` is ignored: `extractGlobalFlags` strips it in `packages/cli/src/dispatcher.ts`, and the measurement always runs on the local host.
+
 ### Residency lifecycle states
 
 `packages/core/src/residency/lifecycle.ts` is pure and synchronous:
@@ -837,6 +865,99 @@ claimed pass logs it after the profile-switch line; the outside-a-switch pass
 logs only this lifecycle line, with no profile-switch line. Its
 `recordFailures` counts lifecycle rows only; the profile-switch line's
 `recordFailures` counts operation rows only.
+
+### Arguments, output and refusals of keep-alive start and stop
+
+Part of #522. The operator forms are `llamactl keep-alive start <target> [--json]`
+and `llamactl keep-alive stop [--name <workload>] [--grace=<s>] [--json]`; the
+argument parsing and dispatch described here live in
+`packages/cli/src/commands/keepAlive.ts`. Bare `llamactl keep-alive` prints the
+usage on stdout and exits 1. `help`, `-h` and `--help` print it on stdout and exit 0. Any
+unrecognized subcommand prints `Unknown keep-alive subcommand: <subcommand>`, a blank
+line and the usage on stderr, and exits 1. `worker` is only the internal entry
+point that `start` spawns. `status` is documented elsewhere (#1463).
+
+Start arguments (`parseJsonPositionalArgs`) are scanned left to right. `--json` selects JSON output.
+`-h`/`--help` prints the usage on stdout and exits 0. Any other `--` argument
+prints `Unknown flag: <arg>` on stderr, with no `keep-alive` prefix, and exits
+1; because scanning stops there, an earlier unknown flag wins over a later
+`--help`. The first positional is the target, `<target>` defaults to `current`,
+and later positionals are ignored.
+
+A local start (`runStart`) first uses `duplicateStartRefusal` to read the supervisor
+PID record. A live record refuses with
+`keep-alive already running (pid=<pid>)`; a record whose identity cannot be
+verified refuses with
+`pid identity unknown for recorded keep-alive pid <pid> — refusing to start a duplicate`,
+or with `keep-alive PID record is unreadable — refusing to start a duplicate`
+when the pid itself is unreadable. A dead or reused pid lets the start proceed.
+These refusals print on stderr and exit 1. Under `--json` they print
+`{ "error": ..., "pid": ... }` on stdout, with no `ok` key.
+
+Next the read-only exclusive-group gate runs on the target resolved by
+`resolveTarget`. An unresolvable target skips the gate and spawns, and the
+worker later records the failure. A refusal prints `keep-alive start: <refusal>`
+on stderr and exits 1, for example
+`keep-alive start: residency lifecycle refused <id> downloaded -> loading: ExclusiveGroupOccupied: exclusive group <group> is held by <member> in state <state>`.
+The in-flight profile-switch and store-unavailable forms from item 4 of the
+enforcement list may also appear. Under `--json` it prints
+`{ "ok": false, "pid": null, "error": "keep-alive start: <refusal>" }` on
+stdout. If the CLI's own entry path is unknown, it prints
+`Cannot determine bin path for supervisor` and exits 1. Otherwise a detached
+worker is spawned, and the CLI waits up to 2 s for its pid file. Success prints
+`keep-alive started pid=<pid> target=<target> log=<log>` and exits 0, or under
+`--json` `{ ok, pid, target, log }`. No pid within 2 s prints
+`keep-alive supervisor did not register a PID within 2s` and exits 1 (under
+`--json`, `ok: false` and `pid: null`).
+
+With a non-local `--node`, start (`runStartRemote`) calls the agent's `keepAliveStart` procedure in
+`packages/remote/src/router.ts`. Success prints
+`keep-alive started pid=<pid> target=<target> (remote)`. A refused reply prints
+the agent's error text bare on stderr, or `keep-alive failed to start` when the
+reply has none, and exits 1. `--json` prints the agent reply as is, and the exit
+code follows its `ok`. A failed call prints
+`keep-alive start: remote call to '<node>' failed: <message>` and exits 1.
+
+Stop arguments (`applyStopArg` and `applyStopNameFlag`) accept `--json`; they also accept `--grace=<s>` only in that `=` form, so
+`--grace 5` is refused as `Unknown flag: --grace`. The value goes through
+`Number.parseInt`. A value above 60 refuses with
+`keep-alive stop: --grace must be between 1 and 60` (`MAX_GRACE_SECONDS`). A
+non-positive or non-numeric value is silently ignored and keeps the default of 10. `--name <workload>` or `--name=<workload>` names the workload, and a missing
+or empty value refuses with `keep-alive stop: --name requires a value`. `--name`
+takes the next token even when it starts with `--`. `-h`/`--help` prints the
+usage on stdout and exits 0. Other `--` flags print `Unknown flag: <arg>` and exit 1, and
+bare positionals are silently ignored.
+
+The workload name resolution lives in
+`packages/cli/src/commands/_workload-resolve.ts`. An explicit `--name` wins.
+Locally, a single live workload is picked, then a single known one. Otherwise
+the command refuses with
+`keep-alive stop: no live workloads; pass --name <workload>`, or with the
+`multiple workloads live (...)` or `multiple workloads on this node (...)`
+forms. With a non-local `--node` it resolves from this machine's manifest store,
+scoped to that node's `spec.node`; when none is assigned it refuses with
+`keep-alive stop: no workloads assigned to node <node>; pass --name <workload>`.
+Each refusal carries the `keep-alive stop: ` prefix and exits 1.
+
+Local and remote stops alike (`executeStop`) go through the agent's `keepAliveStop` procedure,
+in-process for a local node (#520), and `stopKeepAlive` in
+`packages/core/src/keepAlive.ts` does the stop. A failed call prints
+`keep-alive stop: call to 'local' failed: <message>` on local dispatch, or
+`keep-alive stop: remote call to '<node>' failed: <message>`, and exits 1. A
+node stop-fence refusal prints
+`keep-alive stop: node <node> refused to stop <workload> (<reason>: <ids>); nothing was stopped`,
+dropping the `: <ids>` part when the list is empty, where `<reason>` is
+`LeasesActive`, `DrainInProgress`, `SessionsActive` or `SessionsUnknown`; it
+exits 1. An unconfirmed stop prints
+`keep-alive stop: node <node> could not confirm that <workload> stopped` and
+exits 1. Success prints `stopped pid=<pid|none>`, with ` (SIGTERM)` appended
+when the supervisor was signalled, and exits 0. `--json` prints the result
+object and exits 1 when it is refused or `stopped` is false. The stop never
+releases sessions; use `residency release-session` or `force-unload` as
+described under [dynamic-residency.md](dynamic-residency.md#session-affinity).
+The exclusive-group refusal above is item 4 of the enforcement list, and the
+worker records its own lifecycle row as described just above in the residency
+lifecycle states.
 
 ## Qualification and promotion
 
@@ -3383,7 +3504,7 @@ When the stream's completion-token count is below 2 or not finite,
 tokens; the decode stream produced <n>`, and the engine's rate is not stored.
 `ttft_ms` and `spec_acceptance` are still read from the same stream.
 
-`decode_tps` is read by `normaliseDecodeTps` (`packages/eval/src/perf/normalise.ts`) from llama.cpp `timings.predicted_per_second`, then `usage.completion_tokens_per_second`, then `usage.completion_tokens` divided by `usage.gufo.decode_ms`. The first source that gives a positive rate is stored. A rate field that is present but is not a positive number gives no rate, and the next source is read. A present `usage.gufo.decode_ms` whose value or `usage.completion_tokens` is missing or not a positive number gives no rate either. When no source gives a rate, `decode_tps` records `unavailable` with the first such reason: `engine reported <field> <value>; a decode rate must be a positive number` or `engine reported usage.gufo.decode_ms <ms> and usage.completion_tokens <tokens>; deriving a decode rate needs both to be positive numbers`, where a missing value reads `absent`. A payload with no rate field and no `usage.gufo.decode_ms` records `engine reports no decode rate`; a field whose value is null counts as missing.
+`decode_tps` is read by `normaliseDecodeTps` (`packages/eval/src/perf/normalise.ts`) from llama.cpp `timings.predicted_per_second`, then `usage.completion_tokens_per_second`, then `usage.completion_tokens` divided by `usage.gufo.decode_ms`. The first source that gives a positive rate is stored. A rate field that is present but is not a positive number gives no rate, and the next source is read. A present `usage.gufo.decode_ms` whose value or `usage.completion_tokens` is missing or not a positive number gives no rate either. When no source gives a rate, `decode_tps` records `unavailable` with the first such reason: `engine reported <field> <value>; a decode rate must be a positive number` or `engine reported usage.gufo.decode_ms <ms> and usage.completion_tokens <tokens>; deriving a decode rate needs both to be positive numbers`, where a missing value reads `absent`. A positive `usage.completion_tokens` that is not a whole number, or that is too large to be exact, gives no rate either and records `engine reported usage.completion_tokens <tokens>; deriving a decode rate needs a positive integer completion token count`. Prefill rates apply the same rule to `usage.prompt_tokens` with `usage.gufo.prefill_ms`, recording `engine reported usage.prompt_tokens <tokens>; deriving a prefill rate needs a positive integer prompt token count`, and to the prompt-token count of the time-to-first-token fallback, recording `time to first token <ms> ms for <tokens> prompt tokens; deriving a prefill rate needs a positive integer prompt token count`. A payload with no rate field and no `usage.gufo.decode_ms` records `engine reports no decode rate`; a field whose value is null counts as missing.
 
 `--binary` gives the engine version, the engine commit and the `binary_sha256`.
 A `--version` line of `version: 0 (unknown)`, which llama.cpp prints for a build without git metadata, records `engine_version` null with the reason "engine --version reported version 0, the placeholder llama.cpp prints for a build without git metadata" instead of the placeholder `0`.
@@ -4495,29 +4616,44 @@ the run exits 1 with
 
 ### Host reader failures for an arm
 
-When a host reader is present but produces no sample, `runPerfSuite`
-(packages/eval/src/perf/runner.ts) records why, and the metric is never
-recorded as 0. The I/O reasons live in `runIoPhase`
+When a host reader is present but does not produce a valid sample,
+`runPerfSuite` (packages/eval/src/perf/runner.ts) records why, and the
+metric is never recorded as 0. The I/O reasons live in `runIoPhase`
 (`packages/eval/src/perf/runner.ts`): a reader that throws at the start or
-the end sample records `I/O reader failed: <message>` (the start sample
-wins), and a present reader that returns null or an invalid sample at
-either point records `I/O reader returned no sample`. When both samples are valid but either counter is smaller at the end than at the start, `runIoPhase` records both SSD metrics as unavailable with `I/O counters decreased between the start and end samples (read_bytes <start> -> <end>, write_bytes <start> -> <end>); the sampled process likely restarted`, because per-process counters never decrease; equal start and end counters record 0, since that is a measured zero delta. Peak RSS works the
-same way through `readPeakRss` and `runMemoryPhase`: a throwing peak-RSS
-reader records `peak-RSS reader failed: <message>`, and a present
-reader returning null or a non-positive number records
-`peak-RSS reader returned no sample`. For GTT, `readPeakGtt`
-records `GTT reader failed: <message>` for a throw and `GTT reader
-returned no sample` for a null observation, and `gttObservationReason`
-names a non-ok observation `GTT reader returned no sample (status:
-<status>)`, or `GTT reader returned no sample
-(status: <status>, source: <source>)` when the observation names a source;
-an observation with status ok and an invalid `usedBytes` is named with its
-`usedBytes` value. The
-first failure message comes from `readerErrorMessage`, which passes a
-thrown `Error`'s message through and stringifies anything else. An ok GTT
-sample from any phase still wins over a failed one (`peakGttMetric`,
-`packages/eval/src/perf/runner.ts`). Absent readers keep their
-caller-named reasons, as described in Capturing evidence for an arm.
+the end sample records `I/O reader failed: <message>`; a present reader
+that returns null at either point records `I/O reader returned no sample`;
+and one returning a sample whose counts are not non-negative safe integers
+records `I/O reader returned an invalid sample (read_bytes <read>,
+write_bytes <write>); I/O byte counts must be non-negative safe integers`,
+chosen in `ioReaderReason`. A failure wins over an invalid sample, and the
+start sample wins over the end sample. An invalid sample wins over a null
+sample whatever its position, so a null start sample with an invalid end
+sample records the invalid-sample reason. When both samples are valid but
+either counter is smaller at the end than at the start, `runIoPhase`
+records both SSD metrics as unavailable with `I/O counters decreased
+between the start and end samples (read_bytes <start> -> <end>, write_bytes
+<start> -> <end>); the sampled process likely restarted`, because
+per-process counters never decrease; equal start and end counters record 0,
+since that is a measured zero delta. Peak RSS works the same way through
+`readPeakRss` and `runMemoryPhase`: a throwing peak-RSS reader records
+`peak-RSS reader failed: <message>`, a reader returning null records
+`peak-RSS reader returned no sample`, and one returning anything other
+than a positive safe integer records `peak-RSS reader returned
+<value>; a peak RSS must be a positive safe integer byte count`, chosen in
+`peakRssReason`. Like the GTT `usedBytes` case, the reason names the
+returned value, so the metric is never recorded as 0 or as a fractional
+byte count. For GTT, `readPeakGtt` records `GTT reader failed: <message>`
+for a throw and `GTT reader returned no sample` for a null observation, and
+`gttObservationReason` names a non-ok observation `GTT reader returned no
+sample (status: <status>)`, or `GTT reader returned no sample (status:
+<status>, source: <source>)` when the observation names a source; an
+observation with status ok and an invalid `usedBytes` is named with its
+`usedBytes` value. The first failure message comes from
+`readerErrorMessage`, which passes a thrown `Error`'s message through and
+stringifies anything else. An ok GTT sample from any phase still wins over
+a failed one (`peakGttMetric`, `packages/eval/src/perf/runner.ts`). Absent
+readers keep their caller-named reasons, as described in Capturing evidence
+for an arm.
 
 On Linux the shipped `createPerfHostReaders`
 (packages/eval/src/perf/readers.ts) lets a failed /proc read reject with the
@@ -4526,8 +4662,11 @@ read error, so `eval perf` records `I/O reader failed: <message>` or
 engine running as another user that reads
 `I/O reader failed: EACCES: permission denied, open '/proc/<pid>/io'`. /proc
 text it cannot parse still resolves null and records
-`I/O reader returned no sample` or `peak-RSS reader returned no sample`. On
-macOS, `createPerfHostReaders` rejects on a non-zero `proc_pid_rusage` return,
+`I/O reader returned no sample` or `peak-RSS reader returned no sample`. A
+parseable `VmHWM: 0 kB` resolves 0 and therefore records `peak-RSS reader
+returned 0; a peak RSS must be a positive safe integer byte count`, not the
+no-sample reason. On macOS, `createPerfHostReaders` rejects on a non-zero
+`proc_pid_rusage` return,
 so `eval perf` records
 `I/O reader failed: proc_pid_rusage(<pid>, RUSAGE_INFO_V2) returned <rc>` or
 `peak-RSS reader failed: proc_pid_rusage(<pid>, RUSAGE_INFO_V4) returned <rc>`;
@@ -4718,7 +4857,7 @@ Provenance in a matrix report.
 
 A matrix cell is unscored when its `n_rows` is 0 or less.
 
-The matrix runner writes such a cell in three cases. When a model or judge
+The matrix runner writes such a cell in four cases. When a model or judge
 boot fails or is refused, including a pre-launch gate refusal,
 `recordBootError` stores `n_rows` 0, `primary_metric_value` 0, `errors`
 1 and `per_class_metrics_json` `{"error":"<reason>"}`. The reason is
@@ -4728,6 +4867,14 @@ boot fails or is refused, including a pre-launch gate refusal,
 When a corpus fails to load, `runWorkloadCell` stores `n_rows` 0,
 `primary_metric_value` -1 and `per_class_metrics_json`
 `{"error":"corpus_load_failed"}` (verify
+`packages/eval/src/matrix/runner.ts`).
+When the corpus file loads but yields no rows, `runWorkloadCell` sends no
+inference request and stores `n_rows` 0, `primary_metric_value` 0,
+`errors` = corpus parse errors, and `per_class_metrics_json`
+`{"error":"corpus has no rows"}` for an empty corpus, or
+`{"error":"every corpus line failed to parse as JSON (<n>)"}` when all
+<n> lines fail JSON.parse. The cell therefore reads `no rows scored
+(corpus has no rows)` and not a bare `no rows scored` (verify
 `packages/eval/src/matrix/runner.ts`).
 When every corpus row fails inference (each chat request throws, e.g.
 `HTTP <status>: <body>`), `runWorkloadCell` stores `n_rows` 0,
@@ -4819,6 +4966,65 @@ empty value, or another `--` flag where its value should be exits 1 with
 `diff: --all-runs takes no value`. So a mistyped `--model` no longer diffs
 every model, and a valueless `--db` no longer reads the default store.
 `--models ,,` still means no model filter.
+
+### Reading matrix diff output, arguments and exit codes
+
+Part of #522. The matrix diff has no llamactl subcommand: `llamactl eval` has
+the `run`, `report`, `leaderboard`, `perf` and `perf-diff` subcommands
+(`runEval`, `packages/cli/src/commands/eval.ts`), and none of them runs it.
+Run it from the repo root as
+`bun packages/eval/src/matrix/diff.ts [--db <path>] [--models <m1,m2,...>] [--workloads <w1,w2,...>] [--format md|csv|json] [--all-runs]`.
+It takes no positional argument and has no help flag, so `--help` exits 1 with
+`diff: unknown flag '--help'` (see Matrix diff flag refusals).
+
+`--db` defaults to `packages/eval/results/matrix.db`, the same default as the
+matrix run's `--out-db`, and that path is relative to the working directory.
+The db is opened read-only, so a diff never writes to it.
+
+`--models` and `--workloads` are comma-separated lists. Each name is trimmed
+and empty names are dropped. Each list keeps only cells whose `model_name` or
+`workload_name` matches a listed name exactly, and when both are given a cell
+must match both. Without a list, every model or workload in the db is kept.
+Names are not checked against the matrix's known workloads, so a misspelt
+name just matches nothing.
+
+`--format` defaults to `md`. Any other value than `md`, `csv` or `json` exits 1
+with `diff: --format must be md|csv|json, got: <value>`. This check runs after
+the flag-scan refusals.
+
+Order and exit codes (`main`, `packages/eval/src/matrix/diff.ts`): argument
+refusals print on stderr and exit 1. Next, a db path that does not exist exits
+1 with `diff: db not found at <path>`, using the path as given. When the
+filters leave no cell, it prints `diff: no cells matched the filter` on
+stderr, nothing on stdout, and exits 2. Otherwise it prints the table on
+stdout and exits 0. It is a side-by-side listing, not a regression gate: it
+computes no verdicts and never exits 3, unlike the perf diff in Comparing perf
+runs for an arm. Without `--all-runs` it keeps the latest cell per model and
+workload by `started_at`, as stated in Unscored matrix cells for an arm, and
+`--all-runs` keeps every cell.
+
+Markdown, the default. The header row is
+`| Workload | Model | n | Metric | Value | tps | p50_ms | err |`. Rows are
+sorted by workload name. Within a workload, scored cells come first by
+descending `primary_metric_value`, and ties and unscored cells go by model
+name. Value prints with four decimals, tps with two decimals and p50_ms with
+no decimals. Text cells go through `mdCell` (`packages/eval/src/matrix/md-cell.ts`),
+which folds line breaks into one space and escapes backslashes and pipes. The
+`Unavailable cells:` block described in Unscored matrix cells for an arm
+follows the table. The Markdown table has no run id column.
+
+CSV. The header is
+`workload,model,n,metric,value,tps,p50_ms,errors,run_id,started_at`, and rows
+are in load order (newest `started_at` first), not in the Markdown sort. A
+field containing a comma, a double quote, a CR or an LF is quoted, with inner
+quotes doubled (`csvField`, `packages/eval/src/matrix/diff.ts`). Number
+formatting is the same as Markdown.
+
+JSON. `--format json` prints `JSON.stringify(cells, null, 2)`, one array in
+load order. Each object has `run_id`, `model_name`, `workload_name`, `n_rows`,
+`primary_metric_name`, `primary_metric_value`, `throughput_tps`,
+`latency_p50_ms`, `errors` and `started_at`, plus `unavailable_reason` on an
+unscored cell only, as described in Unscored matrix cells for an arm.
 
 ### Provenance in a matrix report
 

@@ -198,6 +198,35 @@ export function residencyStoreNotice(
   return null;
 }
 
+// Part of #284: the console explanation when the node cannot provide a
+// displayable residency lifecycle. Query errors are deliberately generic so
+// socket and filesystem paths never reach the rendered page.
+export type ResidencyQueryOutcome =
+  | { kind: "pending" }
+  | { kind: "error" }
+  | { kind: "success"; data: WorkloadResidencyStatus | null | undefined };
+
+export function residencyUnavailableNotice(
+  outcome: ResidencyQueryOutcome,
+  node: string,
+): string | null {
+  if (outcome.kind === "pending") return null;
+  if (outcome.kind === "error") {
+    return "Residency status unavailable: the node did not answer the status request";
+  }
+  const data = outcome.data;
+  if (data === null || data === undefined) {
+    return "Residency status unavailable: the node returned no displayable status";
+  }
+  if (data.node !== node) {
+    return "Residency status unavailable: the status answered for another node";
+  }
+  if (data.lifecycle?.status === "unavailable") {
+    return "Residency lifecycle unavailable on this node; workload rows show Unknown";
+  }
+  return null;
+}
+
 // Part of #284: the managed owner's ledger claim for this exact workload,
 // shown beside the serving-process lifecycle label so a Running PID is not
 // read as resident. Null when there is no managed section, the ledger is
