@@ -72,6 +72,42 @@ function spyAbortListeners(controller: AbortController): { live: () => number } 
   };
 }
 
+interface RateLimitTimerSpy {
+  /** Timers armed with a rate-limit-sized delay (1000..2000ms). */
+  pending: ReturnType<typeof setTimeout>[];
+  /** The subset of `pending` that was passed to clearTimeout. */
+  cleared: ReturnType<typeof setTimeout>[];
+  restore: () => void;
+}
+
+function spyRateLimitTimers(): RateLimitTimerSpy {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const spy: RateLimitTimerSpy = {
+    pending: [],
+    cleared: [],
+    restore: () => {
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+    },
+  };
+
+  globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+    const timer = realSetTimeout(...args);
+    const delay = args[1];
+    if (typeof delay === "number" && delay >= 1000 && delay <= 2000) spy.pending.push(timer);
+    return timer;
+  }) as typeof setTimeout;
+
+  globalThis.clearTimeout = ((timer?: Parameters<typeof clearTimeout>[0]) => {
+    if (spy.pending.some((entry) => entry === timer))
+      spy.cleared.push(timer as ReturnType<typeof setTimeout>);
+    realClearTimeout(timer);
+  }) as typeof clearTimeout;
+
+  return spy;
+}
+
 function makeContext(spec: Record<string, unknown>, signal: AbortSignal): FetcherContext {
   return { spec, log: (): void => undefined, signal, env: process.env };
 }
@@ -161,14 +197,14 @@ describe("httpFetcher rate-limit abort listeners (#367)", () => {
   test("an abort during a pending wait stops the crawl and retains no listener", async () => {
     const controller = new AbortController();
     const spy = spyAbortListeners(controller);
+    const timers = spyRateLimitTimers();
     let armAbort = false;
     const requestedPathnames = installFetchStub({
-      "/": () => html('<html><body>root <a href="/a">a</a> <a href="/b">b</a></body></html>'),
-      "/a": () => {
+      "/": () => {
         armAbort = true;
-        return html(page("a"));
+        return html('<html><body>root <a href="/a">a</a></body></html>');
       },
-      "/b": () => html(page("b")),
+      "/a": () => html(page("a")),
     });
     const resolve = (_host: string): Promise<string[]> => {
       if (armAbort) {
@@ -186,15 +222,29 @@ describe("httpFetcher rate-limit abort listeners (#367)", () => {
         max_depth: 1,
         ignore_robots: true,
         allow_private_targets: false,
-        rate_limit_per_sec: 10,
+        // A 2000ms interval: the wait before /a only ends early if the
+        // abort listener wakes it.
+        rate_limit_per_sec: 0.5,
       },
       controller.signal,
     );
 
-    const docs = await collectDocs(__crawlWithResolver(ctx, resolve));
+    let docs: RawDoc[];
+    let elapsed: number;
+    try {
+      const started = performance.now();
+      docs = await collectDocs(__crawlWithResolver(ctx, resolve));
+      elapsed = performance.now() - started;
+    } finally {
+      timers.restore();
+    }
 
-    expect(docs).toHaveLength(2);
-    expect(requestedPathnames).not.toContain("/b");
+    expect(docs).toHaveLength(1);
+    expect(elapsed).toBeLessThan(1000);
+    expect(requestedPathnames).not.toContain("/a");
     expect(spy.live()).toBe(0);
+    // The pending rate-limit timer is cleared on abort, not left to fire.
+    expect(timers.pending).toHaveLength(1);
+    expect(timers.cleared).toEqual(timers.pending);
   });
 });
