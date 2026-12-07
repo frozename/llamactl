@@ -4909,13 +4909,25 @@ size for the `llamacpp` and `gufo` engines only, through `lastCtxSize`: the
 last `--ctx-size N`, `--ctx-size=N` or `-c N` in the spec's `start_args` then
 its `extra_args`. A missing or non-positive value, for example `-c 0`, where
 llama-server takes the context size from the model, records `ctx` null with
-`ModelSpec <name> flags declare no positive --ctx-size/-c`. The `omlx` and
+`ModelSpec <name> flags declare no positive --ctx-size/-c`. `lastCtxSize`
+takes N only as a positive safe integer, so an all-digit value above 2^53-1
+such as `-c 99999999999999999999` also records the
+`ModelSpec <name> flags declare no positive --ctx-size/-c` reason.
+The `omlx` and
 `kapitsa` flags are never parsed for a context size and record
 `engine <engine> context size is not read from ModelSpec flags; eval parses
 --ctx-size/-c only for llamacpp and gufo`, even when they list `--ctx-size`
 (`ctxUnavailableReason`, `packages/eval/src/matrix/runner.ts`).
 
-Coverage: `packages/eval/test/matrix-provenance-ctx-reasons.test.ts`.
+`collectEvalProvenance` (`packages/eval/src/perf/provenance.ts`) records a
+supplied `ctx` only when it is a positive safe integer; any other supplied
+number records `ctx` null with
+`context size <value> is not a positive safe integer`, which takes precedence
+over a caller-supplied reason.
+
+Coverage: `packages/eval/test/matrix-provenance-ctx-reasons.test.ts`,
+`packages/eval/test/matrix-provenance-ctx-safe-integer.test.ts`,
+`packages/eval/test/perf/provenance-ctx-safe-integer.test.ts`.
 
 ### Declared HF revision in matrix provenance
 
