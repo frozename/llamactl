@@ -1984,6 +1984,63 @@ and the YAML. `--context` and `--cluster-config` are also removed and ignored: g
 
 Coverage is `packages/cli/test/embersynth-cli.test.ts`.
 
+### Arguments, output and refusals of embersynth connect
+
+Part of #522. `llamactl embersynth connect <url> [--name <n>] [--api-key-ref <ref>]`
+(`packages/cli/src/commands/embersynth.ts`, `runConnect` and `parseConnectFlags`) registers an
+embersynth gateway as a node in this machine's kubeconfig. It is the only embersynth subcommand
+that writes the kubeconfig, and it never reads or writes embersynth.yaml.
+
+The first argument is the URL. argv[0] is the URL, and a missing first argument, or one starting
+with `--`, prints `embersynth connect: base URL is required`, a blank line and the usage on stderr
+and exits 1, so `llamactl embersynth connect --help` exits 1. The check only rejects the `--`
+prefix, and only the `--` prefix is checked, so `-h` in the URL position is taken as the URL.
+
+The remaining flags are scanned by `parseConnectFlags` from index 1. `--name` defaults to
+`embersynth`. `--name` with no value or an empty value refuses with `--name requires a value` and
+exits 1. `--name` takes the next token even when it starts with `--`. `--api-key-ref` with no
+value, or with an empty one, is silently dropped, so no `apiKeyRef` is written. `-h` or `--help`
+after the URL prints the usage on stdout and exits 0 before anything is written; the parser is
+strict: every other token, including a second positional, `--json`, `--path` and `--name=<n>`,
+prints `unknown flag: <arg>` (lowercase), a blank line and the usage on stderr and exits 1, and
+the scan goes left to right and the first refusal or help wins.
+
+`-n` is the global node flag that `extractGlobalFlags` (`packages/cli/src/dispatcher.ts`) removes,
+so `-n <name>` does not set the gateway name; use `--name`. `--node`, `--context` and
+`--cluster-config` are removed and ignored, and the write always goes to `defaultConfigPath()`
+(`LLAMACTL_CONFIG`, else `config` under the llamactl home) and the kubeconfig's own
+`currentContext` (`packages/core/src/config/kubeconfig.ts`).
+
+The URL is normalised: one trailing `/` is stripped and `/v1` is appended unless the URL already
+ends with `/v1`; nothing probes the URL or checks that the embersynth YAML exists. Inside the
+config lock, the node is written to the current context's cluster as `kind: gateway` with
+`endpoint` empty and `cloud: { provider: embersynth, baseUrl, apiKeyRef? }`. `upsertNode` drops a
+node of the same name in that cluster first, so a node of the same name in that cluster is replaced
+whatever its kind (removed and re-appended), so `--name local` replaces the local agent node, and
+with no kubeconfig file it starts from `freshConfig` and creates the file. The write goes through
+`saveConfig` in `packages/core/src/config/kubeconfig.ts`, which runs `ConfigSchema.parse` before
+the atomic write; that schema's `CloudBindingSchema` has `baseUrl: z.url()` in
+`packages/core/src/config/schema.ts`. The order matters: the save validates the whole config
+first, so a `baseUrl` that fails the schema's URL check (as `-h` does) throws before anything is
+written, and the uncaught error exits the CLI non-zero: the throw escapes `main` in
+`packages/cli/src/bin.ts`.
+
+On success it prints two lines and returns exit 0, with the write done before either line prints:
+
+```text
+registered embersynth gateway as node '<name>' → <baseUrl>
+  synthetic models from `<path>` will appear as <name>.fusion-<profile>.
+```
+
+`<path>` is `defaultEmbersynthConfigPath` (`packages/remote/src/config/embersynth.ts`), not a
+`--path` value. The real virtual node names are `<name>.<id>` — a `syntheticModels` key
+`fusion-auto` becomes `embersynth.fusion-auto`: the virtual nodes are made at read time by
+`synthesizeEmbersynthNodes` (`packages/remote/src/config/provider-nodes.ts`), one `<name>.<id>`
+node per key of that YAML's `syntheticModels`, so with no YAML or an empty map the gateway gets
+none.
+
+Coverage is `packages/cli/test/embersynth-cli.test.ts`.
+
 ### Demotion
 
 The optional `demotion` block on the promotion policy carries the floors
