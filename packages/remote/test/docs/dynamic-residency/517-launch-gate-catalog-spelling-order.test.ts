@@ -138,4 +138,181 @@ describe("#517 launch-gate catalog spelling order", () => {
       );
     }
   });
+
+  test("every lexical candidate pair puts the canonical spelling before the raw one", () => {
+    const evalSrc = readOrEmpty(join(REPO, "packages/cli/src/commands/eval.ts"));
+    const keepAliveSrc = readOrEmpty(join(REPO, "packages/cli/src/commands/keepAlive.ts"));
+    const benchSrc = readOrEmpty(join(REPO, "packages/cli/src/commands/bench.ts"));
+    const admitMeasureSrc = readOrEmpty(join(REPO, "packages/cli/src/commands/admit-measure.ts"));
+    const routerSrc = readOrEmpty(join(REPO, "packages/remote/src/router.ts"));
+    const coordinatorSrc = readOrEmpty(join(REPO, "packages/remote/src/residency/coordinator.ts"));
+
+    // `canonicalDecl` binds the canonical spelling; `pair` is the candidates
+    // literal, which must list that canonical variable before the raw one.
+    const pairCases: { canonicalDecl: string; label: string; pair: string; body: string }[] = [
+      {
+        body: enclosingBody(evalSrc, "function evalSandboxLaunchCatalogRel("),
+        canonicalDecl: "const canon = evalSandboxLaunchRel(model);",
+        label: "evalSandboxLaunchCatalogRel",
+        pair: "canon === model ? [model] : [canon, model]",
+      },
+      {
+        body: enclosingBody(keepAliveSrc, "function keepAliveCatalogRow("),
+        canonicalDecl: "const gateRel = keepAliveGateRel(rel);",
+        label: "keepAliveCatalogRow",
+        pair: "gateRel === rel ? [rel] : [gateRel, rel]",
+      },
+      {
+        body: enclosingBody(benchSrc, "export function benchLaunchRefusal("),
+        canonicalDecl: "const gateRel = benchLaunchGateRel(rel);",
+        label: "CLI benchLaunchRefusal",
+        pair: "gateRel === rel ? [rel] : [gateRel, rel]",
+      },
+      {
+        body: enclosingBody(admitMeasureSrc, "function admitMeasureResidencyRels("),
+        canonicalDecl: "const gateRel = admitMeasureGateRel(modelRel, modelsDir);",
+        label: "admitMeasureResidencyRels",
+        pair: "gateRel === modelRel ? [modelRel] : [gateRel, modelRel]",
+      },
+      {
+        body: enclosingBody(routerSrc, "function directStartGroupRels("),
+        canonicalDecl: "const gateRel = agentBenchGateRel(rel);",
+        label: "directStartGroupRels",
+        pair: "gateRel === rel ? [rel] : [gateRel, rel]",
+      },
+      {
+        body: enclosingBody(routerSrc, "function keepAliveStartRefusal("),
+        canonicalDecl: "const gateRel = agentBenchGateRel(rel);",
+        label: "keepAliveStartRefusal",
+        pair: "gateRel === rel ? [rel] : [gateRel, rel]",
+      },
+      {
+        body: enclosingBody(routerSrc, "function benchLaunchRefusal("),
+        canonicalDecl: "const gateRel = agentBenchGateRel(rel);",
+        label: "router benchLaunchRefusal",
+        pair: "gateRel === rel ? [rel] : [gateRel, rel]",
+      },
+      {
+        body: enclosingBody(coordinatorSrc, "function profileGroupRels("),
+        canonicalDecl: "const canon = relative(resolve(root), resolve(join(root, rel)));",
+        label: "profileGroupRels",
+        pair: "canon === rel ? [rel] : [canon, rel]",
+      },
+    ];
+    for (const { body, canonicalDecl, label, pair } of pairCases) {
+      expect(body, `${label} body`).not.toBe("");
+      const declAt = body.indexOf(canonicalDecl);
+      const pairAt = body.indexOf(pair);
+      expect(declAt, `${label} binds the canonical spelling`).toBeGreaterThanOrEqual(0);
+      expect(pairAt, `${label} lists the canonical spelling before the raw one`).toBeGreaterThan(
+        declAt,
+      );
+    }
+
+    // resolveResidencyGroup and catalogResidencyGroupOf take their lexical
+    // candidates from the pair helpers pinned above.
+    expect(
+      admitMeasureSrc.split("admitMeasureResidencyRels(modelRel, modelsDir)").length - 1,
+      "both admit measure branches pass admitMeasureResidencyRels",
+    ).toBe(2);
+    expect(enclosingBody(coordinatorSrc, "export function catalogResidencyGroupOf(")).toContain(
+      "const lexical = profileGroupRels(rel);",
+    );
+
+    // admit measure: the manifest label decides before any catalog spelling.
+    const resolveBody = enclosingBody(admitMeasureSrc, "function resolveResidencyGroup(");
+    const labelAt = resolveBody.indexOf("residencyGroupLabelOf(");
+    expect(labelAt, "resolveResidencyGroup reads the manifest label").toBeGreaterThanOrEqual(0);
+    expect(
+      resolveBody.indexOf("catalog.findByRel("),
+      "resolveResidencyGroup reads the manifest label before the catalog",
+    ).toBeGreaterThan(labelAt);
+  });
+
+  test("the matrix gate consults the real path before the ModelSpec.name fallback", () => {
+    const src = readOrEmpty(join(REPO, "packages/eval/src/matrix/launch-gate.ts"));
+    const body = enclosingBody(src, "export function launchGateRefusal(");
+    expect(body, "launchGateRefusal body").not.toBe("");
+    // gguf_path lexical, then real path, then name canonicalized, then name raw.
+    const steps = [
+      "isBeneathRoot(rel) ? catalog.findByRel(rel) : null",
+      "realRelUnder(",
+      "nameGateRel(",
+      "catalog.findByRel(name)",
+    ];
+    let prev = "";
+    let prevAt = -1;
+    for (const step of steps) {
+      const stepAt = body.indexOf(step);
+      expect(stepAt, `launchGateRefusal calls ${step}`).toBeGreaterThanOrEqual(0);
+      expect(stepAt, `launchGateRefusal calls ${step} after ${prev}`).toBeGreaterThan(prevAt);
+      prev = step;
+      prevAt = stepAt;
+    }
+    // The canonical name lookup also runs only after the real-path lookup.
+    expect(
+      body.indexOf("catalog.findByRel(nameRel)"),
+      "launchGateRefusal looks up the canonical name after realRelUnder",
+    ).toBeGreaterThan(body.indexOf("realRelUnder("));
+  });
+
+  test("every real-path helper resolves both sides and treats an escape as a miss", () => {
+    const helpers: { file: string; signature: string; unsetRootMiss: boolean }[] = [
+      {
+        file: "packages/cli/src/commands/eval.ts",
+        signature: "function evalSandboxLaunchRealRel(",
+        unsetRootMiss: true,
+      },
+      {
+        file: "packages/cli/src/commands/keepAlive.ts",
+        signature: "function keepAliveRealRel(",
+        unsetRootMiss: true,
+      },
+      {
+        file: "packages/cli/src/commands/bench.ts",
+        signature: "function benchLaunchRealRel(",
+        unsetRootMiss: true,
+      },
+      {
+        file: "packages/cli/src/commands/admit-measure.ts",
+        signature: "function admitMeasureRealRel(",
+        unsetRootMiss: true,
+      },
+      {
+        file: "packages/remote/src/router.ts",
+        signature: "function agentLaunchRealRel(",
+        unsetRootMiss: true,
+      },
+      {
+        file: "packages/remote/src/residency/coordinator.ts",
+        signature: "function profileRealRel(",
+        unsetRootMiss: true,
+      },
+      {
+        file: "packages/eval/src/matrix/launch-gate.ts",
+        signature: "function realRelUnder(",
+        unsetRootMiss: false,
+      },
+    ];
+    for (const { file, signature, unsetRootMiss } of helpers) {
+      const body = enclosingBody(readOrEmpty(join(REPO, file)), signature);
+      expect(body, `${signature} body`).not.toBe("");
+      // Symlinks resolved on both the models root and the launched path.
+      expect(body.split("realpathSync(").length - 1, `${signature} resolves both sides`).toBe(2);
+      // A real path outside the real root, or a resolution failure (dangling
+      // symlink), returns null.
+      expect(body, `${signature} escape returns null`).toMatch(/\?\s*\w+\s*:\s*null;/);
+      expect(body, `${signature} escape check`).toMatch(
+        /startsWith\(`\.\.\$\{sep\}`\)|isBeneathRoot\(/,
+      );
+      expect(body, `${signature} dangling symlink is a miss`).toMatch(/catch \{\s*return null;/);
+      if (unsetRootMiss) {
+        const unsetAt = body.search(/if \(!\w+\) return null;/);
+        expect(unsetAt, `${signature} unset root is a miss`).toBeGreaterThanOrEqual(0);
+        expect(body.indexOf("realpathSync("), `${signature} checks the root first`).toBeGreaterThan(
+          unsetAt,
+        );
+      }
+    }
+  });
 });
