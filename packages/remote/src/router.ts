@@ -83,6 +83,7 @@ import { z } from "zod";
 
 import type { CompositeApplyEvent } from "./composite/types.js";
 import type { ManagedStopProof } from "./residency/admission-authority.js";
+import type { createInferenceHoldRecovery } from "./residency/inference-hold-recovery.js";
 import type {
   CommitLaunchReadiness,
   ManagedApplyBudget,
@@ -2031,6 +2032,7 @@ export interface AgentRouterContext {
    *  pass none because they already hold the outer HTTP slot. */
   chatAdmission?: RequestAdmission;
   managedLaunchAdmission?: ManagedLaunchAdmission;
+  inferenceHoldRecovery?: ReturnType<typeof createInferenceHoldRecovery>;
   applyReservedProfile?: ApplyReservedProfile;
   ownerStopIntent?: true;
   ownerStopWait?: { timeoutMs: number; signal: AbortSignal | undefined };
@@ -4854,6 +4856,27 @@ export const router = t.router({
               refuse: (refused) => ({ stopped: false, pid: null, killed: false, refused }),
             }),
     ),
+
+  residencyResolveInferenceHold: t.procedure
+    .input(
+      z.object({
+        workload: z.string().trim().min(1),
+        reason: z.string().trim().min(1).max(500),
+        confirm: z.literal(true),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if (ctx.inferenceHoldRecovery === undefined) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: "ManagedInferenceHoldRecoveryUnavailable",
+        });
+      }
+      return await ctx.inferenceHoldRecovery.resolve({
+        workload: input.workload,
+        reason: input.reason,
+      });
+    }),
 
   // DF-05 (#278): explicit operator override of the stop fence. Unlike
   // serverStop/modelHostStop this never routes through fenceWorkloadStop: it

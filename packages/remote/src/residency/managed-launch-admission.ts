@@ -99,6 +99,14 @@ export interface ManagedLaunchAdmission {
   ownerNodeId?: string;
   readStatus?: () => ManagedAdmissionReadout;
   readNativeGenerationStatus?: () => ManagedNativeGenerationStatus | undefined;
+  inspectInferenceHoldGeneration?: (
+    workload: string,
+    recorded?: readonly GenerationRecord[],
+  ) => "unchanged" | "changed" | "gone" | undefined;
+  readInferenceEngineGeneration?: (workload: string) => GenerationRecord | undefined;
+  readManagedEndpoint?: (
+    workload: string,
+  ) => { host: string; port: number; engine: string } | undefined;
   readCalibration?: (workload: string) => ManagedCalibrationReadout | undefined;
   allowsProfileServing?: (workload: string) => boolean;
   allowsManagedServing?: (workload: string) => boolean;

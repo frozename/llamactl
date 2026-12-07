@@ -344,6 +344,27 @@ fences that workload from inference and stop. The CLI and console show the
 hold alongside its memory claim. Preserve both journals for recovery and
 verify the previous engine generation before any manual intervention.
 
+The supported resolution path is:
+
+```sh
+llamactl residency resolve-inference-hold <workload> \
+  --reason <text> --yes --node <node>
+```
+
+The owning agent performs the verification; the CLI only forwards the
+confirmed request. Resolution refuses when the engine is unreachable, when a
+llama.cpp `/slots` read is malformed or any slot is processing on the three
+consecutive reads one second apart, when the recorded engine process identity
+changed without proof that the hold's generation is gone, or when the current
+owner incarnation still has an execution in flight for the workload. On
+success the agent deletes only that workload's prior-incarnation hold rows,
+writes an audit row containing the operator reason, and clears the in-memory
+execution-group fence when no inference hold remains for that group. Rows
+written before group tracking are conservatively treated as group-unknown and
+still block the clear. The fence reason,
+workload, duration and received byte count are also visible in the managed
+`execution` section of `llamactl residency status`.
+
 The owner checks the durable memory claim before each engine dial, including
 after a request leaves the queue. A pending or uncertain claim blocks inference
 even if a restarted agent has a fresh lease registry. A discounted native
@@ -370,6 +391,21 @@ executionAdmission:
     maxPerPrincipal: 8
     maxQueueWaitMs: 45000
     starvationBoundMs: 45000
+```
+
+A group may opt in to automatic unfencing with the same slot, generation and
+in-flight verification. Automatic unfencing clears only the in-memory fence:
+it never deletes durable hold rows or writes a resolution audit row, so a
+later restart can still require the manual command. It is off by default;
+omitting `autoUnfence` keeps the manual resolution command as the only
+recovery path:
+
+```yaml
+executionAdmission:
+  - name: macbook-metal
+    autoUnfence:
+      idleReads: 3
+      intervalMs: 1000
 ```
 
 Execution groups can also set `maxCompletionTokens` and `maxContextTokens`.

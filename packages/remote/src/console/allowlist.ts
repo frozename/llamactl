@@ -261,6 +261,10 @@ const consoleResidencyStatus = z.object({
             queued: z.number().int().nonnegative(),
             oldestQueuedWaitMs: z.number().nonnegative().optional(),
             fenced: z.boolean(),
+            fenceReason: z.string().min(1).optional(),
+            fenceWorkload: residencyDisplayId.optional(),
+            fenceDurationMs: z.number().nonnegative().optional(),
+            fenceBytesReceived: z.number().nonnegative().optional(),
           }),
         )
         .nullable(),

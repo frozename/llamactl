@@ -191,6 +191,12 @@ export const ExecutionAdmissionSchema = z
       maxCompletionTokens: z.number().int().positive().max(16_777_216).optional(),
       maxContextTokens: z.number().int().positive().max(16_777_216).optional(),
       cancelDetachedLlamaCppStreams: z.boolean().optional(),
+      autoUnfence: z
+        .strictObject({
+          idleReads: z.number().int().min(1).max(16),
+          intervalMs: z.number().int().min(1).max(60_000),
+        })
+        .optional(),
     }),
   )
   .max(16)
