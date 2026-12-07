@@ -191,7 +191,11 @@ async function readKapitsaCapacity(endpoint: URL, model: string): Promise<ModelC
 // osmos-api refuses an unknown or mistyped key and requires pack and model at
 // boot (config.c), so a config it would refuse never describes the running
 // server and yields no observation, and the HTTP slots fallback applies.
+// osmos-api 934b51b9 config.c reads max_context, parallel and max_tokens only
+// as JSON integers, and json.c makes 65536.0 or 6.5536e4 a JSON_FLOAT, so an
+// integral float literal for any of them yields no observation either.
 // Part of #557
+const OSMOS_INTEGER_KEYS = new Set(["max_context", "parallel", "max_tokens"]);
 const osmosPath = z
   .string()
   .min(1)
@@ -251,7 +255,23 @@ async function readLibosmosCapacity(
       }
       const buffer = Buffer.alloc(stat.size);
       const { bytesRead } = await file.read(buffer, 0, stat.size, 0);
-      const parsed = OsmosConfig.safeParse(JSON.parse(buffer.toString("utf8", 0, bytesRead)));
+      const floatLiteralKeys: string[] = [];
+      const json: unknown = JSON.parse(
+        buffer.toString("utf8", 0, bytesRead),
+        (key: string, value: unknown, context?: { source?: string }): unknown => {
+          if (
+            typeof value === "number" &&
+            OSMOS_INTEGER_KEYS.has(key) &&
+            typeof context?.source === "string" &&
+            !/^-?(?:0|[1-9]\d*)$/.test(context.source)
+          ) {
+            floatLiteralKeys.push(key);
+          }
+          return value;
+        },
+      );
+      if (floatLiteralKeys.length > 0) return null;
+      const parsed = OsmosConfig.safeParse(json);
       return parsed.success
         ? { slots: parsed.data.parallel ?? 1, context: parsed.data.max_context }
         : null;
