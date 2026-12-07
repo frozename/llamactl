@@ -481,6 +481,59 @@ describe("install-systemd KillMode mixed engine-scope requirement warning (#806)
     );
   });
 
+  test("W6 warns when --env sets a case variant Require, which engineScopeOptIn treats as on", async () => {
+    await withInstallFixture({ cgroupProcs: "1000\n" }, async (fixture) => {
+      const code = await runMixedInstall(fixture, ["--env=LLAMACTL_ENGINE_SCOPE=Require"]);
+
+      expect(code).toBe(0);
+      const stderr = fixture.stderrChunks.join("");
+      expect(stderr).toContain(WARNING);
+      expect(stderr).toContain('LLAMACTL_ENGINE_SCOPE set to "Require" (--env)');
+      expect(stderr).toContain(REMEDY);
+    });
+  });
+
+  test("W7 warns when --env sets a padded ' require', which engineScopeOptIn treats as on", async () => {
+    await withInstallFixture({ cgroupProcs: "1000\n" }, async (fixture) => {
+      const code = await runMixedInstall(fixture, ["--env=LLAMACTL_ENGINE_SCOPE= require"]);
+
+      expect(code).toBe(0);
+      const stderr = fixture.stderrChunks.join("");
+      expect(stderr).toContain(WARNING);
+      expect(stderr).toContain('LLAMACTL_ENGINE_SCOPE set to " require" (--env)');
+      expect(stderr).toContain(REMEDY);
+    });
+  });
+
+  test("W8 names both paths when a drop-in EnvironmentFile resolves scopes to on", async () => {
+    await withInstallFixture(
+      {
+        cgroupProcs: "1000\n",
+        dropIns: [
+          {
+            name: "20-scope-file.conf",
+            content: (tmp: string): string => {
+              const envFile = join(tmp, "scope.env");
+              writeFileSync(envFile, "LLAMACTL_ENGINE_SCOPE=on\n");
+              return `[Service]\nEnvironmentFile=${envFile}\n`;
+            },
+          },
+        ],
+      },
+      async (fixture) => {
+        const code = await runMixedInstall(fixture);
+
+        expect(code).toBe(0);
+        const stderr = fixture.stderrChunks.join("");
+        expect(stderr).toContain(WARNING);
+        expect(stderr).toContain(
+          `LLAMACTL_ENGINE_SCOPE set to "on" (EnvironmentFile ${join(fixture.tmp, "scope.env")} ` +
+            `from drop-in ${dropInPath(fixture.tmp, "20-scope-file.conf")})`,
+        );
+      },
+    );
+  });
+
   test("W5 warns during dry-run without spawning when no scope is set", async () => {
     await withInstallFixture({ cgroupProcs: "1000\n" }, async (fixture) => {
       const code = await runAgentInstallSystemd(

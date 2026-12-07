@@ -963,8 +963,8 @@ function checkInstallGuard(
   }
   if (parsed.dryRun) {
     warnEngineScopeNotRequired(deps, parsed, envResult.scope);
+    return { exitCode: null, unitLoaded: false };
   }
-  if (parsed.dryRun) return { exitCode: null, unitLoaded: false };
   const guard = checkKillModeCgroup(deps, parsed, targets);
   if (guard.problem !== null) {
     deps.stderr(`agent install-systemd: ${guard.problem}\n`);
