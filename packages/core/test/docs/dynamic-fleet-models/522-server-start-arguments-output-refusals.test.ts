@@ -33,6 +33,7 @@ const SENTENCES = [
   "is ignored without a message",
   "`--timeout 30` refuses as `Unknown flag: --timeout`",
   "`server start: --name requires a value`",
+  "The exception is a global flag: `extractGlobalFlags` has already removed `--node`, `-n`, `--context` or `--cluster-config` together with its value, so `server start r --name --node x` prints `server start: --name requires a value`.",
   "`Unknown flag: <flag>`",
   "`server start: extra args cannot carry <flag>; llama-server takes its model from <target> (<value>), the rel the #517 exclusive residency-group gate checks`",
   "so `--hf_repo=x` is reported as `--hf-repo`",
@@ -57,7 +58,21 @@ const SENTENCES = [
   "`server failed to start`",
   "`preDispatchRefusal`",
   "The command exits 0 when `ok` is true and 1 otherwise, in both forms.",
+  "and `qualificationStage` when the start succeeded for an experimental or degraded rel.",
 ] as const;
+
+// The nine model-source flags the section lists, in source order.
+const DOCUMENTED_MODEL_SOURCE_FLAGS = [
+  "-m",
+  "--model",
+  "-mu",
+  "--model-url",
+  "-hf",
+  "-hfr",
+  "--hf-repo",
+  "-dr",
+  "--docker-repo",
+];
 
 const CITED = [
   "packages/cli/src/commands/_model-source-flags.ts",
@@ -99,8 +114,20 @@ const SERVER_NEEDLES = [
   '" (adopted)"',
   '" (retried)"',
   'result.error ?? "server failed to start"',
+  'result.ok && startTargetKind(parsed.target) === "rel"',
+  "JSON.stringify({ ...result, ...flag }, null, 2)",
   "return result.ok ? 0 : 1;",
 ] as const;
+
+// Net `{` minus `}` count of `text`; template `${...}` pairs cancel out.
+function braceDepth(text: string): number {
+  let depth = 0;
+  for (const ch of text) {
+    if (ch === "{") depth++;
+    else if (ch === "}") depth--;
+  }
+  return depth;
+}
 
 function expectNeedles(body: string, needles: readonly string[]): void {
   for (const needle of needles) {
@@ -135,14 +162,39 @@ describe("#522 arguments, output and refusals of server start", () => {
       "return `imperative-${String(Date.now())}`;",
       "const known = opts?.synthesizeIfEmpty ? [] : names;",
       "if (explicit) return explicit;",
+      'throw new Error(`multiple workloads live (${live.join(", ")}); pass --name <workload>`);',
+      '`multiple workloads on this node (${known.join(", ")}); pass --name <workload>`,',
     ]);
-    expectNeedles(flagsSrc, ['"--hf-repo"', '"--docker-repo"', 'replaceAll("_", "-")']);
+    // A single live workload wins over a single known one.
+    const pick = enclosingBody(resolveSrc, "function pickByPrecedence(");
+    expect(pick, "pickByPrecedence body").not.toBe("");
+    const liveAt = pick.indexOf("if (live.length === 1)");
+    const knownAt = pick.indexOf("if (known.length === 1)");
+    expect(liveAt, "single live check").toBeGreaterThanOrEqual(0);
+    expect(knownAt, "single known check").toBeGreaterThan(liveAt);
+
+    expectNeedles(flagsSrc, ['replaceAll("_", "-")']);
+    const flagList = /export const MODEL_SOURCE_FLAGS: readonly string\[\] = \[([^\]]*)\];/.exec(
+      flagsSrc,
+    );
+    expect(flagList, "MODEL_SOURCE_FLAGS literal").not.toBeNull();
+    const listed = [...(flagList?.[1] ?? "").matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    expect(listed).toEqual(DOCUMENTED_MODEL_SOURCE_FLAGS);
     expectNeedles(dispatcherSrc, [
       "export function extractGlobalFlags",
       '"-n": "nodeName"',
       '"--cluster-config": "configPath"',
       "if (value === undefined) throw new Error(`${key} requires a value`);",
+      'if (arg === "--") {',
+      "rest.push(...argv.slice(i));",
     ]);
+    // The `--` stop comes before any global-flag parsing in the scan loop.
+    const extract = enclosingBody(dispatcherSrc, "export function extractGlobalFlags(");
+    expect(extract, "extractGlobalFlags body").not.toBe("");
+    const stopAt = extract.indexOf('if (arg === "--") {');
+    const consumeAt = extract.indexOf("consumeGlobalFlag(");
+    expect(stopAt, "-- stop").toBeGreaterThanOrEqual(0);
+    expect(consumeAt).toBeGreaterThan(stopAt);
     expectNeedles(binSrc, [
       "const { globals, rest } = extractGlobalFlags(process.argv.slice(2));",
       "const code = await main(parsedArgv);",
@@ -180,9 +232,15 @@ describe("#522 arguments, output and refusals of server start", () => {
     expect(resolveAt).toBeGreaterThan(flagAt);
     expect(saveAt).toBeGreaterThan(resolveAt);
     expect(callAt).toBeGreaterThan(saveAt);
-    expect(body.slice(Math.max(0, saveAt - 120), saveAt), "no try around the save").not.toContain(
-      "try {",
-    );
+    // The save follows the close of the resolveWorkloadName try's catch
+    // block and sits at the function's top level, inside no other try.
+    const catchAt = body.indexOf("} catch (err) {", resolveAt);
+    expect(catchAt, "resolveWorkloadName catch").toBeGreaterThan(resolveAt);
+    const catchCloseAt = body.indexOf("\n  }\n", catchAt);
+    expect(catchCloseAt, "catch block close").toBeGreaterThan(catchAt);
+    expect(catchCloseAt).toBeLessThan(saveAt);
+    expect(body.slice(catchCloseAt, saveAt), "no try between catch and save").not.toContain("try");
+    expect(braceDepth(body.slice(0, saveAt)), "save at runStart top level").toBe(1);
   });
 
   test("S4: every package path cited by the section exists and matches the pinned set", () => {
