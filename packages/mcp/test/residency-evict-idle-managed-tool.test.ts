@@ -14,6 +14,7 @@ import {
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { expect, test } from "bun:test";
+import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -23,6 +24,7 @@ import { buildMcpServer } from "../src/server.js";
 const TOOL = "llamactl.residency.evictIdle";
 const NODE = "managed-evict-owner";
 const ALIAS = "managed-evict-alias";
+const HANGING = "managed-evict-hanging-owner";
 const WORKLOAD = "managed-reads-model";
 const OPERATOR = "fixture-owner-operator";
 const TEST_TIMEOUT_MS = 30_000;
@@ -88,11 +90,52 @@ function resultOf(result: Awaited<ReturnType<Client["callTool"]>>): unknown {
   return JSON.parse(first.text) as unknown;
 }
 
+type HangingOwner = {
+  /** Resolves when the hanging owner has received a residencyEvictIdle request. */
+  received: Promise<void>;
+  /** Resolves when that request's connection is closed by the caller. */
+  closed: Promise<void>;
+};
+
 type OwnerFixture = {
   client: Client;
   seen: string[];
   cfg: ReturnType<typeof configSchema.freshConfig>;
+  hanging: HangingOwner;
 };
+
+// A pinned HTTPS owner that accepts residencyEvictIdle and never answers, so
+// the only way the request ends is the caller aborting it.
+async function startHangingOwner(
+  certPem: string,
+  keyPem: string,
+): Promise<{ server: HttpsServer; url: string; hanging: HangingOwner }> {
+  let onReceived: () => void = () => undefined;
+  let onClosed: () => void = () => undefined;
+  const received = new Promise<void>((resolve) => {
+    onReceived = resolve;
+  });
+  const closed = new Promise<void>((resolve) => {
+    onClosed = resolve;
+  });
+  const server = createHttpsServer({ cert: certPem, key: keyPem }, (request, response) => {
+    if (!(request.url ?? "").startsWith("/trpc/residencyEvictIdle")) {
+      response.statusCode = 404;
+      response.end();
+      return;
+    }
+    response.on("close", onClosed);
+    onReceived();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (address === null || typeof address === "string") throw new Error("no hanging owner port");
+  return {
+    server,
+    url: `https://127.0.0.1:${String(address.port)}`,
+    hanging: { received, closed },
+  };
+}
 
 async function withOwnerFixture(run: (fixture: OwnerFixture) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "llamactl-managed-evict-idle-"));
@@ -101,6 +144,7 @@ async function withOwnerFixture(run: (fixture: OwnerFixture) => Promise<void>): 
   const server = buildMcpServer();
   const client = new Client({ name: "managed-evict-idle-fixture", version: "1" });
   let owner: Awaited<ReturnType<typeof startManagedAgentServer>> | undefined;
+  let hangingServer: HttpsServer | undefined;
   try {
     const cert = await tls.generateSelfSignedCert({ dir, commonName: "127.0.0.1" });
     owner = await startManagedAgentServer(
@@ -127,6 +171,8 @@ async function withOwnerFixture(run: (fixture: OwnerFixture) => Promise<void>): 
         }),
       },
     );
+    const hangingOwner = await startHangingOwner(cert.certPem, cert.keyPem);
+    hangingServer = hangingOwner.server;
     const cfg = configSchema.freshConfig();
     const cluster = cfg.clusters.at(0);
     const user = cfg.users.at(0);
@@ -142,17 +188,33 @@ async function withOwnerFixture(run: (fixture: OwnerFixture) => Promise<void>): 
         tunnelPreferred: false,
       },
       { name: ALIAS, endpoint: configSchema.LOCAL_NODE_ENDPOINT },
+      {
+        name: HANGING,
+        endpoint: hangingOwner.url,
+        certificate: cert.certPem,
+        certificateFingerprint: cert.fingerprint,
+        tunnelPreferred: false,
+      },
     );
     config.saveConfig(cfg);
 
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await server.connect(serverTransport);
     await client.connect(clientTransport);
-    await run({ client, seen, cfg });
+    await run({ client, seen, cfg, hanging: hangingOwner.hanging });
   } finally {
     await client.close();
     await server.close();
     await owner?.stop();
+    if (hangingServer !== undefined) {
+      const closing = hangingServer;
+      closing.closeAllConnections();
+      await new Promise<void>((resolve) => {
+        closing.close(() => {
+          resolve();
+        });
+      });
+    }
     restore();
     rmSync(dir, { recursive: true, force: true });
   }
@@ -267,6 +329,37 @@ test(
       expect(typeof payload.detail).toBe("string");
       expect((payload.detail as string).length).toBeGreaterThan(0);
       expect(sawResidencyProcedure(seen, "residencyEvictIdle")).toBe(false);
+    });
+  },
+  TEST_TIMEOUT_MS,
+);
+
+test(
+  "ME5 abort: cancelling the managed preview aborts the owner request",
+  async () => {
+    await withOwnerFixture(async ({ client, hanging }) => {
+      const controller = new AbortController();
+      const call = client.callTool(
+        { name: TOOL, arguments: { node: HANGING, managed: true } },
+        undefined,
+        { signal: controller.signal },
+      );
+      const settled = call.then(
+        () => "resolved",
+        () => "rejected",
+      );
+      await hanging.received;
+      controller.abort();
+      expect(await settled).toBe("rejected");
+      const outcome = await Promise.race([
+        hanging.closed.then(() => "owner-request-aborted"),
+        new Promise<string>((resolve) => {
+          setTimeout(() => {
+            resolve("owner-request-still-open");
+          }, 3_000);
+        }),
+      ]);
+      expect(outcome).toBe("owner-request-aborted");
     });
   },
   TEST_TIMEOUT_MS,
