@@ -14,6 +14,7 @@ import type { WorkerManifest } from "../../modules/workloads/workers-panel";
 import type { ConsoleRoute } from "../router";
 import type {
   ConsoleWorkloadRow,
+  ResidencyQueryOutcome,
   WorkloadLocationResult,
   WorkloadResidencyStatus,
 } from "../workloads-scope";
@@ -27,6 +28,7 @@ import {
   residencyForNode,
   residencyOperationLine,
   residencyStoreNotice,
+  residencyUnavailableNotice,
   workloadCardKey,
   workloadEngineModeOf,
   workloadLocation,
@@ -176,6 +178,39 @@ function OtherNodesFooter({
   );
 }
 
+function residencyOutcomeOf(query: {
+  isError: boolean;
+  isSuccess: boolean;
+  data: WorkloadResidencyStatus | null | undefined;
+}): ResidencyQueryOutcome {
+  if (query.isError) return { kind: "error" };
+  if (query.isSuccess) return { kind: "success", data: query.data };
+  return { kind: "pending" };
+}
+
+function ResidencyNotices({
+  storeNotice,
+  unavailableNotice,
+}: {
+  storeNotice: string | null;
+  unavailableNotice: string | null;
+}): React.JSX.Element {
+  return (
+    <>
+      {storeNotice !== null ? (
+        <p className="console-caption" data-testid="console-residency-store-notice">
+          {storeNotice}
+        </p>
+      ) : null}
+      {unavailableNotice !== null ? (
+        <p className="console-caption" data-testid="console-residency-unavailable-notice">
+          {unavailableNotice}
+        </p>
+      ) : null}
+    </>
+  );
+}
+
 export function WorkloadsView({
   route,
   onSuccessToast,
@@ -201,6 +236,7 @@ export function WorkloadsView({
   const store = residency?.store;
   const operations = store?.present === true && "nonterminal" in store ? store.nonterminal : [];
   const storeNotice = residencyStoreNotice(store);
+  const unavailableNotice = residencyUnavailableNotice(residencyOutcomeOf(residencyQuery), tabNode);
   const rows = normaliseRows(listQuery.data);
   const scope = workloadsForTab(rows, tabNode);
   const workload = route.workload;
@@ -258,11 +294,7 @@ export function WorkloadsView({
         {residency?.managed === undefined ? null : (
           <ManagedResidencyOverview managed={residency.managed} />
         )}
-        {storeNotice !== null ? (
-          <p className="console-caption" data-testid="console-residency-store-notice">
-            {storeNotice}
-          </p>
-        ) : null}
+        <ResidencyNotices storeNotice={storeNotice} unavailableNotice={unavailableNotice} />
         {operations.length > 0 ? (
           <ul className="console-caption" aria-label="Active residency operations">
             {operations.map((operation) => (

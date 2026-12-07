@@ -546,7 +546,13 @@ async function executeReadTool(
     case RESIDENCY_CALIBRATION_KEY_TOOL:
       return await caller.residencyCalibrationKey(residencyCalibrationKeyInput.parse(args));
     case "llamactl.residency.status":
-      return await caller.residencyStatus({ node: requireString(args, "node") });
+      // #284 (DF-11): includeGenerations is forwarded only when it is literally true,
+      // matching the CLI --include-generations flag. The router returns generations only
+      // for a node the serving owner owns, and the read never takes a lease or wakes a model.
+      return await caller.residencyStatus({
+        node: requireString(args, "node"),
+        ...(args["includeGenerations"] === true ? { includeGenerations: true } : {}),
+      });
     case "llamactl.residency.evictIdle":
       // Supplying targets would turn the preview into an eviction.
       return await caller.residencyEvictIdle({ node: requireString(args, "node") });

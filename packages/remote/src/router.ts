@@ -218,6 +218,7 @@ import {
   estimateWorkloadMemoryGiB,
 } from "./workload/admission.js";
 import * as workloadApplyMod from "./workload/apply.js";
+import { readBoundedJson, readBoundedTextPrefix } from "./workload/bounded-json.js";
 import { CompositeOwnershipSchema } from "./workload/gateway-catalog/schema.js";
 import { inferenceObservations } from "./workload/inference-observations.js";
 import { liveLockHolder } from "./workload/lock.js";
@@ -241,6 +242,11 @@ import {
   type ModelRunStatus,
 } from "./workload/schema.js";
 import * as workloadStoreMod from "./workload/store.js";
+
+// #367: probe and models bodies are released and capped so the control
+// process never buffers an unbounded peer reply.
+const NODE_FACTS_MAX_BODY_BYTES = 1024 * 1024;
+const NODE_MODELS_MAX_BODY_BYTES = 8 * 1024 * 1024;
 
 // #216: when a local ModelHost is applied through the router and a live
 // controller holds the workloads dir, validate + persist the manifest and
@@ -2081,11 +2087,17 @@ async function probeNodeFacts(opts: {
   );
   if (!res.ok) {
     throw new Error(
-      `probe HTTP ${String(res.status)}: ${(await res.text().catch(() => "")).slice(0, 200)}`,
+      `probe HTTP ${String(res.status)}: ${(await readBoundedTextPrefix(res, 4096)).slice(0, 200)}`,
     );
   }
   // tRPC v11 GET-procedure responses wrap the payload as { result: { data: ... } }.
-  const body = (await res.json()) as { result?: { data?: nodeFactsMod.NodeFacts } };
+  const read = await readBoundedJson(res, NODE_FACTS_MAX_BODY_BYTES);
+  if (!read.ok) {
+    throw new Error(
+      `probe response unreadable: over ${String(NODE_FACTS_MAX_BODY_BYTES)} bytes or not JSON`,
+    );
+  }
+  const body = read.value as { result?: { data?: nodeFactsMod.NodeFacts } };
   if (!body.result?.data) {
     throw new Error("probe response missing result.data");
   }
@@ -3423,12 +3435,20 @@ export const router = t.router({
         },
       );
       if (!r.ok) {
+        await r.body?.cancel().catch(() => undefined);
         throw new TRPCError({
           code: "INTERNAL_SERVER_ERROR",
           message: `remote /v1/models ${String(r.status)}`,
         });
       }
-      return { node: input.name, kind, ...projectModelsBody(await r.json(), includeDeclared) };
+      const read = await readBoundedJson(r, NODE_MODELS_MAX_BODY_BYTES);
+      if (!read.ok) {
+        throw new TRPCError({
+          code: "INTERNAL_SERVER_ERROR",
+          message: `remote /v1/models body unreadable: over ${String(NODE_MODELS_MAX_BODY_BYTES)} bytes or not JSON`,
+        });
+      }
+      return { node: input.name, kind, ...projectModelsBody(read.value, includeDeclared) };
     }),
 
   /**
