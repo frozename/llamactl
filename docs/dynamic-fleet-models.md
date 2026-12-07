@@ -866,6 +866,99 @@ logs only this lifecycle line, with no profile-switch line. Its
 `recordFailures` counts lifecycle rows only; the profile-switch line's
 `recordFailures` counts operation rows only.
 
+### Arguments, output and refusals of keep-alive start and stop
+
+Part of #522. The operator forms are `llamactl keep-alive start <target> [--json]`
+and `llamactl keep-alive stop [--name <workload>] [--grace=<s>] [--json]`; the
+argument parsing and dispatch described here live in
+`packages/cli/src/commands/keepAlive.ts`. Bare `llamactl keep-alive` prints the
+usage on stdout and exits 1. `help`, `-h` and `--help` print it on stdout and exit 0. Any
+unrecognized subcommand prints `Unknown keep-alive subcommand: <subcommand>`, a blank
+line and the usage on stderr, and exits 1. `worker` is only the internal entry
+point that `start` spawns. `status` is documented elsewhere (#1463).
+
+Start arguments (`parseJsonPositionalArgs`) are scanned left to right. `--json` selects JSON output.
+`-h`/`--help` prints the usage on stdout and exits 0. Any other `--` argument
+prints `Unknown flag: <arg>` on stderr, with no `keep-alive` prefix, and exits
+1; because scanning stops there, an earlier unknown flag wins over a later
+`--help`. The first positional is the target, `<target>` defaults to `current`,
+and later positionals are ignored.
+
+A local start (`runStart`) first uses `duplicateStartRefusal` to read the supervisor
+PID record. A live record refuses with
+`keep-alive already running (pid=<pid>)`; a record whose identity cannot be
+verified refuses with
+`pid identity unknown for recorded keep-alive pid <pid> — refusing to start a duplicate`,
+or with `keep-alive PID record is unreadable — refusing to start a duplicate`
+when the pid itself is unreadable. A dead or reused pid lets the start proceed.
+These refusals print on stderr and exit 1. Under `--json` they print
+`{ "error": ..., "pid": ... }` on stdout, with no `ok` key.
+
+Next the read-only exclusive-group gate runs on the target resolved by
+`resolveTarget`. An unresolvable target skips the gate and spawns, and the
+worker later records the failure. A refusal prints `keep-alive start: <refusal>`
+on stderr and exits 1, for example
+`keep-alive start: residency lifecycle refused <id> downloaded -> loading: ExclusiveGroupOccupied: exclusive group <group> is held by <member> in state <state>`.
+The in-flight profile-switch and store-unavailable forms from item 4 of the
+enforcement list may also appear. Under `--json` it prints
+`{ "ok": false, "pid": null, "error": "keep-alive start: <refusal>" }` on
+stdout. If the CLI's own entry path is unknown, it prints
+`Cannot determine bin path for supervisor` and exits 1. Otherwise a detached
+worker is spawned, and the CLI waits up to 2 s for its pid file. Success prints
+`keep-alive started pid=<pid> target=<target> log=<log>` and exits 0, or under
+`--json` `{ ok, pid, target, log }`. No pid within 2 s prints
+`keep-alive supervisor did not register a PID within 2s` and exits 1 (under
+`--json`, `ok: false` and `pid: null`).
+
+With a non-local `--node`, start (`runStartRemote`) calls the agent's `keepAliveStart` procedure in
+`packages/remote/src/router.ts`. Success prints
+`keep-alive started pid=<pid> target=<target> (remote)`. A refused reply prints
+the agent's error text bare on stderr, or `keep-alive failed to start` when the
+reply has none, and exits 1. `--json` prints the agent reply as is, and the exit
+code follows its `ok`. A failed call prints
+`keep-alive start: remote call to '<node>' failed: <message>` and exits 1.
+
+Stop arguments (`applyStopArg` and `applyStopNameFlag`) accept `--json`; they also accept `--grace=<s>` only in that `=` form, so
+`--grace 5` is refused as `Unknown flag: --grace`. The value goes through
+`Number.parseInt`. A value above 60 refuses with
+`keep-alive stop: --grace must be between 1 and 60` (`MAX_GRACE_SECONDS`). A
+non-positive or non-numeric value is silently ignored and keeps the default of 10. `--name <workload>` or `--name=<workload>` names the workload, and a missing
+or empty value refuses with `keep-alive stop: --name requires a value`. `--name`
+takes the next token even when it starts with `--`. `-h`/`--help` prints the
+usage on stdout and exits 0. Other `--` flags print `Unknown flag: <arg>` and exit 1, and
+bare positionals are silently ignored.
+
+The workload name resolution lives in
+`packages/cli/src/commands/_workload-resolve.ts`. An explicit `--name` wins.
+Locally, a single live workload is picked, then a single known one. Otherwise
+the command refuses with
+`keep-alive stop: no live workloads; pass --name <workload>`, or with the
+`multiple workloads live (...)` or `multiple workloads on this node (...)`
+forms. With a non-local `--node` it resolves from this machine's manifest store,
+scoped to that node's `spec.node`; when none is assigned it refuses with
+`keep-alive stop: no workloads assigned to node <node>; pass --name <workload>`.
+Each refusal carries the `keep-alive stop: ` prefix and exits 1.
+
+Local and remote stops alike (`executeStop`) go through the agent's `keepAliveStop` procedure,
+in-process for a local node (#520), and `stopKeepAlive` in
+`packages/core/src/keepAlive.ts` does the stop. A failed call prints
+`keep-alive stop: call to 'local' failed: <message>` on local dispatch, or
+`keep-alive stop: remote call to '<node>' failed: <message>`, and exits 1. A
+node stop-fence refusal prints
+`keep-alive stop: node <node> refused to stop <workload> (<reason>: <ids>); nothing was stopped`,
+dropping the `: <ids>` part when the list is empty, where `<reason>` is
+`LeasesActive`, `DrainInProgress`, `SessionsActive` or `SessionsUnknown`; it
+exits 1. An unconfirmed stop prints
+`keep-alive stop: node <node> could not confirm that <workload> stopped` and
+exits 1. Success prints `stopped pid=<pid|none>`, with ` (SIGTERM)` appended
+when the supervisor was signalled, and exits 0. `--json` prints the result
+object and exits 1 when it is refused or `stopped` is false. The stop never
+releases sessions; use `residency release-session` or `force-unload` as
+described under [dynamic-residency.md](dynamic-residency.md#session-affinity).
+The exclusive-group refusal above is item 4 of the enforcement list, and the
+worker records its own lifecycle row as described just above in the residency
+lifecycle states.
+
 ## Qualification and promotion
 
 The five qualification stages: `experimental`, `candidate`,
