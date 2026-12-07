@@ -65,7 +65,14 @@ describe("#517 launch-gate catalog spelling order", () => {
     const matrixLaunchGateSrc = readOrEmpty(join(REPO, "packages/eval/src/matrix/launch-gate.ts"));
     expectPins(matrixLaunchGateSrc, "matrix launch-gate.ts helpers", ["function realRelUnder("]);
 
-    const orderingCases = [
+    // `lexicalCall` (default `catalog.findByRel(`) names the first lexical
+    // catalog lookup; `realRelCall` must come after it.
+    const orderingCases: {
+      body: string;
+      label: string;
+      lexicalCall?: string;
+      realRelCall: string;
+    }[] = [
       {
         body: enclosingBody(evalSrc, "function evalSandboxLaunchCatalogRel("),
         label: "evalSandboxLaunchCatalogRel",
@@ -86,16 +93,48 @@ describe("#517 launch-gate catalog spelling order", () => {
         label: "catalogResidencyGroupOf",
         realRelCall: "profileRealRel(",
       },
+      {
+        body: enclosingBody(routerSrc, "function keepAliveStartRefusal("),
+        label: "keepAliveStartRefusal",
+        realRelCall: "agentLaunchRealRel(",
+      },
+      {
+        body: enclosingBody(routerSrc, "function benchLaunchRefusal("),
+        label: "router benchLaunchRefusal",
+        realRelCall: "agentLaunchRealRel(",
+      },
+      {
+        body: enclosingBody(admitMeasureSrc, "function resolveResidencyGroup("),
+        label: "resolveResidencyGroup",
+        lexicalCall: "catalog.findByRel(candidate)",
+        realRelCall: "catalog.findByRel(realRel)",
+      },
+      {
+        body: enclosingBody(matrixLaunchGateSrc, "export function launchGateRefusal("),
+        label: "launchGateRefusal",
+        lexicalCall: "catalog.findByRel(rel)",
+        realRelCall: "realRelUnder(",
+      },
     ];
 
-    for (const { body, label, realRelCall } of orderingCases) {
+    for (const { body, label, lexicalCall = "catalog.findByRel(", realRelCall } of orderingCases) {
       expect(body, `${label} body`).not.toBe("");
       const firstFindByRelAt = body.indexOf("catalog.findByRel(");
+      const lexicalAt = body.indexOf(lexicalCall);
       const realRelAt = body.indexOf(realRelCall);
       expect(firstFindByRelAt, `${label} calls catalog.findByRel`).toBeGreaterThanOrEqual(0);
-      expect(realRelAt, `${label} calls ${realRelCall}`).toBeGreaterThanOrEqual(0);
-      expect(realRelAt, `${label} checks lexical spellings first`).toBeGreaterThan(
+      expect(lexicalAt, `${label} calls ${lexicalCall}`).toBeGreaterThanOrEqual(0);
+      expect(lexicalAt, `${label} looks up ${lexicalCall} before any other spelling`).toBe(
         firstFindByRelAt,
+      );
+      expect(realRelAt, `${label} calls ${realRelCall}`).toBeGreaterThanOrEqual(0);
+      expect(realRelAt, `${label} checks lexical spellings first`).toBeGreaterThan(lexicalAt);
+      // The first lexical spelling with a catalog row decides even when that
+      // row has no residencyGroup: no lexical-loop early-return condition may
+      // test residencyGroup.
+      const lexicalSegment = body.slice(lexicalAt, realRelAt);
+      expect(lexicalSegment, `${label} lexical early return ignores residencyGroup`).not.toMatch(
+        /\bif \([^)]*residencyGroup/,
       );
     }
   });
