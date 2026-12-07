@@ -348,6 +348,67 @@ test("R2: candidate file alias falls back to the realpath catalog group", async 
   }
 }, 60_000);
 
+test("R2b: a padded realpath catalog group is trimmed before matching", async () => {
+  const arms = armTemplates();
+  const root = newRoot();
+  try {
+    const ctx = await setupRoot(root, arms);
+    const relB = firstHostedRel(arms.b);
+    const aliasRel = directoryAlias(ctx.modelsDir, relB, "alias-dir");
+
+    const resultA = await startHost(ctx, arms.a, ctx.portA);
+    expect(resultA.ok).toBe(true);
+    recordPid(resultA);
+
+    const resultB = await startHost(ctx, arms.b, ctx.portB, {
+      residencyGroup: null,
+      rel: aliasRel,
+      catalogGroupOf: (rel) => (rel === relB ? ` ${GROUP} ` : undefined),
+    });
+    recordPid(resultB);
+
+    expectRunningRefusal(resultB, ctx.workloadsDir);
+  } finally {
+    await stopBoth(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("R2c: a blank realpath catalog group is no group", async () => {
+  const arms = armTemplates();
+  const root = newRoot();
+  try {
+    const ctx = await setupRoot(root, arms);
+    const relA = firstHostedRel(arms.a);
+    const relB = firstHostedRel(arms.b);
+    const aliasRelA = directoryAlias(ctx.modelsDir, relA, "alias-dir-a");
+    const aliasRelB = directoryAlias(ctx.modelsDir, relB, "alias-dir-b");
+    const blankForReal: CatalogGroupOf = (rel) =>
+      rel === relA || rel === relB ? "   " : undefined;
+
+    const resultA = await startHost(ctx, arms.a, ctx.portA, {
+      residencyGroup: null,
+      rel: aliasRelA,
+      catalogGroupOf: blankForReal,
+    });
+    expect(resultA.ok).toBe(true);
+    recordPid(resultA);
+
+    const resultB = await startHost(ctx, arms.b, ctx.portB, {
+      residencyGroup: null,
+      rel: aliasRelB,
+      catalogGroupOf: blankForReal,
+    });
+    recordPid(resultB);
+
+    expect(resultB.ok).toBe(true);
+    expect(residencyConflict(resultB)).toBeUndefined();
+  } finally {
+    await stopBoth(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
 test("R3: realpath fallback runs after canonical and raw lookups miss", async () => {
   const arms = armTemplates();
   const root = newRoot();
