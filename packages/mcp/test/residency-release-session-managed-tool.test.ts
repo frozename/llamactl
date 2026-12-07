@@ -187,7 +187,7 @@ test(
 test(
   "MR2: managed dry-run previews on the owner without releasing the binding",
   async () => {
-    await withOwnerFixture(async ({ client, seen, reg }) => {
+    await withOwnerFixture(async ({ client, seen, reg, auditDir }) => {
       bindIdle(reg);
       seen.length = 0;
 
@@ -214,6 +214,11 @@ test(
       expect(previewHits).toBeGreaterThanOrEqual(1);
       expect(wetHits).toBe(0);
       expect(reg.activeSessions(WORKLOAD)).toEqual(["s-1"]);
+
+      const rows = auditLines(auditDir).filter((row) => row["tool"] === TOOL);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.["dryRun"]).toBe(true);
+      expect(rows[0]?.["input"]).toMatchObject({ dryRun: true, managed: true, node: NODE });
     });
   },
   TEST_TIMEOUT_MS,
@@ -435,6 +440,44 @@ test(
         reason: "SessionInFlight",
         sessionId: "s-1",
       });
+      expect(reg.activeSessions(WORKLOAD)).toEqual(["s-1"]);
+    });
+  },
+  TEST_TIMEOUT_MS,
+);
+
+test(
+  "MR10: managed confirm forwards force so the owner releases an in-flight binding",
+  async () => {
+    await withOwnerFixture(async ({ client, reg }) => {
+      reg.acquire("s-1", WORKLOAD);
+
+      const result = await client.callTool({
+        name: TOOL,
+        arguments: { sessionId: "s-1", confirm: true, force: true, managed: true, node: NODE },
+      });
+
+      expect(result.isError).not.toBe(true);
+      expect(resultOf(result)).toMatchObject({ ok: true, sessionId: "s-1" });
+      expect(reg.activeSessions(WORKLOAD)).toEqual([]);
+    });
+  },
+  TEST_TIMEOUT_MS,
+);
+
+test(
+  "MR11: managed dry-run forwards force so the owner previews an in-flight binding",
+  async () => {
+    await withOwnerFixture(async ({ client, reg }) => {
+      reg.acquire("s-1", WORKLOAD);
+
+      const result = await client.callTool({
+        name: TOOL,
+        arguments: { sessionId: "s-1", dryRun: true, force: true, managed: true, node: NODE },
+      });
+
+      expect(result.isError).not.toBe(true);
+      expect(resultOf(result)).toMatchObject({ ok: true, dryRun: true, sessionId: "s-1" });
       expect(reg.activeSessions(WORKLOAD)).toEqual(["s-1"]);
     });
   },
