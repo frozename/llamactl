@@ -1633,10 +1633,10 @@ qualification pin/applied overrides, `catalogQualificationStages`) is `experimen
 `degraded`, a fourth line `qualification=<stage>` follows. The stage is read from the catalog
 and overrides file of the machine running the CLI, even with `--node`, and it is a signal
 only: an experimental rel is served only on an exact model pin, and a degraded one is ranked
-behind healthy routes. `--json` prints the whole result plus `qualificationStage` when that
-flag applies, which carries those four
+behind healthy routes. `--json` prints the whole result instead. The result carries those four
 timings plus the JSON keys `mmproj` and `image`, so the projector and the image the run
-actually used are readable without re-deriving them.
+actually used are readable without re-deriving them. When the stage is `experimental` or
+`degraded`, the JSON also gains `qualificationStage`.
 
 `writeBenchVision` (`packages/core/src/bench/runner.ts`) upserts one row into
 `bench-vision.tsv` under `$LOCAL_AI_RUNTIME_DIR` (`benchVisionFile`,

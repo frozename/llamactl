@@ -306,18 +306,14 @@ function qualificationFlag(stage: string | undefined): string | null {
 }
 
 /**
- * The saved-rel stage read for the bench preset and vision reports (#518). A
- * broken catalog or overrides file must never turn a saved bench into exit 1,
- * so any throw degrades to no flag.
+ * The saved-rel stage read for the bench preset and vision reports (#518),
+ * read unwrapped like `bench current`: the catalog and overrides readers
+ * already swallow unreadable or malformed files.
  */
 function savedRelQualification(rel: string): string | null {
-  try {
-    return qualificationFlag(
-      workloadRuntime.catalogQualificationStages(envMod.resolveEnv()).get(rel),
-    );
-  } catch {
-    return null;
-  }
+  return qualificationFlag(
+    workloadRuntime.catalogQualificationStages(envMod.resolveEnv()).get(rel),
+  );
 }
 
 export function qualificationSuffix(row: bench.BenchCompareRow): string {
