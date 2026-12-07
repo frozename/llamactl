@@ -215,6 +215,43 @@ describe("llamactl.composite.list workload qualification stages", () => {
     expect(beta !== undefined && "workloadQualificationStages" in beta).toBe(false);
   });
 
+  test("R6: flags every flagged composite, not just the first listed", async () => {
+    writeQualificationRows([qualificationLine("acme/deg.gguf", "degraded")]);
+    storeComposite("alpha", compositeYaml("alpha", [{ node: "gpu1", value: EXP_REL }]));
+    storeComposite("beta", compositeYaml("beta", [{ node: "gpu2", value: "acme/deg.gguf" }]));
+
+    const parsed = await listComposites();
+
+    expect(parsed.count).toBe(2);
+    expect(parsed.composites.map((composite) => compositeName(composite))).toEqual([
+      "alpha",
+      "beta",
+    ]);
+    expect(parsed.composites[0]?.["workloadQualificationStages"]).toEqual([
+      { name: "gpu1", rel: EXP_REL, qualificationStage: "experimental" },
+    ]);
+    expect(parsed.composites[1]?.["workloadQualificationStages"]).toEqual([
+      { name: "gpu2", rel: "acme/deg.gguf", qualificationStage: "degraded" },
+    ]);
+  });
+
+  test("R7: flags a rel workload that follows an alias workload", async () => {
+    storeComposite(
+      "stack",
+      compositeYaml("stack", [
+        { node: "gpu1", kind: "alias", value: "fast" },
+        { node: "gpu2", value: EXP_REL },
+      ]),
+    );
+
+    const parsed = await listComposites();
+
+    expect(parsed.count).toBe(1);
+    expect(parsed.composites[0]?.["workloadQualificationStages"]).toEqual([
+      { name: "gpu2", rel: EXP_REL, qualificationStage: "experimental" },
+    ]);
+  });
+
   test("R5: advertises workloadQualificationStages in the tool description", async () => {
     const { client, server } = await connected();
     try {
