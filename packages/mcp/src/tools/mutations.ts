@@ -430,7 +430,7 @@ function registerWorkloadDelete(server: McpServer): void {
     {
       title: "Remove a workload manifest",
       description:
-        "Delete the persisted workload manifest from the configured workloads directory (LLAMACTL_WORKLOADS_DIR, else $DEV_STORAGE/workloads, else ~/.llamactl/workloads). Does NOT stop the server — that's a separate imperative operation. Dry-run reports what the wet-run would have removed.",
+        "Delete the persisted workload manifest from the configured workloads directory (LLAMACTL_WORKLOADS_DIR, else $DEV_STORAGE/workloads, else ~/.llamactl/workloads). Does NOT stop the server — that's a separate imperative operation. Dry-run reports what the wet-run would have removed. When the manifest's rel routing stage (catalog stage with qualification pin/applied overrides, #518) is experimental or degraded, the dry-run result also carries `qualificationStage`: an experimental rel is served only on an exact model pin, and a degraded one is served but ranked behind healthy routes. Other results are unchanged.",
       inputSchema: {
         name: z.string().min(1).describe("metadata.name of the manifest"),
         dryRun: z.boolean().default(false),
@@ -456,7 +456,21 @@ function registerWorkloadDelete(server: McpServer): void {
             ? `would remove manifest ${name} (kind=${manifest?.kind ?? "unknown"}, node=${match.spec.node}, rel=${match.spec.target.value})`
             : `no manifest named ${name}`,
         } satisfies WorkloadDeleteDryRunResult;
-        return toTextContent(result);
+        if (!match) {
+          return toTextContent(result);
+        }
+        // Part of #518: a consumer signal only, keyed by the same rel
+        // workload.list uses (target.value, which for a ModelHost is its
+        // projected first hosted rel). It never changes routing or what the
+        // wet delete does.
+        const stage = workloadRuntime
+          .catalogQualificationStages(envMod.resolveEnv())
+          .get(match.spec.target.value);
+        return toTextContent(
+          stage === "experimental" || stage === "degraded"
+            ? { ...result, qualificationStage: stage }
+            : result,
+        );
       }
       const removed = workloadStore.deleteWorkload(name);
       appendAudit({
