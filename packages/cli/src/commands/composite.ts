@@ -26,7 +26,10 @@ Subcommands:
       Tear down a composite in reverse-topological order. --purge-volumes
       also removes any anonymous docker volumes attached to its services
       (docker runtime only — k8s runtimes always cascade via namespace
-      delete and honour the PVC lifecycle in that layer).
+      delete and honour the PVC lifecycle in that layer). With --dry-run,
+      a workload component whose rel's routing stage (catalog stage plus
+      qualification pin/applied overrides, #518) is experimental or degraded
+      ends with 'qualification=<stage>'.
   list
       List every persisted composite with its phase and component count.
   get <name>
@@ -327,7 +330,10 @@ function parseDestroyFlags(args: string[]): DestroyFlags | { error: string } {
   return { name, dryRun, purgeVolumes };
 }
 
-function printDestroyDryRun(result: unknown): number {
+function printDestroyDryRun(
+  result: unknown,
+  stages: ReadonlyMap<string, "experimental" | "degraded">,
+): number {
   const r = result as {
     dryRun: true;
     name: string;
@@ -339,10 +345,36 @@ function printDestroyDryRun(result: unknown): number {
     process.stdout.write(`    (none)\n`);
   } else {
     for (const [i, ref] of r.wouldRemove.entries()) {
-      process.stdout.write(`    ${String(i + 1)}. ${ref.kind}/${ref.name}\n`);
+      const qualification = workloadStage(ref, stages);
+      const suffix = qualification === undefined ? "" : ` qualification=${qualification}`;
+      process.stdout.write(`    ${String(i + 1)}. ${ref.kind}/${ref.name}${suffix}\n`);
     }
   }
   return 0;
+}
+
+async function destroyDryRunStages(
+  client: ReturnType<typeof getNodeClient>,
+  name: string,
+): Promise<Map<string, "experimental" | "degraded">> {
+  try {
+    // Part of #518: the destroy dry-run result carries no manifest, so
+    // re-read it for this consumer-only suffix; the workload ref name is
+    // spec.node, mirroring workloadRefName.
+    const manifest: unknown = await client.compositeGet.query({ name });
+    if (manifest === null || manifest === undefined) return new Map();
+    const workloads = (
+      manifest as {
+        spec?: {
+          workloads?: readonly { node: string; target: { kind: string; value: string } }[];
+        };
+      }
+    ).spec?.workloads;
+    if (workloads === undefined) return new Map();
+    return compositeWorkloadStages(workloads);
+  } catch {
+    return new Map();
+  }
 }
 
 export function printDestroyResult(result: unknown, name: string): number {
@@ -395,7 +427,8 @@ async function runDestroy(args: string[]): Promise<number> {
   }
 
   if (parsed.dryRun) {
-    return printDestroyDryRun(result);
+    const stages = await destroyDryRunStages(client, parsed.name);
+    return printDestroyDryRun(result, stages);
   }
   return printDestroyResult(result, parsed.name);
 }

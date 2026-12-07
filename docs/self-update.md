@@ -353,6 +353,25 @@ restart lives in its cgroup, its next stop or restart would kill them, and
 controller's environment. `--agent-only` drops the controller unit, so it never
 gives this warning. To clear it, set `KillMode=process` on the controller unit.
 
+`llamactl controller handover --to=<central> --node=<name>` applies the same
+controller rule before it stops the local controller. When a local controller
+holds the workloads lock, the hand-over describes its unit before it queries
+the central or writes any label, `--dry-run` included, and refuses when the
+unit has `KillMode=mixed` or `KillMode=control-group` and its `cgroup.procs`
+lists any process besides its main one, or when that cgroup cannot be read:
+unlike `llamactl update`, it has no pid-file fallback. `LLAMACTL_ENGINE_SCOPE`
+does not change this, since the controller never launches model hosts in their
+own systemd scopes. It also refuses a loaded systemd unit for which systemd
+reports no KillMode, and a controller whose unit is not loaded. Each of these
+refusals exits 1 with nothing labelled and the local controller still running;
+the fix is to set `KillMode=process` on the controller unit. The hand-over
+checks the unit again right before `systemctl --user stop`; a refusal there
+exits 1 and leaves the hosts labelled `llamactl.io/managed-by=<central>`, and
+the still-running local controller skips them. A unit that passes is stopped,
+then disabled with `systemctl --user disable`, and the hand-over waits for the
+controller lock to clear. launchd jobs carry no KillMode, so on macOS the job
+is booted out and disabled without this check.
+
 `llamactl doctor` reports the controller unit's effective KillMode, so it is
 worth running before an update. On Linux its `units` check reads
 `llamactl-controller.service` and its `.d/*.conf` drop-ins (in file name

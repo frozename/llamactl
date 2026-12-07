@@ -1750,6 +1750,24 @@ Coverage is `packages/cli/test/server-status-qualification.test.ts`,
 `packages/mcp/test/server-status-qualification-tool.test.ts` and
 `packages/remote/test/ops-chat-server-status-qualification.test.ts`.
 
+### Reading the qualification flag in keep-alive status
+
+Part of #522. `llamactl keep-alive status [--json]` reports whether the keep-alive supervisor is running and prints its last state snapshot. The supervisor flag comes from #518, PR #1434. Locally the command reads `keepAliveStatus` in `packages/core/src/keepAlive.ts`. With a node selected it calls the agent's `keepAliveStatus` procedure. If that remote call fails, it prints `keep-alive status: remote call to '<node>' failed: <message>` on stderr and exits 1.
+
+The stage source is `statusStageFlag` in `packages/cli/src/commands/keepAlive.ts`, which looks up the snapshot's `model` value, not `target`, in `catalogQualificationStages` (`packages/core/src/workloadRuntime.ts`). That map is the catalog stage, overlaid with qualification `applied` rows and then `pin` rows. The lookup uses the catalog and overrides file of the machine that runs the CLI, even when the status is read from another node. Only `experimental` and `degraded` are flagged.
+
+In text form, the first line is `keep-alive: running (pid=<pid>)` or `keep-alive: stopped`. Then one line per snapshot field, in the form `key=value`, indented two spaces. For a flagged rel, a `qualification=experimental` or `qualification=degraded` line, also indented two spaces, is printed right after the `model=` line.
+
+With `--json`, the status object carries `running`, `pid`, `verdict` and `state`. It adds `qualificationStage` only for a flagged rel, and leaves the original keys unchanged.
+
+Output stays byte-identical in both forms in these cases: any other stage (unstaged or `validated`), a `model` of `pending` or `unknown`, a snapshot with no model line, and no state file.
+
+The command exits 0 when the supervisor is running and 1 when it is stopped, in both forms. `-h` or `--help` prints usage and exits 0. Any other `--` flag prints `Unknown flag: <flag>` and exits 1. Positional arguments are ignored.
+
+The flag is a signal only: `experimental` is served only on an exact model pin, and `degraded` routes are ranked behind healthy routes. The flag never changes the supervisor, routing or the exit code.
+
+Coverage: `packages/cli/test/keep-alive-status-qualification.test.ts` and `packages/cli/test/keep-alive-cli.test.ts`.
+
 ### Arguments, output and refusals of embersynth promote-private
 
 Part of #522. `llamactl embersynth promote-private <rel> [--path <file>]` (`runPromotePrivate`,
@@ -2502,6 +2520,38 @@ MCP tool.
 
 Covered by
 `packages/remote/test/ops-chat-composite-apply-dry-run-qualification.test.ts`.
+
+### Qualification flag in the MCP workload.delete dry-run preview
+
+`llamactl.workload.delete` (`packages/mcp/src/tools/mutations.ts`, Part of
+#518) is the MCP delete tool for a single persisted workload manifest. With
+`dryRun` set it returns the dry-run result fields — `found`, `kind`, `node`,
+`rel` and a `message` — and deletes nothing.
+
+The flag keys off the rel the manifest itself names, exactly the rel
+`workload.list` keys off: a ModelRun's `spec.target.value`, or a ModelHost's
+first `hostedModels` rel (its projected first hosted rel). That rel is matched
+exactly against the stage map, so a ModelRun that targets an alias carries the
+alias string and is not flagged, the same as `workload.list`.
+
+The stage comes from `catalogQualificationStages`
+(`packages/core/src/workloadRuntime.ts`), built from `envMod.resolveEnv()`:
+the catalog row's stage first, then every `applied` row, then every `pin` row,
+so `pin` rows win; `freeze` rows do not change the stage.
+
+`qualificationStage` is added to the dry-run result only when that stage is
+`experimental` or `degraded`. Any other stage, an unmapped rel, and a missing
+manifest all keep the plain base shape. `message` is unchanged, and so is the
+audit row.
+
+An `experimental` rel is served only on an exact model pin, and a `degraded`
+one is served but ranked behind healthy routes. The key is a signal for the
+consumer only: it never changes routing or what the wet delete does, and the
+wet run and the path-traversal guard are untouched. The Ops Chat
+`llamactl.workload.delete` preview carries no rel and no flag.
+
+Covered by
+`packages/mcp/test/workload-delete-dry-run-qualification-tool.test.ts`.
 
 ### Reading `llamactl apply -f` output for a z13 template
 
@@ -4634,9 +4684,18 @@ integer is missing or outside 1 to 8. `--workloads` is a comma-separated list of
 plus 8 hex characters (`runMatrix`, `packages/eval/src/matrix/runner.ts`).
 
 Each refusal prints the error message on stderr and exits 1, and the order
-below is the order the checks run. `parseArgs` runs first: it refuses
-`unknown report format: <value>` for a `--report` value other than `md`, `csv`
-or `both`, then `--concurrency must be an integer between 1 and 8`, then
+below is the order the checks run. `parseArgs` first walks every argument
+(`assertMatrixRunFlags`, `packages/eval/src/matrix/cli.ts`) before it reads any
+value. It refuses `unknown flag '<arg>'` for a `--` token that is not one of the
+flags above; only the `--flag value` form is read, so a `--flag=value` spelling
+is also refused as an unknown flag. It refuses `unexpected argument '<arg>'` for
+a token that does not start with `--`. It refuses `missing value for <flag>`
+when a valued flag is last or the next token starts with `--`. It refuses
+`<flag> given more than once` for a repeated flag, `--report-all-runs` included.
+As a result, a mistyped `--out-db` no longer writes to the default db, and a
+valueless `--report-out` no longer swallows the next flag. An empty value is
+still read as given. Then it refuses `unknown report format: <value>` for a
+`--report` value other than `md`, `csv` or `both`, then `--concurrency must be an integer between 1 and 8`, then
 `--run-id and --report-all-runs are mutually exclusive`, then the usage line
 when `--models` or `--workloads` is missing. It then parses
 `--corpus-override`, refusing
@@ -4687,7 +4746,7 @@ Provenance in a matrix report.
 
 A matrix cell is unscored when its `n_rows` is 0 or less.
 
-The matrix runner writes such a cell in three cases. When a model or judge
+The matrix runner writes such a cell in four cases. When a model or judge
 boot fails or is refused, including a pre-launch gate refusal,
 `recordBootError` stores `n_rows` 0, `primary_metric_value` 0, `errors`
 1 and `per_class_metrics_json` `{"error":"<reason>"}`. The reason is
@@ -4697,6 +4756,14 @@ boot fails or is refused, including a pre-launch gate refusal,
 When a corpus fails to load, `runWorkloadCell` stores `n_rows` 0,
 `primary_metric_value` -1 and `per_class_metrics_json`
 `{"error":"corpus_load_failed"}` (verify
+`packages/eval/src/matrix/runner.ts`).
+When the corpus file loads but yields no rows, `runWorkloadCell` sends no
+inference request and stores `n_rows` 0, `primary_metric_value` 0,
+`errors` = corpus parse errors, and `per_class_metrics_json`
+`{"error":"corpus has no rows"}` for an empty corpus, or
+`{"error":"every corpus line failed to parse as JSON (<n>)"}` when all
+<n> lines fail JSON.parse. The cell therefore reads `no rows scored
+(corpus has no rows)` and not a bare `no rows scored` (verify
 `packages/eval/src/matrix/runner.ts`).
 When every corpus row fails inference (each chat request throws, e.g.
 `HTTP <status>: <body>`), `runWorkloadCell` stores `n_rows` 0,
