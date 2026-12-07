@@ -8,10 +8,12 @@ import { doc, enclosingBody, flat, readOrEmpty, REPO, sectionBody } from "./help
 const SUPERVISOR_PATH = "packages/cli/src/commands/supervisor.ts";
 const LOOP_PATH = "packages/fleet-supervisor/src/loop.ts";
 const STORE_PATH = "packages/remote/src/workload/store.ts";
+const SCHEMA_PATH = "packages/remote/src/workload/schema.ts";
 
 const supervisorSrc = readOrEmpty(join(REPO, SUPERVISOR_PATH));
 const loopSrc = readOrEmpty(join(REPO, LOOP_PATH));
 const storeSrc = readOrEmpty(join(REPO, STORE_PATH));
+const schemaSrc = readOrEmpty(join(REPO, SCHEMA_PATH));
 
 const section = flat(
   sectionBody(/^### Arguments, output and refusals of supervisor serve and tick$/) ?? "",
@@ -58,6 +60,23 @@ const FRAGMENTS = [
   "no per-tick",
   "SIGINT",
   "SIGTERM",
+  // Sentence-level pins: each one carries a semantic claim a reword must keep.
+  "A negative value refuses with `supervisor: --<flag> must be finite non-negative (got <value>)` on stderr and exit 2.",
+  "A non-number, `Infinity` or `-Infinity` falls back silently to the flag's default and never refuses.",
+  "(no leading dashes, no value) with exit 2; it never falls back to the default of 5.",
+  "keeps the current threshold: the default 2, or the value of an earlier valid `--severity-threshold=`.",
+  "An argument that matches no supervisor flag is ignored.",
+  "`--limit=-1` refuses serve and tick with `supervisor: --limit must be finite non-negative (got -1)` and exit 2",
+  "`--audit=<x>` prints `supervisor audit: --audit is deprecated; use --audit-path` on stderr",
+  "It runs after flag parsing, so a flag refusal or the `--audit=<x>` deprecation line comes first, but before every other startup line.",
+  "the URL check parses the deployed manifest as a `ModelRun`, whatever `--kind` says. The deployed manifest's kind decides proxy routing, not `--kind`.",
+  "A deployed `ModelRun` manifest with `useProxy: true` is probed through the internal proxy, even for a target passed with `--kind=ModelHost`",
+  "A target whose deployed manifest is a `ModelHost` always gets",
+  "`ModelHost` `useProxy` is not honored at supervisor startup today, a known gap.",
+  "`--quiet` suppresses none of these lines.",
+  "`--quiet` suppresses only the banner and the executor lines.",
+  "Stopping is not immediate: the loop ends after the current tick or wait finishes, which can take up to one interval",
+  "Tick and `serve --once` install no signal handlers and exit 0 after their single tick.",
 ];
 
 const ABSENT_FRAGMENTS = [
@@ -69,12 +88,21 @@ const ABSENT_FRAGMENTS = [
   "No entries found in journal",
   "In serve mode",
   "serve only",
+  "Unknown arguments are ignored",
+  "before any other output",
+  "keeps the default 2",
+  "applies only to `--kind=ModelRun` targets",
+  "supervisor-use-proxy.test.ts",
+  "exit 1",
+  "stops immediately",
+  "is immediate",
+  "install signal handlers",
+  "suppresses these lines",
 ];
 
 const CITED_PATHS = [
   "packages/cli/src/commands/supervisor.ts",
   "packages/cli/test/supervisor-numeric-flags.test.ts",
-  "packages/cli/test/supervisor-use-proxy.test.ts",
   "packages/fleet-supervisor/src/loop.ts",
   "packages/fleet-supervisor/test/loop.test.ts",
 ];
@@ -161,6 +189,31 @@ describe("#522 supervisor serve and tick arguments, output and refusals", () => 
     const urlBody = enclosingBody(supervisorSrc, "export function resolveWorkloadUrl(");
     expect(urlBody).toContain(": workloadStore.loadWorkloadByName(workloadName));");
     expect(urlBody).not.toContain("workloadStore.loadWorkloadByNameAny");
+    // The proxy decision ignores --kind: resolveWorkloadUrl never sees target.kind.
+    expect(urlBody).not.toContain("kind");
+    expect(urlBody).toContain("if (manifest.spec.useProxy === true) {");
+    expect(schemaSrc).toMatch(
+      /export const ModelRunSchema = z\.object\(\{\s+apiVersion: z\.literal\("llamactl\/v1"\),\s+kind: z\.literal\("ModelRun"\),/,
+    );
+
+    const numBody = enclosingBody(
+      supervisorSrc,
+      "export function num(raw: string | undefined, prefix: string, fallback: number): number {",
+    );
+    expect(numBody.indexOf("if (!Number.isFinite(v)) {")).toBeGreaterThan(-1);
+    expect(numBody.indexOf("if (!Number.isFinite(v)) {")).toBeLessThan(
+      numBody.indexOf("if (v < 0) {"),
+    );
+    const runBodyForExit = enclosingBody(supervisorSrc, "export async function runSupervisor(");
+    expect(runBodyForExit).toContain("flags = parseFlags(rest);");
+    expect(runBodyForExit).toMatch(/console\.error\(\(err as Error\)\.message\);\s+return 2;/);
+
+    const parseBody = enclosingBody(supervisorSrc, "function parseFlags(argv: string[]): Flags {");
+    expect(parseBody).toContain("if (hasPrefix(raw, AUDIT_FLAG_PREFIXES)) {");
+    expect(supervisorSrc).toContain('const limit = num(raw, "--limit=", 0) || undefined;');
+    expect(supervisorSrc).toContain(
+      'console.error("supervisor audit: --audit is deprecated; use --audit-path");',
+    );
 
     expect(storeSrc).toContain(
       "export function loadWorkloadByName(name: string, dir: string = defaultWorkloadsDir()): ModelRun {",

@@ -4773,9 +4773,10 @@ milliseconds), `--headroom-mb=`, `--compressor-mb=`, `--consecutive-ticks=`,
 `--consecutive-completion-errors=`. They accept only the
 `--<flag>=<value>` form. A negative value refuses with
 `supervisor: --<flag> must be finite non-negative (got <value>)` on stderr
-and exit 2. A non-number falls back silently to the flag's default. An empty
-value such as `--interval=` reads as 0, and so does `--interval=0`. An
-interval of 0 runs ticks back to back with no wait.
+and exit 2. A non-number, `Infinity` or `-Infinity` falls back silently to
+the flag's default and never refuses. An empty value such as `--interval=`
+reads as 0, and so does `--interval=0`. An interval of 0 runs ticks back to
+back with no wait.
 
 `--clear-ticks=` behaves differently. Any non-finite value, including a
 non-number, refuses, and so does any negative value. The refusal is
@@ -4783,30 +4784,43 @@ non-number, refuses, and so does any negative value. The refusal is
 value) with exit 2; it never falls back to the default of 5.
 
 Some input is silently ignored. A `--severity-threshold=<1|2|3>` value other
-than 1, 2 or 3 keeps the default 2. A `--kind=ModelHost|ModelRun` value that
+than 1, 2 or 3 keeps the current threshold: the default 2, or the value of an
+earlier valid `--severity-threshold=`. A `--kind=ModelHost|ModelRun` value that
 is neither keeps the current kind, which defaults to ModelHost; `--kind`
 applies only to the `--workload=<name@url>` entries that come after it. A
 `--workload=` value is split on its first two `@` characters. A value without
 both a name and an endpoint is dropped without a message. An endpoint that
 itself contains `@`, such as userinfo, is truncated without a message at its
-own `@`. Unknown arguments are ignored. If `--no-workloads` and `--workload=`
+own `@`. An argument that matches no supervisor flag is ignored. The audit
+flags are parsed for serve and tick too, though they have no effect there:
+`--limit=-1` refuses serve and tick with
+`supervisor: --limit must be finite non-negative (got -1)` and exit 2, and
+`--audit=<x>` prints
+`supervisor audit: --audit is deprecated; use --audit-path` on stderr while
+the flags are parsed. If `--no-workloads` and `--workload=`
 are both passed, the workloads are dropped and stderr gets
 `supervisor: warning — both --no-workloads and --workload= were passed;
 --no-workloads wins, workloads ignored.`. This prints even with `--quiet`.
 
 Startup workload resolution runs for serve and tick, once at startup, not on
-every tick, and before any other output. A workload whose deployed spec has
-`useProxy: true` is probed through the internal proxy, and stderr gets
-`[supervisor] workload=<name> routing via proxy <url> (was <endpoint>)`. But
-the URL check parses the deployed manifest as a `ModelRun`, so this routing
-applies only to `--kind=ModelRun` targets.
+every tick. It runs after flag parsing, so a flag refusal or the `--audit=<x>`
+deprecation line comes first, but before every other startup line. For each
+`--workload=` target, the URL check parses the deployed manifest as a
+`ModelRun`, whatever `--kind` says. The deployed manifest's kind decides
+proxy routing, not `--kind`. A deployed `ModelRun` manifest with
+`useProxy: true` is probed through the internal proxy, even for a target
+passed with `--kind=ModelHost`, and stderr gets
+`[supervisor] workload=<name> routing via proxy <url> (was <endpoint>)`. A
+deployed `ModelRun` manifest without `useProxy: true` keeps its configured
+URL silently.
 
-A `ModelHost` target, the default kind, always gets
+A target whose deployed manifest is a `ModelHost` always gets
 `[supervisor] workload=<name> failed to read deployed spec (<message>); using
-configured URL <endpoint>` at startup and keeps its configured URL, even when
-its spec sets `useProxy: true`. A missing or unreadable manifest of either
-kind gets the same warning. `--quiet` suppresses none of these lines.
-Coverage: `packages/cli/test/supervisor-use-proxy.test.ts`.
+configured URL <endpoint>` at startup and keeps its configured URL, whatever
+`--kind` says, because the `ModelRun` parse rejects it. This holds even when
+the `ModelHost` spec sets `useProxy: true`: `ModelHost` `useProxy` is not
+honored at supervisor startup today, a known gap. A missing or unreadable
+manifest gets the same warning. `--quiet` suppresses none of these lines.
 
 Startup output, all on stderr, comes in this order: the workload-resolution
 lines from above, if any; then, in a continuous serve loop only,
@@ -4851,8 +4865,8 @@ launchd restarts it. With `--no-reload-on-source-change` it warns and does
 not exit. Tick and `serve --once` never check.
 
 Stopping and exit: in a continuous serve loop, SIGINT and SIGTERM stop the
-loop. It ends after the current tick or wait finishes, so stopping can take
-up to one interval, and then the command exits 0. Tick and `serve --once`
+loop. Stopping is not immediate: the loop ends after the current tick or wait
+finishes, which can take up to one interval, and then the command exits 0. Tick and `serve --once`
 install no signal handlers and exit 0 after their single tick. A tick error
 does not change the exit code.
 
