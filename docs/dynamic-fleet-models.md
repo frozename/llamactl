@@ -1283,6 +1283,75 @@ a node named anything else whose endpoint is `LOCAL_NODE_ENDPOINT` stays on the 
 `current`, the fallback, the presets and the HF lookup then resolve on that node, so the rows
 describe that machine rather than the one the command was typed on.
 
+### Reading `llamactl discover` output, arguments and refusals
+
+Part of #522. `llamactl discover` (`packages/cli/src/commands/discover.ts`) queries Hugging Face
+for GGUF discovery candidates and classifies them against the curated catalog. It only reports —
+nothing is pulled, promoted or started.
+
+Usage is `llamactl discover [filter] [profile] [limit]`. `-h` or `--help` anywhere in the arguments
+prints the usage on stdout and exits 0. The arguments are positional by index: the filter defaults
+to `other`, then the profile, then a limit read with `Number.parseInt`; later
+arguments are ignored. Note that there is no `--json` flag: a `--json` argument is not refused but
+read as a positional, so as the first argument it falls through to the repo substring match below and matches
+no row.
+
+The filter goes through `filterMatches` (`packages/core/src/discovery.ts`). `all` or an empty filter
+keeps every row. `other`/`new` keep repos the catalog does not know, and `curated`/`known` keep
+repos it does. `reasoning`/`multimodal`/`general` match the class. `fits-16g`/`fits-32g`/
+`fits-48g`/`fits-128g` keep only `excellent` or `good` fits, and they force the profile
+(`mac-mini-16g`, `balanced`, `macbook-pro-48g`, `large-128g`) whatever profile argument is given.
+Any other value matches the class exactly, or matches when it appears anywhere in the repo id,
+ignoring case, which is why operators can type `discover qwen3`.
+
+The profile goes through `profileForDiscovery` (`packages/core/src/discovery.ts`): `current`, empty
+or absent uses the active profile (`LLAMA_CPP_MACHINE_PROFILE` as resolved). Any other name goes
+through `normalizeProfile`, which accepts aliases such as `mini` for `mac-mini-16g`. An unrecognized
+name is not refused and falls back to `macbook-pro-48g`, unlike `recommendations`, whose unknown
+name falls back to the active profile.
+
+Defaults come from the environment (`packages/core/src/env.ts`): the limit defaults to
+`LOCAL_AI_DISCOVERY_LIMIT`, which is `24`, and a non-positive or unparsable env value also gives 24.
+The feed author is `LOCAL_AI_DISCOVERY_AUTHOR` (default `unsloth`) and the search is
+`LOCAL_AI_DISCOVERY_SEARCH` (default `GGUF`). Both are env-only, with no CLI argument. The feed is
+the HF models API sorted by downloads (`fetchDiscoveryFeed`, `packages/core/src/hf.ts`).
+
+Refusal: when discovery returns no result, the command prints
+`Unable to fetch Hugging Face discovery feed` on stderr with nothing on stdout, and exits 1. That
+happens when `LOCAL_AI_RECOMMENDATIONS_SOURCE` is `off`, `none`, `local`, `false`, `FALSE` or `0`
+(`hfEnabled`, `packages/core/src/hf.ts`), or when the fetch fails and no cache entry exists at all,
+or when the body is not JSON and cannot be parsed.
+
+Output: the header line is `filter=<filter> profile=<profile> author=<author> limit=<limit>`. With
+zero rows it prints `  no-discovery-results` and exits 0. Every printed row exits 0 too. Each row
+prints as two lines. The first is two spaces, then class, fit, `status=`, `quant=`, `size=`,
+`vision=` and `repo=`, with padded widths class 11, fit 10, status 11, quant 6, size 10 and vision
+11; padding never truncates, so a long field simply pushes the tail of that row to the right. The
+second is indented 13 spaces:
+`file=<file> downloads=<downloads> likes=<likes> updated=<updated> task=<task> rel=<rel>`, with
+`task` reading `n/a` when HF gives no pipeline tag. The status comes from `curatedStatusForRepoFile`
+(`packages/core/src/catalog.ts`): `curated` when the rel is catalogued, `family-known` when only the
+repo is, otherwise `new`. Vision is `ready`, `needs-mmproj` or `text`. A `new` row adds a third line
+indented 13 spaces, `try: llama-candidate-test <repo>`, which names the zsh helper rather than
+`llamactl candidate test`. Rows are sorted by fit score (excellent > good > fair > poor > unknown),
+then by downloads descending, then by repo ascending. A repo with no eligible GGUF sibling
+(`eligibleGgufSiblings`, `packages/core/src/discovery.ts`) is dropped.
+
+Qualification flag (#518, PR #1380): on the local path, a row whose rel has the routing stage
+`experimental` or `degraded` from `catalogQualificationStages`
+(`packages/core/src/workloadRuntime.ts`) ends its second line with `qualification=<stage>`. This is
+a signal only: an experimental rel is served only on an exact model pin and a degraded one is ranked
+behind healthy routes.
+
+With `--node` (or `-n`) the same rows come from the target agent. The CLI checks `isLocalDispatch`
+(`packages/cli/src/dispatcher.ts`) and, when the effective node is not a local node, queries the
+`discover` procedure (`packages/remote/src/router.ts`) with filter, profile and limit. The profile,
+the fit columns and the catalog status resolve on that node. Those rows are not annotated with a
+qualification flag, because stages are node-local.
+
+Coverage: `packages/cli/test/discover-qualification.test.ts` and
+`packages/cli/test/discover-recommendations-cli.test.ts`.
+
 ### Running the promote-fastest-vision-model runbook
 
 Part of #522. `llamactl runbook` (`packages/cli/src/commands/runbook.ts`) runs a named,
