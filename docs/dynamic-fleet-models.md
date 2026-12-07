@@ -4631,6 +4631,91 @@ rate with a reason. This measures host-wide swap traffic in page bytes.
 The existing pressure thresholds and routing decisions keep their existing
 inputs.
 
+### Arguments, output and refusals of supervisor status
+
+Part of #522. `llamactl supervisor status [flags]` reads the supervisor
+journal and reports the pressure state for each node. It never reports
+swap (see the swap sections above). The command wiring lives in
+`runSupervisorStatus` and `renderStatusNode` in
+`packages/cli/src/commands/supervisor.ts`; the journal reading is
+`readSupervisorStatus` in `packages/fleet-supervisor/src/status-reader.ts`.
+
+`runSupervisor` handles help and exit codes. `llamactl supervisor` with no
+subcommand prints the usage on stdout and exits 1. `-h` or `--help`
+anywhere (as the subcommand itself or among later arguments) prints the
+usage on stdout and exits 0. Any other unknown subcommand prints
+`Unknown supervisor subcommand: <subcommand>` and then the usage on stderr,
+and exits 1. A flag value that throws during flag parsing prints its
+message on stderr and exits 2.
+
+Flag parsing (`parseFlags`) is shared with serve, tick and audit, so status
+parses every supervisor flag. Valued flags accept only the
+`--<flag>=<value>` form: `--limit 5` leaves the limit at its default, and
+the `5`, like any other unknown argument or positional, is silently
+ignored. `--limit=<n>` sets how many recent pressure-status entries are
+kept per node; `--limit=0`, or a value that is not a number, falls back to
+the default of 20, and a negative value refuses with
+`supervisor: --limit must be finite non-negative (got <value>)` and exit 2.
+Because every flag is parsed, `supervisor status --interval=-1` also refuses
+with `supervisor: --interval must be finite non-negative (got <value>)` and
+exit 2.
+
+`--clear-ticks=` given a negative value, or one that is not a finite
+number, refuses with `supervisor: clear-ticks must be finite non-negative`
+and exit 2; an empty value reads as 0 and is accepted.
+`--journal=<path>` picks the journal; otherwise `defaultFleetJournalPath`
+is used, as described in the swap sections.
+
+Only entries whose `node` equals the selected node are read. The selected
+node defaults to `local`, which is also the default node label a serve loop
+journals under. `--node <name>` (also `--node=<name>` and `-n <name>`) is
+a llamactl-global flag: `extractGlobalFlags` in
+`packages/cli/src/dispatcher.ts` takes it out of argv before the subcommand
+runs, and `runSupervisor` then applies it as the filter. `--node all` is
+not a fan-out here: it filters for a node literally named `all`, so it
+normally prints `No entries found in journal: <path>`.
+
+Journal reading takes only `fleet-transition` entries with `subjectKind`
+`node` (signal `pressure` -> HIGH, `pressure-cleared` -> NORMAL) and
+`fleet-pressure-status` entries, and unparseable lines are skipped. A
+pressure-status entry newer than the node's last transition overrides the
+node's state. A missing journal yields no nodes. A journal path that exists
+but cannot be read — for example a directory (`EISDIR`) or a file without
+read permission — is not caught: `readSupervisorStatus` only checks that
+the path exists before streaming it, and `packages/cli/src/bin.ts` calls
+`runSupervisor` with no catch, so the command ends with an uncaught error
+and exit 1.
+
+In text output, with no nodes it prints `No entries found in journal: <path>`
+and exits 0; this also happens when the journal exists but holds no
+matching entry. Nodes are sorted by node name. A NORMAL node prints
+`node <name>: NORMAL (no recent pressure event)` and a blank line, and
+nothing else, even when it has recent entries. A HIGH node prints
+`node <name>: HIGH for <minutes>m (since <enteredAt>)`, where the minutes
+are whole minutes since enteredAt, or 0 when enteredAt is unparseable.
+Three detail lines follow, each indented two spaces:
+`clear progress: <ticks>/<needed>`, then
+`free_mb=<n> (breach: yes|no) compressor_mb=<n> (breach: yes|no)`, then
+`last <k> pressure-status:`. Then comes one line per recent entry, indented
+four spaces, newest first and at most the limit. Each line holds the local
+24-hour time `<HH:MM:SS>`, `free=<n>`, `comp=<n>`, `clear=<ticks>/<needed>`
+and `hits=<hits>`, separated by two spaces; `<hits>` is `headroom`,
+`compressor`, `headroom,compressor` or `(none)`. A blank line follows.
+When a node has no pressure-status entry yet, `clearTicksNeeded` is 5
+(`DEFAULT_PRESSURE_THRESHOLDS` in `packages/fleet-supervisor/src/loop.ts`),
+and the free, compressor and breach fields read 0 and no.
+
+`--json` prints the report as compact JSON on one line,
+`{"nodes":[...]}`; an empty or missing journal prints `{"nodes":[]}`. Each
+node object carries `name`, `state`, `enteredAt`, `durationMs`,
+`consecutiveClearTicks`, `clearTicksNeeded`, `free_mb`, `compressor_mb`,
+`headroomBreach`, `compressorBreach` and `recent` (newest first). Once
+flags parse, status exits 0 in both forms when the journal is missing or
+readable; the unreadable-journal case above is the exception.
+
+Coverage: `packages/cli/test/supervisor-status.test.ts` and
+`packages/fleet-supervisor/test/status-reader.test.ts`.
+
 ### Running the eval matrix for an arm
 
 Run the matrix from the repo root with
