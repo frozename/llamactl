@@ -4088,7 +4088,8 @@ required`, `bench schedule add: --every is required`, then
 `invalid --every: <value>` when the duration does not parse, then
 `bench schedule add: --mode must be one of auto, text, vision`, then the
 `--kind` check, then `--suite is required when kind is 'suite'` or
-`--suite is only valid when kind is 'suite'`, then the `--engine` checks,
+`--suite is only valid when kind is 'suite'`, then the suite id check,
+then the `--engine` checks,
 then the slots, quant/ctx, flags and hf-revision checks from the
 declared-field sections above. Each refusal prints
 `bench schedule add: <message>` on stderr and exits 1; the control plane is
@@ -4115,8 +4116,14 @@ Success prints `added <id>` on stdout and exits 0. The row is appended
 with `enabled: true`, mode `auto` unless `--mode` is given, and `lastRunAt`
 and `lastError` null.
 
-Neither the CLI nor the router checks `--suite` against `perf-quick` and
-`perf-full`, so `--suite perf-bogus` is saved. At each fire the suite
+A CLI `add` checks `--suite` against `PERF_SUITE_IDS` (`perf-quick`,
+`perf-full`) in `validateSuiteArgs`, after the two `--suite` kind checks
+and before the `--engine` checks. So `--suite perf-bogus` refuses with
+`bench schedule add: unknown perf suite 'perf-bogus' (known: perf-quick,
+perf-full)`, exits 1, and nothing is saved. The router's
+`benchScheduleAdd` does not check the id, so a schedule saved another way
+(through the router or by editing `bench-schedules.yaml`) still reaches
+the suite runner. At each fire the suite
 runner (`createPerfBenchSuiteRunner`,
 `packages/cli/src/commands/bench-schedule.ts`) runs the engine and
 declared-field checks, then `resolvePerfSuite`, before any endpoint work.

@@ -54,6 +54,7 @@ describe("#522 bench schedule add output and plan refusals", () => {
     expectIncreasingOrder(V, [
       "--suite is required when kind is 'suite'",
       "--suite is only valid when kind is 'suite'",
+      "unknown perf suite '${suite}' (known: ${PERF_SUITE_IDS.join(\", \")})",
       "--engine is only valid when kind is 'suite'",
     ]);
 
@@ -66,6 +67,7 @@ describe("#522 bench schedule add output and plan refusals", () => {
       "bench schedule add: --mode must be one of auto, text, vision",
       "--suite is required when kind is 'suite'",
       "--suite is only valid when kind is 'suite'",
+      "unknown perf suite",
       "planAddArgs",
       "first",
       "nothing is saved",
@@ -153,9 +155,9 @@ describe("#522 bench schedule add output and plan refusals", () => {
     }
   });
 
-  test("suite id is checked only at fire time", () => {
+  test("suite id is checked at add and again at fire time", () => {
     const V = enclosingBody(cli, "function validateSuiteArgs(");
-    expect(V).not.toContain("perf-quick");
+    expect(V).toContain("(PERF_SUITE_IDS as readonly string[]).includes(suite)");
     expect(V).not.toContain("resolvePerfSuite");
 
     const C = enclosingBody(cli, "export function createPerfBenchSuiteRunner(");
@@ -175,14 +177,19 @@ describe("#522 bench schedule add output and plan refusals", () => {
 
     const sec = section();
     for (const needle of [
-      "unknown perf suite '<suite>' (known: perf-quick, perf-full)",
+      "bench schedule add: unknown perf suite 'perf-bogus' (known: perf-quick, perf-full)",
+      "PERF_SUITE_IDS",
+      "validateSuiteArgs",
       "lastError",
       "resolvePerfSuite",
+      "benchScheduleAdd",
+      "bench-schedules.yaml",
       "perf-quick",
       "perf-full",
     ]) {
       expect(sec, needle).toContain(needle);
     }
+    expect(sec).not.toContain("Neither the CLI nor the router checks");
   });
 
   test("cites existing paths and placement", () => {
