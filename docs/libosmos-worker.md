@@ -160,6 +160,11 @@ so unified routing falls through to another arm of the same rel — a `llamacpp`
 arm, where one is deployed — for embeddings, token counting and structured
 output.
 
+Anthropic Messages requests count too: an `output_config.format`, or the
+deprecated top-level `output_format`, whose `type` is a string other than
+`text` needs structured output, so the libosmos arm refuses it with
+`unsupported-structured-output` instead of letting osmos-api ignore the schema.
+
 osmos-api serves no other POST endpoint, so the proxy refuses any other endpoint
 a request names for a libosmos route — `/v1/completions` or
 `/v1/messages/count_tokens`, for example — with a 400 `unsupported-endpoint`
