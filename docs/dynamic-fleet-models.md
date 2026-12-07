@@ -3005,8 +3005,8 @@ The store delete removes the manifest file and, for a ModelHost, its controller
 history (#308). A file that vanished between the load and the delete prints
 `delete: workload '<name>' not found in store` and exits 1.
 
-`extractGlobalFlags` removes `--node`, `--context` and `--cluster-config` before
-`runDelete` runs. `--node` neither redirects nor is refused: every stop goes to
+`extractGlobalFlags` removes `--node` (or `-n`), `--context` and `--cluster-config`
+before `runDelete` runs. `--node` neither redirects nor is refused: every stop goes to
 the manifest's `spec.node`.
 
 Operator note: an exit 0 after a warning never proves the engine is down; check

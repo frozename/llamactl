@@ -241,6 +241,7 @@ describe("#522 delete workload arguments, output and refusals", () => {
       "`--keep-running`",
       "runtime dir",
       "no deadline",
+      "`--force` has no effect on a ModelHost.",
     ]);
   });
 
@@ -261,12 +262,16 @@ describe("#522 delete workload arguments, output and refusals", () => {
     expect(noderunBody).toContain("`delete: noderun ${name} not found\\n`");
     expect(noderunBody).toContain("`deleted noderun/${name}\\n`");
     expect(DISP).toContain('"--node": "nodeName"');
+    expect(DISP).toContain('"-n": "nodeName"');
+    expect(DISP).toContain('"--context": "contextName"');
+    expect(DISP).toContain('"--cluster-config": "configPath"');
 
     expectDocNeedles([
       "`delete noderun <name>`",
       "`deleted noderun/<name>`",
       "`delete: noderun <name> not found`",
       "`extractGlobalFlags`",
+      "`extractGlobalFlags` removes `--node` (or `-n`), `--context` and `--cluster-config` before `runDelete` runs.",
       "`spec.node`",
     ]);
   });
