@@ -3827,6 +3827,7 @@ export const router = t.router({
         }),
         sessionRegistry: currentSessionRefcounts(),
         invalidNodeRuns: nodeRunStoreMod.listInvalidNodeRuns(),
+        shadowedNodeRuns: nodeRunStoreMod.listShadowedNodeRuns(),
         ownerNodeId: ownerNode,
       });
       const managed = owner?.readStatus?.();
