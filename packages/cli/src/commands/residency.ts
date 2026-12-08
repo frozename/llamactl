@@ -10,7 +10,7 @@
 // dry-run profile switch: it routes one residencyPlan.query and renders budget
 // source, victims, replacements, protected workloads or a refusal reason; a
 // refusal is a successful dry-run answer and exits 0, never starting, stopping,
-// loading or writing the store. status, plan, profiles and cancel-operation take
+// loading or writing the store. status, plan, profiles, cancel-operation and force-unload take
 // --managed; with it, they read the named authenticated managed agent (pinned
 // HTTPS or tunnel) and refuse with ManagedOwnerUnavailable instead of answering
 // from this process. cancel-operation --managed reaches the owner process that
@@ -66,7 +66,7 @@ Subcommands:
   load <workload> --node <name> [--execute --yes] [--json]   Preview loading an enabled workload on its managed owner. Execution uses the owner admission and readiness gates.
   unload <workload> --node <name> [--wait-seconds <1-60>] [--execute --yes] [--json]   Preview stopping an idle, unprotected workload on its managed owner. A wait drains active leases before stopping. Execution leaves the desired manifest enabled, so eligible workloads can load again.
   cancel-operation <operationId> --yes [--node <name>] [--json] [--dry-run] [--managed]   Request an abort of an in-flight profile switch started by apply-profile --execute --yes in the process serving <node> (an agent serve process); it stops before its next step boundary. Process-local: a switch run in-process by a local-endpoint CLI invocation cannot be cancelled from another CLI invocation. Requires --yes. Add --dry-run (in place of --yes) for a read-only preview via one residencyCancelOperationPreview query: what the cancel would answer (would-request-cancel / not-found / already-terminal / not-owned-by-this-process); it never delivers the abort. With --managed, sends the cancel (or the --dry-run preview) to the named authenticated managed agent (pinned HTTPS or tunnel) that runs switches started by apply-profile --managed, and refuses with ManagedOwnerUnavailable instead of answering from this process.
-  force-unload <workload> --reason <text> --yes [--node <name>] [--json] [--dry-run]   Operator override of the stop fence: revoke active leases (audited as an operator override), then stop the workload. Destructive; requires --yes. Reports the released session ids when a session registry is installed. Add --dry-run (in place of --yes) for a read-only preview via one residencyForceUnloadPreview query: the lease ids it would revoke and the session ids it would release; it never revokes, releases or stops.
+  force-unload <workload> --reason <text> --yes [--node <name>] [--json] [--dry-run] [--managed]   Operator override of the stop fence: revoke active leases (audited as an operator override), then stop the workload. Destructive; requires --yes. Reports the released session ids when a session registry is installed. Add --dry-run (in place of --yes) for a read-only preview via one residencyForceUnloadPreview query: the lease ids it would revoke and the session ids it would release; it never revokes, releases or stops. With --managed, sends the forced unload (or the --dry-run preview) to the named authenticated managed agent (pinned HTTPS or tunnel) and refuses with ManagedOwnerUnavailable instead of answering from this process.
   evict-idle --node <name> [--yes] [--json]   Operator-initiated idle eviction: dry by default (one residencyEvictIdle query reports the window and which residents would be evicted). Add --yes to stamp the durable idle hold on each targeted local manifest and run the fenced stop, keeping the hold only on workloads that come back evicted. Workloads with no local manifest are reported skipped (NotHeld) and never targeted. Destructive with --yes.
   release-idle <workload> [--json]   Clear the durable idle hold from a local ModelRun or ModelHost manifest so the reconciler may start it again. Reports whether the hold was released, absent, or the manifest does not exist.
   release-session <sessionId> --yes [--force] [--node <name>] [--json] [--dry-run] [--managed]   Operator release of one session binding by id: drops only the binding; the DF-05 leases of in-flight requests stay held, so LeasesActive still fences their stop. An idle binding drops; an in-flight binding refuses unless --force is given. Requires --yes. Add --dry-run (in place of --yes) for a read-only preview via one residencyReleaseSessionPreview query: what the release would answer (released / SessionInFlight / SessionNotFound / Unavailable / SessionsUnknown); it never drops the binding. With --managed, sends the release (or the --dry-run preview) to the named authenticated managed agent (pinned HTTPS or tunnel) whose session registry holds the binding, and refuses with ManagedOwnerUnavailable instead of answering from this process.
@@ -590,7 +590,7 @@ export function formatRefusalRetry(retryAfterMs: number | null | undefined): str
 // owner, never from this process; when that owner cannot be named or reached,
 // refuse with ManagedOwnerUnavailable rather than fall back to a local answer.
 function reportManagedOwnerUnavailable(
-  verb: "status" | "plan" | "profiles" | "cancel-operation" | "release-session",
+  verb: "status" | "plan" | "profiles" | "cancel-operation" | "release-session" | "force-unload",
   node: string,
   err: unknown,
   json: boolean,
@@ -1565,6 +1565,7 @@ interface ForceUnloadFlags {
   dryRun: boolean;
   json: boolean;
   node: string | undefined;
+  managed: boolean;
 }
 
 type ArgStep = { consumed: number } | { exit: number };
@@ -1608,6 +1609,10 @@ function applyForceUnloadArg(args: string[], i: number, flags: ForceUnloadFlags)
     flags.node = arg.slice("--node=".length);
     return { consumed: 1 };
   }
+  if (arg === "--managed") {
+    flags.managed = true;
+    return { consumed: 1 };
+  }
   if (arg.startsWith("--")) {
     process.stderr.write(`residency force-unload: unknown argument ${arg}\n`);
     return { exit: 1 };
@@ -1624,6 +1629,7 @@ function parseForceUnloadArgs(args: string[]): ForceUnloadFlags | { exit: number
     dryRun: false,
     json: false,
     node: undefined,
+    managed: false,
   };
   let i = 0;
   while (i < args.length) {
@@ -1714,6 +1720,19 @@ async function runForceUnloadDryRun(
   return 0;
 }
 
+function renderForceUnloadResult(json: boolean, result: ResidencyForceUnloadView): number {
+  if (json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.ok ? 0 : 1;
+  }
+  if (!result.ok) {
+    process.stderr.write(`residency force-unload: ${result.reason}: ${result.detail}\n`);
+    return 1;
+  }
+  process.stdout.write(renderForceUnload(result));
+  return 0;
+}
+
 async function runResidencyForceUnload(args: string[], deps: ResidencyDeps): Promise<number> {
   const parsed = parseForceUnloadArgs(args);
   if ("exit" in parsed) return parsed.exit;
@@ -1737,22 +1756,20 @@ async function runResidencyForceUnload(args: string[], deps: ResidencyDeps): Pro
   }
 
   try {
-    const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
+    const client =
+      deps.getNodeClientByName?.(node) ??
+      (parsed.managed
+        ? getAuthenticatedAgentClientByName(node, getGlobals())
+        : getNodeClientByName(node));
     if (parsed.dryRun) {
       return await runForceUnloadDryRun(client, node, workload, reason, parsed.json);
     }
     const result = await client.residencyForceUnload.mutate({ workload, reason, confirm: true });
-    if (parsed.json) {
-      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-      return result.ok ? 0 : 1;
-    }
-    if (!result.ok) {
-      process.stderr.write(`residency force-unload: ${result.reason}: ${result.detail}\n`);
-      return 1;
-    }
-    process.stdout.write(renderForceUnload(result));
-    return 0;
+    return renderForceUnloadResult(parsed.json, result);
   } catch (err) {
+    if (parsed.managed) {
+      return reportManagedOwnerUnavailable("force-unload", node, err, parsed.json);
+    }
     process.stderr.write(`residency force-unload: ${(err as Error).message}\n`);
     return 1;
   }
