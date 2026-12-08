@@ -165,6 +165,19 @@ const MATRIX_MODEL_SOURCE_FLAGS: readonly string[] = [
   "--docker-repo",
 ];
 
+// #517: llama.cpp applies a model option's env var whenever that option is
+// not on argv. -mu, -hf and -dr are separate options from -m, and their env
+// values replace or redownload model.path (common_params_handle_model resolves
+// docker_repo, then hf_repo, then url). So an inherited value would boot an
+// artifact the exclusive residency-group gate never resolved.
+// LLAMA_ARG_MODEL is overridden by the boot's own -m, LLAMA_ARG_HF_FILE matters
+// only with a repo, and an empty value is ignored.
+const MATRIX_MODEL_SOURCE_ENV: readonly string[] = [
+  "LLAMA_ARG_MODEL_URL",
+  "LLAMA_ARG_HF_REPO",
+  "LLAMA_ARG_DOCKER_REPO",
+];
+
 const MATRIX_MODEL_SOURCE_FLAG_LOOKUP: ReadonlySet<string> = new Set(MATRIX_MODEL_SOURCE_FLAGS);
 
 function modelSourceFlagName(token: string): string {
@@ -181,6 +194,14 @@ function llamaCppModelSourceFlag(model: ModelSpec): string | null {
   for (const token of [...(model.start_args ?? []), ...(model.extra_args ?? [])]) {
     const name = modelSourceFlagName(token);
     if (MATRIX_MODEL_SOURCE_FLAG_LOOKUP.has(name)) return name;
+  }
+  return null;
+}
+
+function llamaCppModelSourceEnv(env: NodeJS.ProcessEnv): string | null {
+  for (const name of MATRIX_MODEL_SOURCE_ENV) {
+    const value = env[name];
+    if (typeof value === "string" && value !== "") return name;
   }
   return null;
 }
@@ -269,6 +290,12 @@ export async function ensureModelServing(
     if (sourceFlag !== null) {
       throw new Error(
         `eval matrix: model ${model.name} start_args/extra_args cannot carry ${sourceFlag}; the managed llama-server takes its model from gguf_path, the artifact the #517 exclusive residency-group gate checks`,
+      );
+    }
+    const sourceEnv = llamaCppModelSourceEnv(process.env);
+    if (sourceEnv !== null) {
+      throw new Error(
+        `eval matrix: model ${model.name} cannot boot with ${sourceEnv} set in the environment; the managed llama-server takes its model from gguf_path, the artifact the #517 exclusive residency-group gate checks`,
       );
     }
   }
