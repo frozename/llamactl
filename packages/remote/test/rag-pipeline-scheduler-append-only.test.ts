@@ -117,12 +117,16 @@ describe("startPipelineScheduler append-only journaling", () => {
       const lines = readLines(path);
       expect(lines).toHaveLength(2);
       expect(lines[0]).toEqual(PREEXISTING_ENTRY);
-      expect(lines[1]).toEqual({
+      const expected = {
         kind: "schedule-skipped",
         ts: BASE_TS,
         reason: "schedule-unparseable",
         schedule: "@monthly",
-      });
+      };
+      expect(lines[1]).toEqual(expected);
+      expect(readFileSync(path, "utf8")).toBe(
+        `${JSON.stringify(PREEXISTING_ENTRY)}\n${JSON.stringify(expected)}\n`,
+      );
       expect((report as { unparseable: string[] }).unparseable).toEqual(["bogus"]);
     },
   );
@@ -156,12 +160,16 @@ describe("startPipelineScheduler append-only journaling", () => {
       expect(runCalls).toBe(1);
       expect(lines).toHaveLength(2);
       expect(lines[0]).toEqual(PREEXISTING_ENTRY);
-      expect(lines[1]).toEqual({
+      const expected = {
         kind: "schedule-fired",
         ts: BASE_TS,
         schedule: "@every 15m",
         next_at: new Date(BASE_NOW + 15 * 60_000).toISOString(),
-      });
+      };
+      expect(lines[1]).toEqual(expected);
+      expect(readFileSync(path, "utf8")).toBe(
+        `${JSON.stringify(PREEXISTING_ENTRY)}\n${JSON.stringify(expected)}\n`,
+      );
     },
   );
 
@@ -180,11 +188,13 @@ describe("startPipelineScheduler append-only journaling", () => {
     expect(existsSync(path)).toBe(true);
     const lines = readLines(path);
     expect(lines).toHaveLength(1);
-    expect(lines[0]).toEqual({
+    const expected = {
       kind: "schedule-skipped",
       ts: BASE_TS,
       reason: "schedule-unparseable",
       schedule: "@monthly",
-    });
+    };
+    expect(lines[0]).toEqual(expected);
+    expect(readFileSync(path, "utf8")).toBe(`${JSON.stringify(expected)}\n`);
   });
 });
