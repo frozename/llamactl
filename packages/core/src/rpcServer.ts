@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import type { ResolvedEnv } from "./types.js";
 
+import { getEngineScopeLauncher, scopeRequiredRefusal } from "./engines/scope.js";
 import { resolveEnv } from "./env.js";
 import {
   isRecordedPidGone,
@@ -114,6 +115,11 @@ export function checkRpcServerAvailable(
  * RPC readiness is a plain TCP connect probe — rpc-server has no
  * HTTP /health endpoint. Two seconds at 100 ms intervals is enough
  * for the real binary to finish its model-shard load on a warm disk.
+ *
+ * #806 require mode: when an engine scope is required, starting an
+ * rpc-server worker is refused instead of silently falling back to a
+ * direct spawn, because workers are always direct spawns inside the
+ * agent cgroup with no systemd scope path.
  */
 
 export type RpcServerEvent =
@@ -271,6 +277,48 @@ export async function startRpcServer(opts: StartRpcServerOptions): Promise<Start
   return await startUnmanagedRpcServer(opts, resolved);
 }
 
+// #806 require mode: rpc-server workers are always direct spawns inside
+// the agent cgroup (no systemd scope path), so a node that requires
+// engine scopes refuses them instead of silently falling back, mirroring
+// the private oMLX bootstrap refusal in modelhost.ts.
+function requiredScopeRefusal(endpoint: string): StartRpcServerResult {
+  return {
+    ok: false,
+    pid: null,
+    endpoint,
+    error: scopeRequiredRefusal("rpc-server has no scoped launch"),
+  };
+}
+
+interface SpawnedWorker {
+  pid: number;
+  args: string[];
+}
+
+// Split out of startUnmanagedRpcServer to keep that orchestrator inside
+// the cognitive-complexity gate (same pattern as server.ts).
+function spawnWorker(
+  bin: string,
+  host: string,
+  port: number,
+  opts: StartRpcServerOptions,
+  resolved: ResolvedEnv,
+): SpawnedWorker {
+  mkdirSync(resolved.LLAMA_CPP_LOGS, { recursive: true });
+  const logFd = openSync(logFile(resolved), "a");
+  const args = ["--host", host, "--port", String(port)];
+  if (opts.modelPath) args.push("-m", opts.modelPath);
+  if (opts.extraArgs) args.push(...opts.extraArgs);
+
+  const child = spawn(bin, args, {
+    stdio: ["ignore", logFd, logFd],
+    detached: true,
+  });
+  child.unref();
+  closeSync(logFd);
+  return { pid: child.pid ?? 0, args };
+}
+
 async function startUnmanagedRpcServer(
   opts: StartRpcServerOptions,
   resolved: ResolvedEnv,
@@ -289,6 +337,12 @@ async function startUnmanagedRpcServer(
   const advertiseHost = host === "0.0.0.0" ? "127.0.0.1" : host;
   const endpoint = `${advertiseHost}:${String(port)}`;
 
+  // Runs before stopRpcServer so a refused start never stops or clears an
+  // existing rpc-server record, opens the log, or spawns.
+  if (getEngineScopeLauncher()?.required === true) {
+    return requiredScopeRefusal(endpoint);
+  }
+
   // Refuse to start over a tracked pid whose identity cannot be proven —
   // the replacement would orphan the unverifiable process or fight it
   // for the port.
@@ -302,20 +356,9 @@ async function startUnmanagedRpcServer(
     };
   }
 
-  mkdirSync(resolved.LLAMA_CPP_LOGS, { recursive: true });
-  const logFd = openSync(logFile(resolved), "a");
-  const args = ["--host", host, "--port", String(port)];
-  if (opts.modelPath) args.push("-m", opts.modelPath);
-  if (opts.extraArgs) args.push(...opts.extraArgs);
-
-  const child = spawn(bin, args, {
-    stdio: ["ignore", logFd, logFd],
-    detached: true,
-  });
-  child.unref();
-  closeSync(logFd);
-  const pid = child.pid ?? 0;
-  opts.onEvent?.({ type: "launch", pid, command: bin, args });
+  const spawned = spawnWorker(bin, host, port, opts, resolved);
+  const pid = spawned.pid;
+  opts.onEvent?.({ type: "launch", pid, command: bin, args: spawned.args });
 
   if (pid === 0) {
     return { ok: false, pid: null, endpoint, error: "rpc-server failed to spawn" };
