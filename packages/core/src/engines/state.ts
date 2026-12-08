@@ -1,11 +1,12 @@
-import { isAbsolute, join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { basename, dirname, isAbsolute, join } from "node:path";
 
 import type { ResolvedEnv } from "../types.js";
 import type { EngineName } from "./index.js";
 import type { ModelHostReadiness } from "./types.js";
 
 import { resolveEnv } from "../env.js";
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from "../safe-fs.js";
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "../safe-fs.js";
 import {
   ensureWorkloadRuntimeDir,
   type WorkloadKey,
@@ -126,13 +127,34 @@ export function modelhostStartingFile(
   return join(workloadRuntimeDir(resolved, key), "modelhost.starting");
 }
 
+// The records are launch-ownership handoffs replaced atomically (same-dir
+// temp file plus rename), mirroring scope.ts: a torn record parses as "no
+// record", and rename defeats a symlink planted at the record path.
+function replaceRecordFile(file: string, body: string): void {
+  const tmp = join(
+    dirname(file),
+    `.${basename(file)}.tmp-${String(process.pid)}-${randomBytes(6).toString("hex")}`,
+  );
+  try {
+    writeFileSync(tmp, body, { flag: "wx" });
+    renameSync(tmp, file);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // Best-effort cleanup; the original error is what matters.
+    }
+    throw err;
+  }
+}
+
 export function writeModelHostStarting(
   state: ModelHostStartingState,
   key: WorkloadKey,
   resolved: ResolvedEnv = resolveEnv(),
 ): void {
   ensureWorkloadRuntimeDir(resolved, key);
-  writeFileSync(modelhostStartingFile(resolved, key), JSON.stringify(state, null, 2));
+  replaceRecordFile(modelhostStartingFile(resolved, key), JSON.stringify(state, null, 2));
 }
 
 function isModelHostEngine(engine: unknown): engine is EngineName {
@@ -205,8 +227,20 @@ export function writeModelHostState(
   resolved: ResolvedEnv = resolveEnv(),
 ): void {
   ensureWorkloadRuntimeDir(resolved, key);
-  writeFileSync(modelhostPidFile(resolved, key), `${String(state.pid)}\n`);
-  writeFileSync(modelhostStateFile(resolved, key), JSON.stringify(state, null, 2));
+  replaceRecordFile(modelhostPidFile(resolved, key), `${String(state.pid)}\n`);
+  replaceRecordFile(modelhostStateFile(resolved, key), JSON.stringify(state, null, 2));
+}
+
+// Adopt-unchanged refresh writes only the state sidecar: modelhost.pid's mtime
+// is the pid-identity anchor and must keep its original mtime. A torn record
+// parses as "no record" and costs a restarted agent its adopt (#806).
+export function writeModelHostStateSidecar(
+  state: ModelHostState,
+  key: WorkloadKey,
+  resolved: ResolvedEnv = resolveEnv(),
+): void {
+  ensureWorkloadRuntimeDir(resolved, key);
+  replaceRecordFile(modelhostStateFile(resolved, key), JSON.stringify(state, null, 2));
 }
 
 export function isModelHostReadiness(readiness: unknown): readiness is ModelHostReadiness {
@@ -341,7 +375,7 @@ export function writeModelHostStartAttempt(
   resolved: ResolvedEnv = resolveEnv(),
 ): void {
   ensureWorkloadRuntimeDir(resolved, key);
-  writeFileSync(
+  replaceRecordFile(
     modelhostStartAttemptFile(resolved, key),
     JSON.stringify({ specHash, attemptedAt: new Date().toISOString() }, null, 2),
   );

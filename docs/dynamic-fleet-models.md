@@ -581,6 +581,16 @@ line `<verb>: admission refused: <reason>` follows, where `<reason>` is
 `BudgetExceeded`, `BudgetUnknown` or `ReservationInvalid`
 (`AdmissionRefusalReason`, `packages/remote/src/workload/apply.ts`).
 
+When `enable` of a ModelRun fails because the NodeRun residency policy
+refused an eviction victim, a second line
+`enable: residency policy refused: <reason>` follows instead, where
+`<reason>` is `EvictMinResidency`, `EvictMinResidencyUnknown`,
+`EvictCooldown` or `EvictCooldownUnknown`. It is read from the first
+`False` condition carrying one of those reasons, and other eviction
+refusals print no such line. A ModelHost enable prints only the error
+line, because its failure outcome carries no such reason.
+(Part of #519)
+
 `enable` of a ModelRun that is not a `spec.gateway` manifest, or of a
 ModelHost, can print `enable: warning:` lines on stderr before the
 result line, even before a refusal: one for each mis-scoped NodeRun
@@ -959,6 +969,79 @@ The exclusive-group refusal above is item 4 of the enforcement list, and the
 worker records its own lifecycle row as described just above in the residency
 lifecycle states.
 
+### Arguments, output and refusals of fleet snapshot and fleet status
+
+Part of #522. The operator forms are `llamactl fleet snapshot [--all]` and
+`llamactl fleet status`; the parsing and output described here live in
+`packages/cli/src/commands/fleet.ts`. Bare `llamactl fleet` prints the usage on
+stdout and exits 1. `-h` or `--help` as the subcommand prints the usage on
+stdout and exits 0. There is no per-subcommand help: `fleet snapshot --help`
+and `fleet status --help` ignore the flag and run. `help` is not special: it,
+like any other unknown subcommand, prints `Unknown fleet subcommand:
+<subcommand>` and then the usage on stderr, and exits 1; `aggregator` without
+`serve` gets the same refusal. The journal-tail and aggregator serve
+subcommands are not covered here.
+
+A bare `snapshot` reads the latest entry from the local supervisor journal
+through `readLatestFleetSnapshotFromJournal` (`packages/fleet-supervisor/src/snapshot-reader.ts`)
+at `defaultFleetJournalPath` (`packages/fleet-supervisor/src/journal.ts`).
+The journal is `$DEV_STORAGE/fleet-supervisor/journal.jsonl`, or
+`~/.llamactl/fleet-supervisor/journal.jsonl` when DEV_STORAGE is unset; the
+fallback applies only when DEV_STORAGE is unset, so an empty DEV_STORAGE reads
+`/fleet-supervisor/journal.jsonl`. No flag selects another journal. Only
+`fleet-snapshot` entries with a string `ts` count, and the entry with the
+greatest `ts` wins with no filter on its `node` field; malformed lines are
+skipped. The command
+prints that entry as one compact JSON line on stdout and exits 0. A missing
+journal, or a journal with no such entry, prints
+`fleet snapshot: no local fleet-snapshot entry found` on stderr and exits 1.
+`--all` is detected anywhere in the arguments; other arguments are ignored.
+
+`--all` and `status` build the same rows. The local row is named by the
+snapshot's own `node` field; when there is no local snapshot it is silently
+left out. Peer rows come from `listPeers` (`packages/core/src/config/peers.ts`),
+called with no arguments, so the global `--context` and `--cluster-config`
+flags are ignored and the peers are the current context's cluster nodes that
+pass all three filters: the kind is `agent` (the default when kind is unset),
+the endpoint is an https URL, and the node is not the local node — it is not
+named `local` and its endpoint is not `inproc://local`. A node with an http
+endpoint, a non-agent kind, or the local name or endpoint therefore gets no
+row, and the command says nothing about it. A context with no configured
+cluster yields no peers. Each peer row is named by the peer's cluster node
+name.
+
+Peers are fetched by `createPeerFetch` (`packages/fleet-supervisor/src/peer-fetch.ts`)
+with an 8 s timeout. Directly fetched peers get a GET `/v1/fleet/snapshot` on
+the node endpoint. A 204 reply leaves that peer out; any other non-200 status
+throws `peer <id> returned <status>`. A timeout throws
+`peer <id> snapshot timed out after 8000ms`, and body-cap and
+certificate-pinning errors throw too. Peers with tunnelPreferred set go
+through the central tunnel relay (`callViaTunnelRelay`,
+`packages/core/src/tunnel-relay.ts`), calling the agent procedure `fleetSnapshot`
+rather than the HTTP path; a null result leaves that peer out. Their failures
+carry the relay's own errors, not the direct-fetch ones: a timeout is
+`tunnel-relay timed out after 8000ms`, and a relay HTTP error is
+`tunnel-relay <status>: <text>`. Peers are fetched together, so one failing
+peer fails the whole command: no rows print and the CLI exits non-zero with
+that error. Rows are sorted by node name, and `workloads` is the number of
+workloads in the snapshot.
+
+Pressure comes from `DEFAULT_PRESSURE_THRESHOLDS` in
+`packages/fleet-supervisor/src/loop.ts`: `HIGH` when free_mb is below 512 or
+compressor_mb is above 2048, and `NORMAL` otherwise. The comparisons are
+strict, so exactly 512 MB free or exactly 2048 MB of compressor reads `NORMAL`
+here; the supervisor loop's own pressure breach uses inclusive bounds. This
+readout never changes supervisor decisions.
+
+`snapshot --all` prints the header
+`node | free_mb | compressor_mb | workloads | pressure` and then one
+`<node> | <free_mb> | <compressor_mb> | <workloads> | <pressure>` line per
+row. `status` prints no header, one
+`<node>: free_mb=<free_mb> compressor_mb=<compressor_mb> workloads=<workloads> pressure=<pressure>`
+line per row, and ignores every argument. Both exit 0 even with no rows:
+`--all` then prints only the header and `status` prints nothing. Neither has a
+`--json` form. Coverage: `packages/cli/test/fleet.test.ts`.
+
 ## Qualification and promotion
 
 The five qualification stages: `experimental`, `candidate`,
@@ -1283,6 +1366,75 @@ a node named anything else whose endpoint is `LOCAL_NODE_ENDPOINT` stays on the 
 `current`, the fallback, the presets and the HF lookup then resolve on that node, so the rows
 describe that machine rather than the one the command was typed on.
 
+### Reading `llamactl discover` output, arguments and refusals
+
+Part of #522. `llamactl discover` (`packages/cli/src/commands/discover.ts`) queries Hugging Face
+for GGUF discovery candidates and classifies them against the curated catalog. It only reports —
+nothing is pulled, promoted or started.
+
+Usage is `llamactl discover [filter] [profile] [limit]`. `-h` or `--help` anywhere in the arguments
+prints the usage on stdout and exits 0. The arguments are positional by index: the filter defaults
+to `other`, then the profile, then a limit read with `Number.parseInt`; later
+arguments are ignored. Note that there is no `--json` flag: a `--json` argument is not refused but
+read as a positional, so as the first argument it falls through to the repo substring match below and matches
+no row.
+
+The filter goes through `filterMatches` (`packages/core/src/discovery.ts`). `all` or an empty filter
+keeps every row. `other`/`new` keep repos the catalog does not know, and `curated`/`known` keep
+repos it does. `reasoning`/`multimodal`/`general` match the class. `fits-16g`/`fits-32g`/
+`fits-48g`/`fits-128g` keep only `excellent` or `good` fits, and they force the profile
+(`mac-mini-16g`, `balanced`, `macbook-pro-48g`, `large-128g`) whatever profile argument is given.
+Any other value matches the class exactly, or matches when it appears anywhere in the repo id,
+ignoring case, which is why operators can type `discover qwen3`.
+
+The profile goes through `profileForDiscovery` (`packages/core/src/discovery.ts`): `current`, empty
+or absent uses the active profile (`LLAMA_CPP_MACHINE_PROFILE` as resolved). Any other name goes
+through `normalizeProfile`, which accepts aliases such as `mini` for `mac-mini-16g`. An unrecognized
+name is not refused and falls back to `macbook-pro-48g`, unlike `recommendations`, whose unknown
+name falls back to the active profile.
+
+Defaults come from the environment (`packages/core/src/env.ts`): the limit defaults to
+`LOCAL_AI_DISCOVERY_LIMIT`, which is `24`, and a non-positive or unparsable env value also gives 24.
+The feed author is `LOCAL_AI_DISCOVERY_AUTHOR` (default `unsloth`) and the search is
+`LOCAL_AI_DISCOVERY_SEARCH` (default `GGUF`). Both are env-only, with no CLI argument. The feed is
+the HF models API sorted by downloads (`fetchDiscoveryFeed`, `packages/core/src/hf.ts`).
+
+Refusal: when discovery returns no result, the command prints
+`Unable to fetch Hugging Face discovery feed` on stderr with nothing on stdout, and exits 1. That
+happens when `LOCAL_AI_RECOMMENDATIONS_SOURCE` is `off`, `none`, `local`, `false`, `FALSE` or `0`
+(`hfEnabled`, `packages/core/src/hf.ts`), or when the fetch fails and no cache entry exists at all,
+or when the body is not JSON and cannot be parsed.
+
+Output: the header line is `filter=<filter> profile=<profile> author=<author> limit=<limit>`. With
+zero rows it prints `  no-discovery-results` and exits 0. Every printed row exits 0 too. Each row
+prints as two lines. The first is two spaces, then class, fit, `status=`, `quant=`, `size=`,
+`vision=` and `repo=`, with padded widths class 11, fit 10, status 11, quant 6, size 10 and vision
+11; padding never truncates, so a long field simply pushes the tail of that row to the right. The
+second is indented 13 spaces:
+`file=<file> downloads=<downloads> likes=<likes> updated=<updated> task=<task> rel=<rel>`, with
+`task` reading `n/a` when HF gives no pipeline tag. The status comes from `curatedStatusForRepoFile`
+(`packages/core/src/catalog.ts`): `curated` when the rel is catalogued, `family-known` when only the
+repo is, otherwise `new`. Vision is `ready`, `needs-mmproj` or `text`. A `new` row adds a third line
+indented 13 spaces, `try: llama-candidate-test <repo>`, which names the zsh helper rather than
+`llamactl candidate test`. Rows are sorted by fit score (excellent > good > fair > poor > unknown),
+then by downloads descending, then by repo ascending. A repo with no eligible GGUF sibling
+(`eligibleGgufSiblings`, `packages/core/src/discovery.ts`) is dropped.
+
+Qualification flag (#518, PR #1380): on the local path, a row whose rel has the routing stage
+`experimental` or `degraded` from `catalogQualificationStages`
+(`packages/core/src/workloadRuntime.ts`) ends its second line with `qualification=<stage>`. This is
+a signal only: an experimental rel is served only on an exact model pin and a degraded one is ranked
+behind healthy routes.
+
+With `--node` (or `-n`) the same rows come from the target agent. The CLI checks `isLocalDispatch`
+(`packages/cli/src/dispatcher.ts`) and, when the effective node is not a local node, queries the
+`discover` procedure (`packages/remote/src/router.ts`) with filter, profile and limit. The profile,
+the fit columns and the catalog status resolve on that node. Those rows are not annotated with a
+qualification flag, because stages are node-local.
+
+Coverage: `packages/cli/test/discover-qualification.test.ts` and
+`packages/cli/test/discover-recommendations-cli.test.ts`.
+
 ### Running the promote-fastest-vision-model runbook
 
 Part of #522. `llamactl runbook` (`packages/cli/src/commands/runbook.ts`) runs a named,
@@ -1531,10 +1683,16 @@ header, the `$ <command>` line, every llama-bench stdout and stderr line, then e
 `-- profile=<profile> gen_ts=<gen_ts> prompt_ts=<prompt_ts> --` or
 `-- profile=<profile> failed (code=<n>) --`.
 
-On success the text output is three lines on stdout, in this order:
+On success the text output prints three lines on stdout, in this order:
 `Saved tuned launch profile for <rel>`,
 `machine=<machine> mode=<mode> ctx=<ctx> build=<build>` and
-`profile=<profile> gen_tps=<gen_ts> prompt_tps=<prompt_ts>`, and the command exits 0. Note
+`profile=<profile> gen_tps=<gen_ts> prompt_tps=<prompt_ts>`, and the command exits 0. When the
+saved rel's routing stage (the catalog stage with qualification pin/applied overrides,
+`catalogQualificationStages`) is `experimental` or `degraded`, a fourth line
+`qualification=<stage>` follows, and `--json` then also carries `qualificationStage`.
+The stage is read from the catalog and overrides file of the machine running the CLI, even
+with `--node`, and it is a signal only: an experimental rel is served only on an exact model
+pin, and a degraded one is ranked behind healthy routes. Note
 that the text labels read `gen_tps` and `prompt_tps` while the values are the `gen_ts` and
 `prompt_ts` fields. `--json` prints the whole result instead, including `bestProfile` and
 `attempts` — the per-profile profile, gen_ts, prompt_ts, code and success. Errors print on
@@ -1619,12 +1777,18 @@ then the file has to exist, which is the `LOCAL_AI_BENCH_IMAGE=<path>: file not 
 above; otherwise it is a 1x1 PNG written once to `bench-assets/reference-1x1.png` under
 `$LOCAL_AI_RUNTIME_DIR` and reused by every later run.
 
-On success the text output is three lines on stdout: `Saved vision bench record for <rel>`,
+On success the text output prints three lines on stdout: `Saved vision bench record for <rel>`,
 `machine=<machine> rel=<rel> ctx=<ctx> build=<build>` and
 `load_ms=<load_ms> image_encode_ms=<image_encode_ms> prompt_tps=<prompt_tps> gen_tps=<gen_tps>`,
-and the command exits 0. `--json` prints the whole result instead, which carries those four
+and the command exits 0. When the saved rel's routing stage (the catalog stage with
+qualification pin/applied overrides, `catalogQualificationStages`) is `experimental` or
+`degraded`, a fourth line `qualification=<stage>` follows. The stage is read from the catalog
+and overrides file of the machine running the CLI, even with `--node`, and it is a signal
+only: an experimental rel is served only on an exact model pin, and a degraded one is ranked
+behind healthy routes. `--json` prints the whole result instead. The result carries those four
 timings plus the JSON keys `mmproj` and `image`, so the projector and the image the run
-actually used are readable without re-deriving them.
+actually used are readable without re-deriving them. When the stage is `experimental` or
+`degraded`, the JSON also gains `qualificationStage`.
 
 `writeBenchVision` (`packages/core/src/bench/runner.ts`) upserts one row into
 `bench-vision.tsv` under `$LOCAL_AI_RUNTIME_DIR` (`benchVisionFile`,
@@ -1821,6 +1985,34 @@ The flag is a signal only: in both commands it never changes routing, row order,
 or any file. `get workloads --help` and `describe workload <name> --help` describe it; a bare `describe workload --help` reads `--help` as the workload name and is refused (see [Arguments and refusals for get workloads and describe workload](#arguments-and-refusals-for-get-workloads-and-describe-workload)).
 Coverage: `packages/cli/test/workload-get-qualification.test.ts` and
 `packages/cli/test/workload-describe-qualification.test.ts`.
+
+### Arguments, output and refusals of server start
+
+Part of #522. `llamactl server start <target> [--name <workload>] [--timeout=<s>] [--no-tuned] [--restart] [--json] [-- extra-args]` (`runStart` in `packages/cli/src/commands/server.ts`) writes a ModelRun manifest for one workload, starts llama-server for it, waits for `/health`, and records the pid. The start runs in the `serverStart` procedure (`packages/remote/src/router.ts`). It runs in process when the effective node (`--node`/`-n`, or the context's default node) is local, and on that node's agent otherwise.
+
+`--node` (or `-n`), `--context` and `--cluster-config` are global flags. `extractGlobalFlags` in `packages/cli/src/dispatcher.ts` strips them before `runStart` reads argv, but its scan stops at the first `--`, so a global flag after `--` is forwarded to llama-server. A global flag with no value, such as a trailing `--node`, prints `--node requires a value` (named as typed, so `-n requires a value` for `-n`) on stderr and exits 1 before `server start` runs.
+
+Flag refusals and help flags are handled left to right and the first one wins. Everything after the first `--` is forwarded to llama-server as extra args, flags included, so `-- --json` forwards `--json` instead of selecting JSON output. `--json`, `--no-tuned` and `--restart` are switches. The first positional argument is the target; without one the target is `current`. A second positional before `--` refuses with ``Extra positional args need to follow `--`: <args>`` and exits 1. The extra-positional refusal is checked only after the whole argv is read, so a later help flag or unknown flag takes precedence over it: `server start a b --help` prints the usage and exits 0. A single-dash argument other than `-h` counts as a positional, so `server start <rel> -c 4096` is refused that way; put engine flags after `--`.
+
+`--timeout=<s>` sets the health wait in seconds; the default is 60. Its value is read with `Number.parseInt(value, 10)`, so `--timeout=2.5` waits 2 seconds. A value without a positive leading integer, such as `--timeout=0` or `--timeout=abc`, is ignored without a message, and the wait keeps its earlier value, 60 by default. Only the `=` form is read: `--timeout 30` refuses as `Unknown flag: --timeout`.
+
+`--name <workload>` and `--name=<workload>` name the workload. A missing or empty value prints `server start: --name requires a value` and exits 1. The value after a spaced `--name` is taken as is, even when it starts with `--`; the name rules below still apply to it. The exception is a global flag: `extractGlobalFlags` has already removed `--node`, `-n`, `--context` or `--cluster-config` together with its value, so `server start r --name --node x` prints `server start: --name requires a value`. `-h` or `--help` prints the whole `llamactl server` usage on stdout and exits 0; after `--` it is forwarded instead. Any other argument starting with `--` prints `Unknown flag: <flag>` with no `server start:` prefix and exits 1.
+
+Next, `modelSourceFlag` (`packages/cli/src/commands/_model-source-flags.ts`) scans the extra args. The first of `-m`, `--model`, `-mu`, `--model-url`, `-hf`, `-hfr`, `--hf-repo`, `-dr` and `--docker-repo` refuses the start. That includes the `--flag=value` spelling and `_` in place of `-` in a `--` flag, so `--hf_repo=x` is reported as `--hf-repo`. Only exact names match, so `--model-draft`, `-md` and `-hfd` stay legal. The message is `server start: extra args cannot carry <flag>; llama-server takes its model from <target> (<value>), the rel the #517 exclusive residency-group gate checks`. `<target>` is printed literally, `<value>` is the target given, and the command exits 1. Every refusal above goes to stderr before any manifest is written or any call is made.
+
+Without `--name`, `resolveWorkloadName` (`packages/cli/src/commands/_workload-resolve.ts`) picks the workload. Locally, a single live workload wins, then a single known workload, so a bare `server start <target>` on a node with one workload reuses that workload and rewrites its manifest. Two or more live workloads refuse with `server start: multiple workloads live (<names>); pass --name <workload>`, and two or more known ones with `server start: multiple workloads on this node (<names>); pass --name <workload>`. Both exit 1. With no workload at all, it makes a new name, `imperative-<ms>`, from the current time in milliseconds. For a non-local node it never reuses a workload already assigned there: without `--name` it always makes a new `imperative-<ms>` name.
+
+`buildStartManifest` then writes a ModelRun manifest through `workloadStore.saveWorkload`. `spec.node` is the effective node and `enabled` is `true`. The target kind is `rel` when the target contains `/` or ends in `.gguf`, and `alias` otherwise (`startTargetKind`). The extra args become `extraArgs`, `restartPolicy` is `Always` and `timeoutSeconds` is the health wait. The stored manifest's labels and annotations are kept.
+
+The workload name, whether given with `--name` or picked as above, must match `^[a-z0-9][-a-z0-9]{0,62}$`: lowercase letters, digits and dashes, starting with a letter or digit, at most 63 characters. The health wait must be at most 600 seconds. `ModelRunSchema` (`packages/remote/src/workload/schema.ts`) checks both when the manifest is saved, and `server start` does not check them earlier. A value outside them gets no formatted refusal: the save throws a validation error that `runStart` does not catch, so the command stops with that uncaught error on stderr and a non-zero exit, before any call and with nothing saved. `--name Foo`, `--name a_b`, `--name --json` and `--timeout=601` all stop this way.
+
+A valid manifest is written before the call, so it stays saved when the start fails, is refused or the call itself fails. When the node's agent runs with managed launch admission, `--restart` is not run: the procedure answers `ok: false` with `error` `ManagedRestartUnavailable`, which the command reports like any failed start, exiting 1.
+
+The procedure's progress lines go to stderr in both output forms (`forwardEvent`). At launch they are `$ <command> <args>` and `launched pid=<pid>`. Every tenth health attempt prints `waiting ... attempt=<n> http=<code>`, with `http=n/a` when there was no HTTP code. The others are `retrying: <reason>`, `ready pid=<pid> endpoint=<url>`, `timeout pid=<pid>` and `exited code=<code>`, with `code=?` when there is none. On a local dispatch a failed call prints `server start: call to '<node>' failed: <message>`, where `<node>` is the `--node` value or `local`. For any other node it prints `server start: remote call to '<node>' failed: <message>`, where `<node>` reads empty (`''`) when the node comes from the context's default node. Both exit 1.
+
+On success, text output is one stdout line, `llama-server up pid=<pid> endpoint=<url>`. The same line then carries ` tuned=<profile>` when a tuned profile was applied, ` (adopted)` when a healthy, unchanged engine was adopted instead of restarted, and ` (retried)` when the start was retried. For an experimental or degraded rel target, a `qualification=<stage>` line follows. A failed start prints its `error`, or `server failed to start` when it carries none, on stderr. `--json` prints the result object indented two spaces. It has `ok`, `pid`, `endpoint`, `advertisedEndpoint`, `tunedProfile` and `retried`, plus `error`, `preDispatchRefusal`, `refused` and `adopted` when set, and `qualificationStage` when the start succeeded for an experimental or degraded rel. The command exits 0 when `ok` is true and 1 otherwise, in both forms.
+
+Coverage: `packages/cli/test/server-start-model-source-flags.test.ts`, `packages/cli/test/server-start-qualification.test.ts`, `packages/cli/test/server-residency-dispatch.test.ts` and `packages/cli/test/workload-resolve.test.ts`.
 
 ### Reading the qualification flag in server status
 
@@ -2631,9 +2823,10 @@ comes from `catalogQualificationStages`: the catalog row's stage first, then
 every `applied` row, then every `pin` row, so `pin` rows win.
 
 An alias target is not flagged, and neither are workloads at other stages or
-unmapped rels; when nothing is flagged the key is omitted and the reply is
-returned unchanged. The wet run is untouched — the procedure result is passed
-through verbatim.
+unmapped rels; when nothing is flagged the key is omitted, and the NodeRun
+`knobScopeWarnings` / `inertKnobWarnings` (Part of #519, see
+docs/dynamic-residency.md) are added independently. The wet run is untouched —
+the procedure result is passed through verbatim.
 
 The flag is a signal for the consumer only: it never changes routing or what
 the wet apply does. It mirrors `llamactl composite apply --dry-run` and the
@@ -2948,6 +3141,99 @@ residency lease registry installed; nothing to fence`, stops nothing
 Never run two group members at once, given the two-process race in
 the guard.
 
+### Arguments, output and refusals of delete workload
+
+Part of #522. `packages/cli/src/commands/workload.ts` implements `runDelete`,
+`parseDeleteArgs`, `deleteModelRun` and `deleteModelHost`; `packages/remote/src/workload/store.ts`
+resolves names with `loadWorkloadByNameAny` and removes manifests with
+`deleteWorkload`; `packages/core/src/residency/managed-runtime.ts` supplies the
+managed-residency marker; and `packages/cli/src/dispatcher.ts` strips the global
+flags first. Coverage: `packages/cli/test/workload-cli-args.test.ts` and
+`packages/cli/test/workload-delete.test.ts`.
+
+Usage is `llamactl delete workload <name> [--keep-running] [--force]`, and
+`delete workloads` is accepted too. `runDelete` takes the first two arguments as
+kind and name, and `parseDeleteArgs` parses only what follows them; it runs
+before the kind check. Within those arguments, `--keep-running` and `--force`
+are flags, and `-h` or `--help` prints the usage on stdout and exits 0. Anything
+else, a second positional included, prints `delete: unknown argument <arg>` on
+stderr and exits 1, and the first bad argument wins. Because parsing comes
+first, `delete workload <name> --help` prints help even when the name does not
+exist. A bare `delete workload --help` reads `--help` as the name and exits 1
+with `delete: workload manifest not found: <workloads-dir>/--help.yaml`. A
+missing or unknown kind, or a missing name, prints the usage on stderr and exits
+1; that includes `llamactl delete --help`.
+
+`delete noderun <name>` (or `noderuns`) is a separate kind. It prints
+`deleted noderun/<name>`, or `delete: noderun <name> not found` and exits 1. It
+is not gated by the managed marker.
+
+For the workload kind, before any manifest is read, the CLI checks its own
+`LOCAL_AI_RUNTIME_DIR` for a `managed-residency-v1` file
+(`hasManagedRuntimeMarker`). If the file is present, the CLI prints
+`delete: ManagedWorkloadRetirementRequired` and exits 1; any lstat error other
+than ENOENT also counts as present.
+
+The manifest is `<name>.yaml` under `LLAMACTL_WORKLOADS_DIR`, or under
+`workloads` in the llamactl home when the variable is unset. ModelHosts share
+that directory. An absent file is refused as
+`delete: workload manifest not found: <path>`. A name that escapes the
+directory, such as `delete workload sub/../../x`, is refused as
+`delete: workload path escapes workloads dir: <path> not within <dir>`. A
+manifest that fails schema parsing is refused with `delete: ` plus the parser
+message.
+
+Unless `--keep-running`, the ModelRun path queries serverStatus on the
+manifest's `spec.node`, bounded by a deadline: the node's `rpcTimeouts.queryMs`
+in the kubeconfig, else 10 s. When the node reports state up and the running rel
+equals the manifest's target, the CLI calls the agent's serverStop procedure
+(the one `server stop` uses) with a 5 s grace and prints
+`stopped server on node <node>`. Up with a different rel prints
+`skipped stop: node <node> is running a different rel (<rel>)` (`unknown` when
+the rel is absent) and leaves that server alone; any other state prints nothing.
+A refused stop keeps the manifest and exits 1:
+`delete: node <node> refused to stop (<reason>: <ids>); manifest preserved`,
+where the reason is one of LeasesActive, DrainInProgress, SessionsActive or
+SessionsUnknown and `: <ids>` is dropped when the list is empty; otherwise
+`delete: node <node> refused to stop (pid identity unverifiable); manifest
+preserved`. The release-session and force-unload overrides are documented in
+[dynamic-residency.md#session-affinity](dynamic-residency.md#session-affinity).
+A missed status deadline without `--force` prints
+`delete: node <node> did not answer the status query in time (<message>);
+manifest preserved. Retry, or pass --force to delete anyway (its server may keep
+running).` and exits 1. With `--force`, a missed deadline — like any other
+failure of the status or stop call, including serverStop throwing — only prints
+`warning: failed to reach node <node>: <message>` on stderr, and the delete
+continues. Then rpc-server workers are stopped in reverse spec order with a 3 s
+grace: each success prints `stopped rpc-server on worker <node>` and a failure
+prints `warning: failed to stop rpc-server on <node>: <message>`, which is best
+effort and does not stop the delete. Then the manifest is removed and the CLI
+prints `deleted modelrun/<name>` with exit 0. `--keep-running` skips both the
+server stop and the worker stops.
+
+Unless `--keep-running`, the ModelHost path calls modelHostStop on `spec.node`
+with no deadline. A reply with ok false prints
+`delete: node <node> refused to stop (<reason>); manifest and runtime state
+preserved`, where `<reason>` is the reply's error or `stop refused`, and exits 1.
+Success prints `stopped modelhost on node <node>`; a thrown call prints
+`warning: failed to reach node <node>: <message>` and continues. Then the
+workload's runtime dir under the CLI machine's runtime dir is removed, then the
+manifest goes, and the CLI prints `deleted modelhost/<name>`. `--force` has no
+effect on a ModelHost. `--keep-running` skips the stop and keeps the runtime
+dir.
+
+The store delete removes the manifest file and, for a ModelHost, its controller
+history (#308). A file that vanished between the load and the delete prints
+`delete: workload '<name>' not found in store` and exits 1.
+
+`extractGlobalFlags` removes `--node` (or `-n`), `--context` and `--cluster-config`
+before `runDelete` runs. `--node` neither redirects nor is refused: every stop goes to
+the manifest's `spec.node`.
+
+Operator note: an exit 0 after a warning never proves the engine is down; check
+with `llamactl residency status --node <node>`. To exit a window, prefer
+`llamactl disable` (step 9) over delete, which also drops the manifest.
+
 ### Arguments and refusals for get workloads and describe workload
 
 Part of #522. `packages/cli/src/commands/workload.ts` implements both argument
@@ -3004,6 +3290,160 @@ applies.
 `extractGlobalFlags` removes `--node`, `--context` and `--cluster-config` before
 either command runs. `--node` neither filters the rows nor is refused, and each
 row is still queried on its manifest's `spec.node`.
+
+### Arguments, output and refusals of server stop
+
+Part of #522. Usage is `llamactl server stop [--name <workload>] [--grace=<s>]
+[--json]`. `runStop`, `consumeStopArg` and `dispatchFailureLabel` in
+`packages/cli/src/commands/server.ts` parse the arguments and print the result;
+`resolveWorkloadName` in `packages/cli/src/commands/_workload-resolve.ts` picks
+the workload when `--name` is omitted; `resolveEffectiveNodeName` and
+`isLocalDispatch` in `packages/cli/src/dispatcher.ts` give the effective node
+and decide local versus remote; the `serverStop` procedure and
+`stopTransitionRefusal` in `packages/remote/src/router.ts` apply the residency
+stop fence and the managed-owner refusals; `stopServer` and `StopServerResult`
+in `packages/core/src/server.ts` verify the PID and send SIGTERM, then SIGKILL.
+Coverage is `packages/cli/test/server.test.ts`. All were checked at a684ebfee.
+
+Arguments are scanned left to right. The first bad one exits before the workload
+is resolved or anything is dispatched. `--json` prints the result as JSON.
+`--grace=<s>` takes whole seconds; the default is 5, and the CLI always sends
+`graceSeconds`. Only the `=` form of `--grace` is read; `--grace 10` with a
+space is refused as `Unknown flag: --grace`. An empty value, a non-integer such
+as `--grace=1.5`, or a value outside 1 to 60 prints `server stop: --grace must
+be between 1 and 60` on stderr and exits 1. The router's `serverStop` schema caps `graceSeconds`
+at 60 too.
+
+`--name <workload>` and `--name=<workload>` are both accepted. A missing or
+empty value prints `server stop: --name requires a value` and exits 1. `--name`
+takes the next argument as the name even when it starts with `--`, so in
+`--name --json` the `--json` is read as the workload name. `-h` or `--help`
+prints the whole `llamactl server` usage on stdout and exits 0. Any other `--`
+flag prints `Unknown flag: <arg>` and exits 1. A positional argument prints
+`Unexpected argument '<arg>'; use --name <workload>` and exits 1, so the old
+positional form `server stop <name>` is refused.
+
+The effective node is `--node`, else the context's `defaultNode`, else `local`.
+Without `--name`, when the effective node is local (named `local`, or a node
+whose endpoint is the in-process local endpoint), dispatch picks the single live
+workload, or else the single known workload directory. Otherwise it exits 1 with
+one of:
+
+- `server stop: multiple workloads live (<names>); pass --name <workload>`
+- `server stop: multiple workloads on this node (<names>); pass --name <workload>`
+- `server stop: no live workloads; pass --name <workload>`
+
+When the effective node (from `--node` or the context default) is not local, the
+workload comes from this machine's manifest store, filtered by `spec.node`. No
+assigned workload prints `server stop: no workloads assigned to node <node>; pass
+--name <workload>`. More than one prints the `multiple workloads on this node
+(<names>)` refusal.
+
+When the `serverStop` call throws, the command exits 1 after printing
+`server stop: call to 'local' failed: <message>` for local dispatch, or
+`server stop: remote call to '<node>' failed: <message>` for a remote node. The
+`<node>` in these lines is the `--node` value only. When the remote node comes
+only from the context default, its name is empty and the label prints as
+`remote call to ''`. A `--node` naming a node whose endpoint is the local
+endpoint uses the local form `call to '<node>'`.
+
+A successful stop prints `stopped pid=<pid>` on stdout, or `stopped pid=none`
+when the record carried no PID, with a ` (SIGKILL)` suffix when SIGKILL was
+issued. It exits 0.
+
+A residency stop-fence refusal prints
+`server stop: node <node> refused to stop <workload> (<reason>: <ids>); nothing
+was stopped` on stderr and exits 1. The reasons are `LeasesActive`,
+`DrainInProgress`, `SessionsActive` and `SessionsUnknown`; the `: <ids>` part is
+dropped when there are no ids. Here `<node>` is the effective node: `--node`,
+else the context `defaultNode`, else `local`. The overrides are
+`llamactl residency release-session` and `llamactl residency force-unload`.
+
+`--json` prints the `StopServerResult` on stdout: `stopped`, `pid` and `killed`,
+plus `managedRefusal` or `refused` when set. `--json` exits 1 only when
+`refused` is set.
+
+Caveat: the text form reads only `pid`, `killed` and `refused`. Text mode still
+exits 0 when `stopped` is false. It prints `stopped pid=<pid>` or `stopped
+pid=none` all the same. That covers an unverifiable PID whose tracking is kept,
+every managedRefusal, and the bare `stopped: false` transition refusal that
+`stopTransitionRefusal` returns with no reason. The managed stop refusals are
+`ManagedStopIntentRequired`, `ManagedStopGenerationUnverified`,
+`ManagedStopReleaseUnverified`, `TransitionUnavailable` and `NodeBusy`. Only
+`--json` shows these, so an exit 0 never proves the engine is gone. Confirm with
+`llamactl server status` or the runbook's `describe workload` LiveStatus
+reading.
+
+### Arguments, output and refusals of server logs
+
+Part of #522. `llamactl server logs [--name <workload>] [--follow|-f] [--lines=<N>]`
+prints the tail of a workload's llama-server log. The CLI wiring is `runLogs`,
+`consumeServerLogsArg`, `tailLocalLogs` and `tailRemoteLogs` in
+`packages/cli/src/commands/server.ts`. The tail itself is `tailServerLog` in
+`packages/core/src/serverLogs.ts`.
+
+`--node` (or `-n`), `--context` and `--cluster-config` are global flags.
+`extractGlobalFlags` in `packages/cli/src/dispatcher.ts` strips them before
+`runLogs` reads argv, so `-n` here selects a node and never a line count. The
+argv is read left to right and the first refusal wins. `--follow` or `-f` turns
+on follow mode. `--name <workload>` and `--name=<workload>` name the workload. A
+missing or empty value prints
+`server logs: --name requires a value` and exits 1. The value after a spaced
+`--name` is taken as is, so `--name --follow` names a workload called
+`--follow`. Only the `=` form of `--lines` is read; `--lines 20` with a space is
+refused as `Unknown flag: --lines`. The value is read with `Number.parseInt`, so
+leading digits count: `--lines=12abc` reads as 12. An empty, non-numeric or
+negative value prints `server logs: invalid --lines: <arg>` and exits 1. `-h` or
+`--help` prints the whole `llamactl server` usage on stdout and exits 0, but only
+when no earlier argument was refused. Any other argument starting with `--`
+prints `Unknown flag: <flag>` with no `server logs:` prefix and exits 1. Any
+other argument prints `Unexpected argument '<arg>'; use --name <workload>` and
+exits 1. That covers a workload name given without `--name` and a single-dash
+argument other than `-f` or `-h`. Every refusal goes to stderr before the log is
+read.
+
+Without `--name`, `resolveWorkloadName`
+(`packages/cli/src/commands/_workload-resolve.ts`) picks the workload. A failure
+prints `server logs: <message>` and exits 1. Locally, a single live workload
+wins, then a single workload directory. The messages are
+`no live workloads; pass --name <workload>`,
+`multiple workloads live (<names>); pass --name <workload>` and
+`multiple workloads on this node (<names>); pass --name <workload>`. Against a
+remote node the name comes from this machine's manifest store, limited to
+workloads whose `spec.node` is that node. An empty list prints
+`no workloads assigned to node <node>; pass --name <workload>`.
+
+Locally, the file is
+`<LOCAL_AI_RUNTIME_DIR>/workloads/<workload>/llama-server.log` (`serverLogFile`
+in `packages/core/src/serverLogs.ts`, `workloadRuntimeDir` in
+`packages/core/src/workloadRuntime.ts`); the usage text calls it the server.log
+file. Each line prints on stdout as is, with no prefix. Without `--follow` the
+command prints the last N lines (default 50) and exits 0. A missing log file
+prints nothing and exits 0, as does `--lines=0`. The backfill reads only the
+final 1 MiB of the file (`SERVER_LOG_BACKFILL_WINDOW_BYTES`), so a line that
+starts before that window is not replayed even when N would reach it.
+
+With `--follow`, the command prints the backfill and then polls the file every
+200 ms for appended bytes, printing each completed line. A partial last line
+waits for its newline. A missing file is polled until it appears. A file that
+shrinks (truncated or rotated) is read again from its start, and a file that
+disappears is waited for. A line of more than 1,048,576 characters
+(`SERVER_LOG_MAX_LINE_CHARS`) is dropped and never printed. SIGINT or SIGTERM
+(Ctrl-C) stops the tail and the command exits 0.
+
+When the dispatch is not local, the CLI subscribes to the agent's `serverLogs`
+procedure (`packages/remote/src/router.ts`). That procedure runs the same
+`tailServerLog` on the agent and streams each line, and the CLI prints the
+lines the same way. The agent accepts `lines` only as an integer from 0 to
+1000, so `--lines=1001` and above fail there. A failed subscription prints
+`server logs: remote call to '<node>' failed: <message>` and exits 1. The label
+uses only the `--node` value, so when the remote node comes only from the
+context default, it prints as `remote call to ''`. A clean end of the stream
+exits 0, and so does Ctrl-C in follow mode.
+
+Coverage: `packages/cli/test/server.test.ts`,
+`packages/core/test/serverLogs.test.ts` and
+`packages/core/test/serverLogs-bounded-window.test.ts`.
 
 ## Download, checksum and rollback
 
@@ -3521,8 +3961,12 @@ source is read. When no later source gives a ratio, `spec_acceptance` records
 or
 `engine reported <accepted> accepted draft tokens of <drafted> drafted; an accepted draft token count must be a non-negative integer`.
 A later source that reports zero drafted tokens or a ratio above 1 still
-records that reason. A payload with no numeric drafted count in any source
-records `engine reports no draft acceptance`.
+records that reason. A source that reports an accepted count but leaves its
+drafted count absent or null also gives no ratio, the next source is read,
+and when no later source gives a ratio it records `engine reported
+<accepted> accepted draft tokens but no drafted token count`. A payload with
+no numeric drafted count in any source and no accepted-only source records
+`engine reports no draft acceptance`.
 
 `decode_tps` needs at least 2 completion tokens from the decode stream
 (`runDecodePhase`, `packages/eval/src/perf/runner.ts`). One generated token has
@@ -4680,8 +5124,11 @@ for a throw and `GTT reader returned no sample` for a null observation, and
 `gttObservationReason` names a non-ok observation `GTT reader returned no
 sample (status: <status>)`, or `GTT reader returned no sample (status:
 <status>, source: <source>)` when the observation names a source; an
-observation with status ok and an invalid `usedBytes` is named with its
-`usedBytes` value. The first failure message comes from
+observation with status ok whose `usedBytes` is not a non-negative safe
+integer (null, negative, fractional, non-finite or above
+`Number.MAX_SAFE_INTEGER`) is named with its `usedBytes` value, so
+`peak_gtt_bytes` is never recorded as a fractional or unsafe byte count; a
+`usedBytes` of 0 is a measured zero and records 0. The first failure message comes from
 `readerErrorMessage`, which passes a thrown `Error`'s message through and
 stringifies anything else. An ok GTT sample from any phase still wins over
 a failed one (`peakGttMetric`, `packages/eval/src/perf/runner.ts`). Absent
@@ -4713,6 +5160,89 @@ a loopback Linux `eval perf` run, the stored `peak_gtt_bytes` reason is
 therefore the status-only form, for example `GTT reader returned no sample
 (status: denied)`. The source clause appears only for an injected reader
 that names a source.
+
+### Arguments, output and refusals of supervisor audit
+
+Part of #522. `llamactl supervisor audit [flags]` reads the fleet audit log
+of `mcp-audit` records. Only two MCP tools write that file:
+`llamactl_admit_measure` and `llamactl_supervisor_execute`. They write
+through the local best-effort `appendAudit` in
+`packages/mcp/src/tools/fleet.ts`. Every other MCP write tool (composites,
+embersynth, workload mutations and others) audits through `appendAudit`
+from `@novaproto/mcp-shared`. That writes separate per-server logs under
+the home directory, which `LLAMACTL_MCP_AUDIT_DIR` can redirect; `supervisor
+audit` does not read those logs. The wiring is `runSupervisorAudit` in
+`packages/cli/src/commands/supervisor.ts`, and the reading is
+`readAuditEntries` in `packages/fleet-supervisor/src/audit-reader.ts`. The
+default path comes from `defaultFleetAuditPath` in
+`packages/fleet-supervisor/src/journal.ts`: `$LLAMACTL_FLEET_DIR/audit.jsonl`
+when LLAMACTL_FLEET_DIR is set, otherwise
+`~/.llamactl/fleet-supervisor/audit.jsonl`. The usage text names only the
+home default. `--journal=<path>` and the global `--node` have no effect on
+audit.
+
+Help and exit codes follow the shared `runSupervisor` rules. With no
+subcommand it prints the usage and exits 1. `-h` or `--help` anywhere prints
+the usage on stdout and exits 0. An unknown subcommand prints
+`Unknown supervisor subcommand: <subcommand>` and the usage on stderr, and
+exits 1. A flag value that throws in `parseFlags` prints its message on
+stderr and exits 2. Once the flags parse, audit exits 0, in text and in
+`--json` mode, when the file is missing, empty or readable. The exception:
+when the path exists but cannot be read — for example a directory passed to
+`--audit-path`, or a file without read permission — the stream read throws.
+Neither `readAuditEntries` nor `runSupervisorAudit` catches it, and
+`packages/cli/src/bin.ts` awaits `runSupervisor` directly. So the command
+exits non-zero with the raw error (such as EISDIR or EACCES) on stderr and
+prints no audit header.
+
+Valued flags accept only the `--<flag>=<value>` form. With `--limit 5` the
+default stays in place and the `5` is silently ignored. `--audit-path=<path>`
+picks the file. The deprecated `--audit=<path>` does the same and prints
+`supervisor audit: --audit is deprecated; use --audit-path` on stderr, once
+per process. `--tool=<name>` is an exact match on the entry's tool.
+`--outcome=` filters only for `denied`, `success` or `error`; any other
+value is silently ignored and applies no filter. `--since=<iso-ts>` keeps
+entries whose `Date.parse(ts)` is at or after `Date.parse(since)`. An
+unparseable `--since` applies no filter, and an entry whose ts is
+unparseable is kept even when `--since` is set. `--limit=<n>` defaults to
+50 (the usage says `Default 50, cap 500`); `--limit=0` or a non-numeric
+value falls back to 50. Values above 500 are capped at 500, and values
+below 1 read as 1. A negative value
+refuses with `supervisor: --limit must be finite non-negative (got <value>)`
+and exits 2. `parseFlags` parses every supervisor flag, so `--interval=-1`,
+for example, also refuses with exit 2 under audit.
+
+The reader skips blank lines and counts a line that is not valid JSON in
+`malformedLines`. Valid JSON that is not an audit entry is skipped silently
+and not counted: a line fails the check when its kind is not `mcp-audit`,
+its ts or tool is not a string, or its outcome is not one of the three
+values. Entries come newest first by string comparison of `ts`
+(`localeCompare`), not by parsed time. `total` is the count after filters
+and before the limit. A missing file yields no entries, with `total` 0 and
+`malformedLines` 0.
+
+In text output, when malformedLines > 0 the first line is
+`audit: <n> malformed lines skipped`. Next comes
+`audit: <path> total=<total> entries=<count>`, with two spaces before
+total, followed by a blank line. Then one line per entry:
+`<ts>  <outcome>  <tool>  input=<summary>  detail=<detail>`, with the
+outcome padded to 7 and the tool padded to 30 characters. The summary of a
+non-object or an empty object is `{}`. Otherwise it lists, in this order
+and space-separated inside braces, a token for each present key:
+`proposalId:"<v>"`, `name:"<v>"`, `error:"<first 40 characters>"` (only
+when error is a string), `auto:<v>` (unquoted), `memMb=<v>` (with `=`,
+unquoted) and `action:"<v>"` (only when action is a string). When none of
+those tokens apply, the summary falls back to compact JSON, cut at 80
+characters with `...` appended. The detail column shows `detail.error`
+verbatim when it is a non-empty string, and otherwise the same summary.
+With no entries, only the header and the blank line print.
+
+`--json` prints pretty JSON (2-space indent) of
+`{entries, total, auditPath, malformedLines}` and does not print the
+malformed-lines line.
+
+Coverage: `packages/cli/test/supervisor-audit.test.ts` and
+`packages/fleet-supervisor/test/audit-reader.test.ts`.
 
 ### Reading swap observations in the supervisor journal
 
@@ -4784,6 +5314,127 @@ counts on macOS and always 0 on Linux. They are not bytes, and `swapRate`
 never reads them.
 
 Coverage: `packages/fleet-supervisor/test/swap-telemetry.test.ts`.
+
+### Arguments, output and refusals of supervisor serve and tick
+
+Part of #522. `llamactl supervisor serve [flags]` runs a continuous serve
+loop until it is stopped. `llamactl supervisor tick [flags]` runs one tick
+and exits, and `serve --once` does exactly the same, because the code sets
+once = tick or `--once`. Every gated behaviour below follows that flag.
+
+The wiring is `runSupervisor`, `parseFlags`,
+`buildSupervisorLoopOptions`, `printLoopBanner` and `runSupervisorLoop` in
+`packages/cli/src/commands/supervisor.ts`. The loop is
+`startSupervisorLoop` in `packages/fleet-supervisor/src/loop.ts`. The
+journal path is the one described in the section above. Help, unknown
+subcommands and `--node` behave as they do for every supervisor subcommand;
+they are not restated here.
+
+The numeric flags are `--interval=` (in seconds; the banner shows
+milliseconds), `--headroom-mb=`, `--compressor-mb=`, `--consecutive-ticks=`,
+`--p95-degraded-ms=`, `--consecutive-errors=` and
+`--consecutive-completion-errors=`. They accept only the
+`--<flag>=<value>` form. A negative value refuses with
+`supervisor: --<flag> must be finite non-negative (got <value>)` on stderr
+and exit 2. A non-number, `Infinity` or `-Infinity` falls back silently to
+the flag's default and never refuses. An empty value such as `--interval=`
+reads as 0, and so does `--interval=0`. An interval of 0 runs ticks back to
+back with no wait.
+
+`--clear-ticks=` behaves differently. Any non-finite value, including a
+non-number, refuses, and so does any negative value. The refusal is
+`supervisor: clear-ticks must be finite non-negative` (no leading dashes, no
+value) with exit 2; it never falls back to the default of 5.
+
+Some input is silently ignored. A `--severity-threshold=<1|2|3>` value other
+than 1, 2 or 3 keeps the current threshold: the default 2, or the value of an
+earlier valid `--severity-threshold=`. A `--kind=ModelHost|ModelRun` value that
+is neither keeps the current kind, which defaults to ModelHost; `--kind`
+applies only to the `--workload=<name@url>` entries that come after it. A
+`--workload=` value is split on its first two `@` characters. A value without
+both a name and an endpoint is dropped without a message. An endpoint that
+itself contains `@`, such as userinfo, is truncated without a message at its
+own `@`. An argument that matches no supervisor flag is ignored. The audit
+flags are parsed for serve and tick too, though they have no effect there:
+`--limit=-1` refuses serve and tick with
+`supervisor: --limit must be finite non-negative (got -1)` and exit 2, and
+`--audit=<x>` prints
+`supervisor audit: --audit is deprecated; use --audit-path` on stderr while
+the flags are parsed. If `--no-workloads` and `--workload=`
+are both passed, the workloads are dropped and stderr gets
+`supervisor: warning — both --no-workloads and --workload= were passed;
+--no-workloads wins, workloads ignored.`. This prints even with `--quiet`.
+
+Startup workload resolution runs for serve and tick, once at startup, not on
+every tick. It runs after flag parsing, so a flag refusal or the `--audit=<x>`
+deprecation line comes first, but before every other startup line. For each
+`--workload=` target, the URL check parses the deployed manifest as a
+`ModelRun`, whatever `--kind` says. The deployed manifest's kind decides
+proxy routing, not `--kind`. A deployed `ModelRun` manifest with
+`useProxy: true` is probed through the internal proxy, even for a target
+passed with `--kind=ModelHost`, and stderr gets
+`[supervisor] workload=<name> routing via proxy <url> (was <endpoint>)`. A
+deployed `ModelRun` manifest without `useProxy: true` keeps its configured
+URL silently.
+
+A target whose deployed manifest is a `ModelHost` always gets
+`[supervisor] workload=<name> failed to read deployed spec (<message>); using
+configured URL <endpoint>` at startup and keeps its configured URL, whatever
+`--kind` says, because the `ModelRun` parse rejects it. This holds even when
+the `ModelHost` spec sets `useProxy: true`: `ModelHost` `useProxy` is not
+honored at supervisor startup today, a known gap. A missing or unreadable
+manifest gets the same warning. `--quiet` suppresses none of these lines.
+
+Startup output, all on stderr, comes in this order: the workload-resolution
+lines from above, if any; then, in a continuous serve loop only,
+`supervisor: source-staleness reload ARMED at <rev>`, or
+`supervisor: source-staleness reload OFF` followed by its compiled-binary or
+non-git hint (`--quiet` does not suppress this line, and tick and
+`serve --once` never print it); then, unless `--quiet` is set, the banner;
+then the no-workloads conflict warning, if it applies.
+
+The banner's first line is
+`supervisor: node=<node> interval=<ms>ms once=<true|false>
+workloads=<workloads>`. `<workloads>` is a comma-separated list of
+name@endpoint pairs with each endpoint redacted, or `(mem-only)` when there
+are none. Next comes `supervisor: journal=<path>`. With
+`--record-engine-throughput` it adds
+`supervisor: engine-throughput=on (read-only /metrics + /slots per
+ModelHost; direct endpoints only)`. When the executor is on it adds
+`supervisor: executor=on auto=<true|false> threshold=<n>`, with
+` executeId=<id>` appended when `--execute=` was given.
+
+The executor is enabled by `--auto` or by `--execute=<id>`. After each tick
+it prints one line per result,
+`supervisor: executor: <status> proposal=<id> action=<type>`, with optional
+` reason=<reason>` and ` exitCode=<n>` suffixes. Enable and disable actions
+may also print `supervisor: executor: <message>`. `--quiet` suppresses all
+of these executor lines.
+
+What `--quiet` actually does is small. Despite the usage wording, there is no
+per-tick stderr summary: the loop itself writes nothing to stderr on a normal
+tick. `--quiet` suppresses only the banner and the executor lines. A tick
+that throws is journalled as a `fleet-tick-error` entry. Only if that journal
+write itself fails does stderr get
+`supervisor: failed to write tick error journal entry: <message>`.
+
+Source reload happens in a continuous serve loop only. After each tick, if
+the running git revision has changed since startup, the loop journals
+`fleet-source-stale` and prints
+`supervisor: source revision changed since startup (was <rev>, now <rev>)`.
+It does this once per transition, not on every tick. Once the change is
+debounced, the line ends with ` — reloading` and the process exits 0 so
+launchd restarts it. With `--no-reload-on-source-change` it warns and does
+not exit. Tick and `serve --once` never check.
+
+Stopping and exit: in a continuous serve loop, SIGINT and SIGTERM stop the
+loop. Stopping is not immediate: the loop ends after the current tick or wait
+finishes, which can take up to one interval, and then the command exits 0. Tick and `serve --once`
+install no signal handlers and exit 0 after their single tick. A tick error
+does not change the exit code.
+
+Coverage: `packages/cli/test/supervisor-numeric-flags.test.ts` and
+`packages/fleet-supervisor/test/loop.test.ts`.
 
 ### Supervisor swap observations
 
@@ -5185,13 +5836,25 @@ size for the `llamacpp` and `gufo` engines only, through `lastCtxSize`: the
 last `--ctx-size N`, `--ctx-size=N` or `-c N` in the spec's `start_args` then
 its `extra_args`. A missing or non-positive value, for example `-c 0`, where
 llama-server takes the context size from the model, records `ctx` null with
-`ModelSpec <name> flags declare no positive --ctx-size/-c`. The `omlx` and
+`ModelSpec <name> flags declare no positive --ctx-size/-c`. `lastCtxSize`
+takes N only as a positive safe integer, so an all-digit value above 2^53-1
+such as `-c 99999999999999999999` also records the
+`ModelSpec <name> flags declare no positive --ctx-size/-c` reason.
+The `omlx` and
 `kapitsa` flags are never parsed for a context size and record
 `engine <engine> context size is not read from ModelSpec flags; eval parses
 --ctx-size/-c only for llamacpp and gufo`, even when they list `--ctx-size`
 (`ctxUnavailableReason`, `packages/eval/src/matrix/runner.ts`).
 
-Coverage: `packages/eval/test/matrix-provenance-ctx-reasons.test.ts`.
+`collectEvalProvenance` (`packages/eval/src/perf/provenance.ts`) records a
+supplied `ctx` only when it is a positive safe integer; any other supplied
+number records `ctx` null with
+`context size <value> is not a positive safe integer`, which takes precedence
+over a caller-supplied reason.
+
+Coverage: `packages/eval/test/matrix-provenance-ctx-reasons.test.ts`,
+`packages/eval/test/matrix-provenance-ctx-safe-integer.test.ts`,
+`packages/eval/test/perf/provenance-ctx-safe-integer.test.ts`.
 
 ### Declared HF revision in matrix provenance
 

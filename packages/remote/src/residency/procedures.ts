@@ -95,7 +95,7 @@ import { planProfileSwitch } from "@llamactl/core/residency/planner";
 import type { ResidencyRankingReadout } from "../proxy/residency-ranking.js";
 import type { ModelHostManifest } from "../workload/modelhost-schema.js";
 import type { NodeRun } from "../workload/noderun-schema.js";
-import type { InvalidNodeRunFile } from "../workload/noderun-store.js";
+import type { InvalidNodeRunFile, ShadowedNodeRunFile } from "../workload/noderun-store.js";
 import type { ModelRun } from "../workload/schema.js";
 import type { ManagedLaunchAdmission } from "./managed-launch-admission.js";
 import type { OmlxNativeStatusRow } from "./omlx-capability.js";
@@ -103,6 +103,7 @@ import type { ResidencyStateRecord, ResidencyStoreSnapshot } from "./store.js";
 
 import { residencyRankingReadout } from "../proxy/residency-ranking.js";
 import { nodeRunInertKnobWarnings, nodeRunKnobScopeMismatch } from "../workload/noderun-schema.js";
+import { shadowedNodeRunWarning } from "../workload/noderun-store.js";
 import { buildProfileSwitchRequest, type ObservedWorkloadState } from "./coordinator.js";
 import { profileSwitchOperationKey } from "./profile-transition.js";
 
@@ -165,6 +166,25 @@ export function invalidNodeRunWarnings(
   }
   matches.sort((a, b) => compareStrings(a.file, b.file));
   return matches.map((m) => m.warning);
+}
+
+// Pure projection: each shadowed NodeRun file whose metadata.name or file name
+// matches the query or owner is mapped to the remedy text, ordered by file
+// with compareStrings. Returns an empty list when nothing matches (Part of #519).
+export function shadowedNodeRunWarnings(
+  node: string,
+  shadowed: readonly ShadowedNodeRunFile[],
+  ownerNodeId = node,
+): string[] {
+  const names = [node, ownerNodeId];
+  const matches: { file: string; entry: ShadowedNodeRunFile }[] = [];
+  for (const entry of shadowed) {
+    if (names.some((name) => entry.name === name || entry.file === `${name}.yaml`)) {
+      matches.push({ file: entry.file, entry });
+    }
+  }
+  matches.sort((a, b) => compareStrings(a.file, b.file));
+  return matches.map((m) => shadowedNodeRunWarning(m.entry));
 }
 
 // Spread helper: only sets the key when there is something to warn about.
@@ -587,6 +607,9 @@ export type ResidencyStatus = {
   // Omitted when no NodeRun selected by or targeting `node` is mis-scoped,
   // so older payloads and fixtures still type (Part of #519).
   knobScopeWarnings?: string[];
+  // Omitted when no shadowed NodeRun file matches `node`, so older payloads
+  // and fixtures still type (Part of #519).
+  shadowedNodeRunWarnings?: string[];
   // Omitted when no invalid NodeRun file matches `node`, so older payloads
   // and fixtures still type (Part of #519).
   invalidNodeRunWarnings?: string[];
@@ -616,6 +639,7 @@ export function buildResidencyStatus(input: {
   unifiedProxy?: boolean | undefined;
   nodeRuns?: readonly NodeRun[] | undefined;
   invalidNodeRuns?: readonly InvalidNodeRunFile[] | undefined;
+  shadowedNodeRuns?: readonly ShadowedNodeRunFile[] | undefined;
   ownerNodeId?: string | undefined;
 }): ResidencyStatus {
   const residency = input.nodeRun?.spec.residency;
@@ -631,6 +655,11 @@ export function buildResidencyStatus(input: {
   const invalidWarnings = invalidNodeRunWarnings(
     input.node,
     input.invalidNodeRuns ?? [],
+    input.ownerNodeId,
+  );
+  const shadowed = shadowedNodeRunWarnings(
+    input.node,
+    input.shadowedNodeRuns ?? [],
     input.ownerNodeId,
   );
   // Only the name-selected NodeRun: those are the knobs admission and the
@@ -672,6 +701,7 @@ export function buildResidencyStatus(input: {
     omlxNative: { scope: "serving-process", workloads: [...(input.omlxNative ?? [])] },
     ...(sessions !== undefined ? { sessions } : {}),
     ...warnings,
+    ...(shadowed.length > 0 ? { shadowedNodeRunWarnings: shadowed } : {}),
     ...(invalidWarnings.length > 0 ? { invalidNodeRunWarnings: invalidWarnings } : {}),
     ...(inertWarnings.length > 0 ? { inertKnobWarnings: inertWarnings } : {}),
   };
