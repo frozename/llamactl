@@ -61,6 +61,8 @@ llamactl residency force-unload <workload> --reason <text> --yes --node <name>
 
 Results are `Unavailable` when there is no registry, plus `UnknownWorkload`, `DrainInProgress` and `AlreadyUnloaded` (`packages/remote/src/residency/force-unload.ts`). An idle unload writes no audit row.
 
+`--managed` sends the forced unload, or the `--dry-run` preview, to the named authenticated managed agent (pinned HTTPS or tunnel) through `getAuthenticatedAgentClientByName` (`packages/cli/src/dispatcher.ts`), the owner process whose lease and session registries fence the workload. A node that is not an authenticated managed agent, an agent without pinned HTTPS, or an owner that cannot be reached refuses with `ManagedOwnerUnavailable`: `--json` prints `{ "reason": "ManagedOwnerUnavailable", "node": "<node>" }` on stdout, text mode writes `residency force-unload: ManagedOwnerUnavailable: <message>` to stderr, and both exit 1. The owner's own refusals (`Unavailable`, `UnknownWorkload`, `DrainInProgress`, `AlreadyUnloaded` and `StopFailed`) pass through unchanged, and the `--yes` refusal still applies before any node is contacted (Part of #284).
+
 `--dry-run` sends one read-only `residencyForceUnloadPreview` query (`packages/remote/src/router.ts`), which calls `previewForceUnload`. `--yes` is not needed, and the preview returns the same refusals. A successful preview prints four lines: `Forced unload preview: <workload> (kind <kind>, epoch <n>, would revoke <n> lease(s), source operator, reason <reason>)`, `Would revoke: <lease ids or none>`, `Would release: <session ids or none>` and `Mode: dry-run (no leases revoked, no sessions released, nothing stopped)`. A refusal exits 1, the same as the real unload.
 
 ### Session affinity
