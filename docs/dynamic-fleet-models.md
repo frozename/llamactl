@@ -1375,6 +1375,55 @@ Covered by `packages/agents/test/promote-fastest-vision-model.test.ts`,
 `packages/agents/test/promote-fastest-vision-model-experimental.test.ts` and
 `packages/core/test/docs/dynamic-fleet-models/522-promote-fastest-vision-runbook.test.ts`.
 
+### Running the drain-node runbook
+
+Part of #522. `llamactl runbook run drain-node --params '{"node":"<node>"}'` runs
+`packages/agents/src/runbooks/drain-node.ts` through the in-process MCP harness
+(`packages/agents/src/harness.ts`). The CLI arguments, the `--dry-run` flag and the JSON
+printing are the ones described in the section above (`packages/cli/src/commands/runbook.ts`).
+The runbook is registered in `packages/agents/src/runbooks/index.ts`. It acts on this
+machine's workload store and the current kubeconfig context, never on an agent.
+
+`node` is required, a non-empty string. `keepNode` is a boolean and defaults to `false`. A
+missing or empty node, or a non-boolean keepNode such as "true", is refused before any tool
+is mounted with `runbook: runbook drain-node: invalid params — <issues>`, and the command
+exits 1. The schema is not strict, so unknown keys in `--params` are dropped:
+`--params '{"node":"<node>","keep_node":true}'` still removes the node.
+
+Step 1 is `llamactl.workload.list` (`packages/mcp/src/tools/reads.ts`). It records
+`{ total, matching }` with `dryRun: false` even under `--dry-run`. The list holds ModelRun
+and ModelHost rows, and each row's node is matched exactly against `spec.node`. Next comes
+one `llamactl.workload.delete` step per matching row, in list order
+(`packages/mcp/src/tools/mutations.ts`), each with `dryRun` taken from `--dry-run`. When
+nothing matches there is no delete step. The header comment's "single dry-run step" is stale.
+Last is `llamactl.node.remove`, which is skipped when `keepNode` is true.
+
+Every payload is recorded verbatim as that step's result. A wet delete returns
+`{ ok: true, removed, manifest }`; it goes through `deleteWorkload`
+(`packages/remote/src/workload/store.ts`). A dry-run delete carries `found`, `kind`, `node`,
+`rel` and `message`, plus `qualificationStage` for an experimental or degraded rel. A wet
+node.remove returns `ok: true` with `removed: true` and the node row, or `removed: false`
+with `node: null` when the node is absent. Its dry run carries `found`, `node` and `message`,
+where the message is `would remove node ...` or `no node named <node> in the current cluster`.
+Every delete and remove call, dry-run ones included, writes an MCP audit entry through
+`appendAudit`.
+
+`summary` carries `node`, `drainedWorkloads` and `nodeRemoved`. `drainedWorkloads` lists the
+matching names even under `--dry-run`. `nodeRemoved` is `!keepNode`, so it reads true even
+under `--dry-run` and even when node.remove reported `removed: false`; read the step result
+instead. On stderr the runbook logs `drain-node: removed <n> manifest(s) on <node> + node`,
+or the same line ending ` (node kept)`, even under `--dry-run`. The runbook never checks a
+delete or remove payload, so `ok` is true whenever no step throws. A throw is the non-JSON
+reply `tool returned non-JSON: <text>` (`packages/agents/src/types.ts`) or a tool error. On a
+throw, `runRunbook` returns `ok: false`, the `steps` array is empty, node.remove does not
+run, and manifests deleted before the throw stay deleted. The runbook calls no stop tool, so
+a running llama-server keeps running: stop it with `llamactl server stop --node <node>`, as
+the runbook's description says.
+
+Covered by `packages/agents/test/drain-node.test.ts`,
+`packages/agents/test/runbook-drain-onboard-steps.test.ts` and
+`packages/core/test/docs/dynamic-fleet-models/522-drain-node-runbook-params-steps-output.test.ts`.
+
 ### Reading the qualification flag in bench show, history and compare
 
 `llamactl bench show <target>` reads the target rel's effective stage through
