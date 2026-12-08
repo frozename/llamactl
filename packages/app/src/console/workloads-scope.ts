@@ -242,6 +242,31 @@ export function workloadManagedClaimOf(
   return `Managed ${claim.state} · ${claim.allocationGiB.toFixed(1)} GiB`;
 }
 
+// Part of #284: the busy read-out — in-flight request leases and queued
+// waiters from the serving process's lease registry — so a Ready or Draining
+// row with traffic is not read as idle. Null when the lease data is absent or
+// unavailable, when the workload has no lease row, or when there is no activity.
+export function workloadLeaseActivityOf(
+  status: WorkloadResidencyStatus | undefined,
+  workload: string,
+): string | null {
+  if (status?.leases?.status !== "available") return null;
+  const row = status.leases.workloads.find((entry) => entry.workload === workload);
+  if (row === undefined) return null;
+  const countOf = (value: unknown): number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+  const active = countOf(row.activeLeaseCount);
+  const waiting = countOf(row.waiters);
+  const segments: string[] = [];
+  if (active > 0) {
+    segments.push(`${String(active)} active request${active === 1 ? "" : "s"}`);
+  }
+  if (waiting > 0) {
+    segments.push(`${String(waiting)} waiting`);
+  }
+  return segments.length === 0 ? null : segments.join(" · ");
+}
+
 // Part of #284: the console wording for an oMLX host's native/process mode on
 // the serving process. An undecided probe (mode "unknown") is shown, not
 // hidden, so it never reads like a non-oMLX row. The probe reason is not part

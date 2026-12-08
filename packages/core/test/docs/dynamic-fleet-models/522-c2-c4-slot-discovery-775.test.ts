@@ -89,10 +89,13 @@ describe("#522 c2/c4 slot discovery (#775)", () => {
       "opts.timeoutMs ?? 5000",
       "failed: ${message}; engine slot count unknown",
       "returned HTTP ${String(resp.status)}; engine slot count unknown",
-      "carried no positive integer total_slots; engine slot count unknown",
+      "returned a non-JSON body: ",
+      "carried no total_slots; engine slot count unknown",
+      ", not a positive integer; engine slot count unknown",
     ]) {
       expect(body, needle).toContain(needle);
     }
+    expect(body).not.toContain("carried no positive integer total_slots");
     for (const needle of [
       "reads `total_slots` from `GET <url>/props` with a 5-second timeout",
       "The probe never fails the run",
