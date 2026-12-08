@@ -25,10 +25,10 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    # The macOS leg now takes 24-28 minutes on a hosted runner and was being
-    # cancelled at a 30-minute deadline. Give macOS 45 minutes; Linux finishes
-    # in under 20 and keeps 30.
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 45 || 30 }}
+    # Successful runs now take about 25-30 minutes on macOS and 18-24 minutes
+    # on Linux, so a 30-minute deadline cancelled healthy macOS runs and left
+    # Linux little margin. Both legs get 45 minutes.
+    timeout-minutes: 45
     steps:
       - name: Checkout llamactl
         uses: actions/checkout@v4
