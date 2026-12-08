@@ -5845,8 +5845,13 @@ a token that does not start with `--`. It refuses `missing value for <flag>`
 when a valued flag is last or the next token starts with `--`. It refuses
 `<flag> given more than once` for a repeated flag, `--report-all-runs` included.
 As a result, a mistyped `--out-db` no longer writes to the default db, and a
-valueless `--report-out` no longer swallows the next flag. An empty value is
-still read as given. Then it refuses `unknown report format: <value>` for a
+valueless `--report-out` no longer swallows the next flag. A blank or
+whitespace-only value for `--out-db`, `--run-id` or `--report-out`
+(`MATRIX_RUN_NON_BLANK_FLAGS`) also refuses with `missing value for <flag>`: a
+blank `--out-db` would open a temporary database that keeps nothing after the
+run, a blank `--run-id` would store the cells under an empty id that the report
+filter reads as every run, and a blank `--report-out` would only be refused
+after the cells are written. Any other empty value is still read as given. Then it refuses `unknown report format: <value>` for a
 `--report` value other than `md`, `csv` or `both`, then `--concurrency must be an integer between 1 and 8`, then
 `--run-id and --report-all-runs are mutually exclusive`, then the usage line
 when `--models` or `--workloads` is missing. It then parses
