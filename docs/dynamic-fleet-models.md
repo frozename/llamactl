@@ -1283,6 +1283,61 @@ a node named anything else whose endpoint is `LOCAL_NODE_ENDPOINT` stays on the 
 `current`, the fallback, the presets and the HF lookup then resolve on that node, so the rows
 describe that machine rather than the one the command was typed on.
 
+### Running the cost-snapshot runbook: params, steps and output
+
+Part of #522. The command is `llamactl runbook run cost-snapshot [--dry-run] [--params
+<json>]` (`packages/cli/src/commands/runbook.ts`). The CLI arguments, the `--params` refusals and
+the pretty-JSON printing are the ones described in the next section, Running the
+promote-fastest-vision-model runbook, so this section covers only what is specific to
+`cost-snapshot`. `llamactl runbook list` describes it as reading `~/.llamactl/usage/*.jsonl` over
+the last N days, with no mutations.
+
+The runbook (`packages/agents/src/runbooks/cost-snapshot.ts`) makes one tool call,
+`nova.ops.cost.snapshot`. It is the only runbook whose tool is not a `llamactl.*` tool:
+`runRunbook` (`packages/agents/src/harness.ts`) mounts both `@llamactl/mcp` and `@novaproto/mcp`
+in-process for every run and sends a tool whose name starts with `nova.` to the Nova server. The
+usage window, the files read and the per-provider and per-model grouping are computed by that
+tool, not by the runbook. Because the tool runs in the CLI's own process, the snapshot covers the
+machine that ran the command; there is no `--node` and no dispatch to an agent.
+
+Params. The schema has two keys: `days`, an integer from 1 to 90 that defaults to 7, and `topN`,
+an integer from 1 to 20 that defaults to 5. A value outside those bounds, a fraction or a
+non-number such as `"7"` is refused before any tool is mounted, with
+`runbook: runbook cost-snapshot: invalid params — <issues>` on stderr and exit 1. The schema is
+not strict, so unknown keys are dropped: a misspelled `--params '{"day":30}'` runs the default
+7-day window.
+
+Only `days` reaches the tool: the call's arguments are `{ days }`, and `topN` is applied
+afterwards by the runbook, which keeps the first `topN` rows of the tool's `byProvider` and
+`byModel` arrays in the order the tool returned them. The runbook does not sort or re-rank them.
+
+Dry run. The step records `dryRun: false`, and `--dry-run` changes nothing, because the runbook
+calls no mutation tool.
+
+Step result and log. The one step result is `filesScanned`, `totalRequests` and `totalTokens`.
+After the call the runbook writes one log line on stderr:
+`cost-snapshot: <totalRequests> requests / <totalTokens> tokens across <filesScanned> file(s) in
+window <windowSince> → <windowUntil>`
+
+Summary. `summary` carries eight keys: `windowSince`, `windowUntil`, `filesScanned`,
+`malformedLines`, `totalRequests`, `totalTokens`, `topProviders` and `topModels`. Each
+`topProviders` and `topModels` row is the tool's group row, passed through unchanged; its
+`CostGroup` type declares `key`, `requestCount`, `promptTokens`, `completionTokens`, `totalTokens`
+and `avgLatencyMs`, which is more than the source's header comment lists.
+
+Failures. A tool reply that is not JSON fails the run with `tool returned non-JSON: <text>` as
+`error` (`parseToolJson`, `packages/agents/src/types.ts`); a JSON reply without the `byProvider`
+or `byModel` array also fails it, with the runtime's TypeError message. In both cases
+`runRunbook` returns `ok: false` with an empty `steps` array, no log line is written, and the
+command prints the result and exits 1.
+
+Healer tier. `RUNBOOK_TIERS` in `packages/agents/src/healer/severity.ts` gives `cost-snapshot`
+tier 1, the read-only tier, the same as `audit-fleet`.
+
+Covered by `packages/agents/test/cost-snapshot.test.ts`,
+`packages/agents/test/runbook-registry-harness.test.ts` and
+`packages/core/test/docs/dynamic-fleet-models/522-cost-snapshot-runbook-params-steps-output.test.ts`.
+
 ### Running the promote-fastest-vision-model runbook
 
 Part of #522. `llamactl runbook` (`packages/cli/src/commands/runbook.ts`) runs a named,
