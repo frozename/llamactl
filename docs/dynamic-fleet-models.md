@@ -2555,6 +2555,79 @@ unchanged.
 
 Covered by `packages/agents/test/audit-fleet-qualification.test.ts`.
 
+### Running the onboard-new-gpu-node runbook
+
+Part of #522.
+`llamactl runbook run onboard-new-gpu-node --params '{"name":"<node>","bootstrap":"<blob>"}'` runs
+`packages/agents/src/runbooks/onboard-new-gpu-node.ts` through the in-process MCP harness
+(`packages/agents/src/harness.ts`). The CLI arguments, the `--dry-run` flag, the JSON printing
+and the exit code are the ones described under the promote-fastest-vision-model runbook
+(`packages/cli/src/commands/runbook.ts`). The runbook is registered in
+`packages/agents/src/runbooks/index.ts`. It writes this machine's kubeconfig and embersynth.yaml,
+never an agent's.
+
+`name` is the kubeconfig node name. `bootstrap` is the base64 blob that `llamactl agent init`
+emits on the new host. Both are required non-empty strings. A missing or empty one is refused
+before any tool is mounted, with
+`runbook: runbook onboard-new-gpu-node: invalid params — <issues>`, and the command exits 1. The
+schema is not strict, so unknown keys in `--params` are dropped.
+
+Step 1 calls `llamactl.node.add` (`packages/mcp/src/tools/mutations.ts`) with `dryRun: true`, with
+or without `--dry-run`, so the blob is checked before anything is written. `decodeBootstrap`
+(`packages/core/src/config/agent-config.ts`) reads the blob as base64url JSON and needs string
+`url`, `fingerprint`, `token` and `certificate` fields. A blob it refuses comes back as
+`{ ok: false, error }` with `invalid bootstrap blob: <message>`. The runbook then stops with
+`ok: false`, the error `bootstrap blob rejected: invalid bootstrap blob: <message>` and only that
+step recorded, even under `--dry-run`. A good blob previews `node` (`name`, `endpoint`,
+`fingerprint`) and the message `would add node <name> pointing at <url>`. The preview does not read
+the kubeconfig, so it cannot see a missing current context or a node that already has the name.
+
+Under `--dry-run` the run stops there. `summary` is `{ dryRun: true, name, preview }`, and stderr
+gets `onboard-new-gpu-node: dry-run — would add <name> and sync embersynth`. The dry run never
+calls `llamactl.embersynth.sync`, so embersynth.yaml is not previewed.
+
+Without `--dry-run`, step 2 calls `llamactl.node.add` again with `dryRun: false`. It writes the
+node into the current context's cluster through `upsertNode`
+(`packages/core/src/config/kubeconfig.ts`), which replaces a node already named `<name>` instead of
+refusing it. It also sets the current context's user token to the blob's `token`. The write is a
+plain load followed by `saveConfig`, not `mutateConfig`, so it takes no lock on the kubeconfig.
+Unlike `llamactl node add` (`packages/cli/src/commands/node.ts`), which probes the node before it
+writes unless given `--force`, the tool does no probe, so nothing in the runbook checks that the
+new agent answers. With no current context the tool returns `{ ok: false, error }` with
+`no current context in kubeconfig`. The runbook stops with that error, or with `node.add failed`
+when the reply carries no error text. Success returns `ok: true`, `name`, `endpoint` and
+`fingerprint`.
+
+Step 3 calls `llamactl.node.ls` (`packages/mcp/src/tools/reads.ts`) and records
+`{ confirmed, totalNodes }`, not the node rows. When no node in the current context's cluster has
+the name, the runbook stops with `node <name> not visible in kubeconfig after add`, and the step 2
+write stays.
+
+Step 4 calls `llamactl.embersynth.sync` (`packages/mcp/src/tools/embersynth.ts`) with
+`dryRun: false` and no `path`, so it rewrites the default embersynth.yaml. It records the payload
+verbatim: `ok`, `path`, `nodes`, `profiles` as a count, `syntheticModels`, and `degradedNodes`
+when that is non-empty. The runbook does not check that payload. It logs
+`onboard-new-gpu-node: <name> joined cluster <cluster> (<n> total nodes)` on stderr. The cluster
+there is always a name, because a null cluster has no nodes and fails step 3 first. It returns
+`summary` `{ name, endpoint, cluster, totalNodes }`, where `endpoint` is `null` when the add reply
+had none.
+
+The step 1 preview, a refused blob, a successful add and a successful embersynth write each write
+an MCP audit entry through `appendAudit`. A `llamactl.node.add` entry's input carries `name` and
+`dryRun`, never the blob. A refused blob's entry does record the decode error message, which can
+quote part of the decoded text; the no-current-context refusal writes no audit entry, and neither
+does a tool that throws, such as a failed embersynth.yaml write. So a successful wet run records
+two `llamactl.node.add` entries and one `llamactl.embersynth.sync` entry. A tool that throws with
+a plain-text message reaches the runbook as the non-JSON reply `tool returned non-JSON: <text>`
+(`packages/agents/src/types.ts`). `runRunbook` then returns `ok: false` with an empty `steps`
+array. A node written in step 2 stays in the kubeconfig, although the result no longer shows it.
+The runbook installs no infra and runs no bench. After onboarding, run
+`llamactl --node <name> bench preset <rel>` by hand.
+
+Covered by `packages/agents/test/onboard-new-gpu-node.test.ts`,
+`packages/agents/test/runbook-drain-onboard-steps.test.ts` and
+`packages/core/test/docs/dynamic-fleet-models/522-onboard-new-gpu-node-runbook-params-steps-output.test.ts`.
+
 ### Qualification flags in the Ops Chat catalog.list and workload.list tools
 
 Ops Chat `llamactl.catalog.list` and `llamactl.workload.list` map to the
