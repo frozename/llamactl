@@ -3703,7 +3703,14 @@ A local run launches inside the exclusive window, so the refusals in
 
 1. The residency pre-launch gate, the `eval run: <refusal>` line of
    step 8 of the runbook. It only reads the residency store, so it runs
-   before any filesystem write.
+   before any filesystem write. After the residency pre-launch gate and
+   before `$DEV_STORAGE` is read, a local run refuses when any of
+   `LLAMA_ARG_MODEL_URL`, `LLAMA_ARG_HF_REPO` or `LLAMA_ARG_DOCKER_REPO` is
+   non-empty: it prints `eval run: <name> is set in the environment; the
+sandbox llama-server would take its model from it instead of the rel the
+#517 exclusive residency-group gate checks` on stderr and exits 1 without
+   echoing the value or creating `$DEV_STORAGE/eval`; empty values,
+   `LLAMA_ARG_MODEL`, `LLAMA_ARG_HF_FILE` and `--url` runs are not refused.
 2. `$DEV_STORAGE` must be set. Unset, it throws the verbatim message
    `DEV_STORAGE is not set; run eval "$(bun packages/cli/src/bin.ts env --eval)" first`.
    Neither `runEval` nor `main` in `packages/cli/src/bin.ts` catches it,
