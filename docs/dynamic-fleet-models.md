@@ -581,6 +581,16 @@ line `<verb>: admission refused: <reason>` follows, where `<reason>` is
 `BudgetExceeded`, `BudgetUnknown` or `ReservationInvalid`
 (`AdmissionRefusalReason`, `packages/remote/src/workload/apply.ts`).
 
+When `enable` of a ModelRun fails because the NodeRun residency policy
+refused an eviction victim, a second line
+`enable: residency policy refused: <reason>` follows instead, where
+`<reason>` is `EvictMinResidency`, `EvictMinResidencyUnknown`,
+`EvictCooldown` or `EvictCooldownUnknown`. It is read from the first
+`False` condition carrying one of those reasons, and other eviction
+refusals print no such line. A ModelHost enable prints only the error
+line, because its failure outcome carries no such reason.
+(Part of #519)
+
 `enable` of a ModelRun that is not a `spec.gateway` manifest, or of a
 ModelHost, can print `enable: warning:` lines on stderr before the
 result line, even before a refusal: one for each mis-scoped NodeRun

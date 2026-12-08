@@ -52,9 +52,34 @@ export interface SetEnabledResult {
   qualificationStage?: "experimental" | "degraded";
 }
 
+// Part of #519: the reasons checkEvictMinResidency / checkEvictSwitchCooldown
+// in packages/remote/src/workload/apply.ts stamp when the NodeRun residency
+// policy refuses an eviction victim; mirrors the MCP and Ops Chat
+// apply_refused mapping.
+const ENABLE_RESIDENCY_POLICY_EVICT_REASONS: ReadonlySet<string> = new Set([
+  "EvictMinResidency",
+  "EvictMinResidencyUnknown",
+  "EvictCooldown",
+  "EvictCooldownUnknown",
+]);
+
 interface ApplyFailure {
   error: string;
   reason?: AdmissionRefusalReason;
+  policyReason?: string;
+}
+
+// Part of #519: the first 'False' condition carrying one of the residency
+// policy evict reasons, of any type: Applied when the server was not
+// matching, EvictRefused when it already was — both shapes come from
+// evictRefusalResult.
+function residencyPolicyEvictReason(result: workloadApply.ApplyResult): string | undefined {
+  for (const condition of result.statusSection.conditions) {
+    if (condition.status !== "False") continue;
+    if (condition.reason === undefined) continue;
+    if (ENABLE_RESIDENCY_POLICY_EVICT_REASONS.has(condition.reason)) return condition.reason;
+  }
+  return undefined;
 }
 
 export interface SetEnabledDeps {
@@ -143,7 +168,12 @@ async function applyModelRunManifest(
   if (manifest.spec.enabled && !result.error) save(manifest);
   if (!result.error) return null;
   const reason = admissionRefusalReason(result);
-  return { error: result.error, ...(reason !== undefined ? { reason } : {}) };
+  const policyReason = residencyPolicyEvictReason(result);
+  return {
+    error: result.error,
+    ...(reason !== undefined ? { reason } : {}),
+    ...(policyReason !== undefined ? { policyReason } : {}),
+  };
 }
 
 async function applyModelHostManifest(
@@ -246,7 +276,17 @@ function enabledQualificationFlag(
 }
 
 function failureResult(verb: string, failure: ApplyFailure): SetEnabledResult {
-  if (failure.reason === undefined) return { code: 1, message: `${verb}: ${failure.error}\n` };
+  if (failure.reason === undefined) {
+    // Part of #519: a residency policy refusal names its reason; no typed
+    // AdmissionRefusalReason rides along, so `reason` stays unset.
+    if (failure.policyReason !== undefined) {
+      return {
+        code: 1,
+        message: `${verb}: ${failure.error}\n${verb}: residency policy refused: ${failure.policyReason}\n`,
+      };
+    }
+    return { code: 1, message: `${verb}: ${failure.error}\n` };
+  }
   return {
     code: 1,
     message: `${verb}: ${failure.error}\n${verb}: admission refused: ${failure.reason}\n`,
