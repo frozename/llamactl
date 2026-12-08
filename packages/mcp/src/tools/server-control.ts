@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
-import { opsChatStopRefusal, router } from "@llamactl/remote";
+import { env as envMod, workloadRuntime } from "@llamactl/core";
+import { opsChatStopRefusal, router, workloadStore } from "@llamactl/remote";
 import { appendAudit, toTextContent } from "@novaproto/mcp-shared";
 import { z } from "zod";
 
@@ -26,7 +27,7 @@ function registerServerStop(server: McpServer): void {
     {
       title: "Stop a workload's llama-server",
       description:
-        "Stop the running llama-server for a workload on the control plane's node. Reversible — restart via llamactl.workload.apply or `llamactl server start`. Does NOT delete the manifest. `dryRun: true` reports the target without stopping. The node stop fence refuses a stop while leases are held or sessions are bound (`LeasesActive`, `DrainInProgress`, `SessionsActive`, `SessionsUnknown`): that comes back as a tool error (`isError`) with code `stop_refused`, and nothing was stopped. A refusal never releases sessions; the overrides are `llamactl residency release-session` and `llamactl residency force-unload`.",
+        "Stop the running llama-server for a workload on the control plane's node. Reversible — restart via llamactl.workload.apply or `llamactl server start`. Does NOT delete the manifest. `dryRun: true` reports the target without stopping. The node stop fence refuses a stop while leases are held or sessions are bound (`LeasesActive`, `DrainInProgress`, `SessionsActive`, `SessionsUnknown`): that comes back as a tool error (`isError`) with code `stop_refused`, and nothing was stopped. A refusal never releases sessions; the overrides are `llamactl residency release-session` and `llamactl residency force-unload`. When the named workload's manifest rel (a ModelHost's first hosted rel) has routing stage (catalog stage with qualification pin/applied overrides, #518) experimental or degraded, the `dryRun` result also carries `qualificationStage`: an experimental rel is served only on an exact model pin, and a degraded one is served but ranked behind healthy routes. Other results, and the wet stop, are unchanged.",
       inputSchema: {
         workload: z.string().min(1).describe("metadata.name of the workload whose server to stop."),
         graceSeconds: z
@@ -48,10 +49,14 @@ function registerServerStop(server: McpServer): void {
           input: { dryRun, workload },
           dryRun: true,
         });
-        return toTextContent({
+        const result = {
           dryRun: true,
           wouldStop: { workload, graceSeconds: graceSeconds ?? null },
-        });
+        };
+        const stage = stopDryRunStage(workload);
+        return toTextContent(
+          stage === undefined ? result : { ...result, qualificationStage: stage },
+        );
       }
       const caller = router.createCaller({});
       const result = await caller.serverStop(
@@ -86,6 +91,25 @@ function registerServerStop(server: McpServer): void {
       return toTextContent(result);
     },
   );
+}
+
+// Part of #518: the workload manifest rel's routing stage is a signal only;
+// it never changes the stop.
+function stopDryRunStage(workload: string): "experimental" | "degraded" | undefined {
+  try {
+    const match = workloadStore
+      .listAnyWorkloadsForAdmission()
+      .find((m) => m.metadata.name === workload);
+    if (match === undefined) {
+      return undefined;
+    }
+    const stage = workloadRuntime
+      .catalogQualificationStages(envMod.resolveEnv())
+      .get(match.spec.target.value);
+    return stage === "experimental" || stage === "degraded" ? stage : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function registerReconcilerKick(server: McpServer): void {
