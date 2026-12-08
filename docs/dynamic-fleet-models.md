@@ -3669,6 +3669,30 @@ lifecycle refuses with "... run the server externally"
 `packages/eval/src/matrix/lifecycle.ts`). The `gufo-glm53-exp`
 template is a `ModelHost` with `engine: llamacpp`, not the `gufo` engine.
 
+### Context size declared in --flags
+
+Part of #521. The `--flags` list is recorded as provenance `flags` (see
+Capturing evidence for an arm), and without a launch, the declared serving
+engine's context size is read from it the same way matrix provenance reads a
+ModelSpec's flags. Without `--launch`, `eval perf` reads a context size from
+`--flags` for the `llamacpp` and `gufo` engines only; `omlx` and `kapitsa`
+flags are never parsed for a context size. The size is the last
+`--ctx-size N`, `--ctx-size=N` or `-c N` occurrence, and only positive values
+count, so `-c 0` declares none and no earlier value fills in (`lastCtxSize`,
+`packages/eval/src/matrix/runner.ts`). A `--ctx` that disagrees is refused
+with
+`--ctx <n> disagrees with the context size <m> that --flags declares (--ctx-size/-c); pass one context size`,
+printed as `eval perf: <message>` with exit 1 before the engine is contacted
+and before a perf store is opened; an equal `--ctx` is accepted
+(`flagsCtx` and `resolveRunInput`, `packages/cli/src/commands/eval-perf.ts`).
+Without `--ctx`, that declared size fills provenance `ctx` and is the suite's
+model context, the value prefill then runs against. `--launch` keeps its own
+`--ctx cannot be combined with --launch` refusal (see Measured load with
+--launch).
+
+Coverage: `packages/cli/test/eval-perf-flags-ctx.test.ts` and
+`packages/core/test/docs/dynamic-fleet-models/521-eval-perf-flags-ctx.test.ts`.
+
 ### Reason cells in the eval perf table
 
 `printPerfTable` (`packages/cli/src/commands/eval-perf.ts`, Part of #521,
@@ -4617,6 +4641,9 @@ none has that `id`, no context is resolved; another served model's context is
 never borrowed.
 With `--launch`, the suite `ctx` is the launch flags' context size instead of
 `--ctx` (see Measured load with --launch).
+Without `--launch` and without `--ctx`, a `llamacpp` or `gufo` run takes the
+suite `ctx` from the context size `--flags` declares (see Context size
+declared in --flags).
 With no context, each of `prefill_4k_tps`, `prefill_16k_tps`,
 `prefill_32k_tps` and `prefill_64k_tps` is recorded `unavailable` with a
 reason naming the cause. When the `/v1/models` request itself fails, each
