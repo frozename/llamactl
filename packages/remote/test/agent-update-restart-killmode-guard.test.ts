@@ -217,13 +217,15 @@ describe("handleAgentUpdate restart KillMode guard (#806)", () => {
     expect(guard.readFileCalls.includes(guard.procsPath)).toBe(false);
   });
 
-  test("U3: allows KillMode=none", async () => {
-    const guard = makeGuard({ systemctlStdout: "none" });
+  test("U3: allows KillMode=none with stray cgroup processes without reading cgroup.procs", async () => {
+    const guard = makeGuard({ systemctlStdout: "none", procs: "4100\n4242\n" });
 
     const res = await handleAgentUpdate(postUpdate(UPDATED_BYTES), updateOptions(guard));
 
     expect(res.status).toBe(200);
+    expect(readFileSync(selfPath).toString()).toBe(UPDATED_TEXT);
     expect(guard.systemctlCalls).toEqual([USER_SYSTEMCTL_ARGS]);
+    expect(guard.readFileCalls.includes(guard.procsPath)).toBe(false);
   });
 
   test("U4: allows KillMode=mixed when the agent is alone in its cgroup", async () => {
@@ -265,6 +267,16 @@ describe("handleAgentUpdate restart KillMode guard (#806)", () => {
       guard,
       "refusing-update: systemd reported no KillMode for llamactl-agent.service, so restarting the agent cannot be confirmed to leave its engines running; set KillMode=process on the unit first",
     );
+  });
+
+  test("U6c: refuses when systemctl fails even though it printed a KillMode", async () => {
+    const guard = makeGuard({ systemctlCode: 1, systemctlStdout: "process\n" });
+
+    await expectUpdateRefusal(
+      guard,
+      "refusing-update: systemd reported no KillMode for llamactl-agent.service, so restarting the agent cannot be confirmed to leave its engines running; set KillMode=process on the unit first",
+    );
+    expect(guard.systemctlCalls).toEqual([USER_SYSTEMCTL_ARGS]);
   });
 
   test("U6b: refuses when systemctl reports an empty KillMode", async () => {
