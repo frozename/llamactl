@@ -72,6 +72,28 @@ Modes:
                        verified update or rollback, or retry a failed
                        rollback).
 
+KillMode guard (systemd units):
+  --apply and --rollback refuse, and --check reports, a loaded unit with
+  KillMode=mixed or KillMode=control-group whose cgroup.procs lists any
+  process besides its main one (when the cgroup is unreadable, a managed
+  model host found through its pid file inside that cgroup), and a loaded
+  unit for which systemd reports no KillMode. The guard is checked again
+  right before each stop or restart, and that stop or restart is refused
+  when the guard fails or when a unit that was loaded at preflight can no
+  longer be read from systemd. Every mode also warns, without refusing, when:
+    - the agent unit has KillMode=mixed or KillMode=control-group and its
+      environment (Environment= and EnvironmentFile=, drop-ins included)
+      sets LLAMACTL_ENGINE_SCOPE=off, or leaves it unset while the systemd
+      user manager environment (systemctl --user show-environment) sets it
+      (exactly off: no trimming or case folding): engines the agent
+      launches after the restart are direct spawns inside its cgroup;
+    - the controller unit has KillMode=mixed or KillMode=control-group
+      (not with --agent-only): the controller never launches model hosts in
+      their own systemd scopes.
+  Either way the unit's next stop or restart would kill those engines and
+  llamactl update refuses at that point. The fix is KillMode=process on the
+  unit. launchd jobs have no KillMode.
+
 Flags:
   --ref <ref>              Target for --check/--apply (default origin/main).
   --allow-red-ci           Apply even if the target's CI is not green.
