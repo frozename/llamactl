@@ -4900,6 +4900,89 @@ therefore the status-only form, for example `GTT reader returned no sample
 (status: denied)`. The source clause appears only for an injected reader
 that names a source.
 
+### Arguments, output and refusals of supervisor audit
+
+Part of #522. `llamactl supervisor audit [flags]` reads the fleet audit log
+of `mcp-audit` records. Only two MCP tools write that file:
+`llamactl_admit_measure` and `llamactl_supervisor_execute`. They write
+through the local best-effort `appendAudit` in
+`packages/mcp/src/tools/fleet.ts`. Every other MCP write tool (composites,
+embersynth, workload mutations and others) audits through `appendAudit`
+from `@novaproto/mcp-shared`. That writes separate per-server logs under
+the home directory, which `LLAMACTL_MCP_AUDIT_DIR` can redirect; `supervisor
+audit` does not read those logs. The wiring is `runSupervisorAudit` in
+`packages/cli/src/commands/supervisor.ts`, and the reading is
+`readAuditEntries` in `packages/fleet-supervisor/src/audit-reader.ts`. The
+default path comes from `defaultFleetAuditPath` in
+`packages/fleet-supervisor/src/journal.ts`: `$LLAMACTL_FLEET_DIR/audit.jsonl`
+when LLAMACTL_FLEET_DIR is set, otherwise
+`~/.llamactl/fleet-supervisor/audit.jsonl`. The usage text names only the
+home default. `--journal=<path>` and the global `--node` have no effect on
+audit.
+
+Help and exit codes follow the shared `runSupervisor` rules. With no
+subcommand it prints the usage and exits 1. `-h` or `--help` anywhere prints
+the usage on stdout and exits 0. An unknown subcommand prints
+`Unknown supervisor subcommand: <subcommand>` and the usage on stderr, and
+exits 1. A flag value that throws in `parseFlags` prints its message on
+stderr and exits 2. Once the flags parse, audit exits 0, in text and in
+`--json` mode, when the file is missing, empty or readable. The exception:
+when the path exists but cannot be read — for example a directory passed to
+`--audit-path`, or a file without read permission — the stream read throws.
+Neither `readAuditEntries` nor `runSupervisorAudit` catches it, and
+`packages/cli/src/bin.ts` awaits `runSupervisor` directly. So the command
+exits non-zero with the raw error (such as EISDIR or EACCES) on stderr and
+prints no audit header.
+
+Valued flags accept only the `--<flag>=<value>` form. With `--limit 5` the
+default stays in place and the `5` is silently ignored. `--audit-path=<path>`
+picks the file. The deprecated `--audit=<path>` does the same and prints
+`supervisor audit: --audit is deprecated; use --audit-path` on stderr, once
+per process. `--tool=<name>` is an exact match on the entry's tool.
+`--outcome=` filters only for `denied`, `success` or `error`; any other
+value is silently ignored and applies no filter. `--since=<iso-ts>` keeps
+entries whose `Date.parse(ts)` is at or after `Date.parse(since)`. An
+unparseable `--since` applies no filter, and an entry whose ts is
+unparseable is kept even when `--since` is set. `--limit=<n>` defaults to
+50 (the usage says `Default 50, cap 500`); `--limit=0` or a non-numeric
+value falls back to 50. Values above 500 are capped at 500, and values
+below 1 read as 1. A negative value
+refuses with `supervisor: --limit must be finite non-negative (got <value>)`
+and exits 2. `parseFlags` parses every supervisor flag, so `--interval=-1`,
+for example, also refuses with exit 2 under audit.
+
+The reader skips blank lines and counts a line that is not valid JSON in
+`malformedLines`. Valid JSON that is not an audit entry is skipped silently
+and not counted: a line fails the check when its kind is not `mcp-audit`,
+its ts or tool is not a string, or its outcome is not one of the three
+values. Entries come newest first by string comparison of `ts`
+(`localeCompare`), not by parsed time. `total` is the count after filters
+and before the limit. A missing file yields no entries, with `total` 0 and
+`malformedLines` 0.
+
+In text output, when malformedLines > 0 the first line is
+`audit: <n> malformed lines skipped`. Next comes
+`audit: <path> total=<total> entries=<count>`, with two spaces before
+total, followed by a blank line. Then one line per entry:
+`<ts>  <outcome>  <tool>  input=<summary>  detail=<detail>`, with the
+outcome padded to 7 and the tool padded to 30 characters. The summary of a
+non-object or an empty object is `{}`. Otherwise it lists, in this order
+and space-separated inside braces, a token for each present key:
+`proposalId:"<v>"`, `name:"<v>"`, `error:"<first 40 characters>"` (only
+when error is a string), `auto:<v>` (unquoted), `memMb=<v>` (with `=`,
+unquoted) and `action:"<v>"` (only when action is a string). When none of
+those tokens apply, the summary falls back to compact JSON, cut at 80
+characters with `...` appended. The detail column shows `detail.error`
+verbatim when it is a non-empty string, and otherwise the same summary.
+With no entries, only the header and the blank line print.
+
+`--json` prints pretty JSON (2-space indent) of
+`{entries, total, auditPath, malformedLines}` and does not print the
+malformed-lines line.
+
+Coverage: `packages/cli/test/supervisor-audit.test.ts` and
+`packages/fleet-supervisor/test/audit-reader.test.ts`.
+
 ### Reading swap observations in the supervisor journal
 
 Part of #522. `llamactl supervisor serve` and `llamactl supervisor tick`
