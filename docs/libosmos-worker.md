@@ -96,7 +96,11 @@ anything:
   regular file (osmos-serve reads a ranking file); `--dspark` must name a
   directory (the drafter's directory, as the shipped DSpark assets are). Both
   are checked with symlinks followed before the manifest is saved or a prior
-  host is reaped, and again at launch before `osmos.json` is replaced.
+  host is reaped, and again at launch before `osmos.json` is replaced. A
+  `--dspark` directory must also hold `dspark.json` and `dspark.bin` as
+  regular files (symlinks followed), because osmos-serve loads the drafter's
+  index and weights from them; a directory missing either is refused at the
+  same two points.
 
 osmos-api runs osmos-serve with its own env. With `OSMOS_SLOT_KEEP` set,
 osmos-serve keeps conversations in `OSMOS_SLOT_DIR`, by default a `slots`
