@@ -21,11 +21,14 @@ const SENTENCES = [
   "The params schema is an empty object that is not strict, so any `--params` object is accepted and its keys are dropped; `audit-fleet` has no params refusal of its own.",
   "Every step records `dryRun: false`, and `--dry-run` changes nothing, because the runbook calls no mutation tool.",
   "The `llamactl.node.ls` step result is `context`, `cluster` and `nodeCount`; `summary.nodes` passes the tool rows through with `name`, `endpoint`, `kind`, `hasCloud` and `hasProvider`.",
+  "`context` and `cluster` are `null` when the current context or its cluster is not found.",
   "`llamactl.server.status` requires a non-empty `workload` argument, but the runbook calls it with no arguments.",
   "The MCP input check refuses the call, and the error text is not JSON, so the step result and `summary.serverStatus` are `{ error }` with `tool returned non-JSON: MCP error -32602: Input validation error: Invalid arguments for tool llamactl.server.status: <issues>`.",
   "`ok` stays true and the exit code stays 0.",
   "Only the `llamactl.server.status` step is caught; a throw in any other step makes `runRunbook` return `ok: false` with an empty `steps` array.",
   "A row counts as installed and benched only when it is installed, `tuned` is set and `Number.parseFloat` of its `gen_tps` is above 0; `genTps` is the recorded string, unchanged.",
+  'So a `gen_tps` of "0", a missing one or a non-numeric one is excluded.',
+  'A value with a leading number, such as "12.5 t/s", is kept because `parseFloat` reads the prefix.',
 ] as const;
 
 describe("#522 the audit-fleet runbook params, steps and output", () => {
@@ -68,6 +71,8 @@ describe("#522 the audit-fleet runbook params, steps and output", () => {
     }
     for (const needle of [
       'workload: z.string().min(1).describe("Name of the ModelRun workload to inspect."),',
+      "context: ctx?.name ?? null,",
+      "cluster: cluster?.name ?? null,",
       "hasCloud: !!n.cloud,",
       "hasProvider: !!n.provider,",
     ]) {
