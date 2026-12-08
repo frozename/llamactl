@@ -25,9 +25,10 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    # A slow macOS runner can finish lint just before 25 minutes and hit the
-    # deadline during job finalization. Keep a bounded margin for that cleanup.
-    timeout-minutes: 30
+    # The macOS leg now takes 24-28 minutes on a hosted runner and was being
+    # cancelled at a 30-minute deadline. Give macOS 45 minutes; Linux finishes
+    # in under 20 and keeps 30.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 45 || 30 }}
     steps:
       - name: Checkout llamactl
         uses: actions/checkout@v4
