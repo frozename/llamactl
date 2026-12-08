@@ -38,11 +38,9 @@ describe("install-systemd --kill-mode help", () => {
     expect("error" in parsed).toBe(true);
     if ("error" in parsed) expect(parsed.error).toContain("LLAMACTL_ENGINE_SCOPE=off");
 
-    const block = flat(killModeBlock());
-    expect(block).toContain("LLAMACTL_ENGINE_SCOPE=off");
-    expect(block).toContain("--env-file");
-    expect(block).toContain("a drop-in");
-    expect(block).toContain("systemd user manager environment");
+    expect(flat(killModeBlock())).toContain(
+      "LLAMACTL_ENGINE_SCOPE=off (from --env, an --env-file, a drop-in or the systemd user manager environment)",
+    );
   });
 
   test("help names the cgroup and unreadable-input refusals precisely", () => {
@@ -51,19 +49,34 @@ describe("install-systemd --kill-mode help", () => {
     expect(block).toContain(
       "a drop-in, the systemd user manager environment or the agent cgroup cannot be read",
     );
-    expect(block).toContain("an unreadable --env-file is skipped");
+  });
+
+  test("help names the unresolvable drop-in EnvironmentFile= specifier refusal", () => {
+    expect(flat(killModeBlock())).toContain(
+      "when a drop-in EnvironmentFile= uses a systemd specifier it cannot resolve " +
+        "(only %U, %h, %u, %t, %i, %I and %% are supported)",
+    );
+  });
+
+  test("help says unreadable environment files are skipped, not refused", () => {
+    expect(flat(killModeBlock())).toContain(
+      "An unreadable --env-file or drop-in EnvironmentFile= " +
+        '(with or without a leading "-") is skipped, not refused.',
+    );
   });
 
   test("help says what --dry-run skips", () => {
     expect(flat(killModeBlock())).toContain(
-      "--dry-run skips the drop-in, manager environment and cgroup checks",
+      "--dry-run skips the drop-in, manager environment and cgroup checks.",
     );
   });
 
-  test("help gives the require advice", () => {
-    const block = flat(killModeBlock());
-    expect(block).toContain('unless LLAMACTL_ENGINE_SCOPE is exactly "require"');
-    expect(block).toContain("--env=LLAMACTL_ENGINE_SCOPE=require");
+  test("help says both --dry-run and live installs warn, and gives the require advice", () => {
+    expect(flat(killModeBlock())).toContain(
+      "Once the checks pass, both --dry-run and live installs warn unless " +
+        'LLAMACTL_ENGINE_SCOPE is exactly "require"; add ' +
+        "--env=LLAMACTL_ENGINE_SCOPE=require to refuse unscoped engine launches instead.",
+    );
   });
 
   test("kill-mode first line is unchanged and continuation lines align", () => {
