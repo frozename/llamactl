@@ -5,6 +5,7 @@ import { llamactlHome } from "@llamactl/core/config/env";
 import {
   EVAL_ENGINES,
   type EvalEngine,
+  PERF_SUITE_IDS,
   type PerfEngineClient,
   type PerfEngineClock,
   type PerfSuiteOptions,
@@ -695,8 +696,15 @@ function validateSuiteArgs(
   if (kind === "suite" && !suite) {
     return "--suite is required when kind is 'suite'";
   }
-  if (kind !== "suite" && suite) {
+  if (kind !== "suite" && suite !== undefined) {
     return "--suite is only valid when kind is 'suite'";
+  }
+  if (
+    kind === "suite" &&
+    suite !== undefined &&
+    !(PERF_SUITE_IDS as readonly string[]).includes(suite)
+  ) {
+    return `unknown perf suite '${suite}' (known: ${PERF_SUITE_IDS.join(", ")})`;
   }
   if (engine !== undefined && kind !== "suite") {
     return "--engine is only valid when kind is 'suite'";
