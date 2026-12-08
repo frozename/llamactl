@@ -439,17 +439,28 @@ export async function probeEngineSlots(
       reason: `GET ${url} returned HTTP ${String(resp.status)}; engine slot count unknown`,
     };
   }
-  let slots: number | null = null;
+  let parsed: unknown;
   try {
-    const parsed: unknown = await resp.json();
-    slots = positiveSafeInteger(asRecord(parsed)?.["total_slots"]);
-  } catch {
-    slots = null;
+    parsed = await resp.json();
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      slots: null,
+      reason: `GET ${url} returned a non-JSON body: ${message}; engine slot count unknown`,
+    };
   }
+  const raw: unknown = asRecord(parsed)?.["total_slots"];
+  if (raw === undefined) {
+    return {
+      slots: null,
+      reason: `GET ${url} carried no total_slots; engine slot count unknown`,
+    };
+  }
+  const slots = positiveSafeInteger(raw);
   if (slots === null) {
     return {
       slots: null,
-      reason: `GET ${url} carried no positive integer total_slots; engine slot count unknown`,
+      reason: `GET ${url} carried total_slots ${JSON.stringify(raw)}, not a positive integer; engine slot count unknown`,
     };
   }
   return { slots, reason: null };
