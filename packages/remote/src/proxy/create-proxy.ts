@@ -134,15 +134,28 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+// Anthropic token counting is a count-tokens operation on the
+// anthropic-messages ingress. A route without tokenCounting, such as a
+// libosmos arm whose osmos-api serves only /v1/chat/completions, is therefore
+// filtered out by the capability gate. The request falls through to an arm
+// that counts tokens (a llamacpp arm of the same rel), or gets an
+// Anthropic-shaped `unsupported-operation` 400 when no candidate qualifies.
+// Worker-rpc arms still refuse count-tokens over anthropic-messages at the
+// worker fence (fenceFeatures), the same way they refuse /v1/messages
+// generation. Part of #557.
+const ANTHROPIC_COUNT_TOKENS_SUFFIX = "/v1/messages/count_tokens";
+
 function ingressFor(pathname: string): routingCapabilities.IngressProtocol {
-  if (pathname.endsWith("/v1/messages")) return "anthropic-messages";
+  if (pathname.endsWith("/v1/messages") || pathname.endsWith(ANTHROPIC_COUNT_TOKENS_SUFFIX))
+    return "anthropic-messages";
   if (pathname.endsWith("/v1/responses")) return "openai-responses";
   return "openai-chat";
 }
 
 function operationFor(pathname: string): routingCapabilities.InferenceOperation {
   if (pathname.includes("/embeddings")) return "embed";
-  if (pathname.endsWith("/tokenize")) return "count-tokens";
+  if (pathname.endsWith("/tokenize") || pathname.endsWith(ANTHROPIC_COUNT_TOKENS_SUFFIX))
+    return "count-tokens";
   return "generate";
 }
 

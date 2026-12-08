@@ -276,8 +276,10 @@ describe("deploy-node — --kill-mode", () => {
         `   refuses while other processes already share an existing unit's cgroup or that cgroup cannot be read, while the unit's drop-ins (their Environment=\n` +
         `   settings or the EnvironmentFile= files they name) leave LLAMACTL_ENGINE_SCOPE=off, while a drop-in EnvironmentFile= path has a systemd specifier\n` +
         `   it cannot resolve, while the systemd user manager environment sets LLAMACTL_ENGINE_SCOPE=off or cannot be read, while a drop-in systemd lists\n` +
-        `   cannot be read, and when a unit loaded at its first check cannot be re-read right before the unit write. systemd (Linux) installs only; no effect\n` +
-        `   on macOS launchd.)\n` +
+        `   cannot be read, and when a unit loaded at its first check cannot be re-read right before the unit write. Once its first-check refusals pass, it\n` +
+        `   warns, without refusing, unless LLAMACTL_ENGINE_SCOPE resolves to exactly require. It reads drop-ins only for a unit systemd has already loaded,\n` +
+        `   so on a fresh node it warns even when a drop-in already sets Environment=LLAMACTL_ENGINE_SCOPE=require; the systemd user manager environment\n` +
+        `   (systemctl --user set-environment LLAMACTL_ENGINE_SCOPE=require) is read either way. systemd (Linux) installs only; no effect on macOS launchd.)\n` +
         `The token is single-use and never redisplayed — re-run this command if the install is delayed.\n`,
     );
   });

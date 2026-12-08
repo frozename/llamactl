@@ -14,7 +14,7 @@ import {
   type ResidencyControlResult,
   router,
 } from "@llamactl/remote";
-import { appendAudit, toTextContent } from "@novaproto/mcp-shared";
+import { appendAudit, type TextContentEnvelope, toTextContent } from "@novaproto/mcp-shared";
 import { z } from "zod";
 
 import { SERVER_SLUG } from "./shared.js";
@@ -45,12 +45,53 @@ function missingProcedure(error: unknown): boolean {
 // The managed read tools report every owner failure (resolution, transport,
 // abort or an owner-side error) as ManagedOwnerUnavailable; `detail` carries the
 // underlying error message so the cause is not lost.
+function managedOwnerUnavailablePayload(
+  node: string,
+  error: unknown,
+): { reason: "ManagedOwnerUnavailable"; node: string; detail: string } {
+  const detail = error instanceof Error ? error.message : String(error);
+  return { reason: "ManagedOwnerUnavailable", node, detail };
+}
+
 function managedOwnerUnavailable(
   node: string,
   error: unknown,
 ): ReturnType<typeof toTextContent> & { isError: true } {
-  const detail = error instanceof Error ? error.message : String(error);
-  return { ...toTextContent({ reason: "ManagedOwnerUnavailable", node, detail }), isError: true };
+  return { ...toTextContent(managedOwnerUnavailablePayload(node, error)), isError: true };
+}
+
+// #284 (DF-11): the cancel (or its dry-run preview) sent to the authenticated
+// managed agent named by `node` instead of this MCP process's controller
+// registry, so it reaches switches the owner process started. It returns the
+// parsed payload so the tool can audit it as `result` before rendering it.
+async function managedCancelOperation(
+  node: string | undefined,
+  operationId: string,
+  dryRun: boolean,
+  signal: AbortSignal,
+): Promise<{ payload: unknown; isError: boolean }> {
+  if (node === undefined) {
+    return {
+      payload: { reason: "ManagedOwnerUnavailable", detail: "managed: true requires node" },
+      isError: true,
+    };
+  }
+  try {
+    const client = getAuthenticatedAgentClientByName(node);
+    const result = dryRun
+      ? await client.residencyCancelOperationPreview.query({ operationId }, { signal })
+      : await client.residencyCancelOperation.mutate({ operationId, confirm: true }, { signal });
+    return { payload: result, isError: !result.ok };
+  } catch (error) {
+    return { payload: managedOwnerUnavailablePayload(node, error), isError: true };
+  }
+}
+
+function managedCancelContent(managed: {
+  payload: unknown;
+  isError: boolean;
+}): ReturnType<typeof toTextContent> & { isError?: true } {
+  return { ...toTextContent(managed.payload), ...(managed.isError ? { isError: true } : {}) };
 }
 
 function registerResidencyControl(server: McpServer): void {
@@ -291,8 +332,8 @@ function registerResidencyProfiles(server: McpServer): void {
   );
 }
 
-// #519: the read-only projection of residencyEvictIdle's dry run. The input is
-// deliberately `{ node }` only and the call passes just `{ node }`, so a stray
+// #519: the read-only projection of residencyEvictIdle's dry run. The input
+// is `{ node, managed? }` and both paths pass `{ node }` only, so a stray
 // `targets` argument can never turn this preview into the wet eviction.
 function registerResidencyEvictIdle(server: McpServer): void {
   server.registerTool(
@@ -300,16 +341,32 @@ function registerResidencyEvictIdle(server: McpServer): void {
     {
       title: "Idle eviction preview (dry run)",
       description:
-        "Read-only. Mirrors the dry run of the remote residencyEvictIdle mutation: it takes `node` only and never sends targets, so it never stamps the idle hold or stops a workload; the wet run stays `llamactl residency evict-idle --node <name> --yes`, which stamps the durable llamactl.io/idle-evicted-at hold first. Returns the idle-evict window and one row per ready resident (would-evict with kind, or skipped NotDue / MinResidency / SessionsActive / SessionsUnknown); a NotDue or MinResidency row whose window is still ahead carries dueAtMs, the earliest instant it could be evicted, or ok:false with Disabled, NotServingNode, LeasesUnavailable, StoreUnreadable or LifecycleUnreadable. It is process-local: it reads the lease registry, session registry and node-local residency store of the MCP server's own process. `ok` and `ok:false` results carry `knobScopeWarnings`: the `nodeRunKnobScopeMismatch` text for each mis-scoped NodeRun named `node` or with spec.node `node`; the key is omitted when there are none.",
+        "Read-only. Mirrors the dry run of the remote residencyEvictIdle mutation: it takes `node` and an optional `managed` flag and never sends targets, so it never stamps the idle hold or stops a workload; the wet run stays `llamactl residency evict-idle --node <name> --yes`, which stamps the durable llamactl.io/idle-evicted-at hold first. Returns the idle-evict window and one row per ready resident (would-evict with kind, or skipped NotDue / MinResidency / SessionsActive / SessionsUnknown); a NotDue or MinResidency row whose window is still ahead carries dueAtMs, the earliest instant it could be evicted, or ok:false with Disabled, NotServingNode, LeasesUnavailable, StoreUnreadable or LifecycleUnreadable. Without `managed` it is process-local: it reads the lease registry, session registry and node-local residency store of the MCP server's own process. `ok` and `ok:false` results carry `knobScopeWarnings`: the `nodeRunKnobScopeMismatch` text for each mis-scoped NodeRun named `node` or with spec.node `node`; the key is omitted when there are none. With `managed: true` the call goes to the authenticated managed agent named by `node` through kubeconfig and previews that owner's own dry run, still with `node` only. A node that is not a pinned authenticated agent, or one that cannot be reached, returns `isError` with reason `ManagedOwnerUnavailable` and a `detail` carrying the error message.",
       inputSchema: {
         node: z
           .string()
           .min(1)
           .describe("Name of the NodeRun / serving node to preview idle eviction for."),
+        managed: z
+          .boolean()
+          .optional()
+          .describe(
+            "Preview idle eviction on the named authenticated managed owner (its own window, lease registry and residency store) instead of this MCP process's local view.",
+          ),
       },
       annotations: { readOnlyHint: true },
     },
-    async (input) => {
+    async (input, { signal }) => {
+      if (input.managed === true) {
+        try {
+          const client = getAuthenticatedAgentClientByName(input.node);
+          return toTextContent(
+            await client.residencyEvictIdle.mutate({ node: input.node }, { signal }),
+          );
+        } catch (error) {
+          return managedOwnerUnavailable(input.node, error);
+        }
+      }
       const caller = router.createCaller({});
       return toTextContent(await caller.residencyEvictIdle({ node: input.node }));
     },
@@ -360,7 +417,7 @@ function registerResidencyCancelOperation(server: McpServer): void {
     {
       title: "Cancel an in-flight residency profile switch",
       description:
-        "Mirrors the remote residencyCancelOperation mutation. The id comes from llamactl.residency.applyProfile (operationId / busy.operationId / inFlightOperationId) or residency status. Returns cancel-requested / not-found / already-terminal / not-owned-by-this-process. cancel-requested means the abort was delivered and the switch stops at its next step boundary; the recorded outcome lives on the operation. It is process-local: it reaches only switches running in this MCP server process. `confirm: true` is required. `dryRun: true` previews the cancel without `confirm` through the read-only residencyCancelOperationPreview query: it returns would-request-cancel / not-found / already-terminal / not-owned-by-this-process with `dryRun: true` (isError unless would-request-cancel) and never delivers the abort.",
+        "Mirrors the remote residencyCancelOperation mutation. The id comes from llamactl.residency.applyProfile (operationId / busy.operationId / inFlightOperationId) or residency status. Returns cancel-requested / not-found / already-terminal / not-owned-by-this-process. cancel-requested means the abort was delivered and the switch stops at its next step boundary; the recorded outcome lives on the operation. Without `managed` it is process-local: it reaches only switches running in this MCP server process. `confirm: true` is required. `dryRun: true` previews the cancel without `confirm` through the read-only residencyCancelOperationPreview query: it returns would-request-cancel / not-found / already-terminal / not-owned-by-this-process with `dryRun: true` (isError unless would-request-cancel) and never delivers the abort. With `managed: true` and `node` the preview or cancel goes to the authenticated managed agent named by `node` through kubeconfig; a missing, non-agent or unreachable node returns `isError` with reason `ManagedOwnerUnavailable`.",
       inputSchema: {
         operationId: z.string().min(1).describe("Id of the in-flight profile-switch operation."),
         confirm: z.boolean().default(false).describe("Must be true to request the cancel."),
@@ -370,12 +427,33 @@ function registerResidencyCancelOperation(server: McpServer): void {
           .describe(
             "Preview what the cancel would answer without delivering the abort; confirm is not required.",
           ),
+        managed: z
+          .boolean()
+          .optional()
+          .describe(
+            "Send the cancel (or the dryRun preview) to the authenticated managed owner named by node, which runs switches started by llamactl.residency.applyProfile with managed: true, instead of this MCP process.",
+          ),
+        node: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Authenticated managed agent to cancel on; required with managed: true."),
       },
       annotations: { destructiveHint: true, readOnlyHint: false },
     },
-    async (input) => {
-      const { operationId, confirm, dryRun } = input;
+    async ({ operationId, confirm, dryRun, managed, node }, { signal }) => {
       if (dryRun) {
+        if (managed === true) {
+          const managedResult = await managedCancelOperation(node, operationId, true, signal);
+          appendAudit({
+            server: SERVER_SLUG,
+            tool: "llamactl.residency.cancelOperation",
+            input: { operationId, dryRun: true, managed: true, node },
+            dryRun: true,
+            result: managedResult.payload,
+          });
+          return managedCancelContent(managedResult);
+        }
         const caller = router.createCaller({});
         const result = await caller.residencyCancelOperationPreview({ operationId });
         appendAudit({
@@ -397,6 +475,17 @@ function registerResidencyCancelOperation(server: McpServer): void {
             },
           ],
         };
+      }
+      if (managed === true) {
+        const managedResult = await managedCancelOperation(node, operationId, false, signal);
+        appendAudit({
+          server: SERVER_SLUG,
+          tool: "llamactl.residency.cancelOperation",
+          input: { operationId, managed: true, node },
+          dryRun: false,
+          result: managedResult.payload,
+        });
+        return managedCancelContent(managedResult);
       }
       const caller = router.createCaller({});
       const result = await caller.residencyCancelOperation({ operationId, confirm: true });
@@ -486,13 +575,64 @@ function previewReleaseSession(sessionId: string, force: boolean): Record<string
   }
 }
 
+// #284 (DF-11): managed owner routing for releaseSession. The owner's own
+// refusals pass through with their payload; only resolution, transport or
+// abort failures become ManagedOwnerUnavailable, with `detail` carrying the
+// underlying error message.
+async function releaseSessionOnOwner(
+  node: string | undefined,
+  sessionId: string,
+  force: boolean,
+  dryRun: boolean,
+  signal: AbortSignal,
+): Promise<{ payload: unknown; isError: boolean }> {
+  if (node === undefined) {
+    return {
+      payload: { reason: "ManagedOwnerUnavailable", detail: "managed: true requires node" },
+      isError: true,
+    };
+  }
+  try {
+    const client = getAuthenticatedAgentClientByName(node);
+    if (dryRun) {
+      const preview = await client.residencyReleaseSessionPreview.query(
+        { sessionId, force },
+        { signal },
+      );
+      return { payload: preview, isError: !preview.ok };
+    }
+    const result = await client.residencyReleaseSession.mutate(
+      { sessionId, force, confirm: true },
+      { signal },
+    );
+    return { payload: result, isError: !result.ok };
+  } catch (error) {
+    return {
+      payload: {
+        reason: "ManagedOwnerUnavailable",
+        node,
+        detail: error instanceof Error ? error.message : String(error),
+      },
+      isError: true,
+    };
+  }
+}
+
+// Keeps the managed blocks' isError envelope in one place so the handler
+// stays under the cognitive-complexity budget.
+function ownerReleaseResult(
+  owner: Awaited<ReturnType<typeof releaseSessionOnOwner>>,
+): TextContentEnvelope {
+  return { ...toTextContent(owner.payload), ...(owner.isError ? { isError: true } : {}) };
+}
+
 function registerResidencyReleaseSession(server: McpServer): void {
   server.registerTool(
     "llamactl.residency.releaseSession",
     {
       title: "Release one residency session binding",
       description:
-        "Mirrors the remote residencyReleaseSession mutation (#520). Drops one session binding by id and nothing else: it never drains, revokes leases or stops a workload, so the DF-05 leases of in-flight requests stay held and LeasesActive still fences their stop. An idle binding (refs 0) is dropped; a binding with in-flight requests refuses SessionInFlight unless `force: true`. Other refusals: Unavailable (no session registry), SessionNotFound, SessionsUnknown. It is process-local: it reaches only the session registry installed in this MCP server process. `confirm: true` is required. `dryRun: true` previews the release without `confirm`: it reads the session registry snapshot instead of releasing and never drops the binding. The preview returns the real call's payload plus `dryRun: true` (isError on a refusal) for an idle, in-flight or unknown id, no session registry, a registry without per-session release, and a registry that throws the same error from snapshot and releaseSession. It differs in two cases: a registry with releaseSession but no snapshot refuses the preview as SessionsUnknown ('could not preview <id> (no snapshot)') while the real call releases, and a registry whose snapshot throws refuses the preview as SessionsUnknown with the snapshot error whatever its releaseSession would do.",
+        "Mirrors the remote residencyReleaseSession mutation (#520). Drops one session binding by id and nothing else: it never drains, revokes leases or stops a workload, so the DF-05 leases of in-flight requests stay held and LeasesActive still fences their stop. An idle binding (refs 0) is dropped; a binding with in-flight requests refuses SessionInFlight unless `force: true`. Other refusals: Unavailable (no session registry), SessionNotFound, SessionsUnknown. Without `managed` it is process-local: it reaches only the session registry installed in this MCP server process. `confirm: true` is required. `dryRun: true` previews the release without `confirm`: it reads the session registry snapshot instead of releasing and never drops the binding. The preview returns the real call's payload plus `dryRun: true` (isError on a refusal) for an idle, in-flight or unknown id, no session registry, a registry without per-session release, and a registry that throws the same error from snapshot and releaseSession. It differs in two cases: a registry with releaseSession but no snapshot refuses the preview as SessionsUnknown ('could not preview <id> (no snapshot)') while the real call releases, and a registry whose snapshot throws refuses the preview as SessionsUnknown with the snapshot error whatever its releaseSession would do. With `managed: true` and `node` the preview or release goes to the authenticated managed agent named by `node` through kubeconfig; a missing, non-agent or unreachable node returns `isError` with reason `ManagedOwnerUnavailable`.",
       inputSchema: {
         sessionId: z
           .string()
@@ -509,12 +649,33 @@ function registerResidencyReleaseSession(server: McpServer): void {
           .default(false)
           .describe("Preview the release without dropping the binding; confirm is not required."),
         confirm: z.boolean().default(false).describe("Must be true to release the binding."),
+        managed: z
+          .boolean()
+          .optional()
+          .describe(
+            "Send the release (or the dryRun preview) to the authenticated managed owner named by node, whose session registry holds the binding, instead of this MCP process.",
+          ),
+        node: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Authenticated managed agent to release on; required with managed: true."),
       },
       annotations: { destructiveHint: true, readOnlyHint: false },
     },
-    async (input) => {
-      const { sessionId, force, dryRun, confirm } = input;
+    async ({ sessionId, force, dryRun, confirm, managed, node }, { signal }) => {
       if (dryRun) {
+        if (managed === true) {
+          const owner = await releaseSessionOnOwner(node, sessionId, force, true, signal);
+          appendAudit({
+            server: SERVER_SLUG,
+            tool: "llamactl.residency.releaseSession",
+            input: { sessionId, force, dryRun: true, managed: true, node },
+            dryRun: true,
+            result: owner.payload,
+          });
+          return ownerReleaseResult(owner);
+        }
         const preview = previewReleaseSession(sessionId, force);
         appendAudit({
           server: SERVER_SLUG,
@@ -535,6 +696,17 @@ function registerResidencyReleaseSession(server: McpServer): void {
             },
           ],
         };
+      }
+      if (managed === true) {
+        const owner = await releaseSessionOnOwner(node, sessionId, force, false, signal);
+        appendAudit({
+          server: SERVER_SLUG,
+          tool: "llamactl.residency.releaseSession",
+          input: { sessionId, force, managed: true, node },
+          dryRun: false,
+          result: owner.payload,
+        });
+        return ownerReleaseResult(owner);
       }
       const caller = router.createCaller({});
       const result = await caller.residencyReleaseSession({ sessionId, force, confirm: true });
