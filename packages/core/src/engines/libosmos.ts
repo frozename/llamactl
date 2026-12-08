@@ -733,16 +733,26 @@ export const libosmosEngine: EngineAdapter = {
   },
 
   buildBootCommand(spec, env) {
+    // #557: osmos 934b51b9 — tools/api/engine.c execv runs osmos-serve with
+    // osmos-api's env; tools/serve/main.c:117 only keeps conversation slots
+    // when OSMOS_SLOT_KEEP != 0; main.c:59-64 defaults OSMOS_SLOT_DIR to
+    // <dirname(--model)>/slots, inside the shared models root next to the
+    // shards; include/osmos/serve/slots.h slots_create deletes another
+    // identity's slots at start, so arms of one rel would delete each other's
+    // kept conversations. The remote sanitizeChildEnv merge lets a spec.env
+    // OSMOS_SLOT_DIR still win.
+    const home = runtimeHome(env);
     return {
       binary: spec.binary,
       args: [
         "--config",
-        join(runtimeHome(env), "osmos.json"),
+        join(home, "osmos.json"),
         "--host",
         spec.endpoint.host,
         "--port",
         String(spec.endpoint.port),
       ],
+      envOverrides: { OSMOS_SLOT_DIR: join(home, "slots") },
     };
   },
 
