@@ -5054,6 +5054,127 @@ never reads them.
 
 Coverage: `packages/fleet-supervisor/test/swap-telemetry.test.ts`.
 
+### Arguments, output and refusals of supervisor serve and tick
+
+Part of #522. `llamactl supervisor serve [flags]` runs a continuous serve
+loop until it is stopped. `llamactl supervisor tick [flags]` runs one tick
+and exits, and `serve --once` does exactly the same, because the code sets
+once = tick or `--once`. Every gated behaviour below follows that flag.
+
+The wiring is `runSupervisor`, `parseFlags`,
+`buildSupervisorLoopOptions`, `printLoopBanner` and `runSupervisorLoop` in
+`packages/cli/src/commands/supervisor.ts`. The loop is
+`startSupervisorLoop` in `packages/fleet-supervisor/src/loop.ts`. The
+journal path is the one described in the section above. Help, unknown
+subcommands and `--node` behave as they do for every supervisor subcommand;
+they are not restated here.
+
+The numeric flags are `--interval=` (in seconds; the banner shows
+milliseconds), `--headroom-mb=`, `--compressor-mb=`, `--consecutive-ticks=`,
+`--p95-degraded-ms=`, `--consecutive-errors=` and
+`--consecutive-completion-errors=`. They accept only the
+`--<flag>=<value>` form. A negative value refuses with
+`supervisor: --<flag> must be finite non-negative (got <value>)` on stderr
+and exit 2. A non-number, `Infinity` or `-Infinity` falls back silently to
+the flag's default and never refuses. An empty value such as `--interval=`
+reads as 0, and so does `--interval=0`. An interval of 0 runs ticks back to
+back with no wait.
+
+`--clear-ticks=` behaves differently. Any non-finite value, including a
+non-number, refuses, and so does any negative value. The refusal is
+`supervisor: clear-ticks must be finite non-negative` (no leading dashes, no
+value) with exit 2; it never falls back to the default of 5.
+
+Some input is silently ignored. A `--severity-threshold=<1|2|3>` value other
+than 1, 2 or 3 keeps the current threshold: the default 2, or the value of an
+earlier valid `--severity-threshold=`. A `--kind=ModelHost|ModelRun` value that
+is neither keeps the current kind, which defaults to ModelHost; `--kind`
+applies only to the `--workload=<name@url>` entries that come after it. A
+`--workload=` value is split on its first two `@` characters. A value without
+both a name and an endpoint is dropped without a message. An endpoint that
+itself contains `@`, such as userinfo, is truncated without a message at its
+own `@`. An argument that matches no supervisor flag is ignored. The audit
+flags are parsed for serve and tick too, though they have no effect there:
+`--limit=-1` refuses serve and tick with
+`supervisor: --limit must be finite non-negative (got -1)` and exit 2, and
+`--audit=<x>` prints
+`supervisor audit: --audit is deprecated; use --audit-path` on stderr while
+the flags are parsed. If `--no-workloads` and `--workload=`
+are both passed, the workloads are dropped and stderr gets
+`supervisor: warning — both --no-workloads and --workload= were passed;
+--no-workloads wins, workloads ignored.`. This prints even with `--quiet`.
+
+Startup workload resolution runs for serve and tick, once at startup, not on
+every tick. It runs after flag parsing, so a flag refusal or the `--audit=<x>`
+deprecation line comes first, but before every other startup line. For each
+`--workload=` target, the URL check parses the deployed manifest as a
+`ModelRun`, whatever `--kind` says. The deployed manifest's kind decides
+proxy routing, not `--kind`. A deployed `ModelRun` manifest with
+`useProxy: true` is probed through the internal proxy, even for a target
+passed with `--kind=ModelHost`, and stderr gets
+`[supervisor] workload=<name> routing via proxy <url> (was <endpoint>)`. A
+deployed `ModelRun` manifest without `useProxy: true` keeps its configured
+URL silently.
+
+A target whose deployed manifest is a `ModelHost` always gets
+`[supervisor] workload=<name> failed to read deployed spec (<message>); using
+configured URL <endpoint>` at startup and keeps its configured URL, whatever
+`--kind` says, because the `ModelRun` parse rejects it. This holds even when
+the `ModelHost` spec sets `useProxy: true`: `ModelHost` `useProxy` is not
+honored at supervisor startup today, a known gap. A missing or unreadable
+manifest gets the same warning. `--quiet` suppresses none of these lines.
+
+Startup output, all on stderr, comes in this order: the workload-resolution
+lines from above, if any; then, in a continuous serve loop only,
+`supervisor: source-staleness reload ARMED at <rev>`, or
+`supervisor: source-staleness reload OFF` followed by its compiled-binary or
+non-git hint (`--quiet` does not suppress this line, and tick and
+`serve --once` never print it); then, unless `--quiet` is set, the banner;
+then the no-workloads conflict warning, if it applies.
+
+The banner's first line is
+`supervisor: node=<node> interval=<ms>ms once=<true|false>
+workloads=<workloads>`. `<workloads>` is a comma-separated list of
+name@endpoint pairs with each endpoint redacted, or `(mem-only)` when there
+are none. Next comes `supervisor: journal=<path>`. With
+`--record-engine-throughput` it adds
+`supervisor: engine-throughput=on (read-only /metrics + /slots per
+ModelHost; direct endpoints only)`. When the executor is on it adds
+`supervisor: executor=on auto=<true|false> threshold=<n>`, with
+` executeId=<id>` appended when `--execute=` was given.
+
+The executor is enabled by `--auto` or by `--execute=<id>`. After each tick
+it prints one line per result,
+`supervisor: executor: <status> proposal=<id> action=<type>`, with optional
+` reason=<reason>` and ` exitCode=<n>` suffixes. Enable and disable actions
+may also print `supervisor: executor: <message>`. `--quiet` suppresses all
+of these executor lines.
+
+What `--quiet` actually does is small. Despite the usage wording, there is no
+per-tick stderr summary: the loop itself writes nothing to stderr on a normal
+tick. `--quiet` suppresses only the banner and the executor lines. A tick
+that throws is journalled as a `fleet-tick-error` entry. Only if that journal
+write itself fails does stderr get
+`supervisor: failed to write tick error journal entry: <message>`.
+
+Source reload happens in a continuous serve loop only. After each tick, if
+the running git revision has changed since startup, the loop journals
+`fleet-source-stale` and prints
+`supervisor: source revision changed since startup (was <rev>, now <rev>)`.
+It does this once per transition, not on every tick. Once the change is
+debounced, the line ends with ` — reloading` and the process exits 0 so
+launchd restarts it. With `--no-reload-on-source-change` it warns and does
+not exit. Tick and `serve --once` never check.
+
+Stopping and exit: in a continuous serve loop, SIGINT and SIGTERM stop the
+loop. Stopping is not immediate: the loop ends after the current tick or wait
+finishes, which can take up to one interval, and then the command exits 0. Tick and `serve --once`
+install no signal handlers and exit 0 after their single tick. A tick error
+does not change the exit code.
+
+Coverage: `packages/cli/test/supervisor-numeric-flags.test.ts` and
+`packages/fleet-supervisor/test/loop.test.ts`.
+
 ### Supervisor swap observations
 
 The supervisor's fleet snapshot carries host swap-page traffic in
