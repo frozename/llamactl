@@ -3828,8 +3828,10 @@ concurrency <level>` (`runConcurrencyLevel`,
 
 Every stream in a burst must produce tokens. A stream's count is its
 `usage.completion_tokens`, or its count of content deltas when the
-engine sends no usage or no finite `completion_tokens` in it, and 0 for
-a response with no body
+engine sends no usage or no `completion_tokens` in it that is a
+non-negative safe integer: a fractional, negative, non-finite or
+too-large count is ignored, so it can neither skew nor inflate the
+level's throughput. The count is 0 for a response with no body
 (`readEventStream`, `packages/eval/src/perf/client.ts`). When any stream
 in a c1, c2 or c4 burst ends cleanly with zero or non-finite completion
 tokens, the whole level is recorded `unavailable` as `<empty> of <level>
@@ -3843,7 +3845,9 @@ whose streams all produced tokens, but whose total tokens over elapsed
 seconds is not a positive finite number (zero or negative elapsed
 time), records `no measurable throughput`. These cases, the
 content-delta fallback and the body-less response are pinned in
-`packages/eval/test/perf/runner-concurrency-empty-stream.test.ts`.
+`packages/eval/test/perf/runner-concurrency-empty-stream.test.ts`, and
+the whole-count rule in
+`packages/eval/test/perf/client-stream-completion-count.test.ts`.
 
 Without a declared count — that is, without `--slots`, scheduled suite
 runs set no slot count: the agent gateway forwards only `/v1/*`, so the
