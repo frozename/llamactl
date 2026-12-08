@@ -3983,7 +3983,8 @@ export const router = t.router({
   // installed, a session-bound workload is skipped SessionsActive in both runs
   // and a throwing registry SessionsUnknown (#520). Disabled/off-node/unavailable
   // snapshots come back ok:false and stop nothing. The durable idle hold is
-  // stamped and released by the CLI around this call.
+  // stamped and released by the CLI around this call. The dry run resolves its
+  // node through the managed owner, as residencyStatus does. Part of #284.
   residencyEvictIdle: t.procedure
     .input(
       z.object({
@@ -3993,14 +3994,20 @@ export const router = t.router({
           .optional(),
       }),
     )
-    .mutation(async ({ input }): Promise<IdleEvictResult> => {
+    .mutation(async ({ ctx, input }): Promise<IdleEvictResult> => {
       if (input.targets !== undefined) {
         refuseLegacyManagedMutation("ManagedIdleEvictionRequiresOwner");
       }
+      const owner =
+        input.targets === undefined
+          ? profileOwner(input.node, ctx.managedLaunchAdmission)
+          : undefined;
       const rawNodeName = process.env["LLAMACTL_NODE_NAME"]?.trim() ?? "";
-      const servingNode = rawNodeName === "" ? null : rawNodeName;
+      const ownerNode = owner?.ownerNodeId ?? input.node;
+      const servingNode =
+        owner === undefined ? (rawNodeName === "" ? null : rawNodeName) : input.node;
       const nodeRuns = nodeRunStoreMod.listNodeRuns();
-      const nodeRun = nodeRuns.find((n) => n.metadata.name === input.node);
+      const nodeRun = nodeRuns.find((n) => n.metadata.name === ownerNode);
       const leaseProbe = idleEvictLeaseProbe();
       const nowMs = Date.now();
       const idleEviction = buildIdleEvictionSnapshot({
@@ -5710,14 +5717,16 @@ export const router = t.router({
       const residencyMutation =
         input.name === RESIDENCY_CONTROL_TOOL || input.name === RESIDENCY_APPLY_PROFILE_TOOL;
       const dryRun = input.dryRun ?? residencyMutation;
-      // #284 (DF-11): Ops Chat status/plan read through the managed owner's
-      // context so the plan preview matches the owner-scoped applyProfile it
-      // previews. Both stay read-only; they never mutate or wake a model.
+      // #284 (DF-11): Ops Chat status/plan read and the idle-eviction preview
+      // go through the managed owner's context so the previews match the
+      // owner-scoped results they mirror. All stay read-only; the preview is
+      // node-only and forwards nothing else; none mutate or wake a model.
       const ownerScoped =
         residencyMutation ||
         input.name === RESIDENCY_CALIBRATION_KEY_TOOL ||
         input.name === "llamactl.residency.status" ||
-        input.name === "llamactl.residency.plan";
+        input.name === "llamactl.residency.plan" ||
+        input.name === "llamactl.residency.evictIdle";
       const caller = ownerScoped
         ? router.createCaller(omitUndefined(ctx), signal === undefined ? undefined : { signal })
         : router.createCaller({});
