@@ -2,10 +2,12 @@
 // probes. The cap is cumulative across chunks (one oversized chunk and a hundred small
 // ones both refuse), an ok status is required before any body byte is parsed, a null
 // body and unparsable JSON are refusals rather than throws, and UTF-8 that straddles a
-// chunk boundary decodes whole.
+// chunk boundary decodes whole. Also pins readBoundedTextPrefix, the error-body reader
+// behind the node probe: it keeps at most maxBytes of the body, cuts an oversized chunk
+// at the cap, and cancels the unread remainder.
 import { describe, expect, test } from "bun:test";
 
-import { readBoundedJson } from "../../src/workload/bounded-json.js";
+import { readBoundedJson, readBoundedTextPrefix } from "../../src/workload/bounded-json.js";
 
 type BoundedJson = { ok: true; value: unknown } | { ok: false };
 
@@ -206,5 +208,50 @@ describe("readBoundedJson refusals", () => {
       ok: true,
       value: { model: { id: "m1", slots: 2 }, runs: [{ state: "completed" }] },
     });
+  });
+});
+
+describe("readBoundedTextPrefix byte cap", () => {
+  test("returns a body under the cap whole", async () => {
+    const body = streamedBody(chunksOf("denied", 2), 500);
+    expect(await readBoundedTextPrefix(body.response, 64)).toBe("denied");
+  });
+
+  test("cuts a single chunk larger than the cap to at most maxBytes", async () => {
+    const body = streamedBody([new TextEncoder().encode("a".repeat(100))]);
+    const text = await readBoundedTextPrefix(body.response, 16);
+    expect(text).toBe("a".repeat(16));
+    expect(new TextEncoder().encode(text).byteLength).toBeLessThanOrEqual(16);
+  });
+
+  test("replaces a multi-byte character split at the cap instead of keeping it", async () => {
+    // "ab☕" is 5 bytes; a 3-byte cap keeps "ab" and only the first byte of the cup.
+    const body = streamedBody([new TextEncoder().encode("ab☕")]);
+    expect(await readBoundedTextPrefix(body.response, 3)).toBe("ab\uFFFD");
+  });
+
+  test("keeps a multi-byte character split across chunks under the cap", async () => {
+    const body = streamedBody(chunksOf("café ☕", 1));
+    expect(await readBoundedTextPrefix(body.response, 64)).toBe("café ☕");
+  });
+
+  test("returns an empty string for a response with no body", async () => {
+    expect(await readBoundedTextPrefix(new Response(null, { status: 500 }), 64)).toBe("");
+  });
+
+  test("cancels the unread remainder of an over-cap chunked body", async () => {
+    const body = streamedBody(chunksOf("0123456789".repeat(20), 8), 500);
+    expect(await readBoundedTextPrefix(body.response, 20)).toBe("01234567890123456789");
+    expect(body.cancelled()).toBe(true);
+    expect(body.drained()).toBe(false);
+  });
+
+  test("cancels the remainder when the cap falls inside one oversized chunk", async () => {
+    const encoder = new TextEncoder();
+    const chunks: Uint8Array[] = [encoder.encode("x".repeat(40)), encoder.encode("tail")];
+    const body = streamedBody(chunks, 500);
+    expect(await readBoundedTextPrefix(body.response, 10)).toBe("x".repeat(10));
+    expect(body.cancelled()).toBe(true);
+    expect(body.drained()).toBe(false);
   });
 });

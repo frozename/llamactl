@@ -7,13 +7,14 @@ import {
   configSchema,
   createNodeClient,
   noderunStore,
+  router,
   startManagedAgentServer,
   tls,
   workloadStore,
 } from "@llamactl/remote";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -92,6 +93,7 @@ function resultOf(result: Awaited<ReturnType<Client["callTool"]>>): unknown {
 type OwnerFixture = {
   client: Client;
   seen: string[];
+  requests: URL[];
   cfg: ReturnType<typeof configSchema.freshConfig>;
 };
 
@@ -99,6 +101,7 @@ async function withOwnerFixture(run: (fixture: OwnerFixture) => Promise<void>): 
   const dir = mkdtempSync(join(tmpdir(), "llamactl-managed-reads-"));
   const restore = configure(dir);
   const seen: string[] = [];
+  const requests: URL[] = [];
   const server = buildMcpServer();
   const client = new Client({ name: "managed-reads-fixture", version: "1" });
   let owner: Awaited<ReturnType<typeof startManagedAgentServer>> | undefined;
@@ -111,6 +114,7 @@ async function withOwnerFixture(run: (fixture: OwnerFixture) => Promise<void>): 
         advertiseMdns: false,
         onRequest: (url) => {
           seen.push(url.pathname);
+          requests.push(new URL(url.href));
         },
       },
       NODE,
@@ -149,7 +153,7 @@ async function withOwnerFixture(run: (fixture: OwnerFixture) => Promise<void>): 
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await server.connect(serverTransport);
     await client.connect(clientTransport);
-    await run({ client, seen, cfg });
+    await run({ client, seen, requests, cfg });
   } finally {
     await client.close();
     await server.close();
@@ -166,6 +170,12 @@ function residencyProcedureCount(seen: readonly string[], procedure: string): nu
 
 function sawResidencyProcedure(seen: readonly string[], procedure: string): boolean {
   return residencyProcedureCount(seen, procedure) > 0;
+}
+
+function residencyStatusInputs(requests: readonly URL[]): string[] {
+  return requests
+    .filter((request) => request.pathname.startsWith("/trpc/residencyStatus"))
+    .map((request) => request.searchParams.get("input") ?? "");
 }
 
 test(
@@ -310,6 +320,132 @@ test(
       expect(statusSchema.properties).toHaveProperty("managed");
       expect(planSchema.properties).toHaveProperty("managed");
       expect(planSchema.required).toEqual(["node", "to"]);
+    });
+  },
+  TEST_TIMEOUT_MS,
+);
+
+test(
+  "G1: status advertises includeGenerations",
+  async () => {
+    await withOwnerFixture(async ({ client }) => {
+      const tool = (await client.listTools()).tools.find(
+        (candidate) => candidate.name === STATUS_TOOL,
+      );
+      const schema = (tool?.inputSchema ?? {}) as {
+        properties?: Record<string, unknown>;
+        required?: string[];
+      };
+      const includeGenerations = schema.properties?.["includeGenerations"] as
+        | { type?: unknown }
+        | undefined;
+
+      expect(includeGenerations?.type).toBe("boolean");
+      expect(schema.required).toEqual(["node"]);
+      expect(tool?.description ?? "").toContain("includeGenerations");
+    });
+  },
+  TEST_TIMEOUT_MS,
+);
+
+test(
+  "G2: managed status forwards includeGenerations to the owner",
+  async () => {
+    await withOwnerFixture(async ({ client, requests }) => {
+      const result = await client.callTool({
+        name: STATUS_TOOL,
+        arguments: { node: NODE, managed: true, includeGenerations: true },
+      });
+
+      expect(result.isError).not.toBe(true);
+      const parsed = resultOf(result) as { managed?: { ownerNodeId?: unknown } };
+      expect(parsed.managed?.ownerNodeId).toBe(NODE);
+      expect(
+        residencyStatusInputs(requests).some((input) =>
+          input.includes('"includeGenerations":true'),
+        ),
+      ).toBe(true);
+    });
+  },
+  TEST_TIMEOUT_MS,
+);
+
+test(
+  "G3: managed status omits includeGenerations unless it is true",
+  async () => {
+    await withOwnerFixture(async ({ client, requests }) => {
+      const omitted = await client.callTool({
+        name: STATUS_TOOL,
+        arguments: { node: NODE, managed: true },
+      });
+      const explicitFalse = await client.callTool({
+        name: STATUS_TOOL,
+        arguments: { node: NODE, managed: true, includeGenerations: false },
+      });
+
+      expect(omitted.isError).not.toBe(true);
+      expect(explicitFalse.isError).not.toBe(true);
+      const inputs = residencyStatusInputs(requests);
+      expect(inputs).toHaveLength(2);
+      for (const input of inputs) {
+        expect(input).not.toContain("includeGenerations");
+      }
+    });
+  },
+  TEST_TIMEOUT_MS,
+);
+
+test(
+  "G4: local status accepts includeGenerations without reading the owner",
+  async () => {
+    await withOwnerFixture(async ({ client, requests }) => {
+      const ownerReads = residencyStatusInputs(requests).length;
+      const result = await client.callTool({
+        name: STATUS_TOOL,
+        arguments: { node: NODE, includeGenerations: true },
+      });
+
+      expect(result.isError).not.toBe(true);
+      const parsed = resultOf(result) as Record<string, unknown>;
+      expect("nativeGenerations" in parsed).toBe(false);
+      expect(residencyStatusInputs(requests)).toHaveLength(ownerReads);
+    });
+  },
+  TEST_TIMEOUT_MS,
+);
+
+// The local path builds its caller via router.createCaller({}) at call time,
+// and this process has no managed owner, so the forwarded key changes nothing
+// observable in the real result. A recording caller pins the input instead.
+test(
+  "G5: local status forwards includeGenerations to the local procedure",
+  async () => {
+    await withOwnerFixture(async ({ client }) => {
+      const recorded: unknown[] = [];
+      const spy = spyOn(router, "createCaller").mockImplementation(((): {
+        residencyStatus: (input: unknown) => Promise<unknown>;
+      } => ({
+        residencyStatus: (input: unknown): Promise<unknown> => {
+          recorded.push(input);
+          return Promise.resolve({ recorded: recorded.length });
+        },
+      })) as unknown as typeof router.createCaller);
+      try {
+        const withKey = await client.callTool({
+          name: STATUS_TOOL,
+          arguments: { node: NODE, includeGenerations: true },
+        });
+        const withoutKey = await client.callTool({
+          name: STATUS_TOOL,
+          arguments: { node: NODE, includeGenerations: false },
+        });
+
+        expect(resultOf(withKey)).toEqual({ recorded: 1 });
+        expect(resultOf(withoutKey)).toEqual({ recorded: 2 });
+        expect(recorded).toEqual([{ node: NODE, includeGenerations: true }, { node: NODE }]);
+      } finally {
+        spy.mockRestore();
+      }
     });
   },
   TEST_TIMEOUT_MS,
