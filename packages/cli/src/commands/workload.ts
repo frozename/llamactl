@@ -1921,8 +1921,22 @@ async function runGetNodeRuns(json: boolean): Promise<number> {
     process.stdout.write(`${JSON.stringify(manifests, null, 2)}\n`);
     return 0;
   }
+  // Part of #519: advisory shadowed and invalid file lines, collected before
+  // the early return so an unreadable listing never throws or changes exit code.
+  const fileWarnings: string[] = [];
+  try {
+    fileWarnings.push(
+      ...noderunStore.listShadowedNodeRuns().map((s) => noderunStore.shadowedNodeRunWarning(s)),
+      ...noderunStore.listInvalidNodeRuns().map((e) => noderunStore.invalidNodeRunWarning(e)),
+    );
+  } catch {
+    fileWarnings.length = 0;
+  }
   if (manifests.length === 0) {
     process.stdout.write("No NodeRuns registered.\n");
+    for (const w of fileWarnings) {
+      process.stdout.write(`warning: ${w}\n`);
+    }
     return 0;
   }
   const pad = (s: string, w: number): string => (s.length >= w ? s : s + " ".repeat(w - s.length));
@@ -1943,7 +1957,8 @@ async function runGetNodeRuns(json: boolean): Promise<number> {
       `${pad(r.name, nameW)}  ${pad(r.node, nodeW)}  ${pad(r.phase, phaseW)}  ${r.infra}\n`,
     );
   }
-  // Part of #519: advisory only, never refuses; --json stays the raw manifest array.
+  // Part of #519: advisory knob-scope and inert-knob lines, then the shadowed
+  // and invalid file lines; advisory only, never refuses, --json stays raw.
   for (const m of manifests) {
     const scope = noderunSchema.nodeRunKnobScopeMismatch(m);
     if (scope !== null) {
@@ -1952,6 +1967,9 @@ async function runGetNodeRuns(json: boolean): Promise<number> {
     for (const w of noderunSchema.nodeRunInertKnobWarnings(m)) {
       process.stdout.write(`warning: ${w}\n`);
     }
+  }
+  for (const w of fileWarnings) {
+    process.stdout.write(`warning: ${w}\n`);
   }
   return 0;
 }

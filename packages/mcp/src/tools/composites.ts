@@ -80,11 +80,10 @@ function compositeInertKnobWarnings(spec: {
 
 // Part of #518: catalog qualification stages (with qualification pin/applied
 // overrides) for the manifest's rel targets, in manifest order.
-function compositeWorkloadQualificationStages(
+function flagWorkloadQualificationStages(
   workloads: readonly { node: string; target: { kind: string; value: string } }[],
+  stages: Map<string, string>,
 ): { name: string; rel: string; qualificationStage: "experimental" | "degraded" }[] {
-  if (!workloads.some((w) => w.target.kind === "rel")) return [];
-  const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
   const flagged: {
     name: string;
     rel: string;
@@ -99,6 +98,16 @@ function compositeWorkloadQualificationStages(
     flagged.push({ name: w.node, rel: w.target.value, qualificationStage: stage });
   }
   return flagged;
+}
+
+function compositeWorkloadQualificationStages(
+  workloads: readonly { node: string; target: { kind: string; value: string } }[],
+): { name: string; rel: string; qualificationStage: "experimental" | "degraded" }[] {
+  if (!workloads.some((w) => w.target.kind === "rel")) return [];
+  return flagWorkloadQualificationStages(
+    workloads,
+    workloadRuntime.catalogQualificationStages(envMod.resolveEnv()),
+  );
 }
 
 // Part of #518: best-effort, advisory re-read of the stored manifest for the
@@ -171,7 +180,7 @@ export function registerCompositeTools(server: McpServer): void {
     {
       title: "List Composites",
       description:
-        "Enumerate every Composite manifest stored under ~/.llamactl/composites/. Read-only.",
+        "Enumerate every Composite manifest stored under ~/.llamactl/composites/. Read-only. For each composite, workloads whose target is a rel (not an alias) at routing stage experimental or degraded (catalog stage with qualification pin/applied overrides, #518) are listed in a per-composite `workloadQualificationStages` list of `{ name, rel, qualificationStage }` in manifest order, where name is the workload's node, the same shape as composite.get. The list is omitted for a composite with nothing flagged. An experimental rel is served only on an exact model pin and a degraded one is ranked behind healthy routes. The list is a signal only and never changes routing or the stored manifests.",
       inputSchema: {},
     },
     async () => {
@@ -184,7 +193,24 @@ export function registerCompositeTools(server: McpServer): void {
         dryRun: false,
         result: { count: result.length },
       });
-      return toTextContent({ count: result.length, composites: result });
+      // Part of #518: advisory qualification flags over every stored
+      // manifest; unflagged composites serialise byte-identically. Resolving
+      // the stages once keeps the list cheap, and any failure degrades to the
+      // unflagged list rather than an error.
+      if (!result.some((c) => c.spec.workloads.some((w) => w.target.kind === "rel"))) {
+        return toTextContent({ count: result.length, composites: result });
+      }
+      let mapped = result;
+      try {
+        const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+        mapped = result.map((c) => {
+          const flags = flagWorkloadQualificationStages(c.spec.workloads, stages);
+          return flags.length > 0 ? { ...c, workloadQualificationStages: flags } : c;
+        });
+      } catch {
+        mapped = result;
+      }
+      return toTextContent({ count: result.length, composites: mapped });
     },
   );
 
