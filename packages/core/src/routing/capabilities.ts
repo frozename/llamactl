@@ -208,6 +208,22 @@ const TOOL_PART_TYPES = new Set([
   "function_call_output",
 ]);
 
+const TOOL_INPUT_PART_TYPES = new Set(["tool_use", "server_tool_use", "mcp_tool_use"]);
+
+function pushDescendantsOfPart(record: Record<string, unknown>, stack: unknown[]): void {
+  const type = record["type"];
+  // #557: `input` on a tool-call block is the tool's JSON arguments, not a
+  // content part — a `type: "file"`/`"image"` argument must not mark a
+  // text-only route such as libosmos as unsupported-modality.
+  if (typeof type === "string" && TOOL_INPUT_PART_TYPES.has(type)) {
+    for (const [key, value] of Object.entries(record)) {
+      if (key !== "input") stack.push(value);
+    }
+    return;
+  }
+  stack.push(...Object.values(record));
+}
+
 function scanForModalities(root: unknown, found: Set<Modality>): void {
   const stack: unknown[] = [root];
   while (stack.length > 0) {
@@ -221,7 +237,7 @@ function scanForModalities(root: unknown, found: Set<Modality>): void {
     const type = record["type"];
     const modality = typeof type === "string" ? PART_MODALITY[type] : undefined;
     if (modality !== undefined) found.add(modality);
-    stack.push(...Object.values(record));
+    pushDescendantsOfPart(record, stack);
   }
 }
 
