@@ -1350,7 +1350,14 @@ describe("docs/dynamic-residency.md (#285)", () => {
       "confirm: true,",
     ]);
     const usageCheck = runBody.indexOf("releaseSessionUsageError(parsed)");
-    const clientCheck = runBody.indexOf("getNodeClientByName");
+    // The node client (local or, with --managed, the authenticated owner
+    // agent) is built in releaseSessionClient; its call is the node contact.
+    const clientCheck = runBody.indexOf("releaseSessionClient(node, parsed.managed, deps)");
+    expectPins(enclosingBody(cliSrc, "function releaseSessionClient("), "releaseSessionClient", [
+      "getNodeClientByName(node)",
+      "getAuthenticatedAgentClientByName(node, getGlobals())",
+    ]);
+    expect(clientCheck, "releaseSessionClient call").toBeGreaterThanOrEqual(0);
     expect(usageCheck, "releaseSessionUsageError call").toBeGreaterThanOrEqual(0);
     expect(usageCheck, "--yes check before node contact").toBeLessThan(clientCheck);
     expect(enclosingBody(cliSrc, "function releaseSessionUsageError(")).toContain(
