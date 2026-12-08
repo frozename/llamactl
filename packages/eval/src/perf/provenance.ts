@@ -239,8 +239,12 @@ function collectQuant(input: ProvenanceInput, draft: Draft): void {
 
 function collectCtx(input: ProvenanceInput, draft: Draft): void {
   const ctx = input.ctx;
-  if (typeof ctx === "number" && Number.isInteger(ctx) && ctx > 0) {
+  if (typeof ctx === "number" && Number.isSafeInteger(ctx) && ctx > 0) {
     draft.ctx = ctx;
+    return;
+  }
+  if (typeof ctx === "number") {
+    draft.unavailable.ctx = `context size ${String(ctx)} is not a positive safe integer`;
     return;
   }
   draft.unavailable.ctx = reasonFor(input, "ctx", "no positive integer context size supplied");

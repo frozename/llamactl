@@ -79,6 +79,11 @@ function resolveAuthHeader(
   }
 }
 
+/** #367: release an unread response body so its connection is not held open. */
+async function releaseUnreadBody(res: Response): Promise<void> {
+  await res.body?.cancel().catch(() => undefined);
+}
+
 async function robotsAllows(url: URL, itemUrl: string, state: CrawlState): Promise<boolean> {
   if (state.spec.ignore_robots) return true;
   const allowed = await state.robots.isAllowed(url, state);
@@ -94,7 +99,8 @@ async function robotsAllows(url: URL, itemUrl: string, state: CrawlState): Promi
 /** Fetch one page; `null` means skip it (transport error, non-2xx
  *  status, or an SSRF-guard rejection — all logged). Redirects are
  *  followed manually so the SSRF guard runs on every hop and the
- *  Authorization header is dropped when a hop crosses origins. */
+ *  Authorization header is dropped when a hop crosses origins.
+ *  Unread error bodies are released before the page is skipped. */
 async function fetchPage(url: string, state: CrawlState): Promise<Response | null> {
   let res: Response;
   try {
@@ -120,6 +126,8 @@ async function fetchPage(url: string, state: CrawlState): Promise<Response | nul
       level: "warn",
       msg: `http ${String(res.status)} for ${url}`,
     });
+    // #367: the body will never be read — release it instead of holding the connection.
+    await releaseUnreadBody(res);
     return null;
   }
   return res;
@@ -224,7 +232,8 @@ async function readPageBody(
  * differs from the *original* request origin, so the bearer token is
  * never leaked to a different host. Throws `SsrfBlockedError` when a
  * hop targets a non-public address; returns the final non-redirect
- * Response otherwise.
+ * Response otherwise. Unread redirect hop bodies are released as each
+ * hop is followed.
  */
 async function guardedFetch(startUrl: string, state: CrawlState): Promise<Response> {
   const originOrigin = new URL(startUrl).origin;
@@ -251,6 +260,8 @@ async function guardedFetch(startUrl: string, state: CrawlState): Promise<Respon
 
     const location = res.headers.get("location");
     if (location === null || location === "") return res;
+    // #367: this hop's body is never read — release it before following.
+    await releaseUnreadBody(res);
     // Resolve the Location relative to the current URL (may be relative).
     currentUrl = new URL(location, currentUrl).toString();
   }
@@ -536,7 +547,11 @@ async function robotsDisallows(host: string, state: CrawlState): Promise<string[
     // 169.254.169.254) has that hop refused before it is issued, instead
     // of being auto-followed unguarded.
     const res = await guardedFetch(`${host}/robots.txt`, state);
-    if (!res.ok) return [];
+    if (!res.ok) {
+      // #367: an unread robots body would hold the connection open.
+      await releaseUnreadBody(res);
+      return [];
+    }
     // Read the prefix even when content-length declares more: the cap
     // bounds the buffering, not the declared size. A partial trailing
     // line is dropped so a cut rule cannot disallow a path it never

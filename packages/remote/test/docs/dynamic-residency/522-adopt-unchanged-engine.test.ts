@@ -181,7 +181,7 @@ describe("#522 adopting an unchanged engine", () => {
       "const aliases = new Set([firstHostedModel.rel, basename(firstHostedModel.rel)]);",
       "if (!isProcessAlive(priorState.pid)) return null;",
       "if (JSON.stringify(refreshed) !== JSON.stringify(priorState)) {",
-      "writeFileSync(modelhostStateFile(resolved, opts.key)",
+      "writeModelHostStateSidecar(refreshed, opts.key, resolved)",
     ]);
     expect(adopt).not.toContain("modelhostPidFile");
     const reap = enclosingBody(mhSrc, "async function reapOrAdoptPriorHost(");
