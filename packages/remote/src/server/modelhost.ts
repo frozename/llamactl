@@ -83,7 +83,15 @@ import {
   settleEarlyManagedModelHostExit,
 } from "../residency/managed-launch-admission.js";
 import { connectOmlxOwnerSocket } from "../residency/omlx-owner-socket.js";
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync } from "../safe-fs.js";
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  realpathSync,
+} from "../safe-fs.js";
 import {
   externalManagerOf,
   MANAGED_BY_LABEL,
@@ -2359,13 +2367,14 @@ async function launchModelHost(
 }
 
 // #517: canonical spelling of a hosted rel under the models root, mirroring
-// `agentBenchGateRel` in the router and the CLI's `keepAliveGateRel`. It is
-// deliberately lexical with no realpath: `./`, `//` and interior `..` spellings
-// that stay inside the root collapse to the canonical rel, because that is the
-// file the engine opens. A spelling that escapes the root (or normalizes to
-// nothing) keeps its raw form — for a libosmos candidate validateSpec has
-// already refused an escaping rel by here, so that fallback only bites for
-// stored peers and for engines without that validation.
+// `agentBenchGateRel` in the router and the CLI's `keepAliveGateRel`. Lexical:
+// `./`, `//` and interior `..` spellings that stay inside the root collapse to
+// the canonical rel, because that is the file the engine opens. A spelling that
+// escapes the root (or normalizes to nothing) keeps its raw form — for a
+// libosmos candidate validateSpec has already refused an escaping rel by here,
+// so that fallback only bites for stored peers and for engines without that
+// validation. When both lexical spellings miss the catalog, the real path under
+// the real models root (`residencyGateRealRel`) is consulted instead.
 function residencyGateRel(rel: string, modelsRoot: string | undefined): string {
   if (!modelsRoot) return rel;
   const canon = relative(resolve(modelsRoot), resolve(join(modelsRoot, rel)));
@@ -2374,13 +2383,47 @@ function residencyGateRel(rel: string, modelsRoot: string | undefined): string {
     : rel;
 }
 
+// #517: the hosted rel with symlinks resolved on both sides, relative to the
+// real models root, or null when either side fails to resolve or the real path
+// escapes the root. This is the path the engine actually opens, so a directory-
+// or file-symlink alias still matches the catalog row it names. Mirrors the
+// router's `agentLaunchRealRel` (#1458) and the CLI's `keepAliveRealRel`
+// (#1425).
+function residencyGateRealRel(rel: string, modelsRoot: string | undefined): string | null {
+  if (!modelsRoot) return null;
+  try {
+    const realRoot = realpathSync(resolve(modelsRoot));
+    const real = realpathSync(resolve(join(modelsRoot, rel)));
+    const out = relative(realRoot, real);
+    return out !== "" && out !== ".." && !out.startsWith(`..${sep}`) && !isAbsolute(out)
+      ? out
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+// #517: the trimmed catalog group for one rel spelling, or undefined when the
+// row is absent or blank. Shared by the lexical-candidate loop and the realpath
+// fallback below so both trim identically.
+function residencyGroupLookupFor(
+  rel: string,
+  lookup: (rel: string) => string | undefined,
+): string | undefined {
+  const result = lookup(rel);
+  const trimmed = typeof result === "string" ? result.trim() : "";
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 // #517: derive the residency group for a ModelHost: the trimmed label wins
 // when present (including a label naming an undeclared group), otherwise the
 // catalog `residencyGroup` of the first hosted model's rel, looked up by its
 // canonical spelling under the models root first and by the raw spelling as a
-// fallback for custom rows keyed on it (#517). A missing rel,
-// an undefined or blank catalog value, or a throwing lookup returns undefined,
-// so the guard never aborts a start on the catalog.
+// fallback for custom rows keyed on it (#517); after both lexical spellings
+// miss, the real path under the real models root is consulted, so a symlinked
+// alias still matches the row it names. A missing rel, an undefined or blank
+// catalog value, or a throwing lookup returns undefined, so the guard never
+// aborts a start on the catalog.
 function modelHostResidencyGroup(
   manifest: ModelHostManifest,
   lookup: (rel: string) => string | undefined,
@@ -2393,10 +2436,14 @@ function modelHostResidencyGroup(
   const rel = firstHostedModel.rel;
   const canon = residencyGateRel(rel, modelsRoot);
   try {
-    for (const candidate of canon === rel ? [rel] : [canon, rel]) {
-      const result = lookup(candidate);
-      const trimmed = typeof result === "string" ? result.trim() : "";
-      if (trimmed.length > 0) return trimmed;
+    const candidates = canon === rel ? [rel] : [canon, rel];
+    for (const candidate of candidates) {
+      const group = residencyGroupLookupFor(candidate, lookup);
+      if (group !== undefined) return group;
+    }
+    const real = residencyGateRealRel(rel, modelsRoot);
+    if (real !== null && !candidates.includes(real)) {
+      return residencyGroupLookupFor(real, lookup);
     }
     return undefined;
   } catch {
@@ -2451,8 +2498,10 @@ function residencyPeerState(
 // limit; a per-group lock file under the runtime dir is out of scope.
 // Membership is the trimmed label, else the catalog residencyGroup of the
 // first hosted rel, canonicalized under `LLAMA_CPP_MODELS` with a raw-spelling
-// fallback (#517); a label wins, and an uncatalogued, unlabelled host has
-// no group.
+// fallback; after both lexical spellings miss, the real path under the real
+// models root is looked up, and a real path escaping the root, equal to the
+// root, or dangling stays unmapped (#517); a label wins, and an uncatalogued,
+// unlabelled host has no group.
 function residencyGroupConflict(
   manifest: ModelHostManifest,
   opts: StartModelHostOptions,
