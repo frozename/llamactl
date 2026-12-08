@@ -4936,7 +4936,10 @@ export const router = t.router({
 
   // #284: read-only twin of residencyForceUnload; never drains, revokes,
   // releases sessions or stops. It takes no confirm because it only reads
-  // snapshots and the current session bindings.
+  // snapshots and the current session bindings. On a managed runtime
+  // (managed-residency-v1 marker) the preview refuses with the same
+  // PRECONDITION_FAILED ManagedForceUnloadRequiresOwner as the real call, so
+  // a dry run never predicts a revoke the real call refuses.
   residencyForceUnloadPreview: t.procedure
     .input(
       z.object({
@@ -4944,15 +4947,15 @@ export const router = t.router({
         reason: z.string().trim().min(1).max(200),
       }),
     )
-    .query(
-      ({ input }): ForceUnloadPreview =>
-        previewForceUnload({
-          workload: input.workload,
-          reason: input.reason,
-          kind: forceUnloadKindOf(input.workload),
-          registry: getResidencyLeaseRegistry(),
-        }),
-    ),
+    .query(({ input }): ForceUnloadPreview => {
+      refuseLegacyManagedMutation("ManagedForceUnloadRequiresOwner");
+      return previewForceUnload({
+        workload: input.workload,
+        reason: input.reason,
+        kind: forceUnloadKindOf(input.workload),
+        registry: getResidencyLeaseRegistry(),
+      });
+    }),
 
   // #520: per-session explicit release. Unlike residencyForceUnload this
   // never drains, revokes leases or stops anything — it drops only the
