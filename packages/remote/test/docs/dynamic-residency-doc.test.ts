@@ -1166,7 +1166,7 @@ describe("docs/dynamic-residency.md (#285)", () => {
           );
     expect(statusProc).toContain("sessionRegistry: currentSessionRefcounts(),");
     expect(enclosingBody(mcpSrc, "function registerResidencyStatus(")).toContain(
-      "return toTextContent(await caller.residencyStatus({ node: input.node }));",
+      "return toTextContent(await caller.residencyStatus(query));",
     );
 
     // (7) The registry snapshot: pruned, most recently active first, and
