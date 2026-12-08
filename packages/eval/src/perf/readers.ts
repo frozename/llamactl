@@ -80,15 +80,22 @@ export function createPerfHostReaders(opts: PerfHostReaderOptions): {
 
   // Unknown / invalid PID: cannot build /proc/<pid> paths.
   // A getter is resolved on every read, so a function pid is never
-  // treated as unknown here.
+  // treated as unknown here. The reason names the platform's own counter
+  // source (proc_pid_rusage on macOS, /proc VmHWM on Linux); a platform
+  // with no reader at all gets its platform reason below whether or not a
+  // PID is given, so it falls through instead of returning here.
   if (
     !(typeof opts.pid === "function") &&
     (opts.pid === null || !Number.isSafeInteger(opts.pid) || opts.pid <= 0)
   ) {
-    reasons.io =
-      "engine PID unknown; per-process I/O and VmHWM counters need the engine process id";
-    reasons.peakRss = reasons.io;
-    return { readers: {}, reasons };
+    if (platform === "linux" || platform === "darwin") {
+      reasons.io =
+        platform === "darwin"
+          ? "engine PID unknown; proc_pid_rusage I/O and lifetime peak-footprint counters need the engine process id"
+          : "engine PID unknown; per-process I/O and VmHWM counters need the engine process id";
+      reasons.peakRss = reasons.io;
+      return { readers: {}, reasons };
+    }
   }
 
   // Build a livePid that resolves the numeric pid (or calls the getter and

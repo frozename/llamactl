@@ -316,7 +316,7 @@ describe("#521 darwin SSD I/O via proc_pid_rusage", () => {
 
     expect(readers.io).toBeUndefined();
     expect(reasons.io).toBe(
-      "engine PID unknown; per-process I/O and VmHWM counters need the engine process id",
+      "engine PID unknown; proc_pid_rusage I/O and lifetime peak-footprint counters need the engine process id",
     );
     expect(fake.calls).toEqual([]);
   });
