@@ -503,7 +503,8 @@ export function extractLinks(html: string, base: URL): string[] {
  * at least `1000 / rate` ms have elapsed since the last release on
  * the same hostname. Resolves `true` when `signal` aborted while
  * (or before) waiting, so callers can bail out instead of issuing
- * an already-aborted fetch.
+ * an already-aborted fetch. The abort listener detaches on every
+ * resolve path, because the crawl reuses one signal for every page (#367).
  */
 class RateLimiter {
   private readonly intervalMs: number;
@@ -519,17 +520,17 @@ class RateLimiter {
     const delay = Math.max(0, earliest - now);
     this.nextAllowed.set(host, Math.max(now, earliest) + this.intervalMs);
     if (delay > 0) {
-      await new Promise<void>((resolve) => {
-        const t = setTimeout(resolve, delay);
-        signal.addEventListener(
-          "abort",
-          () => {
-            clearTimeout(t);
+      if (!signal.aborted) {
+        await new Promise<void>((resolve) => {
+          const finish = (): void => {
+            clearTimeout(timer);
+            signal.removeEventListener("abort", finish);
             resolve();
-          },
-          { once: true },
-        );
-      });
+          };
+          const timer = setTimeout(finish, delay);
+          signal.addEventListener("abort", finish, { once: true });
+        });
+      }
     }
     return signal.aborted;
   }
