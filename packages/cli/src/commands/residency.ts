@@ -38,6 +38,8 @@
 // drops one session binding by id through residencyReleaseSession — never
 // draining, revoking leases or stopping the workload — so the DF-05 leases of
 // in-flight requests stay held and LeasesActive still fences their stop.
+// --managed routes it to the authenticated managed owner whose session registry
+// holds the binding.
 // Non-JSON load/unload refusals name the blocking lease/session counts when
 // the agent reports them (controlRefusalLine).
 
@@ -67,7 +69,7 @@ Subcommands:
   force-unload <workload> --reason <text> --yes [--node <name>] [--json] [--dry-run]   Operator override of the stop fence: revoke active leases (audited as an operator override), then stop the workload. Destructive; requires --yes. Reports the released session ids when a session registry is installed. Add --dry-run (in place of --yes) for a read-only preview via one residencyForceUnloadPreview query: the lease ids it would revoke and the session ids it would release; it never revokes, releases or stops.
   evict-idle --node <name> [--yes] [--json]   Operator-initiated idle eviction: dry by default (one residencyEvictIdle query reports the window and which residents would be evicted). Add --yes to stamp the durable idle hold on each targeted local manifest and run the fenced stop, keeping the hold only on workloads that come back evicted. Workloads with no local manifest are reported skipped (NotHeld) and never targeted. Destructive with --yes.
   release-idle <workload> [--json]   Clear the durable idle hold from a local ModelRun or ModelHost manifest so the reconciler may start it again. Reports whether the hold was released, absent, or the manifest does not exist.
-  release-session <sessionId> --yes [--force] [--node <name>] [--json] [--dry-run]   Operator release of one session binding by id: drops only the binding; the DF-05 leases of in-flight requests stay held, so LeasesActive still fences their stop. An idle binding drops; an in-flight binding refuses unless --force is given. Requires --yes. Add --dry-run (in place of --yes) for a read-only preview via one residencyReleaseSessionPreview query: what the release would answer (released / SessionInFlight / SessionNotFound / Unavailable / SessionsUnknown); it never drops the binding.
+  release-session <sessionId> --yes [--force] [--node <name>] [--json] [--dry-run] [--managed]   Operator release of one session binding by id: drops only the binding; the DF-05 leases of in-flight requests stay held, so LeasesActive still fences their stop. An idle binding drops; an in-flight binding refuses unless --force is given. Requires --yes. Add --dry-run (in place of --yes) for a read-only preview via one residencyReleaseSessionPreview query: what the release would answer (released / SessionInFlight / SessionNotFound / Unavailable / SessionsUnknown); it never drops the binding. With --managed, sends the release (or the --dry-run preview) to the named authenticated managed agent (pinned HTTPS or tunnel) whose session registry holds the binding, and refuses with ManagedOwnerUnavailable instead of answering from this process.
 
 Example:
   llamactl residency status --node <name> [--json] [--managed]
@@ -79,7 +81,7 @@ Example:
   llamactl residency force-unload <workload> --reason <text> --yes
   llamactl residency evict-idle --node <name> [--yes] [--json]
   llamactl residency release-idle <workload> [--json]
-  llamactl residency release-session <sessionId> --yes [--node <name>]
+  llamactl residency release-session <sessionId> --yes [--node <name>] [--managed]
 `;
 
 export type ResidencyStatusView = Awaited<ReturnType<NodeClient["residencyStatus"]["query"]>>;
@@ -588,7 +590,7 @@ export function formatRefusalRetry(retryAfterMs: number | null | undefined): str
 // owner, never from this process; when that owner cannot be named or reached,
 // refuse with ManagedOwnerUnavailable rather than fall back to a local answer.
 function reportManagedOwnerUnavailable(
-  verb: "status" | "plan" | "profiles" | "cancel-operation",
+  verb: "status" | "plan" | "profiles" | "cancel-operation" | "release-session",
   node: string,
   err: unknown,
   json: boolean,
@@ -2118,6 +2120,7 @@ interface ReleaseSessionFlags {
   dryRun: boolean;
   json: boolean;
   node: string | undefined;
+  managed: boolean;
 }
 
 function applyReleaseSessionArg(args: string[], i: number, flags: ReleaseSessionFlags): ArgStep {
@@ -2137,6 +2140,10 @@ function applyReleaseSessionArg(args: string[], i: number, flags: ReleaseSession
   }
   if (arg === "--force") {
     flags.force = true;
+    return { consumed: 1 };
+  }
+  if (arg === "--managed") {
+    flags.managed = true;
     return { consumed: 1 };
   }
   if (arg === "-h" || arg === "--help") {
@@ -2171,6 +2178,7 @@ function parseReleaseSessionArgs(args: string[]): ReleaseSessionFlags | { exit: 
     dryRun: false,
     json: false,
     node: undefined,
+    managed: false,
   };
   let i = 0;
   while (i < args.length) {
@@ -2226,6 +2234,13 @@ async function runReleaseSessionDryRun(
   return 0;
 }
 
+function releaseSessionClient(node: string, managed: boolean, deps: ResidencyDeps): NodeClient {
+  return (
+    deps.getNodeClientByName?.(node) ??
+    (managed ? getAuthenticatedAgentClientByName(node, getGlobals()) : getNodeClientByName(node))
+  );
+}
+
 async function runResidencyReleaseSession(args: string[], deps: ResidencyDeps): Promise<number> {
   const parsed = parseReleaseSessionArgs(args);
   if ("exit" in parsed) return parsed.exit;
@@ -2248,7 +2263,7 @@ async function runResidencyReleaseSession(args: string[], deps: ResidencyDeps): 
   }
 
   try {
-    const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
+    const client = releaseSessionClient(node, parsed.managed, deps);
     if (parsed.dryRun) {
       return await runReleaseSessionDryRun(client, node, sessionId, parsed.force, parsed.json);
     }
@@ -2268,6 +2283,9 @@ async function runResidencyReleaseSession(args: string[], deps: ResidencyDeps): 
     process.stdout.write(renderReleaseSession(result));
     return 0;
   } catch (err) {
+    if (parsed.managed) {
+      return reportManagedOwnerUnavailable("release-session", node, err, parsed.json);
+    }
     process.stderr.write(`residency release-session: ${(err as Error).message}\n`);
     return 1;
   }
