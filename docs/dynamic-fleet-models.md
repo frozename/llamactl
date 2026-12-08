@@ -3034,6 +3034,89 @@ applies.
 either command runs. `--node` neither filters the rows nor is refused, and each
 row is still queried on its manifest's `spec.node`.
 
+### Arguments, output and refusals of server stop
+
+Part of #522. Usage is `llamactl server stop [--name <workload>] [--grace=<s>]
+[--json]`. `runStop`, `consumeStopArg` and `dispatchFailureLabel` in
+`packages/cli/src/commands/server.ts` parse the arguments and print the result;
+`resolveWorkloadName` in `packages/cli/src/commands/_workload-resolve.ts` picks
+the workload when `--name` is omitted; `resolveEffectiveNodeName` and
+`isLocalDispatch` in `packages/cli/src/dispatcher.ts` give the effective node
+and decide local versus remote; the `serverStop` procedure and
+`stopTransitionRefusal` in `packages/remote/src/router.ts` apply the residency
+stop fence and the managed-owner refusals; `stopServer` and `StopServerResult`
+in `packages/core/src/server.ts` verify the PID and send SIGTERM, then SIGKILL.
+Coverage is `packages/cli/test/server.test.ts`. All were checked at a684ebfee.
+
+Arguments are scanned left to right. The first bad one exits before the workload
+is resolved or anything is dispatched. `--json` prints the result as JSON.
+`--grace=<s>` takes whole seconds; the default is 5, and the CLI always sends
+`graceSeconds`. Only the `=` form of `--grace` is read; `--grace 10` with a
+space is refused as `Unknown flag: --grace`. An empty value, a non-integer such
+as `--grace=1.5`, or a value outside 1 to 60 prints `server stop: --grace must
+be between 1 and 60` on stderr and exits 1. The router's `serverStop` schema caps `graceSeconds`
+at 60 too.
+
+`--name <workload>` and `--name=<workload>` are both accepted. A missing or
+empty value prints `server stop: --name requires a value` and exits 1. `--name`
+takes the next argument as the name even when it starts with `--`, so in
+`--name --json` the `--json` is read as the workload name. `-h` or `--help`
+prints the whole `llamactl server` usage on stdout and exits 0. Any other `--`
+flag prints `Unknown flag: <arg>` and exits 1. A positional argument prints
+`Unexpected argument '<arg>'; use --name <workload>` and exits 1, so the old
+positional form `server stop <name>` is refused.
+
+The effective node is `--node`, else the context's `defaultNode`, else `local`.
+Without `--name`, when the effective node is local (named `local`, or a node
+whose endpoint is the in-process local endpoint), dispatch picks the single live
+workload, or else the single known workload directory. Otherwise it exits 1 with
+one of:
+
+- `server stop: multiple workloads live (<names>); pass --name <workload>`
+- `server stop: multiple workloads on this node (<names>); pass --name <workload>`
+- `server stop: no live workloads; pass --name <workload>`
+
+When the effective node (from `--node` or the context default) is not local, the
+workload comes from this machine's manifest store, filtered by `spec.node`. No
+assigned workload prints `server stop: no workloads assigned to node <node>; pass
+--name <workload>`. More than one prints the `multiple workloads on this node
+(<names>)` refusal.
+
+When the `serverStop` call throws, the command exits 1 after printing
+`server stop: call to 'local' failed: <message>` for local dispatch, or
+`server stop: remote call to '<node>' failed: <message>` for a remote node. The
+`<node>` in these lines is the `--node` value only. When the remote node comes
+only from the context default, its name is empty and the label prints as
+`remote call to ''`. A `--node` naming a node whose endpoint is the local
+endpoint uses the local form `call to '<node>'`.
+
+A successful stop prints `stopped pid=<pid>` on stdout, or `stopped pid=none`
+when the record carried no PID, with a ` (SIGKILL)` suffix when SIGKILL was
+issued. It exits 0.
+
+A residency stop-fence refusal prints
+`server stop: node <node> refused to stop <workload> (<reason>: <ids>); nothing
+was stopped` on stderr and exits 1. The reasons are `LeasesActive`,
+`DrainInProgress`, `SessionsActive` and `SessionsUnknown`; the `: <ids>` part is
+dropped when there are no ids. Here `<node>` is the effective node: `--node`,
+else the context `defaultNode`, else `local`. The overrides are
+`llamactl residency release-session` and `llamactl residency force-unload`.
+
+`--json` prints the `StopServerResult` on stdout: `stopped`, `pid` and `killed`,
+plus `managedRefusal` or `refused` when set. `--json` exits 1 only when
+`refused` is set.
+
+Caveat: the text form reads only `pid`, `killed` and `refused`. Text mode still
+exits 0 when `stopped` is false. It prints `stopped pid=<pid>` or `stopped
+pid=none` all the same. That covers an unverifiable PID whose tracking is kept,
+every managedRefusal, and the bare `stopped: false` transition refusal that
+`stopTransitionRefusal` returns with no reason. The managed stop refusals are
+`ManagedStopIntentRequired`, `ManagedStopGenerationUnverified`,
+`ManagedStopReleaseUnverified`, `TransitionUnavailable` and `NodeBusy`. Only
+`--json` shows these, so an exit 0 never proves the engine is gone. Confirm with
+`llamactl server status` or the runbook's `describe workload` LiveStatus
+reading.
+
 ## Download, checksum and rollback
 
 `llamactl pull file <hf-repo> <gguf-file>` takes a plain HF repo id.
