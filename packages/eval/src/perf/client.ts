@@ -64,6 +64,11 @@ function finiteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+/** A token count the engine reported, or null unless it is a non-negative safe integer (#521). */
+function wholeCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
 function parseJsonRecord(text: string): Record<string, unknown> | null {
   try {
     const parsed: unknown = JSON.parse(text);
@@ -347,7 +352,7 @@ async function readEventStream(
   const timings = asRecord(final["timings"]);
   const promptTokens =
     finiteNumber(usage?.["prompt_tokens"]) ?? finiteNumber(timings?.["prompt_n"]);
-  const completionTokens = finiteNumber(usage?.["completion_tokens"]) ?? acc.deltaCount;
+  const completionTokens = wholeCount(usage?.["completion_tokens"]) ?? acc.deltaCount;
   return { ttftMs: acc.ttftMs, completionTokens, promptTokens, final };
 }
 
