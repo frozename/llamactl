@@ -23,8 +23,9 @@ FLAGS:
                         systemd KillMode for the agent unit the install
                         script writes. Default process; mixed is the #806
                         opt-in; the install script refuses it while other
-                        processes share the unit's cgroup or its drop-ins
-                        leave LLAMACTL_ENGINE_SCOPE=off.
+                        processes share the unit's cgroup, while its drop-ins
+                        leave LLAMACTL_ENGINE_SCOPE=off, or the systemd user
+                        manager environment sets it off.
   --list                Enumerate outstanding tokens (name, state,
                         expiry). Plaintext never redisplayed.
   --prune               Remove used + expired tokens from disk.
@@ -181,9 +182,10 @@ export async function runDeployNode(argv: string[]): Promise<number> {
       ? `  (KillMode=mixed: an agent restart kills every process in the agent's cgroup, so engines survive only if each runs in its own systemd scope;\n` +
         `   an engine spawned inside the agent cgroup (no user bus, LLAMACTL_ENGINE_SCOPE=off, or a failed scope setup) is still killed. The install script\n` +
         `   refuses while other processes already share an existing unit's cgroup or that cgroup cannot be read, while the unit's drop-ins (their Environment=\n` +
-        `   settings or the EnvironmentFile= files they name) leave LLAMACTL_ENGINE_SCOPE=off, while the systemd user manager\n` +
-        `   environment sets LLAMACTL_ENGINE_SCOPE=off, while a drop-in systemd lists cannot be read, and when a unit\n` +
-        `   loaded at its first check cannot be re-read right before the unit write. systemd (Linux) installs only; no effect on macOS launchd.)\n`
+        `   settings or the EnvironmentFile= files they name) leave LLAMACTL_ENGINE_SCOPE=off, while a drop-in EnvironmentFile= path has a systemd specifier\n` +
+        `   it cannot resolve, while the systemd user manager environment sets LLAMACTL_ENGINE_SCOPE=off or cannot be read, while a drop-in systemd lists\n` +
+        `   cannot be read, and when a unit loaded at its first check cannot be re-read right before the unit write. systemd (Linux) installs only; no effect\n` +
+        `   on macOS launchd.)\n`
       : "";
   process.stdout.write(
     `Bootstrap token minted for node '${record.nodeName}'.\n` +
