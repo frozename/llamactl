@@ -425,6 +425,22 @@ names the `systemd user manager environment` instead, and the fix is
 `LLAMACTL_ENGINE_SCOPE` in the unit, alongside the same `killmode.conf`
 drop-in. Like any doctor warning, it makes `llamactl doctor`
 exit 1.
+The same `units` check also reads the live agent unit with `systemctl --user show`
+(`LoadState`, `KillMode`, `MainPID`, `ControlGroup`) and that unit's `cgroup.procs`,
+and warns when that live KillMode kills its cgroup and `cgroup.procs` lists any
+process besides the unit's main one: stopping or restarting the agent kills those
+processes, and `llamactl update` refuses until they are gone. It applies the same
+rule as `llamactl update`: any KillMode other than `process` or `none` counts as
+killing, and with no main pid every listed process counts. It stays quiet when
+`systemctl --user show` fails, the unit is not loaded, its `ControlGroup` is empty,
+systemd reports no KillMode, or `cgroup.procs` cannot be read, and like the file
+checks it runs only on Linux and only when the agent unit file or a drop-in is
+installed in that directory. Its fix is to stop those workloads and start them again
+so each engine relaunches in its own systemd scope (an unchanged re-apply adopts the
+running engine and does not move it; check `LLAMACTL_ENGINE_SCOPE` and the user bus
+first), or to add the same `killmode.conf` drop-in with `KillMode=process`. The
+process list is a point-in-time read, so re-run `llamactl doctor` to confirm before
+acting. Like the other doctor warnings, it makes `llamactl doctor` exit 1.
 
 **launchd (macOS)**: default labels `com.llamactl.controller` and
 `com.llamactl.agent` in `gui/<uid>`. The controller is stopped with
