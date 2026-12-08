@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
-import { type QueryFilter, queryRows } from "@llamactl/eval";
+import { env as envMod, workloadRuntime } from "@llamactl/core";
+import { type LeaderboardRow, type QueryFilter, queryRows } from "@llamactl/eval";
 import { toTextContent } from "@novaproto/mcp-shared";
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
@@ -42,6 +43,20 @@ const leaderboardInputSchema = {
     .optional(),
 };
 
+/** The leaderboard `model` is the rel the eval run launched (modelPathForRel),
+ *  and the stage map is the catalog stage with the qualification pin/applied
+ *  overrides applied on top (#518). The join uses the raw `model` spelling, as
+ *  bench.history does, so a non-canonical spelling is not flagged. The flag is
+ *  a signal only: it never changes ranking or filtering. */
+function withLeaderboardQualificationStage(
+  row: LeaderboardRow,
+  stages: ReadonlyMap<string, string>,
+): LeaderboardRow | (LeaderboardRow & { qualificationStage: "experimental" | "degraded" }) {
+  const stage = stages.get(row.model);
+  if (stage !== "experimental" && stage !== "degraded") return row;
+  return { ...row, qualificationStage: stage };
+}
+
 function handleModelsLeaderboard(input: {
   node?: string | undefined;
   min_throughput?: number | undefined;
@@ -62,7 +77,9 @@ function handleModelsLeaderboard(input: {
         : {}),
       ...(input.sort_by !== undefined ? { sort_by: input.sort_by } : {}),
     };
-    return toTextContent(queryRows(db, filter));
+    const rows = queryRows(db, filter);
+    const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+    return toTextContent(rows.map((row) => withLeaderboardQualificationStage(row, stages)));
   } finally {
     db.close();
   }
@@ -73,7 +90,8 @@ export function registerModelsLeaderboardTool(server: McpServer): void {
     "llamactl.models.leaderboard",
     {
       title: "llamactl models leaderboard",
-      description: "Read the eval leaderboard SQLite store and return sortable model rows.",
+      description:
+        "Read the eval leaderboard SQLite store and return sortable model rows. Rows whose model is a rel at routing stage (catalog stage with qualification pin/applied overrides, #518) experimental or degraded carry `qualificationStage`: an experimental rel is served only on an exact model pin and a degraded one is served but ranked behind healthy routes. Other rows are unchanged, and the flag never changes row order or filters.",
       inputSchema: leaderboardInputSchema,
     },
     handleModelsLeaderboard,
