@@ -287,6 +287,23 @@ export function assertNoQuarantinedModels(models: readonly ModelSpec[], sourcePa
   );
 }
 
+/** #521: matrix_runs, matrix_cell_row_details and matrix_provenance are keyed by
+ *  (run_id, model_name), so two entries with one name would silently overwrite each
+ *  other's cells and provenance (e.g. one GGUF named once per engine). */
+export function assertUniqueModelNames(models: readonly ModelSpec[], sourcePath: string): void {
+  const seen = new Set<string>();
+  const dups: string[] = [];
+  for (const m of models) {
+    if (seen.has(m.name) && !dups.includes(m.name)) dups.push(m.name);
+    seen.add(m.name);
+  }
+  if (dups.length === 0) return;
+  throw new Error(
+    `refusing to run models spec ${sourcePath}: duplicate model names ${dups.join(", ")}; ` +
+      "matrix cells and provenance are keyed by run id and model name, so a later entry would overwrite an earlier one",
+  );
+}
+
 function getKnownWorkloads(): Record<string, WorkloadEval> {
   return {
     "code-humaneval": codeHumanevalWorkload,
@@ -311,6 +328,7 @@ export async function loadModels(modelsPath: string): Promise<ModelSpec[]> {
     throw new Error(`--models points to an empty list (${modelsPath}); nothing to bench`);
   }
   assertNoQuarantinedModels(models, modelsPath);
+  assertUniqueModelNames(models, modelsPath);
   return models;
 }
 
