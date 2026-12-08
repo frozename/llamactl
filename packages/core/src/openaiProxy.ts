@@ -2291,6 +2291,9 @@ async function maybeSynthesizeOmlxSseResponse(
   ) {
     context.responseCacheCanonicalBody = new TextEncoder().encode(JSON.stringify(json));
   }
+  // #367: the reply is read once via the clone, so cancel the original copy
+  // instead of keeping an unread body alive until GC.
+  await discardUpstreamBody(upstream);
   const sseBody = jsonCompletionToSse(json);
   const respHeaders = sanitizedResponseHeaders(upstream);
   respHeaders.set("content-type", "text/event-stream");
@@ -3989,7 +3992,8 @@ function translateAnthropicSseResponse(context: ProxyContext, upstream: Response
 
 async function translateAnthropicJsonResponse(upstream: Response): Promise<Response> {
   try {
-    const translated = translateOpenAIResponse((await upstream.clone().json()) as never);
+    // #367: read the reply once; no unread clone copy is kept.
+    const translated = translateOpenAIResponse((await upstream.json()) as never);
     const respHeaders = sanitizedResponseHeaders(upstream);
     return Response.json(translated, { status: upstream.status, headers: respHeaders });
   } catch (error) {
@@ -4007,7 +4011,8 @@ async function translateAnthropicJsonResponse(upstream: Response): Promise<Respo
 
 async function translateResponsesJsonResponse(upstream: Response): Promise<Response> {
   try {
-    const translated = translateChatCompletionToResponses((await upstream.clone().json()) as never);
+    // #367: read the reply once; no unread clone copy is kept.
+    const translated = translateChatCompletionToResponses((await upstream.json()) as never);
     const respHeaders = sanitizedResponseHeaders(upstream);
     return Response.json(translated, { status: upstream.status, headers: respHeaders });
   } catch (error) {
