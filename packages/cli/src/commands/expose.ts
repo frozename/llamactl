@@ -1,5 +1,6 @@
 import { env as envMod, workloadRuntime } from "@llamactl/core";
 import {
+  invalidNodeRunWarnings,
   config as kubecfg,
   nodeRunKnobScopeWarnings,
   noderunSchema,
@@ -53,6 +54,12 @@ healthy routes.
 
 The stage is read from this machine's catalog and overrides file, even with
 --node naming another node. A preset alias target is never flagged.
+
+Before admission, expose prints NodeRun advisories for --node on stderr as
+'expose: warning:' lines: mis-scoped knobs first, then NodeRun files for the
+node that failed validation (their declared budget and residency policy are
+ignored), then knobs made inert by an explicit budget. They never change
+stdout, --json output or the exit code, and nothing is refused.
 `;
 
 interface ExposeFlags {
@@ -217,11 +224,13 @@ function exposeStageFlag(
   return stage === "experimental" || stage === "degraded" ? { qualificationStage: stage } : {};
 }
 
-// Part of #519: advisory only, and it also covers the inert-knob advisory. The
-// same nodeRunKnobScopeMismatch and nodeRunInertKnobWarnings texts that
-// `llamactl apply -f` prints reach stderr as `expose: warning:` lines, scope
-// first, before admission and in human and --json mode alike. A listing failure
-// is not an outcome change: it warns about nothing.
+// Part of #519: advisory only, and it also covers the invalid-file and the
+// inert-knob advisories. The same nodeRunKnobScopeMismatch, invalidNodeRunWarning
+// and nodeRunInertKnobWarnings texts that `llamactl apply -f` and residencyStatus
+// report — the invalid advisory matches metadata.name, spec.node or <node>.yaml —
+// reach stderr as `expose: warning:` lines, scope first, before admission and in
+// human and --json mode alike. A listing failure is not an outcome change: it
+// warns about nothing.
 function writeNodeRunKnobScopeWarnings(node: string, deps: ExposeDeps): void {
   let warnings: string[];
   try {
@@ -229,6 +238,7 @@ function writeNodeRunKnobScopeWarnings(node: string, deps: ExposeDeps): void {
     const selected = nodeRuns.find((run) => run.metadata.name === node);
     warnings = [
       ...nodeRunKnobScopeWarnings(node, nodeRuns),
+      ...invalidNodeRunWarnings(node, noderunStore.listInvalidNodeRuns()),
       ...(selected === undefined ? [] : noderunSchema.nodeRunInertKnobWarnings(selected)),
     ];
   } catch {
