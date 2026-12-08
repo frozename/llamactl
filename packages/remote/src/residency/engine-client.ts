@@ -649,6 +649,8 @@ async function runLoad(
   if (response.ok) {
     return await verifyLoadReceipt(ctx, response, statusResult.modelId);
   }
+  // #367: release the unread error body
+  void response.body?.cancel().catch(() => undefined);
   return classifyLoadHttpError(response.status);
 }
 
@@ -863,6 +865,8 @@ async function postUnload(
     return await verifyUnloadReceipt(ctx, response, modelId);
   }
   const httpStatus = response.status;
+  // #367: release the unread error body before any confirming status probe
+  void response.body?.cancel().catch(() => undefined);
   if (httpStatus === 400) {
     return await confirmNativeUnload(ctx, modelId, "already-unloaded", httpStatus);
   }

@@ -2291,6 +2291,9 @@ async function maybeSynthesizeOmlxSseResponse(
   ) {
     context.responseCacheCanonicalBody = new TextEncoder().encode(JSON.stringify(json));
   }
+  // #367: the reply is read once via the clone, so cancel the original copy
+  // instead of keeping an unread body alive until GC.
+  await discardUpstreamBody(upstream);
   const sseBody = jsonCompletionToSse(json);
   const respHeaders = sanitizedResponseHeaders(upstream);
   respHeaders.set("content-type", "text/event-stream");
@@ -3989,7 +3992,8 @@ function translateAnthropicSseResponse(context: ProxyContext, upstream: Response
 
 async function translateAnthropicJsonResponse(upstream: Response): Promise<Response> {
   try {
-    const translated = translateOpenAIResponse((await upstream.clone().json()) as never);
+    // #367: read the reply once; no unread clone copy is kept.
+    const translated = translateOpenAIResponse((await upstream.json()) as never);
     const respHeaders = sanitizedResponseHeaders(upstream);
     return Response.json(translated, { status: upstream.status, headers: respHeaders });
   } catch (error) {
@@ -4007,7 +4011,8 @@ async function translateAnthropicJsonResponse(upstream: Response): Promise<Respo
 
 async function translateResponsesJsonResponse(upstream: Response): Promise<Response> {
   try {
-    const translated = translateChatCompletionToResponses((await upstream.clone().json()) as never);
+    // #367: read the reply once; no unread clone copy is kept.
+    const translated = translateChatCompletionToResponses((await upstream.json()) as never);
     const respHeaders = sanitizedResponseHeaders(upstream);
     return Response.json(translated, { status: upstream.status, headers: respHeaders });
   } catch (error) {
@@ -4227,6 +4232,44 @@ function nonAutoToolChoiceMessage(
 }
 
 /**
+ * #557: osmos-api 934b51b9 tools/api/request.c request_tools reads only
+ * `tools`, and request_read reads only `tool_choice`. So the deprecated OpenAI
+ * `functions` list and `function_call` are silently ignored: the model runs with
+ * no tools and a forced call is not forced. Yields a refusal message when the
+ * body carries a non-empty `functions` or a non-inert `function_call`.
+ */
+function legacyFunctionsMessage(
+  workload: string,
+  bodyText: string | undefined,
+): string | undefined {
+  const body: unknown = parseJsonRecordOrNull(bodyText);
+  if (!isRecord(body)) return undefined;
+  const functions = Object.prototype.hasOwnProperty.call(body, "functions")
+    ? body["functions"]
+    : undefined;
+  const hasFunctions = Array.isArray(functions) && functions.length > 0;
+  const functionCall = Object.prototype.hasOwnProperty.call(body, "function_call")
+    ? body["function_call"]
+    : undefined;
+  const hasForcedCall =
+    functionCall !== undefined &&
+    functionCall !== null &&
+    functionCall !== "none" &&
+    functionCall !== "auto";
+  if (!hasFunctions && !hasForcedCall) return undefined;
+  return `libosmos route ${workload} does not support the deprecated functions/function_call fields: osmos-api reads only tools (with tool_choice auto) and would silently drop them`;
+}
+
+function libosmosInvalidRequest(context: ProxyContext, code: string, message: string): Response {
+  return Response.json(
+    context.isAnthropic === true
+      ? { type: "error", error: { type: "invalid_request_error", message } }
+      : { error: { type: "invalid_request_error", code, message } },
+    { status: 400 },
+  );
+}
+
+/**
  * #557: the legacy (non-unified) path enforces the same
  * LIBOSMOS_PROXY_CAPABILITIES surface the unified gate filters on, because a
  * residency-exclusive libosmos arm has no other arm to fall through to: an
@@ -4239,7 +4282,8 @@ function nonAutoToolChoiceMessage(
  * refusal also applies to an admitted libosmos arm on the unified path; route
  * capabilities do not model endpoints, so it is a refusal rather than a
  * fall-through. It also refuses a non-auto `tool_choice`, which osmos-api would
- * answer with a 400.
+ * answer with a 400. It additionally refuses the deprecated `functions` /
+ * forced `function_call` fields, which osmos-api would silently drop.
  */
 function libosmosCapabilityRefusal(context: ProxyContext): Response | undefined {
   const { route } = context;
@@ -4258,27 +4302,17 @@ function libosmosCapabilityRefusal(context: ProxyContext): Response | undefined 
   if (rejection === null) {
     if (context.pathname !== LIBOSMOS_CHAT_PATH) {
       const message = `libosmos route ${route.workload} does not serve ${context.pathname}: osmos-api serves only POST /v1/chat/completions`;
-      return Response.json(
-        context.isAnthropic === true
-          ? { type: "error", error: { type: "invalid_request_error", message } }
-          : { error: { type: "invalid_request_error", code: "unsupported-endpoint", message } },
-        { status: 400 },
-      );
+      return libosmosInvalidRequest(context, "unsupported-endpoint", message);
     }
     const toolChoice = nonAutoToolChoiceMessage(route.workload, context.bodyText);
-    if (toolChoice === undefined) return undefined;
-    return Response.json(
-      context.isAnthropic === true
-        ? { type: "error", error: { type: "invalid_request_error", message: toolChoice } }
-        : {
-            error: {
-              type: "invalid_request_error",
-              code: "unsupported-tool-choice",
-              message: toolChoice,
-            },
-          },
-      { status: 400 },
-    );
+    if (toolChoice !== undefined) {
+      return libosmosInvalidRequest(context, "unsupported-tool-choice", toolChoice);
+    }
+    const legacyFunctions = legacyFunctionsMessage(route.workload, context.bodyText);
+    if (legacyFunctions !== undefined) {
+      return libosmosInvalidRequest(context, "unsupported-functions", legacyFunctions);
+    }
+    return undefined;
   }
   const message = `libosmos route ${route.workload} does not support the request: ${rejection.reason}`;
   return Response.json(
