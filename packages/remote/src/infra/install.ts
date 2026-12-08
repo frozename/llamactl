@@ -28,6 +28,12 @@ export type InfraExtractor = (tarballPath: string, destDir: string) => Promise<v
 
 const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
 
+/** Upper bound on retained stderr per infra spawn. Same bound as
+ *  CLI_STDERR_MAX_BYTES: every consumer only folds the head into an
+ *  error string, so a chatty tar/cp must not pin megabytes in the
+ *  agent's resident set. Part of #367. */
+export const INFRA_STDERR_MAX_BYTES = 64 * 1024;
+
 async function defaultFetcher(
   url: string,
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
@@ -59,18 +65,28 @@ async function defaultFetcher(
 }
 
 async function defaultExtractor(tarballPath: string, destDir: string): Promise<void> {
+  // Dynamic import: router.ts loads this module eagerly, while
+  // providers/factory.ts deliberately lazy-loads cli/adapter.js so
+  // control-only agents never pull it in. A static import here would
+  // defeat that split. Part of #367.
+  const { readStderrHead } = await import("../cli/adapter.js");
   // `tar` is universal on macOS + Linux. We prefer it over a pure-JS
   // implementation because it handles sparse files, xattrs, and
   // large tarballs efficiently. If the target host is missing tar,
   // the error from Bun.spawn surfaces cleanly to the caller.
+  // stdout is never read; `env` is passed explicitly because Bun only
+  // honours a PATH set at call time when env is given. Part of #367.
   const proc = Bun.spawn({
     cmd: ["tar", "-xzf", tarballPath, "-C", destDir],
-    stdout: "pipe",
+    stdout: "ignore",
     stderr: "pipe",
+    env: process.env,
   });
-  const code = await proc.exited;
+  // Drain stderr BEFORE awaiting exit so a chatty tar can't block on
+  // a full pipe; keep only the head. Part of #367.
+  const stderrPromise = readStderrHead(proc.stderr, INFRA_STDERR_MAX_BYTES);
+  const [code, err] = await Promise.all([proc.exited, stderrPromise]);
   if (code !== 0) {
-    const err = await new Response(proc.stderr).text();
     throw new Error(`infra extract: tar exited ${String(code)}: ${err.trim() || "(no stderr)"}`);
   }
 }
@@ -162,15 +178,21 @@ export async function installInfraPackage(opts: InstallInfraOptions): Promise<In
 
   // Bun.spawn with cp -R so symlinks and permissions survive. The
   // trailing /. keeps the staging contents flat into versionDir.
+  // stdout is never read; `env` is passed explicitly because Bun only
+  // honours a PATH set at call time when env is given. Part of #367.
+  const { readStderrHead } = await import("../cli/adapter.js");
   const cp = Bun.spawn({
     cmd: ["cp", "-R", `${stagingDir}/.`, versionDir],
-    stdout: "pipe",
+    stdout: "ignore",
     stderr: "pipe",
+    env: process.env,
   });
-  const cpCode = await cp.exited;
+  // Drain stderr BEFORE awaiting exit so a chatty cp can't block on
+  // a full pipe; keep only the head. Part of #367.
+  const stderrPromise = readStderrHead(cp.stderr, INFRA_STDERR_MAX_BYTES);
+  const [cpCode, err] = await Promise.all([cp.exited, stderrPromise]);
   rmSync(workDir, { recursive: true, force: true });
   if (cpCode !== 0) {
-    const err = await new Response(cp.stderr).text();
     return {
       ok: false,
       reason: "extract-failed",
