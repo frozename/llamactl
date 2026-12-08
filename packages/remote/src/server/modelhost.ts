@@ -43,6 +43,7 @@ import {
   removeModelHostState,
   writeModelHostStarting,
   writeModelHostState,
+  writeModelHostStateSidecar,
 } from "@llamactl/core/engines/state";
 import { resolveEnv } from "@llamactl/core/env";
 import {
@@ -82,15 +83,7 @@ import {
   settleEarlyManagedModelHostExit,
 } from "../residency/managed-launch-admission.js";
 import { connectOmlxOwnerSocket } from "../residency/omlx-owner-socket.js";
-import {
-  closeSync,
-  existsSync,
-  fstatSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  writeFileSync,
-} from "../safe-fs.js";
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync } from "../safe-fs.js";
 import {
   externalManagerOf,
   MANAGED_BY_LABEL,
@@ -990,7 +983,7 @@ async function adoptUnchangedHost(
   // Only rewrite the sidecar when an out-of-hash field actually changed, so a
   // same-spec adopt leaves the state file byte-for-byte untouched.
   if (JSON.stringify(refreshed) !== JSON.stringify(priorState)) {
-    writeFileSync(modelhostStateFile(resolved, opts.key), JSON.stringify(refreshed, null, 2));
+    writeModelHostStateSidecar(refreshed, opts.key, resolved);
   }
   return { ok: true, pid: priorState.pid, adopted: true };
 }

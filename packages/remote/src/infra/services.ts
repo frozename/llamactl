@@ -261,6 +261,14 @@ export type SubprocessRunner = (cmd: string[]) => Promise<{
   stderr: string;
 }>;
 
+/** Upper bound on retained lifecycle output per stream. Part of #367:
+ *  same bound as CLI_STDERR_MAX_BYTES — an infra lifecycle reply is only
+ *  surfaced to operators, so a chatty launchctl/systemctl must not pin
+ *  megabytes in the agent's resident set. */
+export const INFRA_SERVICE_OUTPUT_MAX_BYTES = 64 * 1024;
+
+// Uncapped on purpose: restartControlPlane parses every row of
+// `launchctl list`, so truncating its stdout would drop labels.
 async function defaultRunner(cmd: string[]): Promise<{
   code: number;
   stdout: string;
@@ -271,6 +279,30 @@ async function defaultRunner(cmd: string[]): Promise<{
     proc.exited,
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
+  ]);
+  return { code, stdout, stderr };
+}
+
+async function lifecycleRunner(cmd: string[]): Promise<{
+  code: number;
+  stdout: string;
+  stderr: string;
+}> {
+  // Dynamic import keeps control-only agents from pulling cli/adapter.js
+  // into their module graph: router.ts imports this file eagerly while
+  // providers/factory.ts deliberately lazy-loads the adapter, and a
+  // static import here would defeat that split.
+  const { readStderrHead } = await import("../cli/adapter.js");
+  // env is explicit because Bun only honours a PATH set at call time
+  // when env is given; without it the child inherits spawn-time env.
+  const proc = Bun.spawn({ cmd, stdout: "pipe", stderr: "pipe", env: process.env });
+  // Both streams are drained to EOF while exit is awaited — a chatty
+  // child would otherwise stall on a full pipe — but only the head of
+  // each is retained.
+  const [code, stdout, stderr] = await Promise.all([
+    proc.exited,
+    readStderrHead(proc.stdout, INFRA_SERVICE_OUTPUT_MAX_BYTES),
+    readStderrHead(proc.stderr, INFRA_SERVICE_OUTPUT_MAX_BYTES),
   ]);
   return { code, stdout, stderr };
 }
@@ -331,7 +363,7 @@ export async function runServiceLifecycle(
   if (!host) {
     throw new Error(`runServiceLifecycle: unsupported host ${nodePlatform()}`);
   }
-  const runner = opts.runner ?? defaultRunner;
+  const runner = opts.runner ?? lifecycleRunner;
   const label = infraServiceLabel(opts.pkg);
   const unitPath = infraServiceUnitPath(opts.pkg, host, opts.env);
 
