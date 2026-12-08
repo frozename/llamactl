@@ -2301,7 +2301,19 @@ Every subcommand that takes a rel refuses a missing one with
 and `unapplied <rel>`. Each success adds a second line, `overrides: <file>`,
 naming the overrides file it wrote. `pin`, `freeze` and `apply` take
 `--author`, which names the author on the row they write; it defaults to the
-OS user name, else `operator`. The write refusals are:
+OS user name, else `operator`.
+
+Part of #518: after a successful `unpin` or `unapply`, when the rel's
+routing stage that remains (the catalog stage with the remaining applied and
+pin overrides, `catalogQualificationStages`) is experimental or degraded, a
+third line `qualification=<stage>` follows the `overrides: <file>` line: an
+experimental rel is then served only on an exact model pin, and a degraded one
+is still served but ranked behind healthy routes. `unfreeze` never prints it,
+since a freeze row has no routing effect, and `pin` already names its stage.
+It is a signal only: it never changes the overrides file, routing or the exit
+code.
+
+The write refusals are:
 
 - `pin` refuses with `qualification pin: <stage> is required`, or with
   `qualification pin: unknown stage '<stage>' (expected experimental | candidate | validated | production | degraded)`.

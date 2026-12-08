@@ -381,6 +381,16 @@ function mutationCommand(action: QualificationOverride["action"], rest: string[]
   return 0;
 }
 
+/**
+ * Part of #518: read after the removal is persisted, so it names the
+ * routing stage the rel is left with. Only experimental and degraded
+ * stages deserve an extra line; a candidate rel or a clean one gets none.
+ */
+function routingStageLine(rel: string): string {
+  const stage = workloadRuntime.catalogQualificationStages(envMod.resolveEnv(process.env)).get(rel);
+  return stage === "experimental" || stage === "degraded" ? `qualification=${stage}\n` : "";
+}
+
 function removalCommand(verb: "unpin" | "unfreeze" | "unapply", rest: string[]): number {
   const { positional } = parseArgs(rest);
   const rel = positional[0];
@@ -403,7 +413,9 @@ function removalCommand(verb: "unpin" | "unfreeze" | "unapply", rest: string[]):
       : verb === "unfreeze"
         ? `unfroze ${rel}`
         : `unapplied ${rel}`;
-  process.stdout.write(`${line}\noverrides: ${ctx.file}\n`);
+  process.stdout.write(
+    `${line}\noverrides: ${ctx.file}\n${verb === "unfreeze" ? "" : routingStageLine(rel)}`,
+  );
   return 0;
 }
 
