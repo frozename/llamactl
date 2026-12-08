@@ -245,7 +245,7 @@ function rowFor(result: EvictIdleResult, workload: string): EvictIdleRow | undef
 }
 
 describe("llamactl.residency.evictIdle MCP tool", () => {
-  test("E1 listing: advertised read-only with only the node input and the dry-run contract", async () => {
+  test("E1 listing: advertised read-only with the node and optional managed inputs and the dry-run contract", async () => {
     const { client } = await connected();
     expect(await toolNames(client)).toContain(TOOL);
 
@@ -254,7 +254,7 @@ describe("llamactl.residency.evictIdle MCP tool", () => {
     expect(tool?.annotations?.readOnlyHint).toBe(true);
     expect(tool?.annotations?.destructiveHint).not.toBe(true);
     const schema = (tool?.inputSchema ?? {}) as { properties?: Record<string, unknown> };
-    expect(Object.keys(schema.properties ?? {})).toEqual(["node"]);
+    expect(Object.keys(schema.properties ?? {})).toEqual(["node", "managed"]);
     const description = tool?.description ?? "";
     for (const pin of [
       "residencyEvictIdle",

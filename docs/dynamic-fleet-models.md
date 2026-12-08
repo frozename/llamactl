@@ -866,6 +866,99 @@ logs only this lifecycle line, with no profile-switch line. Its
 `recordFailures` counts lifecycle rows only; the profile-switch line's
 `recordFailures` counts operation rows only.
 
+### Arguments, output and refusals of keep-alive start and stop
+
+Part of #522. The operator forms are `llamactl keep-alive start <target> [--json]`
+and `llamactl keep-alive stop [--name <workload>] [--grace=<s>] [--json]`; the
+argument parsing and dispatch described here live in
+`packages/cli/src/commands/keepAlive.ts`. Bare `llamactl keep-alive` prints the
+usage on stdout and exits 1. `help`, `-h` and `--help` print it on stdout and exit 0. Any
+unrecognized subcommand prints `Unknown keep-alive subcommand: <subcommand>`, a blank
+line and the usage on stderr, and exits 1. `worker` is only the internal entry
+point that `start` spawns. `status` is documented elsewhere (#1463).
+
+Start arguments (`parseJsonPositionalArgs`) are scanned left to right. `--json` selects JSON output.
+`-h`/`--help` prints the usage on stdout and exits 0. Any other `--` argument
+prints `Unknown flag: <arg>` on stderr, with no `keep-alive` prefix, and exits
+1; because scanning stops there, an earlier unknown flag wins over a later
+`--help`. The first positional is the target, `<target>` defaults to `current`,
+and later positionals are ignored.
+
+A local start (`runStart`) first uses `duplicateStartRefusal` to read the supervisor
+PID record. A live record refuses with
+`keep-alive already running (pid=<pid>)`; a record whose identity cannot be
+verified refuses with
+`pid identity unknown for recorded keep-alive pid <pid> — refusing to start a duplicate`,
+or with `keep-alive PID record is unreadable — refusing to start a duplicate`
+when the pid itself is unreadable. A dead or reused pid lets the start proceed.
+These refusals print on stderr and exit 1. Under `--json` they print
+`{ "error": ..., "pid": ... }` on stdout, with no `ok` key.
+
+Next the read-only exclusive-group gate runs on the target resolved by
+`resolveTarget`. An unresolvable target skips the gate and spawns, and the
+worker later records the failure. A refusal prints `keep-alive start: <refusal>`
+on stderr and exits 1, for example
+`keep-alive start: residency lifecycle refused <id> downloaded -> loading: ExclusiveGroupOccupied: exclusive group <group> is held by <member> in state <state>`.
+The in-flight profile-switch and store-unavailable forms from item 4 of the
+enforcement list may also appear. Under `--json` it prints
+`{ "ok": false, "pid": null, "error": "keep-alive start: <refusal>" }` on
+stdout. If the CLI's own entry path is unknown, it prints
+`Cannot determine bin path for supervisor` and exits 1. Otherwise a detached
+worker is spawned, and the CLI waits up to 2 s for its pid file. Success prints
+`keep-alive started pid=<pid> target=<target> log=<log>` and exits 0, or under
+`--json` `{ ok, pid, target, log }`. No pid within 2 s prints
+`keep-alive supervisor did not register a PID within 2s` and exits 1 (under
+`--json`, `ok: false` and `pid: null`).
+
+With a non-local `--node`, start (`runStartRemote`) calls the agent's `keepAliveStart` procedure in
+`packages/remote/src/router.ts`. Success prints
+`keep-alive started pid=<pid> target=<target> (remote)`. A refused reply prints
+the agent's error text bare on stderr, or `keep-alive failed to start` when the
+reply has none, and exits 1. `--json` prints the agent reply as is, and the exit
+code follows its `ok`. A failed call prints
+`keep-alive start: remote call to '<node>' failed: <message>` and exits 1.
+
+Stop arguments (`applyStopArg` and `applyStopNameFlag`) accept `--json`; they also accept `--grace=<s>` only in that `=` form, so
+`--grace 5` is refused as `Unknown flag: --grace`. The value goes through
+`Number.parseInt`. A value above 60 refuses with
+`keep-alive stop: --grace must be between 1 and 60` (`MAX_GRACE_SECONDS`). A
+non-positive or non-numeric value is silently ignored and keeps the default of 10. `--name <workload>` or `--name=<workload>` names the workload, and a missing
+or empty value refuses with `keep-alive stop: --name requires a value`. `--name`
+takes the next token even when it starts with `--`. `-h`/`--help` prints the
+usage on stdout and exits 0. Other `--` flags print `Unknown flag: <arg>` and exit 1, and
+bare positionals are silently ignored.
+
+The workload name resolution lives in
+`packages/cli/src/commands/_workload-resolve.ts`. An explicit `--name` wins.
+Locally, a single live workload is picked, then a single known one. Otherwise
+the command refuses with
+`keep-alive stop: no live workloads; pass --name <workload>`, or with the
+`multiple workloads live (...)` or `multiple workloads on this node (...)`
+forms. With a non-local `--node` it resolves from this machine's manifest store,
+scoped to that node's `spec.node`; when none is assigned it refuses with
+`keep-alive stop: no workloads assigned to node <node>; pass --name <workload>`.
+Each refusal carries the `keep-alive stop: ` prefix and exits 1.
+
+Local and remote stops alike (`executeStop`) go through the agent's `keepAliveStop` procedure,
+in-process for a local node (#520), and `stopKeepAlive` in
+`packages/core/src/keepAlive.ts` does the stop. A failed call prints
+`keep-alive stop: call to 'local' failed: <message>` on local dispatch, or
+`keep-alive stop: remote call to '<node>' failed: <message>`, and exits 1. A
+node stop-fence refusal prints
+`keep-alive stop: node <node> refused to stop <workload> (<reason>: <ids>); nothing was stopped`,
+dropping the `: <ids>` part when the list is empty, where `<reason>` is
+`LeasesActive`, `DrainInProgress`, `SessionsActive` or `SessionsUnknown`; it
+exits 1. An unconfirmed stop prints
+`keep-alive stop: node <node> could not confirm that <workload> stopped` and
+exits 1. Success prints `stopped pid=<pid|none>`, with ` (SIGTERM)` appended
+when the supervisor was signalled, and exits 0. `--json` prints the result
+object and exits 1 when it is refused or `stopped` is false. The stop never
+releases sessions; use `residency release-session` or `force-unload` as
+described under [dynamic-residency.md](dynamic-residency.md#session-affinity).
+The exclusive-group refusal above is item 4 of the enforcement list, and the
+worker records its own lifecycle row as described just above in the residency
+lifecycle states.
+
 ## Qualification and promotion
 
 The five qualification stages: `experimental`, `candidate`,
@@ -1729,6 +1822,34 @@ or any file. `get workloads --help` and `describe workload <name> --help` descri
 Coverage: `packages/cli/test/workload-get-qualification.test.ts` and
 `packages/cli/test/workload-describe-qualification.test.ts`.
 
+### Arguments, output and refusals of server start
+
+Part of #522. `llamactl server start <target> [--name <workload>] [--timeout=<s>] [--no-tuned] [--restart] [--json] [-- extra-args]` (`runStart` in `packages/cli/src/commands/server.ts`) writes a ModelRun manifest for one workload, starts llama-server for it, waits for `/health`, and records the pid. The start runs in the `serverStart` procedure (`packages/remote/src/router.ts`). It runs in process when the effective node (`--node`/`-n`, or the context's default node) is local, and on that node's agent otherwise.
+
+`--node` (or `-n`), `--context` and `--cluster-config` are global flags. `extractGlobalFlags` in `packages/cli/src/dispatcher.ts` strips them before `runStart` reads argv, but its scan stops at the first `--`, so a global flag after `--` is forwarded to llama-server. A global flag with no value, such as a trailing `--node`, prints `--node requires a value` (named as typed, so `-n requires a value` for `-n`) on stderr and exits 1 before `server start` runs.
+
+Flag refusals and help flags are handled left to right and the first one wins. Everything after the first `--` is forwarded to llama-server as extra args, flags included, so `-- --json` forwards `--json` instead of selecting JSON output. `--json`, `--no-tuned` and `--restart` are switches. The first positional argument is the target; without one the target is `current`. A second positional before `--` refuses with ``Extra positional args need to follow `--`: <args>`` and exits 1. The extra-positional refusal is checked only after the whole argv is read, so a later help flag or unknown flag takes precedence over it: `server start a b --help` prints the usage and exits 0. A single-dash argument other than `-h` counts as a positional, so `server start <rel> -c 4096` is refused that way; put engine flags after `--`.
+
+`--timeout=<s>` sets the health wait in seconds; the default is 60. Its value is read with `Number.parseInt(value, 10)`, so `--timeout=2.5` waits 2 seconds. A value without a positive leading integer, such as `--timeout=0` or `--timeout=abc`, is ignored without a message, and the wait keeps its earlier value, 60 by default. Only the `=` form is read: `--timeout 30` refuses as `Unknown flag: --timeout`.
+
+`--name <workload>` and `--name=<workload>` name the workload. A missing or empty value prints `server start: --name requires a value` and exits 1. The value after a spaced `--name` is taken as is, even when it starts with `--`; the name rules below still apply to it. The exception is a global flag: `extractGlobalFlags` has already removed `--node`, `-n`, `--context` or `--cluster-config` together with its value, so `server start r --name --node x` prints `server start: --name requires a value`. `-h` or `--help` prints the whole `llamactl server` usage on stdout and exits 0; after `--` it is forwarded instead. Any other argument starting with `--` prints `Unknown flag: <flag>` with no `server start:` prefix and exits 1.
+
+Next, `modelSourceFlag` (`packages/cli/src/commands/_model-source-flags.ts`) scans the extra args. The first of `-m`, `--model`, `-mu`, `--model-url`, `-hf`, `-hfr`, `--hf-repo`, `-dr` and `--docker-repo` refuses the start. That includes the `--flag=value` spelling and `_` in place of `-` in a `--` flag, so `--hf_repo=x` is reported as `--hf-repo`. Only exact names match, so `--model-draft`, `-md` and `-hfd` stay legal. The message is `server start: extra args cannot carry <flag>; llama-server takes its model from <target> (<value>), the rel the #517 exclusive residency-group gate checks`. `<target>` is printed literally, `<value>` is the target given, and the command exits 1. Every refusal above goes to stderr before any manifest is written or any call is made.
+
+Without `--name`, `resolveWorkloadName` (`packages/cli/src/commands/_workload-resolve.ts`) picks the workload. Locally, a single live workload wins, then a single known workload, so a bare `server start <target>` on a node with one workload reuses that workload and rewrites its manifest. Two or more live workloads refuse with `server start: multiple workloads live (<names>); pass --name <workload>`, and two or more known ones with `server start: multiple workloads on this node (<names>); pass --name <workload>`. Both exit 1. With no workload at all, it makes a new name, `imperative-<ms>`, from the current time in milliseconds. For a non-local node it never reuses a workload already assigned there: without `--name` it always makes a new `imperative-<ms>` name.
+
+`buildStartManifest` then writes a ModelRun manifest through `workloadStore.saveWorkload`. `spec.node` is the effective node and `enabled` is `true`. The target kind is `rel` when the target contains `/` or ends in `.gguf`, and `alias` otherwise (`startTargetKind`). The extra args become `extraArgs`, `restartPolicy` is `Always` and `timeoutSeconds` is the health wait. The stored manifest's labels and annotations are kept.
+
+The workload name, whether given with `--name` or picked as above, must match `^[a-z0-9][-a-z0-9]{0,62}$`: lowercase letters, digits and dashes, starting with a letter or digit, at most 63 characters. The health wait must be at most 600 seconds. `ModelRunSchema` (`packages/remote/src/workload/schema.ts`) checks both when the manifest is saved, and `server start` does not check them earlier. A value outside them gets no formatted refusal: the save throws a validation error that `runStart` does not catch, so the command stops with that uncaught error on stderr and a non-zero exit, before any call and with nothing saved. `--name Foo`, `--name a_b`, `--name --json` and `--timeout=601` all stop this way.
+
+A valid manifest is written before the call, so it stays saved when the start fails, is refused or the call itself fails. When the node's agent runs with managed launch admission, `--restart` is not run: the procedure answers `ok: false` with `error` `ManagedRestartUnavailable`, which the command reports like any failed start, exiting 1.
+
+The procedure's progress lines go to stderr in both output forms (`forwardEvent`). At launch they are `$ <command> <args>` and `launched pid=<pid>`. Every tenth health attempt prints `waiting ... attempt=<n> http=<code>`, with `http=n/a` when there was no HTTP code. The others are `retrying: <reason>`, `ready pid=<pid> endpoint=<url>`, `timeout pid=<pid>` and `exited code=<code>`, with `code=?` when there is none. On a local dispatch a failed call prints `server start: call to '<node>' failed: <message>`, where `<node>` is the `--node` value or `local`. For any other node it prints `server start: remote call to '<node>' failed: <message>`, where `<node>` reads empty (`''`) when the node comes from the context's default node. Both exit 1.
+
+On success, text output is one stdout line, `llama-server up pid=<pid> endpoint=<url>`. The same line then carries ` tuned=<profile>` when a tuned profile was applied, ` (adopted)` when a healthy, unchanged engine was adopted instead of restarted, and ` (retried)` when the start was retried. For an experimental or degraded rel target, a `qualification=<stage>` line follows. A failed start prints its `error`, or `server failed to start` when it carries none, on stderr. `--json` prints the result object indented two spaces. It has `ok`, `pid`, `endpoint`, `advertisedEndpoint`, `tunedProfile` and `retried`, plus `error`, `preDispatchRefusal`, `refused` and `adopted` when set, and `qualificationStage` when the start succeeded for an experimental or degraded rel. The command exits 0 when `ok` is true and 1 otherwise, in both forms.
+
+Coverage: `packages/cli/test/server-start-model-source-flags.test.ts`, `packages/cli/test/server-start-qualification.test.ts`, `packages/cli/test/server-residency-dispatch.test.ts` and `packages/cli/test/workload-resolve.test.ts`.
+
 ### Reading the qualification flag in server status
 
 `llamactl server status` (Part of #518) reads the routing stage through
@@ -1749,6 +1870,34 @@ the result unchanged.
 Coverage is `packages/cli/test/server-status-qualification.test.ts`,
 `packages/mcp/test/server-status-qualification-tool.test.ts` and
 `packages/remote/test/ops-chat-server-status-qualification.test.ts`.
+
+### Arguments, output and refusals of server status
+
+Part of #522. `llamactl server status [--name <workload>] [--json]` (`runStatus` in `packages/cli/src/commands/server.ts`) reports whether llama-server answers for one workload and which pid llamactl tracks for it. The probe is `serverStatus` in `packages/core/src/server.ts`. A local dispatch calls it in process. The CLI instead calls the agent's `serverStatus` procedure (`packages/remote/src/router.ts`) when the effective node (`--node`/`-n`, or the context's default node) is not local. It starts and stops nothing. The only files it removes are a recorded pid proven gone or recycled, and a stale state file from an earlier launch.
+
+`--node` (or `-n`), `--context` and `--cluster-config` are global flags. `extractGlobalFlags` in `packages/cli/src/dispatcher.ts` strips them before `runStatus` reads argv. The argv is read left to right and the first error wins. `--json` selects JSON output. `--name <workload>` and `--name=<workload>` name the workload. A missing or empty value prints `server status: --name requires a value` and exits 1. The value after a spaced `--name` is taken as is, so `--name --json` names a workload called `--json`. `-h` or `--help` prints the whole `llamactl server` usage on stdout and exits 0, but only when no earlier argument was refused. Any other argument starting with `--`, a bare `--` included, prints `Unknown flag: <flag>` with no `server status:` prefix and exits 1. Any other argument prints `Unexpected argument '<arg>'; use --name <workload>` and exits 1. That covers a single-dash argument such as `-x` and a workload name given without `--name`. Every refusal goes to stderr before any probe or remote call.
+
+Without `--name`, `resolveWorkloadName` (`packages/cli/src/commands/_workload-resolve.ts`) picks the workload. Locally, a single live workload wins, then a single known workload. For a remote node, it reads this machine's manifest store and picks the single workload whose `spec.node` is that node. When it cannot pick one, it prints `server status: <message>` on stderr and exits 1 before any probe. `<message>` is one of `no live workloads; pass --name <workload>`, `multiple workloads live (<names>); pass --name <workload>`, `multiple workloads on this node (<names>); pass --name <workload>`, or, for a remote node, `no workloads assigned to node <node>; pass --name <workload>`. A failed remote call prints `server status: remote call to '<node>' failed: <message>` on stderr and exits 1. `<node>` is the `--node` value and reads empty (`''`) when the node comes from the context's default node.
+
+Text output is one `key=value` line per field, in this order:
+
+- `state=up` or `state=down`;
+- `endpoint=<url>`;
+- `advertised=<url>` only when the advertised endpoint differs from `endpoint`;
+- `pid=<pid>` or `pid=none`;
+- `http=<code>` or `http=unreachable`;
+- `rel=<rel>` only when the status carries a rel, followed by the `qualification=<stage>` line described above;
+- last, `foreign=port held by pid <pid|unknown> — not the recorded server (llamactl owns no route)` when a process llamactl did not record answers for the workload.
+
+Text output has no identity line. When the recorded pid cannot be verified it reads `pid=none`, only `--json` shows `"identityUnknown": true`, and such a server may still be resident.
+
+`--json` prints the status object indented two spaces. The object has `state`, `endpoint`, `advertisedEndpoint`, `pid`, `health` (`httpCode`, `reachable`), `listenerPid`, `foreign` and `identityUnknown`. It also has the state-file fields `rel`, `extraArgs`, `startedAt`, `host`, `port`, `binary` and `tunedProfile`, plus `qualificationStage` for a flagged rel.
+
+`state` is `up` when `/health` answers 200 or a verified pid is tracked, and `down` otherwise. The command exits 0 for `up` and 1 for `down`, in both forms. The `foreign` and `qualification` lines never change the exit code: the exit code follows `state` alone. A `foreign=` line can therefore appear with either exit code.
+
+`llamactl server` with no subcommand prints the usage on stdout and exits 1. `help`, `-h` and `--help` print it and exit 0. Any other subcommand prints `Unknown server subcommand: <subcommand>`, a blank line and the usage, all on stderr, and exits 1.
+
+Coverage: `packages/cli/test/server.test.ts` and `packages/cli/test/server-status-qualification.test.ts`.
 
 ### Reading the qualification flag in keep-alive status
 
@@ -3412,7 +3561,7 @@ When the stream's completion-token count is below 2 or not finite,
 tokens; the decode stream produced <n>`, and the engine's rate is not stored.
 `ttft_ms` and `spec_acceptance` are still read from the same stream.
 
-`decode_tps` is read by `normaliseDecodeTps` (`packages/eval/src/perf/normalise.ts`) from llama.cpp `timings.predicted_per_second`, then `usage.completion_tokens_per_second`, then `usage.completion_tokens` divided by `usage.gufo.decode_ms`. The first source that gives a positive rate is stored. A rate field that is present but is not a positive number gives no rate, and the next source is read. A present `usage.gufo.decode_ms` whose value or `usage.completion_tokens` is missing or not a positive number gives no rate either. When no source gives a rate, `decode_tps` records `unavailable` with the first such reason: `engine reported <field> <value>; a decode rate must be a positive number` or `engine reported usage.gufo.decode_ms <ms> and usage.completion_tokens <tokens>; deriving a decode rate needs both to be positive numbers`, where a missing value reads `absent`. A payload with no rate field and no `usage.gufo.decode_ms` records `engine reports no decode rate`; a field whose value is null counts as missing.
+`decode_tps` is read by `normaliseDecodeTps` (`packages/eval/src/perf/normalise.ts`) from llama.cpp `timings.predicted_per_second`, then `usage.completion_tokens_per_second`, then `usage.completion_tokens` divided by `usage.gufo.decode_ms`. The first source that gives a positive rate is stored. A rate field that is present but is not a positive number gives no rate, and the next source is read. A present `usage.gufo.decode_ms` whose value or `usage.completion_tokens` is missing or not a positive number gives no rate either. When no source gives a rate, `decode_tps` records `unavailable` with the first such reason: `engine reported <field> <value>; a decode rate must be a positive number` or `engine reported usage.gufo.decode_ms <ms> and usage.completion_tokens <tokens>; deriving a decode rate needs both to be positive numbers`, where a missing value reads `absent`. A positive `usage.completion_tokens` that is not a whole number, or that is too large to be exact, gives no rate either and records `engine reported usage.completion_tokens <tokens>; deriving a decode rate needs a positive integer completion token count`. Prefill rates apply the same rule to `usage.prompt_tokens` with `usage.gufo.prefill_ms`, recording `engine reported usage.prompt_tokens <tokens>; deriving a prefill rate needs a positive integer prompt token count`, and to the prompt-token count of the time-to-first-token fallback, recording `time to first token <ms> ms for <tokens> prompt tokens; deriving a prefill rate needs a positive integer prompt token count`. A payload with no rate field and no `usage.gufo.decode_ms` records `engine reports no decode rate`; a field whose value is null counts as missing.
 
 `--binary` gives the engine version, the engine commit and the `binary_sha256`.
 A `--version` line of `version: 0 (unknown)`, which llama.cpp prints for a build without git metadata, records `engine_version` null with the reason "engine --version reported version 0, the placeholder llama.cpp prints for a build without git metadata" instead of the placeholder `0`.
@@ -3694,7 +3843,12 @@ reads `total_slots` from `GET <url>/props` with a 5-second timeout
 fails the run: an HTTP error, a fetch failure or a body without a
 positive integer `total_slots` leaves the count unknown, and c2 and c4
 are recorded `unavailable` with the probe's reason followed by `; pass
---slots <n> to measure c2/c4`. For `omlx`, `gufo` and `kapitsa` the
+--slots <n> to measure c2/c4`. The probe's reason names the body's cause:
+`returned a non-JSON body: <error>` when the body does not parse as JSON,
+`carried no total_slots` when the field is absent or the body is not a
+JSON object, and `carried total_slots <value>, not a positive integer`
+with the JSON value it carried (such as `0`, `1.5` or `"4"`). For
+`omlx`, `gufo` and `kapitsa` the
 reason is `engine '<engine>' does not advertise a llama-server GET /props
 slot count; pass --slots <n> to measure c2/c4`. With a known count below
 a level, that level is recorded `unavailable` as `engine slots <n> <
@@ -4555,8 +4709,11 @@ for a throw and `GTT reader returned no sample` for a null observation, and
 `gttObservationReason` names a non-ok observation `GTT reader returned no
 sample (status: <status>)`, or `GTT reader returned no sample (status:
 <status>, source: <source>)` when the observation names a source; an
-observation with status ok and an invalid `usedBytes` is named with its
-`usedBytes` value. The first failure message comes from
+observation with status ok whose `usedBytes` is not a non-negative safe
+integer (null, negative, fractional, non-finite or above
+`Number.MAX_SAFE_INTEGER`) is named with its `usedBytes` value, so
+`peak_gtt_bytes` is never recorded as a fractional or unsafe byte count; a
+`usedBytes` of 0 is a measured zero and records 0. The first failure message comes from
 `readerErrorMessage`, which passes a thrown `Error`'s message through and
 stringifies anything else. An ok GTT sample from any phase still wins over
 a failed one (`peakGttMetric`, `packages/eval/src/perf/runner.ts`). Absent
@@ -4678,6 +4835,91 @@ rate with a reason. This measures host-wide swap traffic in page bytes.
 The existing pressure thresholds and routing decisions keep their existing
 inputs.
 
+### Arguments, output and refusals of supervisor status
+
+Part of #522. `llamactl supervisor status [flags]` reads the supervisor
+journal and reports the pressure state for each node. It never reports
+swap (see the swap sections above). The command wiring lives in
+`runSupervisorStatus` and `renderStatusNode` in
+`packages/cli/src/commands/supervisor.ts`; the journal reading is
+`readSupervisorStatus` in `packages/fleet-supervisor/src/status-reader.ts`.
+
+`runSupervisor` handles help and exit codes. `llamactl supervisor` with no
+subcommand prints the usage on stdout and exits 1. `-h` or `--help`
+anywhere (as the subcommand itself or among later arguments) prints the
+usage on stdout and exits 0. Any other unknown subcommand prints
+`Unknown supervisor subcommand: <subcommand>` and then the usage on stderr,
+and exits 1. A flag value that throws during flag parsing prints its
+message on stderr and exits 2.
+
+Flag parsing (`parseFlags`) is shared with serve, tick and audit, so status
+parses every supervisor flag. Valued flags accept only the
+`--<flag>=<value>` form: `--limit 5` leaves the limit at its default, and
+the `5`, like any other unknown argument or positional, is silently
+ignored. `--limit=<n>` sets how many recent pressure-status entries are
+kept per node; `--limit=0`, or a value that is not a number, falls back to
+the default of 20, and a negative value refuses with
+`supervisor: --limit must be finite non-negative (got <value>)` and exit 2.
+Because every flag is parsed, `supervisor status --interval=-1` also refuses
+with `supervisor: --interval must be finite non-negative (got <value>)` and
+exit 2.
+
+`--clear-ticks=` given a negative value, or one that is not a finite
+number, refuses with `supervisor: clear-ticks must be finite non-negative`
+and exit 2; an empty value reads as 0 and is accepted.
+`--journal=<path>` picks the journal; otherwise `defaultFleetJournalPath`
+is used, as described in the swap sections.
+
+Only entries whose `node` equals the selected node are read. The selected
+node defaults to `local`, which is also the default node label a serve loop
+journals under. `--node <name>` (also `--node=<name>` and `-n <name>`) is
+a llamactl-global flag: `extractGlobalFlags` in
+`packages/cli/src/dispatcher.ts` takes it out of argv before the subcommand
+runs, and `runSupervisor` then applies it as the filter. `--node all` is
+not a fan-out here: it filters for a node literally named `all`, so it
+normally prints `No entries found in journal: <path>`.
+
+Journal reading takes only `fleet-transition` entries with `subjectKind`
+`node` (signal `pressure` -> HIGH, `pressure-cleared` -> NORMAL) and
+`fleet-pressure-status` entries, and unparseable lines are skipped. A
+pressure-status entry newer than the node's last transition overrides the
+node's state. A missing journal yields no nodes. A journal path that exists
+but cannot be read — for example a directory (`EISDIR`) or a file without
+read permission — is not caught: `readSupervisorStatus` only checks that
+the path exists before streaming it, and `packages/cli/src/bin.ts` calls
+`runSupervisor` with no catch, so the command ends with an uncaught error
+and exit 1.
+
+In text output, with no nodes it prints `No entries found in journal: <path>`
+and exits 0; this also happens when the journal exists but holds no
+matching entry. Nodes are sorted by node name. A NORMAL node prints
+`node <name>: NORMAL (no recent pressure event)` and a blank line, and
+nothing else, even when it has recent entries. A HIGH node prints
+`node <name>: HIGH for <minutes>m (since <enteredAt>)`, where the minutes
+are whole minutes since enteredAt, or 0 when enteredAt is unparseable.
+Three detail lines follow, each indented two spaces:
+`clear progress: <ticks>/<needed>`, then
+`free_mb=<n> (breach: yes|no) compressor_mb=<n> (breach: yes|no)`, then
+`last <k> pressure-status:`. Then comes one line per recent entry, indented
+four spaces, newest first and at most the limit. Each line holds the local
+24-hour time `<HH:MM:SS>`, `free=<n>`, `comp=<n>`, `clear=<ticks>/<needed>`
+and `hits=<hits>`, separated by two spaces; `<hits>` is `headroom`,
+`compressor`, `headroom,compressor` or `(none)`. A blank line follows.
+When a node has no pressure-status entry yet, `clearTicksNeeded` is 5
+(`DEFAULT_PRESSURE_THRESHOLDS` in `packages/fleet-supervisor/src/loop.ts`),
+and the free, compressor and breach fields read 0 and no.
+
+`--json` prints the report as compact JSON on one line,
+`{"nodes":[...]}`; an empty or missing journal prints `{"nodes":[]}`. Each
+node object carries `name`, `state`, `enteredAt`, `durationMs`,
+`consecutiveClearTicks`, `clearTicksNeeded`, `free_mb`, `compressor_mb`,
+`headroomBreach`, `compressorBreach` and `recent` (newest first). Once
+flags parse, status exits 0 in both forms when the journal is missing or
+readable; the unreadable-journal case above is the exception.
+
+Coverage: `packages/cli/test/supervisor-status.test.ts` and
+`packages/fleet-supervisor/test/status-reader.test.ts`.
+
 ### Running the eval matrix for an arm
 
 Run the matrix from the repo root with
@@ -4736,7 +4978,13 @@ invalid field refuses as `invalid ModelSpec`, not as quarantined.
 
 Only then comes `--models points to an empty list (<path>); nothing to bench`,
 and then `refusing to run quarantined models spec <path>`, which lists each
-quarantined entry with its reason.
+quarantined entry with its reason. Last, `assertUniqueModelNames` refuses
+`refusing to run models spec <path>: duplicate model names <names>` when two
+entries share a `name`, listing each repeated name once in first-appearance
+order; names are compared exactly, so `m1` and `M1` are distinct. Matrix cells,
+row details and provenance are keyed by run id and model name, so without this
+refusal a later entry, such as the same GGUF named once per engine, would
+overwrite an earlier entry's results in the db.
 
 Next `resolveWorkloads` refuses `unknown workload: <name>` for a name the
 matrix does not know, then
@@ -4874,6 +5122,65 @@ empty value, or another `--` flag where its value should be exits 1 with
 `diff: --all-runs takes no value`. So a mistyped `--model` no longer diffs
 every model, and a valueless `--db` no longer reads the default store.
 `--models ,,` still means no model filter.
+
+### Reading matrix diff output, arguments and exit codes
+
+Part of #522. The matrix diff has no llamactl subcommand: `llamactl eval` has
+the `run`, `report`, `leaderboard`, `perf` and `perf-diff` subcommands
+(`runEval`, `packages/cli/src/commands/eval.ts`), and none of them runs it.
+Run it from the repo root as
+`bun packages/eval/src/matrix/diff.ts [--db <path>] [--models <m1,m2,...>] [--workloads <w1,w2,...>] [--format md|csv|json] [--all-runs]`.
+It takes no positional argument and has no help flag, so `--help` exits 1 with
+`diff: unknown flag '--help'` (see Matrix diff flag refusals).
+
+`--db` defaults to `packages/eval/results/matrix.db`, the same default as the
+matrix run's `--out-db`, and that path is relative to the working directory.
+The db is opened read-only, so a diff never writes to it.
+
+`--models` and `--workloads` are comma-separated lists. Each name is trimmed
+and empty names are dropped. Each list keeps only cells whose `model_name` or
+`workload_name` matches a listed name exactly, and when both are given a cell
+must match both. Without a list, every model or workload in the db is kept.
+Names are not checked against the matrix's known workloads, so a misspelt
+name just matches nothing.
+
+`--format` defaults to `md`. Any other value than `md`, `csv` or `json` exits 1
+with `diff: --format must be md|csv|json, got: <value>`. This check runs after
+the flag-scan refusals.
+
+Order and exit codes (`main`, `packages/eval/src/matrix/diff.ts`): argument
+refusals print on stderr and exit 1. Next, a db path that does not exist exits
+1 with `diff: db not found at <path>`, using the path as given. When the
+filters leave no cell, it prints `diff: no cells matched the filter` on
+stderr, nothing on stdout, and exits 2. Otherwise it prints the table on
+stdout and exits 0. It is a side-by-side listing, not a regression gate: it
+computes no verdicts and never exits 3, unlike the perf diff in Comparing perf
+runs for an arm. Without `--all-runs` it keeps the latest cell per model and
+workload by `started_at`, as stated in Unscored matrix cells for an arm, and
+`--all-runs` keeps every cell.
+
+Markdown, the default. The header row is
+`| Workload | Model | n | Metric | Value | tps | p50_ms | err |`. Rows are
+sorted by workload name. Within a workload, scored cells come first by
+descending `primary_metric_value`, and ties and unscored cells go by model
+name. Value prints with four decimals, tps with two decimals and p50_ms with
+no decimals. Text cells go through `mdCell` (`packages/eval/src/matrix/md-cell.ts`),
+which folds line breaks into one space and escapes backslashes and pipes. The
+`Unavailable cells:` block described in Unscored matrix cells for an arm
+follows the table. The Markdown table has no run id column.
+
+CSV. The header is
+`workload,model,n,metric,value,tps,p50_ms,errors,run_id,started_at`, and rows
+are in load order (newest `started_at` first), not in the Markdown sort. A
+field containing a comma, a double quote, a CR or an LF is quoted, with inner
+quotes doubled (`csvField`, `packages/eval/src/matrix/diff.ts`). Number
+formatting is the same as Markdown.
+
+JSON. `--format json` prints `JSON.stringify(cells, null, 2)`, one array in
+load order. Each object has `run_id`, `model_name`, `workload_name`, `n_rows`,
+`primary_metric_name`, `primary_metric_value`, `throughput_tps`,
+`latency_p50_ms`, `errors` and `started_at`, plus `unavailable_reason` on an
+unscored cell only, as described in Unscored matrix cells for an arm.
 
 ### Provenance in a matrix report
 

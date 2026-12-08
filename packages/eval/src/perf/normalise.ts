@@ -34,8 +34,9 @@ function positiveRate(value: number | null): number | null {
 }
 
 // A measured TTFT is a prefill-rate source too, but only when both of its
-// inputs are positive; a present-but-invalid fallback names its own inputs
-// (#521). Split out of normalisePrefillTps to keep its branch budget small.
+// inputs are positive and the prompt-token count is a positive integer; a
+// present-but-invalid fallback names its own inputs (#521). Split out of
+// normalisePrefillTps to keep its branch budget small.
 function fallbackPrefill(fallback: PrefillRateFallback | undefined): {
   rate: number | null;
   problem: string | undefined;
@@ -44,7 +45,13 @@ function fallbackPrefill(fallback: PrefillRateFallback | undefined): {
   const promptTokens = positiveRate(finiteNumber(fallback.promptTokens));
   const ttftMs = positiveRate(finiteNumber(fallback.ttftMs));
   if (promptTokens !== null && ttftMs !== null) {
-    return { rate: promptTokens / (ttftMs / 1000), problem: undefined };
+    if (isPositiveTokenCount(promptTokens)) {
+      return { rate: promptTokens / (ttftMs / 1000), problem: undefined };
+    }
+    return {
+      rate: null,
+      problem: `time to first token ${shown(fallback.ttftMs)} ms for ${shown(fallback.promptTokens)} prompt tokens; deriving a prefill rate needs a positive integer prompt token count`,
+    };
   }
   return {
     rate: null,
@@ -54,6 +61,28 @@ function fallbackPrefill(fallback: PrefillRateFallback | undefined): {
 
 function isTokenCount(value: number): boolean {
   return Number.isSafeInteger(value) && value >= 0;
+}
+
+// A derived rate divides a token count by a measured duration, so a
+// fractional or unsafe token count yields no exact rate; the count must be
+// a positive safe integer (#521). Split out of the normalise functions so
+// each failure names its own reason at the call site while keeping their
+// branch budgets small.
+type DerivedRateOutcome =
+  | { kind: "fractional-count" }
+  | { kind: "not-positive" }
+  | { kind: "rate"; rate: number };
+
+function derivedRate(tokens: number | null, ms: number | null): DerivedRateOutcome {
+  if (tokens === null || ms === null || tokens <= 0 || ms <= 0) {
+    return { kind: "not-positive" };
+  }
+  if (!isPositiveTokenCount(tokens)) return { kind: "fractional-count" };
+  return { kind: "rate", rate: tokens / (ms / 1000) };
+}
+
+function isPositiveTokenCount(value: number): boolean {
+  return Number.isSafeInteger(value) && value > 0;
 }
 
 export function normaliseAcceptance(payload: unknown): MetricValue {
@@ -141,10 +170,11 @@ export function normaliseDecodeTps(payload: unknown): MetricValue {
   const completionTokens = finiteNumber(completionTokensRaw);
   const decodeMsRaw = gufo?.["decode_ms"];
   const decodeMs = finiteNumber(decodeMsRaw);
-  if (completionTokens !== null && completionTokens > 0 && decodeMs !== null && decodeMs > 0) {
-    return okMetric(completionTokens / (decodeMs / 1000));
-  }
-  if (gufo !== null && decodeMsRaw !== undefined && decodeMsRaw !== null) {
+  const derived = derivedRate(completionTokens, decodeMs);
+  if (derived.kind === "rate") return okMetric(derived.rate);
+  if (derived.kind === "fractional-count") {
+    firstProblem ??= `engine reported usage.completion_tokens ${shown(completionTokensRaw)}; deriving a decode rate needs a positive integer completion token count`;
+  } else if (gufo !== null && decodeMsRaw !== undefined && decodeMsRaw !== null) {
     firstProblem ??= `engine reported usage.gufo.decode_ms ${shown(decodeMsRaw)} and usage.completion_tokens ${shown(completionTokensRaw)}; deriving a decode rate needs both to be positive numbers`;
   }
   return unavailableMetric(firstProblem ?? "engine reports no decode rate");
@@ -178,10 +208,11 @@ export function normalisePrefillTps(payload: unknown, fallback?: PrefillRateFall
   const promptTokens = finiteNumber(promptTokensRaw);
   const prefillMsRaw = gufo?.["prefill_ms"];
   const prefillMs = finiteNumber(prefillMsRaw);
-  if (promptTokens !== null && promptTokens > 0 && prefillMs !== null && prefillMs > 0) {
-    return okMetric(promptTokens / (prefillMs / 1000));
-  }
-  if (gufo !== null && prefillMsRaw !== undefined && prefillMsRaw !== null) {
+  const derived = derivedRate(promptTokens, prefillMs);
+  if (derived.kind === "rate") return okMetric(derived.rate);
+  if (derived.kind === "fractional-count") {
+    firstProblem ??= `engine reported usage.prompt_tokens ${shown(promptTokensRaw)}; deriving a prefill rate needs a positive integer prompt token count`;
+  } else if (gufo !== null && prefillMsRaw !== undefined && prefillMsRaw !== null) {
     firstProblem ??= `engine reported usage.gufo.prefill_ms ${shown(prefillMsRaw)} and usage.prompt_tokens ${shown(promptTokensRaw)}; deriving a prefill rate needs both to be positive numbers`;
   }
 
