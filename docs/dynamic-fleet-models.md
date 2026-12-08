@@ -3117,6 +3117,77 @@ every managedRefusal, and the bare `stopped: false` transition refusal that
 `llamactl server status` or the runbook's `describe workload` LiveStatus
 reading.
 
+### Arguments, output and refusals of server logs
+
+Part of #522. `llamactl server logs [--name <workload>] [--follow|-f] [--lines=<N>]`
+prints the tail of a workload's llama-server log. The CLI wiring is `runLogs`,
+`consumeServerLogsArg`, `tailLocalLogs` and `tailRemoteLogs` in
+`packages/cli/src/commands/server.ts`. The tail itself is `tailServerLog` in
+`packages/core/src/serverLogs.ts`.
+
+`--node` (or `-n`), `--context` and `--cluster-config` are global flags.
+`extractGlobalFlags` in `packages/cli/src/dispatcher.ts` strips them before
+`runLogs` reads argv, so `-n` here selects a node and never a line count. The
+argv is read left to right and the first refusal wins. `--follow` or `-f` turns
+on follow mode. `--name <workload>` and `--name=<workload>` name the workload. A
+missing or empty value prints
+`server logs: --name requires a value` and exits 1. The value after a spaced
+`--name` is taken as is, so `--name --follow` names a workload called
+`--follow`. Only the `=` form of `--lines` is read; `--lines 20` with a space is
+refused as `Unknown flag: --lines`. The value is read with `Number.parseInt`, so
+leading digits count: `--lines=12abc` reads as 12. An empty, non-numeric or
+negative value prints `server logs: invalid --lines: <arg>` and exits 1. `-h` or
+`--help` prints the whole `llamactl server` usage on stdout and exits 0, but only
+when no earlier argument was refused. Any other argument starting with `--`
+prints `Unknown flag: <flag>` with no `server logs:` prefix and exits 1. Any
+other argument prints `Unexpected argument '<arg>'; use --name <workload>` and
+exits 1. That covers a workload name given without `--name` and a single-dash
+argument other than `-f` or `-h`. Every refusal goes to stderr before the log is
+read.
+
+Without `--name`, `resolveWorkloadName`
+(`packages/cli/src/commands/_workload-resolve.ts`) picks the workload. A failure
+prints `server logs: <message>` and exits 1. Locally, a single live workload
+wins, then a single workload directory. The messages are
+`no live workloads; pass --name <workload>`,
+`multiple workloads live (<names>); pass --name <workload>` and
+`multiple workloads on this node (<names>); pass --name <workload>`. Against a
+remote node the name comes from this machine's manifest store, limited to
+workloads whose `spec.node` is that node. An empty list prints
+`no workloads assigned to node <node>; pass --name <workload>`.
+
+Locally, the file is
+`<LOCAL_AI_RUNTIME_DIR>/workloads/<workload>/llama-server.log` (`serverLogFile`
+in `packages/core/src/serverLogs.ts`, `workloadRuntimeDir` in
+`packages/core/src/workloadRuntime.ts`); the usage text calls it the server.log
+file. Each line prints on stdout as is, with no prefix. Without `--follow` the
+command prints the last N lines (default 50) and exits 0. A missing log file
+prints nothing and exits 0, as does `--lines=0`. The backfill reads only the
+final 1 MiB of the file (`SERVER_LOG_BACKFILL_WINDOW_BYTES`), so a line that
+starts before that window is not replayed even when N would reach it.
+
+With `--follow`, the command prints the backfill and then polls the file every
+200 ms for appended bytes, printing each completed line. A partial last line
+waits for its newline. A missing file is polled until it appears. A file that
+shrinks (truncated or rotated) is read again from its start, and a file that
+disappears is waited for. A line of more than 1,048,576 characters
+(`SERVER_LOG_MAX_LINE_CHARS`) is dropped and never printed. SIGINT or SIGTERM
+(Ctrl-C) stops the tail and the command exits 0.
+
+When the dispatch is not local, the CLI subscribes to the agent's `serverLogs`
+procedure (`packages/remote/src/router.ts`). That procedure runs the same
+`tailServerLog` on the agent and streams each line, and the CLI prints the
+lines the same way. The agent accepts `lines` only as an integer from 0 to
+1000, so `--lines=1001` and above fail there. A failed subscription prints
+`server logs: remote call to '<node>' failed: <message>` and exits 1. The label
+uses only the `--node` value, so when the remote node comes only from the
+context default, it prints as `remote call to ''`. A clean end of the stream
+exits 0, and so does Ctrl-C in follow mode.
+
+Coverage: `packages/cli/test/server.test.ts`,
+`packages/core/test/serverLogs.test.ts` and
+`packages/core/test/serverLogs-bounded-window.test.ts`.
+
 ## Download, checksum and rollback
 
 `llamactl pull file <hf-repo> <gguf-file>` takes a plain HF repo id.
