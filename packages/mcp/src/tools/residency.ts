@@ -14,7 +14,7 @@ import {
   type ResidencyControlResult,
   router,
 } from "@llamactl/remote";
-import { appendAudit, toTextContent } from "@novaproto/mcp-shared";
+import { appendAudit, type TextContentEnvelope, toTextContent } from "@novaproto/mcp-shared";
 import { z } from "zod";
 
 import { SERVER_SLUG } from "./shared.js";
@@ -575,13 +575,64 @@ function previewReleaseSession(sessionId: string, force: boolean): Record<string
   }
 }
 
+// #284 (DF-11): managed owner routing for releaseSession. The owner's own
+// refusals pass through with their payload; only resolution, transport or
+// abort failures become ManagedOwnerUnavailable, with `detail` carrying the
+// underlying error message.
+async function releaseSessionOnOwner(
+  node: string | undefined,
+  sessionId: string,
+  force: boolean,
+  dryRun: boolean,
+  signal: AbortSignal,
+): Promise<{ payload: unknown; isError: boolean }> {
+  if (node === undefined) {
+    return {
+      payload: { reason: "ManagedOwnerUnavailable", detail: "managed: true requires node" },
+      isError: true,
+    };
+  }
+  try {
+    const client = getAuthenticatedAgentClientByName(node);
+    if (dryRun) {
+      const preview = await client.residencyReleaseSessionPreview.query(
+        { sessionId, force },
+        { signal },
+      );
+      return { payload: preview, isError: !preview.ok };
+    }
+    const result = await client.residencyReleaseSession.mutate(
+      { sessionId, force, confirm: true },
+      { signal },
+    );
+    return { payload: result, isError: !result.ok };
+  } catch (error) {
+    return {
+      payload: {
+        reason: "ManagedOwnerUnavailable",
+        node,
+        detail: error instanceof Error ? error.message : String(error),
+      },
+      isError: true,
+    };
+  }
+}
+
+// Keeps the managed blocks' isError envelope in one place so the handler
+// stays under the cognitive-complexity budget.
+function ownerReleaseResult(
+  owner: Awaited<ReturnType<typeof releaseSessionOnOwner>>,
+): TextContentEnvelope {
+  return { ...toTextContent(owner.payload), ...(owner.isError ? { isError: true } : {}) };
+}
+
 function registerResidencyReleaseSession(server: McpServer): void {
   server.registerTool(
     "llamactl.residency.releaseSession",
     {
       title: "Release one residency session binding",
       description:
-        "Mirrors the remote residencyReleaseSession mutation (#520). Drops one session binding by id and nothing else: it never drains, revokes leases or stops a workload, so the DF-05 leases of in-flight requests stay held and LeasesActive still fences their stop. An idle binding (refs 0) is dropped; a binding with in-flight requests refuses SessionInFlight unless `force: true`. Other refusals: Unavailable (no session registry), SessionNotFound, SessionsUnknown. It is process-local: it reaches only the session registry installed in this MCP server process. `confirm: true` is required. `dryRun: true` previews the release without `confirm`: it reads the session registry snapshot instead of releasing and never drops the binding. The preview returns the real call's payload plus `dryRun: true` (isError on a refusal) for an idle, in-flight or unknown id, no session registry, a registry without per-session release, and a registry that throws the same error from snapshot and releaseSession. It differs in two cases: a registry with releaseSession but no snapshot refuses the preview as SessionsUnknown ('could not preview <id> (no snapshot)') while the real call releases, and a registry whose snapshot throws refuses the preview as SessionsUnknown with the snapshot error whatever its releaseSession would do.",
+        "Mirrors the remote residencyReleaseSession mutation (#520). Drops one session binding by id and nothing else: it never drains, revokes leases or stops a workload, so the DF-05 leases of in-flight requests stay held and LeasesActive still fences their stop. An idle binding (refs 0) is dropped; a binding with in-flight requests refuses SessionInFlight unless `force: true`. Other refusals: Unavailable (no session registry), SessionNotFound, SessionsUnknown. Without `managed` it is process-local: it reaches only the session registry installed in this MCP server process. `confirm: true` is required. `dryRun: true` previews the release without `confirm`: it reads the session registry snapshot instead of releasing and never drops the binding. The preview returns the real call's payload plus `dryRun: true` (isError on a refusal) for an idle, in-flight or unknown id, no session registry, a registry without per-session release, and a registry that throws the same error from snapshot and releaseSession. It differs in two cases: a registry with releaseSession but no snapshot refuses the preview as SessionsUnknown ('could not preview <id> (no snapshot)') while the real call releases, and a registry whose snapshot throws refuses the preview as SessionsUnknown with the snapshot error whatever its releaseSession would do. With `managed: true` and `node` the preview or release goes to the authenticated managed agent named by `node` through kubeconfig; a missing, non-agent or unreachable node returns `isError` with reason `ManagedOwnerUnavailable`.",
       inputSchema: {
         sessionId: z
           .string()
@@ -598,12 +649,33 @@ function registerResidencyReleaseSession(server: McpServer): void {
           .default(false)
           .describe("Preview the release without dropping the binding; confirm is not required."),
         confirm: z.boolean().default(false).describe("Must be true to release the binding."),
+        managed: z
+          .boolean()
+          .optional()
+          .describe(
+            "Send the release (or the dryRun preview) to the authenticated managed owner named by node, whose session registry holds the binding, instead of this MCP process.",
+          ),
+        node: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Authenticated managed agent to release on; required with managed: true."),
       },
       annotations: { destructiveHint: true, readOnlyHint: false },
     },
-    async (input) => {
-      const { sessionId, force, dryRun, confirm } = input;
+    async ({ sessionId, force, dryRun, confirm, managed, node }, { signal }) => {
       if (dryRun) {
+        if (managed === true) {
+          const owner = await releaseSessionOnOwner(node, sessionId, force, true, signal);
+          appendAudit({
+            server: SERVER_SLUG,
+            tool: "llamactl.residency.releaseSession",
+            input: { sessionId, force, dryRun: true, managed: true, node },
+            dryRun: true,
+            result: owner.payload,
+          });
+          return ownerReleaseResult(owner);
+        }
         const preview = previewReleaseSession(sessionId, force);
         appendAudit({
           server: SERVER_SLUG,
@@ -624,6 +696,17 @@ function registerResidencyReleaseSession(server: McpServer): void {
             },
           ],
         };
+      }
+      if (managed === true) {
+        const owner = await releaseSessionOnOwner(node, sessionId, force, false, signal);
+        appendAudit({
+          server: SERVER_SLUG,
+          tool: "llamactl.residency.releaseSession",
+          input: { sessionId, force, managed: true, node },
+          dryRun: false,
+          result: owner.payload,
+        });
+        return ownerReleaseResult(owner);
       }
       const caller = router.createCaller({});
       const result = await caller.residencyReleaseSession({ sessionId, force, confirm: true });
