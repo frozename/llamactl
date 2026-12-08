@@ -535,7 +535,13 @@ async function executeReadTool(
     case RESIDENCY_CALIBRATION_KEY_TOOL:
       return await caller.residencyCalibrationKey(residencyCalibrationKeyInput.parse(args));
     case "llamactl.residency.status":
-      return await caller.residencyStatus({ node: requireString(args, "node") });
+      // #284 (DF-11): includeGenerations is forwarded only when it is literally true,
+      // matching the CLI --include-generations flag. The router returns generations only
+      // for a node the serving owner owns, and the read never takes a lease or wakes a model.
+      return await caller.residencyStatus({
+        node: requireString(args, "node"),
+        ...(args["includeGenerations"] === true ? { includeGenerations: true } : {}),
+      });
     case "llamactl.residency.evictIdle":
       // Supplying targets would turn the preview into an eviction.
       return await caller.residencyEvictIdle({ node: requireString(args, "node") });
@@ -790,7 +796,8 @@ async function executeMutationDryRunTool(
       // and inertKnobWarnings lists — see workloadApplyDryRunKnobWarnings.
       // The wet path never carries either field. Part of #519: a wet apply
       // the NodeRun residency policy refused maps to `apply_refused` — see
-      // opsChatResidencyPolicyRefusal.
+      // opsChatResidencyPolicyRefusal, and for the thrown shape of the same
+      // refusal see opsChatThrownResidencyPolicyRefusal.
       const yaml = requireString(args, "yaml");
       if (dryRun) {
         const flag = workloadApplyDryRunFlag(yaml);
@@ -1007,6 +1014,31 @@ const EVICT_RESIDENCY_POLICY_REASONS = new Set([
   "EvictCooldownUnknown",
 ]);
 
+// The thrown shape of the same refusals: `evictRefusalMessage`'s text, which
+// the router throws verbatim instead of returning a status on a wet apply
+// (#519). The why group is greedy so a why carrying its own '; ' clause still
+// leaves the fixed suffix boundary intact.
+const THROWN_EVICT_REFUSAL_RE =
+  /^refusing to evict '[^']*': ([\s\S]*); no eviction, stop, or start was attempted$/;
+
+// Ordered, anchored why patterns for the four residency-policy refusals,
+// mapping a thrown why to the condition reason it was written as
+// (packages/remote/src/workload/apply.ts). Mirrors PR #1489's
+// THROWN_EVICT_WHY_PATTERNS in packages/mcp/src/tools/mutations.ts; keep the
+// regex texts identical so the two surfaces agree.
+const THROWN_EVICT_WHY_PATTERNS: readonly [RegExp, string][] = [
+  [
+    /^it has been ready for \d+s, under the node's minResidencySeconds of \d+; retry in \d+s$/,
+    "EvictMinResidency",
+  ],
+  [/^its residency readiness could not be verified \([\s\S]*\)$/, "EvictMinResidencyUnknown"],
+  [
+    /^the node's last profile switch was \d+s ago, under the node's switchCooldownSeconds of \d+; retry in \d+s$/,
+    "EvictCooldown",
+  ],
+  [/^its node's last profile switch could not be verified \([\s\S]*\)$/, "EvictCooldownUnknown"],
+];
+
 function conditionSuffix(message: unknown): string {
   return typeof message === "string" && message !== "" ? `: ${message}` : "";
 }
@@ -1116,6 +1148,35 @@ export function opsChatResidencyPolicyRefusal(
   return null;
 }
 
+/**
+ * Part of #519: the router's `applyAgentWorkload` (packages/remote/src/router.ts)
+ * throws these residency-policy evict refusals as
+ * `TRPCError(INTERNAL_SERVER_ERROR, result.error)` on a wet apply, for
+ * ModelRun and ModelHost alike, so the returned-status mapping
+ * (opsChatResidencyPolicyRefusal) never sees them. Map a thrown refusal
+ * whose why is one of the four residency-policy whys back to the same
+ * `apply_refused` envelope; any other thrown error keeps its own code.
+ */
+export function opsChatThrownResidencyPolicyRefusal(
+  name: OpsChatToolName,
+  error: unknown,
+): { code: string; message: string } | null {
+  if (name !== "llamactl.workload.apply") return null;
+  if (!(error instanceof Error)) return null;
+  const match = THROWN_EVICT_REFUSAL_RE.exec(error.message);
+  if (match === null) return null;
+  const why = match[1] ?? "";
+  for (const [pattern, reason] of THROWN_EVICT_WHY_PATTERNS) {
+    if (!pattern.test(why)) continue;
+    if (!EVICT_RESIDENCY_POLICY_REASONS.has(reason)) continue;
+    return {
+      code: "apply_refused",
+      message: `workloadApply refused by the residency policy (${reason}): ${error.message}`,
+    };
+  }
+  return null;
+}
+
 function residencyToolRefusal(
   name: OpsChatToolName,
   args: Record<string, unknown>,
@@ -1205,6 +1266,12 @@ async function executeToolCall(
   return await executeReadTool(caller, name, args);
 }
 
+function dispatchErrorEnvelope(err: unknown): { code: string; message: string } {
+  const code = err instanceof Error && "code" in err ? String(err.code) : "dispatch_error";
+  const message = err instanceof Error ? err.message : String(err);
+  return { code, message };
+}
+
 /**
  * Dispatch a single tool call. Wrapping the per-tier switches in their
  * own functions keeps router.ts readable and gives tests a pure entry
@@ -1256,17 +1323,24 @@ export async function dispatchOpsChatTool(
       result,
     };
   } catch (err) {
-    const code = err instanceof Error && "code" in err ? String(err.code) : "dispatch_error";
-    const message = err instanceof Error ? err.message : String(err);
+    const thrown = isKnown(input.name)
+      ? opsChatThrownResidencyPolicyRefusal(input.name, err)
+      : null;
+    if (thrown !== null) {
+      return {
+        ok: false,
+        name: input.name,
+        tier,
+        durationMs: Date.now() - startedAt,
+        error: thrown,
+      };
+    }
     return {
       ok: false,
       name: input.name,
       tier,
       durationMs: Date.now() - startedAt,
-      error: {
-        code,
-        message,
-      },
+      error: dispatchErrorEnvelope(err),
     };
   }
 }
