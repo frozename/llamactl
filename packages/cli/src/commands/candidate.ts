@@ -1,4 +1,10 @@
-import { type bench, candidateTest, type pull } from "@llamactl/core";
+import {
+  type bench,
+  candidateTest,
+  env as envMod,
+  type pull,
+  workloadRuntime,
+} from "@llamactl/core";
 import { omitUndefined } from "@llamactl/core/object";
 
 import {
@@ -21,6 +27,10 @@ Subcommands:
       whose rel's routing stage (catalog stage with qualification pin/applied
       overrides, #518) is experimental ends with 'qualification=experimental';
       a degraded one ends with 'qualification=degraded', as in bench compare.
+      On the local node, when the tested rel's routing stage (catalog stage
+      with qualification pin/applied overrides, #518) is experimental or
+      degraded, a 'qualification=<stage>' line follows 'rel=<rel>' in the
+      summary. --json and --node output are unchanged.
 `;
 
 function forwardStream(e: pull.PullEvent | bench.BenchEvent): void {
@@ -112,15 +122,34 @@ async function runCandidateTestRemote(
   }
 }
 
+/** Part of #518: the routing qualification stage of a rel, as the catalog
+ * stage overlaid by qualification pin/applied overrides. Only the two
+ * display-flagged stages are returned; anything else — including a read
+ * failure — is undefined so the summary never changes on a catalog error. */
+export function candidateSummaryStage(rel: string): "experimental" | "degraded" | undefined {
+  let stages: ReturnType<typeof workloadRuntime.catalogQualificationStages>;
+  try {
+    stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+  } catch {
+    return undefined;
+  }
+  const stage = stages.get(rel);
+  return stage === "experimental" || stage === "degraded" ? stage : undefined;
+}
+
 /**
  * Part of #518: the human-readable `candidate test` summary as a pure string,
  * so the summary print path (including the compare table and its
  * qualification suffix) is testable without capturing stdout.
  */
-export function formatCandidateSummary(result: candidateTest.CandidateTestResult): string {
+export function formatCandidateSummary(
+  result: candidateTest.CandidateTestResult,
+  qualificationStage?: "experimental" | "degraded",
+): string {
   const parts: string[] = [
     [
       `rel=${result.rel}`,
+      ...(qualificationStage !== undefined ? [`qualification=${qualificationStage}`] : []),
       `machine=${result.machine} mode=${result.mode} ctx=${result.ctx} build=${result.build}`,
       `curated_added=${result.curatedAdded ? "yes" : "no"}`,
       `pull_code=${String(result.pull.code)} wasMissing=${String(result.pull.wasMissing)}${result.pull.mmproj ? ` mmproj=${result.pull.mmproj}` : ""}`,
@@ -149,8 +178,11 @@ export function formatCandidateSummary(result: candidateTest.CandidateTestResult
   return parts.join("");
 }
 
-function printCandidateSummary(result: candidateTest.CandidateTestResult): void {
-  process.stdout.write(formatCandidateSummary(result));
+function printCandidateSummary(
+  result: candidateTest.CandidateTestResult,
+  qualificationStage?: "experimental" | "degraded",
+): void {
+  process.stdout.write(formatCandidateSummary(result, qualificationStage));
 }
 
 async function runTest(args: string[]): Promise<number> {
@@ -165,7 +197,8 @@ async function runTest(args: string[]): Promise<number> {
   }
 
   let result: Awaited<ReturnType<typeof candidateTest.candidateTest>>;
-  if (isLocalDispatch()) {
+  const local = isLocalDispatch();
+  if (local) {
     result = await candidateTest.candidateTest({
       repo,
       ...omitUndefined({ file, profile }),
@@ -189,7 +222,7 @@ async function runTest(args: string[]): Promise<number> {
     return 0;
   }
 
-  printCandidateSummary(result);
+  printCandidateSummary(result, local ? candidateSummaryStage(result.rel) : undefined);
   return 0;
 }
 
