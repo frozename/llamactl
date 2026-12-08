@@ -119,7 +119,15 @@ describe("rag pipeline orphan journal tail window", () => {
   });
 
   test("window starting mid-line drops the partial fragment", () => {
-    writeJournal(`${"x".repeat(16)}${runStarted(WINDOW - 1)}\n`);
+    // Whitespace padding keeps the torn fragment (and the lookbehind byte) valid JSON once
+    // trimmed, so only dropping the partial first line keeps the run-started line unread.
+    writeJournal(`${" ".repeat(16)}${runStarted(WINDOW - 1)}\n`);
+    expect(detect()).toEqual([]);
+  });
+
+  test("a tail window with no newline holds no complete line and reports nothing", () => {
+    // The whole window would parse as a run-started line if it were kept.
+    writeJournal(`${" ".repeat(16)}${runStarted(WINDOW)}`);
     expect(detect()).toEqual([]);
   });
 
