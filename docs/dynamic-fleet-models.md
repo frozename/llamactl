@@ -4565,6 +4565,13 @@ Routing semantics: `experimental` is served only on an exact model pin, and
 `degraded` routes are ranked behind healthy routes. The flags are a signal
 only: schedules, firing and exit codes are unchanged.
 
+`bench schedule add` (Part of #518) reads the same `catalogQualificationStages`
+map after the control plane accepts the schedule. When the added `--rel` maps
+to `experimental` or `degraded`, a second stdout line
+`  qualification=experimental` or `  qualification=degraded` follows
+`added <id>`. An unflagged add still prints only `added <id>`, and a refused
+add prints no flag. The schedule input and the exit code are unchanged.
+
 ### Argument refusals for bench schedule add
 
 `llamactl bench schedule add` takes each valued flag as `--flag value` or
@@ -4646,9 +4653,11 @@ refuses as `bench schedule add: schedule with id '<id>' already exists`
 (`addSchedule`, `packages/remote/src/bench/schedule.ts`), and the store is
 unchanged. In every such case nothing is saved.
 
-Success prints `added <id>` on stdout and exits 0. The row is appended
-with `enabled: true`, mode `auto` unless `--mode` is given, and `lastRunAt`
-and `lastError` null.
+Success prints `added <id>` on stdout and exits 0. When the added rel's
+routing stage is experimental or degraded, a second `  qualification=<stage>`
+line follows; see [Qualification flags in bench schedule list and status](#qualification-flags-in-bench-schedule-list-and-status).
+The row is appended with `enabled: true`, mode `auto` unless `--mode` is
+given, and `lastRunAt` and `lastError` null.
 
 A CLI `add` checks `--suite` against `PERF_SUITE_IDS` (`perf-quick`,
 `perf-full`) in `validateSuiteArgs`, after the two `--suite` kind checks
