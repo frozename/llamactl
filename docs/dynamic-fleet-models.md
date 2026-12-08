@@ -1584,6 +1584,17 @@ differs from `bench show`, which reports `Unknown model target` with the target 
 bare `.gguf` name can produce because `resolveTarget` passes a name through verbatim only when
 it ends in `.gguf` and every preset rel contains a `/`;
 `No mmproj sibling found for <rel>; vision bench requires a multimodal projector`;
+`<name> is set in the environment; llama-mtmd-cli would take its model from it
+instead of <rel>, the rel the #517 exclusive residency-group gate checks`, where
+`<name>` is the first of `LLAMA_ARG_MODEL_URL`, `LLAMA_ARG_HF_REPO` and
+`LLAMA_ARG_DOCKER_REPO` set to a non-empty value in the environment
+`llama-mtmd-cli` inherits (llama.cpp reads them when `-mu`, `-hf` and `-dr` are
+missing from argv, and they would replace or re-download the `-m` artifact). The
+value is never echoed, and this refusal writes nothing, not even the reference
+image, and spawns no process. `LLAMA_ARG_MODEL` is not checked because argv `-m`
+overrides it; projector-source variables such as `LLAMA_ARG_MMPROJ_URL` are out
+of scope because they do not change the gated rel; and `bench preset` is not
+affected because `llama-bench` reads no `LLAMA_ARG_*` variables;
 `LOCAL_AI_BENCH_IMAGE=<path>: file not found`; `Bench vision aborted` when the run's abort
 signal has already fired before the spawn, which only the remote `benchVisionRun` path can
 produce because the local path passes `benchVision` no signal; `llama-mtmd-cli failed (code=<n>)` followed by
