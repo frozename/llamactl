@@ -4803,6 +4803,90 @@ rate with a reason. This measures host-wide swap traffic in page bytes.
 The existing pressure thresholds and routing decisions keep their existing
 inputs.
 
+### Arguments, output and refusals of fleet aggregator serve
+
+Part of #522. `llamactl fleet aggregator serve [--once] [--db <path>]` polls
+the fleet snapshot of every peer agent and writes it to the SQLite cluster
+database that the supervisor and workload placement read. The parsing and
+logging live in `runFleetAggregatorServe` in
+`packages/cli/src/commands/fleet.ts`. Only `aggregator` followed by `serve`
+reaches it: `fleet aggregator` alone, or followed by any other word, prints
+`Unknown fleet subcommand: aggregator` and then the fleet usage on stderr,
+and exits 1. The fleet usage lists
+`aggregator serve [--once] [--db <path>]`, but the top-level
+`llamactl --help` text (`packages/cli/src/bin.ts`) does not list it. There
+is no help form: `--help`, `-h`, unknown flags and positionals after `serve`
+are ignored, so `fleet aggregator serve --help` starts serving.
+
+`--once` is matched as an exact token anywhere after `serve`. `--db` takes
+the next token as the path (`parseFlagValue`), even when that token starts
+with `--`, and the first `--db` wins. Only the separate-token form works:
+`--db=<path>` is silently ignored, and so is a `--db` in last position; both
+use the default path. The default is `~/.llamactl/fleet/cluster.db`
+(`defaultAggregatorDbPath` in
+`packages/fleet-supervisor/src/aggregator-db.ts`); it is built from the home
+directory and does not read `DEV_STORAGE`. `openAggregatorDb` creates the
+parent directory and sets a 15 s `busy_timeout`, so a write waits for a
+concurrent reader instead of failing. Each write keeps the newest 200 rows
+per node (`SNAPSHOT_RETENTION_PER_NODE`). The supervisor
+(`packages/cli/src/commands/supervisor.ts`) and workload placement
+(`packages/remote/src/workload/apply.ts`) always open the default path, so
+they never see a database written with another `--db`.
+
+Peers come from `listPeers` (`packages/core/src/config/peers.ts`): the agent
+nodes of the current context's cluster that have an `https:` endpoint,
+leaving out the local node, so the database never holds a row for the
+machine running the aggregator. With no configured cluster the peer list is
+empty and the command still starts, with `peers=0`.
+
+Every line goes to stderr and starts with an ISO-8601 timestamp; nothing is
+written to stdout and there is no JSON form. The first line is
+`<ts> fleet aggregator: serving db=<path> peers=<n> commit=<commit>`, where
+`<commit>` is the commit the running code was loaded from, or `unknown`
+when it cannot be read. This line is printed before the database is opened,
+so it appears even when the open fails. After each write cycle the set of
+stale peers is compared with the previous cycle. A line is printed only
+when the set or a reason changed:
+`<ts> fleet aggregator: all <n> peers fresh`, or
+`<ts> fleet aggregator: stale peers: <node> (<reason>), ...` sorted by node
+id. The first cycle always prints one of the two. A failed fetch gives its
+error as the reason, for example `peer <node> returned <status>` for a reply
+other than 200 or 204, or `peer <node> snapshot timed out after 8000ms`
+after the default 8 s fetch timeout
+(`packages/fleet-supervisor/src/peer-fetch.ts`). A 204 reply gives
+`empty snapshot`, and a peer with no recorded error, such as one whose
+snapshot is older than 90 s, gives `stale`. A row that fails to write prints
+`<ts> fleet aggregator: snapshot write failed for node <node>: <message>`,
+and the other rows are still written.
+
+With `--once` the command polls every peer once, in parallel, writes each
+fetched snapshot, prints the start line and one stale-set line, closes the
+database and exits 0. It exits 0 even when every peer is stale or a write
+failed, so read the stale-set line rather than the exit code.
+
+Without `--once` it runs until it is signalled. `FleetAggregator`
+(`packages/fleet-supervisor/src/aggregator.ts`) polls every peer at start
+and then every 30 s, skipping a peer fetched less than 30 s before. The
+write and the stale-set check run on their own 30 s timer, so the first
+write lands about 30 s after start. A snapshot not refreshed for 90 s is
+reported stale. When a fetch fails, the peer's last good snapshot is kept
+and written again each cycle. `writeSnapshot` keeps its `received_at` when
+the stored JSON is identical, so readers that filter on freshness still drop
+it. SIGINT or SIGTERM stops both timers, closes the database without a final
+write and exits 0.
+
+An error that escapes the command, such as a `--db` path that cannot be
+opened as a database, is not caught: it ends in an uncaught error and a
+non-zero exit after the start line. Under launchd the aggregator runs as
+`com.llamactl.fleet-aggregator`, one of the `CONTROL_PLANE_LABELS` in
+`packages/remote/src/infra/services.ts` that
+`llamactl infra restart-control-plane` restarts.
+
+Coverage: `packages/cli/test/fleet.test.ts`,
+`packages/fleet-supervisor/test/aggregator.test.ts`,
+`packages/fleet-supervisor/test/aggregatorDb.test.ts` and
+`packages/fleet-supervisor/test/peer-fetch-timeout.test.ts`.
+
 ### Arguments, output and refusals of supervisor status
 
 Part of #522. `llamactl supervisor status [flags]` reads the supervisor
