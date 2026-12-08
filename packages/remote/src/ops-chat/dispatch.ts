@@ -25,6 +25,7 @@ import { nodeRunInertKnobWarnings } from "../workload/noderun-schema.js";
 import { listNodeRuns } from "../workload/noderun-store.js";
 import { parseManifestYaml } from "../workload/store.js";
 import { appendOpsChatAudit, hashArguments } from "./audit.js";
+import { compositeDryRunKnobWarnings } from "./composite-knob-warnings.js";
 
 type PresetName = presets.PresetName;
 
@@ -492,8 +493,20 @@ async function runCompositeApply(
     dryRun,
   });
   if (!dryRun || asRecord(result)?.["dryRun"] !== true) return result;
+  const warnings = compositeDryRunKnobWarnings(result);
   const flags = compositeDryRunQualificationStages(result);
-  return flags.length === 0 ? result : { ...result, workloadQualificationStages: flags };
+  if (
+    warnings.knobScopeWarnings === undefined &&
+    warnings.inertKnobWarnings === undefined &&
+    flags.length === 0
+  ) {
+    return result;
+  }
+  return {
+    ...result,
+    ...warnings,
+    ...(flags.length > 0 ? { workloadQualificationStages: flags } : {}),
+  };
 }
 
 function buildBenchHistoryInput(args: Record<string, unknown>): { rel?: string; limit?: number } {
@@ -704,6 +717,31 @@ async function runServerStopDryRun(
   );
 }
 
+/**
+ * Part of #518: mirrors MCP composite.destroy (#1486) and
+ * `llamactl composite destroy --dry-run` (#1477); signal only.
+ */
+async function runCompositeDestroy(
+  caller: Caller,
+  args: Record<string, unknown>,
+  dryRun: boolean,
+): Promise<unknown> {
+  const name = requireString(args, "name");
+  const result = await caller.compositeDestroy({
+    name,
+    dryRun,
+    purgeVolumes: (args["purgeVolumes"] as boolean | undefined) ?? false,
+  });
+  if (!dryRun || asRecord(result)?.["dryRun"] !== true) return result;
+  let flags: ReturnType<typeof compositeDryRunQualificationStages>;
+  try {
+    flags = compositeDryRunQualificationStages({ manifest: await caller.compositeGet({ name }) });
+  } catch {
+    flags = [];
+  }
+  return flags.length === 0 ? result : { ...result, workloadQualificationStages: flags };
+}
+
 async function executeMutationDryRunTool(
   caller: Caller,
   name: MutationDryRunToolName,
@@ -776,7 +814,9 @@ async function executeMutationDryRunTool(
       // so we just forward the flag — no synthesized preview at
       // this layer. Part of #518: the dry-run result is also
       // annotated with workloadQualificationStages — see
-      // compositeDryRunQualificationStages.
+      // compositeDryRunQualificationStages. Part of #519: the dry-run
+      // result also carries knobScopeWarnings / inertKnobWarnings — see
+      // compositeDryRunKnobWarnings.
       return await runCompositeApply(caller, args, dryRun);
     case "llamactl.rag.pipeline.apply": {
       // Apply is idempotent — writing the spec.yaml is safe. Dry
@@ -826,7 +866,8 @@ async function executeMutationDryRunTool(
       // and inertKnobWarnings lists — see workloadApplyDryRunKnobWarnings.
       // The wet path never carries either field. Part of #519: a wet apply
       // the NodeRun residency policy refused maps to `apply_refused` — see
-      // opsChatResidencyPolicyRefusal.
+      // opsChatResidencyPolicyRefusal, and for the thrown shape of the same
+      // refusal see opsChatThrownResidencyPolicyRefusal.
       const yaml = requireString(args, "yaml");
       if (dryRun) {
         const flag = workloadApplyDryRunFlag(yaml);
@@ -971,11 +1012,9 @@ async function executeMutationDestructiveTool(
       // natively — forward the flag. `purgeVolumes` is the
       // operator-initiated opt-in for wiping storage alongside
       // the container; default false so re-apply is data-safe.
-      return await caller.compositeDestroy({
-        name: requireString(args, "name"),
-        dryRun,
-        purgeVolumes: (args["purgeVolumes"] as boolean | undefined) ?? false,
-      });
+      // Part of #518: the dry-run result is also annotated with
+      // workloadQualificationStages — see runCompositeDestroy.
+      return await runCompositeDestroy(caller, args, dryRun);
     case "llamactl.rag.pipeline.remove": {
       const payload = { name: requireString(args, "name") };
       return await dryRunOr(
@@ -1042,6 +1081,31 @@ const EVICT_RESIDENCY_POLICY_REASONS = new Set([
   "EvictCooldown",
   "EvictCooldownUnknown",
 ]);
+
+// The thrown shape of the same refusals: `evictRefusalMessage`'s text, which
+// the router throws verbatim instead of returning a status on a wet apply
+// (#519). The why group is greedy so a why carrying its own '; ' clause still
+// leaves the fixed suffix boundary intact.
+const THROWN_EVICT_REFUSAL_RE =
+  /^refusing to evict '[^']*': ([\s\S]*); no eviction, stop, or start was attempted$/;
+
+// Ordered, anchored why patterns for the four residency-policy refusals,
+// mapping a thrown why to the condition reason it was written as
+// (packages/remote/src/workload/apply.ts). Mirrors PR #1489's
+// THROWN_EVICT_WHY_PATTERNS in packages/mcp/src/tools/mutations.ts; keep the
+// regex texts identical so the two surfaces agree.
+const THROWN_EVICT_WHY_PATTERNS: readonly [RegExp, string][] = [
+  [
+    /^it has been ready for \d+s, under the node's minResidencySeconds of \d+; retry in \d+s$/,
+    "EvictMinResidency",
+  ],
+  [/^its residency readiness could not be verified \([\s\S]*\)$/, "EvictMinResidencyUnknown"],
+  [
+    /^the node's last profile switch was \d+s ago, under the node's switchCooldownSeconds of \d+; retry in \d+s$/,
+    "EvictCooldown",
+  ],
+  [/^its node's last profile switch could not be verified \([\s\S]*\)$/, "EvictCooldownUnknown"],
+];
 
 function conditionSuffix(message: unknown): string {
   return typeof message === "string" && message !== "" ? `: ${message}` : "";
@@ -1152,6 +1216,35 @@ export function opsChatResidencyPolicyRefusal(
   return null;
 }
 
+/**
+ * Part of #519: the router's `applyAgentWorkload` (packages/remote/src/router.ts)
+ * throws these residency-policy evict refusals as
+ * `TRPCError(INTERNAL_SERVER_ERROR, result.error)` on a wet apply, for
+ * ModelRun and ModelHost alike, so the returned-status mapping
+ * (opsChatResidencyPolicyRefusal) never sees them. Map a thrown refusal
+ * whose why is one of the four residency-policy whys back to the same
+ * `apply_refused` envelope; any other thrown error keeps its own code.
+ */
+export function opsChatThrownResidencyPolicyRefusal(
+  name: OpsChatToolName,
+  error: unknown,
+): { code: string; message: string } | null {
+  if (name !== "llamactl.workload.apply") return null;
+  if (!(error instanceof Error)) return null;
+  const match = THROWN_EVICT_REFUSAL_RE.exec(error.message);
+  if (match === null) return null;
+  const why = match[1] ?? "";
+  for (const [pattern, reason] of THROWN_EVICT_WHY_PATTERNS) {
+    if (!pattern.test(why)) continue;
+    if (!EVICT_RESIDENCY_POLICY_REASONS.has(reason)) continue;
+    return {
+      code: "apply_refused",
+      message: `workloadApply refused by the residency policy (${reason}): ${error.message}`,
+    };
+  }
+  return null;
+}
+
 function residencyToolRefusal(
   name: OpsChatToolName,
   args: Record<string, unknown>,
@@ -1241,6 +1334,12 @@ async function executeToolCall(
   return await executeReadTool(caller, name, args);
 }
 
+function dispatchErrorEnvelope(err: unknown): { code: string; message: string } {
+  const code = err instanceof Error && "code" in err ? String(err.code) : "dispatch_error";
+  const message = err instanceof Error ? err.message : String(err);
+  return { code, message };
+}
+
 /**
  * Dispatch a single tool call. Wrapping the per-tier switches in their
  * own functions keeps router.ts readable and gives tests a pure entry
@@ -1292,17 +1391,24 @@ export async function dispatchOpsChatTool(
       result,
     };
   } catch (err) {
-    const code = err instanceof Error && "code" in err ? String(err.code) : "dispatch_error";
-    const message = err instanceof Error ? err.message : String(err);
+    const thrown = isKnown(input.name)
+      ? opsChatThrownResidencyPolicyRefusal(input.name, err)
+      : null;
+    if (thrown !== null) {
+      return {
+        ok: false,
+        name: input.name,
+        tier,
+        durationMs: Date.now() - startedAt,
+        error: thrown,
+      };
+    }
     return {
       ok: false,
       name: input.name,
       tier,
       durationMs: Date.now() - startedAt,
-      error: {
-        code,
-        message,
-      },
+      error: dispatchErrorEnvelope(err),
     };
   }
 }
