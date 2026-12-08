@@ -43,6 +43,7 @@ import {
   removeModelHostState,
   writeModelHostStarting,
   writeModelHostState,
+  writeModelHostStateSidecar,
 } from "@llamactl/core/engines/state";
 import { resolveEnv } from "@llamactl/core/env";
 import {
@@ -90,7 +91,6 @@ import {
   mkdirSync,
   openSync,
   realpathSync,
-  writeFileSync,
 } from "../safe-fs.js";
 import {
   externalManagerOf,
@@ -991,7 +991,7 @@ async function adoptUnchangedHost(
   // Only rewrite the sidecar when an out-of-hash field actually changed, so a
   // same-spec adopt leaves the state file byte-for-byte untouched.
   if (JSON.stringify(refreshed) !== JSON.stringify(priorState)) {
-    writeFileSync(modelhostStateFile(resolved, opts.key), JSON.stringify(refreshed, null, 2));
+    writeModelHostStateSidecar(refreshed, opts.key, resolved);
   }
   return { ok: true, pid: priorState.pid, adopted: true };
 }
