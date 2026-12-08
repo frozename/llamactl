@@ -72,6 +72,20 @@ reads its own cgroup's memory.events each pass; when oom_kill
 rises and a local ModelHost engine is found dead, it logs the OOM kill
 and records an OOMKilled condition (see 'llamactl describe workload').
 
+Each pass also reconciles every NodeRun manifest and prints a
+'noderun/<name> on <node>: <phase>' line for it on stdout. Each knob warning
+on that NodeRun follows as a 'noderun/<name> on <node>: warning: <text>' line:
+spec.budget or spec.residency on a NodeRun whose metadata.name differs from
+spec.node, or a spec.budget.memoryGiB that makes
+spec.residency.safetyMarginRatio inert. A NodeRun file shadowed by another
+file with the same metadata.name, or one that fails NodeRun validation, gets a
+'noderun file <file>: warning: <text>' line. These warnings are advisory: they
+never refuse anything and, unlike reconcile errors, repeat on every pass while
+their cause remains.
+
+A workload kept down by the llamactl.io/idle-evicted-at hold logs its action
+with the hold time and 'run llamactl residency release-idle <name> to resume'.
+
 Usage: llamactl controller handover --to=<central> --node=<name>
                                   [--timeout=<s>] [--dry-run] [--controller-unit=<name>]
 

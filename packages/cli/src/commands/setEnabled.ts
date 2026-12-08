@@ -17,6 +17,7 @@ import {
   admissionRefusalReason,
   applyOneModelHost,
 } from "@llamactl/remote/workload/apply";
+import { ModelHostManifestSchema } from "@llamactl/remote/workload/modelhost-schema";
 import { loadModelHostByName, saveModelHost } from "@llamactl/remote/workload/modelhost-store";
 
 import {
@@ -182,6 +183,20 @@ async function applyModelHostManifest(
   const getClient = deps.getNodeClientByName ?? getNodeClientByName;
   const save = deps.saveModelHost ?? saveModelHost;
   if (!manifest.spec.enabled) save(manifest);
+  // #557: a disabled manifest is exempt from enabled-only schema rules (the
+  // libosmos --budget vs memory-charge check), and applyOneModelHost's
+  // admission never re-parses the schema. Validate the enabled manifest the
+  // way saveModelHost will before anything starts, so an invalid enable is
+  // refused with no apply and the on-disk manifest left untouched.
+  if (manifest.spec.enabled) {
+    const { status: _status, ...desired } = manifest as ModelHostManifest & { status?: unknown };
+    const parsed = ModelHostManifestSchema.safeParse(desired);
+    if (!parsed.success) {
+      return {
+        error: `invalid manifest: ${parsed.error.issues.map((issue) => issue.message).join("; ")}`,
+      };
+    }
+  }
   const outcome = await (deps.applyOneModelHost ?? applyOneModelHost)(
     manifest,
     (n) => getClient(n),
