@@ -33,7 +33,11 @@ Subcommands:
   list
       List every persisted composite with its phase and component count.
   get <name>
-      Print the stored manifest for <name> as YAML.
+      Print the stored manifest for <name> as YAML. For each workload whose
+      rel's routing stage (catalog stage plus qualification pin/applied
+      overrides, #518) is experimental or degraded, a
+      'qualification: workload/<node> is <stage> (...)' note is written to
+      stderr and stdout stays the plain manifest.
   status <name>
       Stream CompositeApplyEvents from the last known / in-flight apply.
 `;
@@ -501,6 +505,33 @@ async function runList(args: string[]): Promise<number> {
 
 // ---- get -----------------------------------------------------------
 
+/** Part of #518: consumer-only qualification notes on stderr, mirroring MCP
+ * composite.get, so stdout stays the plain manifest and still pipes into
+ * `composite apply -f`. */
+function writeGetQualificationNotes(manifest: unknown): void {
+  const workloads = (
+    manifest as {
+      spec?: { workloads?: readonly { node: string; target: { kind: string; value: string } }[] };
+    }
+  ).spec?.workloads;
+  if (workloads === undefined) return;
+  let stages: ReadonlyMap<string, "experimental" | "degraded">;
+  try {
+    stages = compositeWorkloadStages(workloads);
+  } catch {
+    // A catalog or overrides read failure writes nothing and never changes
+    // the exit code or stdout.
+    stages = new Map();
+  }
+  for (const [node, stage] of stages) {
+    const detail =
+      stage === "experimental"
+        ? "served only on an exact model pin"
+        : "served but ranked behind healthy routes";
+    process.stderr.write(`qualification: workload/${node} is ${stage} (${detail})\n`);
+  }
+}
+
 async function runGet(args: string[]): Promise<number> {
   let name = "";
   for (const arg of args) {
@@ -536,6 +567,7 @@ async function runGet(args: string[]): Promise<number> {
     return 1;
   }
   process.stdout.write(stringifyYaml(manifest));
+  writeGetQualificationNotes(manifest);
   return 0;
 }
 

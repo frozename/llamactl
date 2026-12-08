@@ -31,6 +31,7 @@ import {
   residencyUnavailableNotice,
   workloadCardKey,
   workloadEngineModeOf,
+  workloadLeaseActivityOf,
   workloadLocation,
   workloadManagedClaimOf,
   workloadResidencyOf,
@@ -100,6 +101,7 @@ function ConsoleWorkloadRowCard({
   const engineState = native?.servingState ?? native?.modelState;
   const managedClaim = workloadManagedClaimOf(residency, row.name);
   const engineMode = workloadEngineModeOf(residency, row.name);
+  const leaseActivity = workloadLeaseActivityOf(residency, row.name);
   return (
     <div data-testid={`console-workload-row-${row.name}`} style={{ display: "grid", gap: 4 }}>
       <div className="console-list-row">
@@ -132,6 +134,7 @@ function ConsoleWorkloadRowCard({
       </div>
       <div className="console-caption" data-testid="console-workload-residency">
         {`Residency: ${workloadResidencyOf(residency, row.name)}`}
+        {leaseActivity === null ? null : ` · ${leaseActivity}`}
         {managedClaim === null ? null : ` · ${managedClaim}`}
         {engineMode === null ? null : ` · ${engineMode}`}
         {engineState === undefined ? null : ` · Engine inventory ${engineState}`}
