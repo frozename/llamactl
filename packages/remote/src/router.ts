@@ -1064,6 +1064,7 @@ function residencyPlanFor(
     store: readResidencyStoreSnapshot(defaultResidencyStorePath()),
     residency: node?.spec.residency ?? null,
     nodeRuns,
+    invalidNodeRuns: nodeRunStoreMod.listInvalidNodeRuns(workloadsDir),
   });
   return {
     plan,
