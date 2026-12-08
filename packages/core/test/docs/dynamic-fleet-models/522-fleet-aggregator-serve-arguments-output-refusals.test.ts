@@ -54,7 +54,8 @@ const D2_SENTENCES = [
 const D3_SENTENCES = [
   "`listPeers`",
   "`https:` endpoint",
-  "leaving out the local node",
+  "The command calls `listPeers` with no current node name, so it drops only the node named `local` and any node whose endpoint is `inproc://local`.",
+  "An agent node with any other name and an `https:` endpoint is polled and gets rows in the database, including the machine running the aggregator when its own node is configured that way.",
   "`peers=0`",
 ];
 
@@ -177,8 +178,26 @@ describe("#522 fleet aggregator serve arguments, output and refusals", () => {
       ".filter((node) => isAgentNode(node))",
       ".filter((node) => isHttpsEndpoint(node.endpoint))",
       "node.endpoint !== LOCAL_NODE_ENDPOINT,",
+      "node.name !== LOCAL_NODE_NAME &&",
+      "const localNodeName = opts?.currentNodeName ?? LOCAL_NODE_NAME;",
     ]) {
       expect(peersSrc, needle).toContain(needle);
+    }
+    for (const needle of [
+      "const readPeers = deps.readPeers ?? listPeers;",
+      "return await runFleetAggregatorServe(rest, fullDeps.readPeers, fullDeps.readCommit);",
+    ]) {
+      expect(readOrEmpty(join(REPO, "packages/cli/src/commands/fleet.ts")), needle).toContain(
+        needle,
+      );
+    }
+    for (const needle of [
+      'export const LOCAL_NODE_NAME = "local";',
+      'export const LOCAL_NODE_ENDPOINT = "inproc://local";',
+    ]) {
+      expect(readOrEmpty(join(REPO, "packages/core/src/config/schema.ts")), needle).toContain(
+        needle,
+      );
     }
     const binSrc = readOrEmpty(join(REPO, "packages/cli/src/bin.ts"));
     expect(binSrc, "llamactl fleet snapshot [--all]").toContain("llamactl fleet snapshot [--all]");
@@ -224,6 +243,8 @@ describe("#522 fleet aggregator serve arguments, output and refusals", () => {
     for (const phrase of D3_SENTENCES) {
       expect(S, phrase.slice(0, 100)).toContain(phrase);
     }
+    expect(S, "no never-holds-a-row claim").not.toContain("never holds a row");
+    expect(S, "no leaving-out-the-local-node claim").not.toContain("leaving out the local node");
   });
 
   test("D4: the text output is documented", () => {

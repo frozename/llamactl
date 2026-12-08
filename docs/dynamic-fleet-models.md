@@ -4834,10 +4834,13 @@ per node (`SNAPSHOT_RETENTION_PER_NODE`). The supervisor
 they never see a database written with another `--db`.
 
 Peers come from `listPeers` (`packages/core/src/config/peers.ts`): the agent
-nodes of the current context's cluster that have an `https:` endpoint,
-leaving out the local node, so the database never holds a row for the
-machine running the aggregator. With no configured cluster the peer list is
-empty and the command still starts, with `peers=0`.
+nodes of the current context's cluster that have an `https:` endpoint. The
+command calls `listPeers` with no current node name, so it drops only the node
+named `local` and any node whose endpoint is `inproc://local`. An agent node
+with any other name and an `https:` endpoint is polled and gets rows in the
+database, including the machine running the aggregator when its own node is
+configured that way. With no configured cluster the peer list is empty and the
+command still starts, with `peers=0`.
 
 Every line goes to stderr and starts with an ISO-8601 timestamp; nothing is
 written to stdout and there is no JSON form. The first line is
