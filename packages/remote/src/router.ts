@@ -168,6 +168,7 @@ import {
   type IdleEvictResult,
   type IdleEvictRow,
   type IdleEvictStopResult,
+  invalidNodeRunWarnings,
   mergeResidencyLeaseAudit,
   nodeRunKnobScopeWarnings,
   type ResidencyPlan,
@@ -3716,6 +3717,11 @@ export const router = t.router({
     );
     // Part of #519: advisory only.
     const knobScopeWarnings = nodeRunKnobScopeWarnings(input.node, nodeRuns);
+    // Part of #519: advisory only.
+    const invalidWarnings = invalidNodeRunWarnings(
+      input.node,
+      nodeRunStoreMod.listInvalidNodeRuns(),
+    );
     // Part of #519: advisory only — an explicit spec.budget.memoryGiB makes
     // safetyMarginRatio inert; nothing is refused and the budget is unchanged.
     const inertKnobWarnings = node !== undefined ? nodeRunInertKnobWarnings(node) : [];
@@ -3730,6 +3736,7 @@ export const router = t.router({
         defaulted: ratioKnob?.defaulted ?? true,
       },
       ...(knobScopeWarnings.length > 0 ? { knobScopeWarnings } : {}),
+      ...(invalidWarnings.length > 0 ? { invalidNodeRunWarnings: invalidWarnings } : {}),
       ...(inertKnobWarnings.length > 0 ? { inertKnobWarnings } : {}),
       reserved,
       workloads,
