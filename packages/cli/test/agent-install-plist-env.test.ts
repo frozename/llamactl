@@ -15,7 +15,7 @@ describe("buildPlistEnv", () => {
     };
     const overrides: Record<string, string> = {};
     const env = buildPlistEnv(processEnv, overrides);
-    expect(env).toEqual({
+    expect(env).toStrictEqual({
       PATH: "/opt/bin:/usr/bin",
       DEV_STORAGE: "/srv/dev",
       HF_HOME: "/srv/hf",
@@ -32,7 +32,7 @@ describe("buildPlistEnv", () => {
     };
     const overrides: Record<string, string> = {};
     const env = buildPlistEnv(processEnv, overrides);
-    expect(env).toEqual({
+    expect(env).toStrictEqual({
       PATH: "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin",
       DEV_STORAGE: "/srv/dev",
     });
@@ -48,7 +48,7 @@ describe("buildPlistEnv", () => {
     };
     const overrides: Record<string, string> = {};
     const env = buildPlistEnv(processEnv, overrides);
-    expect(env).toEqual({
+    expect(env).toStrictEqual({
       PATH: "/usr/bin",
       HF_HOME: "/srv/hf",
     });
@@ -68,7 +68,7 @@ describe("buildPlistEnv", () => {
       EXTRA_KEY: "override-only",
     };
     const env = buildPlistEnv(processEnv, overrides);
-    expect(env).toEqual({
+    expect(env).toStrictEqual({
       PATH: "/override/bin:/usr/bin",
       DEV_STORAGE: "/override/dev",
       HF_HOME: "/srv/hf",
@@ -84,7 +84,7 @@ describe("buildPlistEnv", () => {
       DEV_STORAGE: "/override/dev",
     };
     const env = buildPlistEnv(processEnv, overrides);
-    expect(env).toEqual({
+    expect(env).toStrictEqual({
       PATH: "/usr/bin",
       DEV_STORAGE: "/override/dev",
     });
@@ -124,11 +124,11 @@ describe("buildPlistEnv", () => {
     const first: NodeJS.ProcessEnv = { PATH: "/a/bin", DEV_STORAGE: "/first" };
     const second: NodeJS.ProcessEnv = { PATH: "/b/bin", DEV_STORAGE: "/second" };
     const noOverrides: Record<string, string> = {};
-    expect(buildPlistEnv(first, noOverrides)).toEqual({
+    expect(buildPlistEnv(first, noOverrides)).toStrictEqual({
       PATH: "/a/bin",
       DEV_STORAGE: "/first",
     });
-    expect(buildPlistEnv(second, noOverrides)).toEqual({
+    expect(buildPlistEnv(second, noOverrides)).toStrictEqual({
       PATH: "/b/bin",
       DEV_STORAGE: "/second",
     });
@@ -144,7 +144,7 @@ describe("buildPlistEnv", () => {
       HF_HOME: "/override/hf",
     });
     const env = buildPlistEnv(processEnv, overrides);
-    expect(env).toEqual({
+    expect(env).toStrictEqual({
       PATH: "/usr/bin",
       DEV_STORAGE: "/srv/dev",
       HF_HOME: "/override/hf",
