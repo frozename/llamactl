@@ -284,6 +284,13 @@ refuses when `systemctl --user show-environment` fails, recommending
 `EnvironmentFile=` paths it expands `%h`, `%u`, `%U`, `%t`, `%i`/`%I` and `%%`,
 and refuses a path with any other specifier or one it cannot resolve, such as
 `%t` without `XDG_RUNTIME_DIR`.
+When those checks pass, a `--kill-mode=mixed` install warns, without refusing,
+unless the `LLAMACTL_ENGINE_SCOPE` value they resolve is exactly `require`:
+with scopes merely on, an engine whose scope cannot be set up still falls back
+to a direct spawn inside the agent cgroup, where the unit's next stop,
+restart or crash kills it. Pass `--env=LLAMACTL_ENGINE_SCOPE=require` to
+refuse such a launch instead. Under `--dry-run` the warning considers only
+`--env` and `--env-file`.
 It checks the cgroup again right before it writes the unit, and
 refuses when a unit that was loaded at the first check can no longer be read
 from systemd. On hosts set up with the install script, use
