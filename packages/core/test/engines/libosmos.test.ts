@@ -45,6 +45,8 @@ mkdirSync(dirname(join(modelsDir, REL)), { recursive: true });
 writeFileSync(join(modelsDir, REL), "");
 mkdirSync(join(modelsDir, "dspark"), { recursive: true });
 mkdirSync(join(modelsDir, "dspark", "drafter.gguf"), { recursive: true });
+writeFileSync(join(modelsDir, "dspark", "drafter.gguf", "dspark.json"), "");
+writeFileSync(join(modelsDir, "dspark", "drafter.gguf", "dspark.bin"), "");
 mkdirSync(join(modelsDir, "picks"), { recursive: true });
 writeFileSync(join(modelsDir, "picks", "picks.bin"), "");
 
@@ -254,6 +256,8 @@ describe("libosmos engine adapter", () => {
 
     const absDraft = join(dir, "abs-drafter.gguf");
     mkdirSync(absDraft, { recursive: true });
+    writeFileSync(join(absDraft, "dspark.json"), "");
+    writeFileSync(join(absDraft, "dspark.bin"), "");
     await prep(
       {
         ...spec,
