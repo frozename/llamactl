@@ -969,6 +969,79 @@ The exclusive-group refusal above is item 4 of the enforcement list, and the
 worker records its own lifecycle row as described just above in the residency
 lifecycle states.
 
+### Arguments, output and refusals of fleet snapshot and fleet status
+
+Part of #522. The operator forms are `llamactl fleet snapshot [--all]` and
+`llamactl fleet status`; the parsing and output described here live in
+`packages/cli/src/commands/fleet.ts`. Bare `llamactl fleet` prints the usage on
+stdout and exits 1. `-h` or `--help` as the subcommand prints the usage on
+stdout and exits 0. There is no per-subcommand help: `fleet snapshot --help`
+and `fleet status --help` ignore the flag and run. `help` is not special: it,
+like any other unknown subcommand, prints `Unknown fleet subcommand:
+<subcommand>` and then the usage on stderr, and exits 1; `aggregator` without
+`serve` gets the same refusal. The journal-tail and aggregator serve
+subcommands are not covered here.
+
+A bare `snapshot` reads the latest entry from the local supervisor journal
+through `readLatestFleetSnapshotFromJournal` (`packages/fleet-supervisor/src/snapshot-reader.ts`)
+at `defaultFleetJournalPath` (`packages/fleet-supervisor/src/journal.ts`).
+The journal is `$DEV_STORAGE/fleet-supervisor/journal.jsonl`, or
+`~/.llamactl/fleet-supervisor/journal.jsonl` when DEV_STORAGE is unset; the
+fallback applies only when DEV_STORAGE is unset, so an empty DEV_STORAGE reads
+`/fleet-supervisor/journal.jsonl`. No flag selects another journal. Only
+`fleet-snapshot` entries with a string `ts` count, and the entry with the
+greatest `ts` wins with no filter on its `node` field; malformed lines are
+skipped. The command
+prints that entry as one compact JSON line on stdout and exits 0. A missing
+journal, or a journal with no such entry, prints
+`fleet snapshot: no local fleet-snapshot entry found` on stderr and exits 1.
+`--all` is detected anywhere in the arguments; other arguments are ignored.
+
+`--all` and `status` build the same rows. The local row is named by the
+snapshot's own `node` field; when there is no local snapshot it is silently
+left out. Peer rows come from `listPeers` (`packages/core/src/config/peers.ts`),
+called with no arguments, so the global `--context` and `--cluster-config`
+flags are ignored and the peers are the current context's cluster nodes that
+pass all three filters: the kind is `agent` (the default when kind is unset),
+the endpoint is an https URL, and the node is not the local node — it is not
+named `local` and its endpoint is not `inproc://local`. A node with an http
+endpoint, a non-agent kind, or the local name or endpoint therefore gets no
+row, and the command says nothing about it. A context with no configured
+cluster yields no peers. Each peer row is named by the peer's cluster node
+name.
+
+Peers are fetched by `createPeerFetch` (`packages/fleet-supervisor/src/peer-fetch.ts`)
+with an 8 s timeout. Directly fetched peers get a GET `/v1/fleet/snapshot` on
+the node endpoint. A 204 reply leaves that peer out; any other non-200 status
+throws `peer <id> returned <status>`. A timeout throws
+`peer <id> snapshot timed out after 8000ms`, and body-cap and
+certificate-pinning errors throw too. Peers with tunnelPreferred set go
+through the central tunnel relay (`callViaTunnelRelay`,
+`packages/core/src/tunnel-relay.ts`), calling the agent procedure `fleetSnapshot`
+rather than the HTTP path; a null result leaves that peer out. Their failures
+carry the relay's own errors, not the direct-fetch ones: a timeout is
+`tunnel-relay timed out after 8000ms`, and a relay HTTP error is
+`tunnel-relay <status>: <text>`. Peers are fetched together, so one failing
+peer fails the whole command: no rows print and the CLI exits non-zero with
+that error. Rows are sorted by node name, and `workloads` is the number of
+workloads in the snapshot.
+
+Pressure comes from `DEFAULT_PRESSURE_THRESHOLDS` in
+`packages/fleet-supervisor/src/loop.ts`: `HIGH` when free_mb is below 512 or
+compressor_mb is above 2048, and `NORMAL` otherwise. The comparisons are
+strict, so exactly 512 MB free or exactly 2048 MB of compressor reads `NORMAL`
+here; the supervisor loop's own pressure breach uses inclusive bounds. This
+readout never changes supervisor decisions.
+
+`snapshot --all` prints the header
+`node | free_mb | compressor_mb | workloads | pressure` and then one
+`<node> | <free_mb> | <compressor_mb> | <workloads> | <pressure>` line per
+row. `status` prints no header, one
+`<node>: free_mb=<free_mb> compressor_mb=<compressor_mb> workloads=<workloads> pressure=<pressure>`
+line per row, and ignores every argument. Both exit 0 even with no rows:
+`--all` then prints only the header and `status` prints nothing. Neither has a
+`--json` form. Coverage: `packages/cli/test/fleet.test.ts`.
+
 ## Qualification and promotion
 
 The five qualification stages: `experimental`, `candidate`,
