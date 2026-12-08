@@ -10,6 +10,7 @@ import {
   noderunStore,
   opsChatStopRefusal,
   router,
+  workloadReconciler,
   workloadStore,
 } from "@llamactl/remote";
 import { appendAudit, toTextContent } from "@novaproto/mcp-shared";
@@ -225,41 +226,20 @@ const EVICT_RESIDENCY_POLICY_REASONS = new Set([
 // them on a wet apply — evictRefusalMessage renders the why into
 // `refusing to evict '<target>': <why>; no eviction, stop, or start was
 // attempted`, and applyAgentWorkload turns that into a TRPCError whose
-// .message carries the whole refusal text. The why group is greedy so an inner
-// `; ` (the unknown-readiness texts contain one) survives.
-const THROWN_EVICT_REFUSAL_RE =
-  /^refusing to evict '[^']*': ([\s\S]*); no eviction, stop, or start was attempted$/;
-const THROWN_EVICT_WHY_PATTERNS: readonly [RegExp, string][] = [
-  [
-    /^it has been ready for \d+s, under the node's minResidencySeconds of \d+; retry in \d+s$/,
-    "EvictMinResidency",
-  ],
-  [/^its residency readiness could not be verified \([\s\S]*\)$/, "EvictMinResidencyUnknown"],
-  [
-    /^the node's last profile switch was \d+s ago, under the node's switchCooldownSeconds of \d+; retry in \d+s$/,
-    "EvictCooldown",
-  ],
-  [/^its node's last profile switch could not be verified \([\s\S]*\)$/, "EvictCooldownUnknown"],
-];
-
+// .message carries the whole refusal text. The text is parsed by the remote
+// reconciler's residencyPolicyReasonFromEvictRefusal, the single definition
+// of the refusal and why patterns.
 export function workloadApplyThrownResidencyRefusal(
   error: unknown,
 ): { reason: string; message: string } | null {
   if (!(error instanceof Error)) return null;
   const message: string = error.message;
-  const match = THROWN_EVICT_REFUSAL_RE.exec(message);
-  if (match === null) return null;
-  const why = match[1];
-  if (why === undefined) return null;
-  for (const [pattern, reason] of THROWN_EVICT_WHY_PATTERNS) {
-    if (!pattern.test(why)) continue;
-    if (!EVICT_RESIDENCY_POLICY_REASONS.has(reason)) continue;
-    return {
-      reason,
-      message: `workloadApply refused by the residency policy (${reason}): ${message}`,
-    };
-  }
-  return null;
+  const reason = workloadReconciler.residencyPolicyReasonFromEvictRefusal(message);
+  if (reason === undefined || !EVICT_RESIDENCY_POLICY_REASONS.has(reason)) return null;
+  return {
+    reason,
+    message: `workloadApply refused by the residency policy (${reason}): ${message}`,
+  };
 }
 
 // Best-effort metadata.name for the audit row of a thrown refusal: the apply

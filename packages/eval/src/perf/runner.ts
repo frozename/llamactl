@@ -621,11 +621,12 @@ async function readPeakGtt(
   try {
     const obs = await gtt();
     // GTT is a shared device counter: recorded as-is, never added to RSS.
+    // Like peak RSS and I/O, GTT must be a whole safe byte count (#521).
     if (
       obs !== null &&
       obs.status === "ok" &&
       obs.usedBytes !== null &&
-      Number.isFinite(obs.usedBytes) &&
+      Number.isSafeInteger(obs.usedBytes) &&
       obs.usedBytes >= 0
     ) {
       return okMetric(obs.usedBytes);

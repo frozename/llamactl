@@ -302,7 +302,9 @@ describe("libosmos engine adapter", () => {
       "--port",
       "8084",
     ]);
-    expect(boot.envOverrides ?? {}).toEqual({});
+    expect(boot.envOverrides).toEqual({
+      OSMOS_SLOT_DIR: join(runtimeDir, "workloads", "libosmos-ds41", ".osmos", "slots"),
+    });
   });
 
   test("probeReady gates on /health and maps osmos- ids to .gguf aliases", async () => {
