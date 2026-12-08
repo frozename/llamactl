@@ -508,6 +508,34 @@ function writeNodeRunKnobApplyWarnings(node: string): void {
   }
 }
 
+// Part of #519: the residency-policy eviction reasons applyOne stamps onto a
+// refused apply. Mirrors the MCP and Ops Chat apply_refused mapping so every
+// surface names the same reasons.
+const APPLY_RESIDENCY_POLICY_EVICT_REASONS: ReadonlySet<string> = new Set([
+  "EvictMinResidency",
+  "EvictMinResidencyUnknown",
+  "EvictCooldown",
+  "EvictCooldownUnknown",
+]);
+
+// Part of #519: scans the result's conditions in order and returns the first
+// residency-policy eviction reason. Covers Applied/"False" when the server
+// did not match, and EvictRefused/"False" when the running server already
+// matched — evictRefusalResult in packages/remote/src/workload/apply.ts
+// writes both.
+function residencyPolicyEvictRefusalReason(result: workloadApply.ApplyResult): string | undefined {
+  for (const condition of result.statusSection.conditions) {
+    if (condition.status !== "False") continue;
+    if (
+      condition.reason !== undefined &&
+      APPLY_RESIDENCY_POLICY_EVICT_REASONS.has(condition.reason)
+    ) {
+      return condition.reason;
+    }
+  }
+  return undefined;
+}
+
 async function applyModelRunFromRaw(
   raw: string,
   json: boolean,
@@ -564,6 +592,10 @@ async function applyModelRunFromRaw(
     const reason = workloadApply.admissionRefusalReason(result);
     if (reason !== undefined) {
       process.stderr.write(`apply: admission refused: ${reason}\n`);
+    }
+    const policyReason = residencyPolicyEvictRefusalReason(result);
+    if (policyReason !== undefined) {
+      process.stderr.write(`apply: residency policy refused: ${policyReason}\n`);
     }
     return 1;
   }
