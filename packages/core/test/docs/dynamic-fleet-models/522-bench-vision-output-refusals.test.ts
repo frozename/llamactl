@@ -187,6 +187,8 @@ describe("#522 bench vision output and refusals", () => {
       "`Saved vision bench record for <rel>`",
       "`machine=<machine> rel=<rel> ctx=<ctx> build=<build>`",
       "`load_ms=<load_ms> image_encode_ms=<image_encode_ms> prompt_tps=<prompt_tps> gen_tps=<gen_tps>`",
+      "a fourth line `qualification=<stage>`",
+      "`qualificationStage`",
       '`{"error": ...}` prints on stdout under `--json`',
       "JSON keys `mmproj` and `image`",
       "`mmproj`",
@@ -206,6 +208,7 @@ describe("#522 bench vision output and refusals", () => {
     expect(report).toContain(
       "`load_ms=${result.load_ms} image_encode_ms=${result.image_encode_ms} prompt_tps=${result.prompt_tps} gen_tps=${result.gen_tps}\\n`",
     );
+    expect(report).toContain("qualification=${");
     expect(report).toContain("JSON.stringify({ error: result.error }, null, 2)");
     expect(report).toContain("process.stderr.write(`${result.error}\\n`);");
   });

@@ -101,37 +101,48 @@ export function normaliseAcceptance(payload: unknown): MetricValue {
   // unavailable. ASSUMPTION: an engine-reported ratio above 1 is impossible
   // and is recorded as unavailable, never clamped to 1. A partial or
   // malformed source is skipped for later sources; when none yields a ratio,
-  // the first such problem is the reason. A later source that reports zero
-  // drafted tokens or a ratio above 1 still returns at once.
-  const sources: readonly (readonly [number | null, number | null])[] = [
-    [finiteNumber(timings?.["draft_n"]), finiteNumber(timings?.["draft_n_accepted"])],
-    [finiteNumber(usage?.["draft_tokens"]), finiteNumber(usage?.["draft_tokens_accepted"])],
-    [finiteNumber(gufo?.["draft_tokens"]), finiteNumber(gufo?.["draft_tokens_accepted"])],
-    [finiteNumber(kapitsa?.["draft_tokens"]), finiteNumber(kapitsa?.["draft_tokens_accepted"])],
+  // the first such problem is the reason. An accepted-only source (drafted
+  // field absent or null) is skipped with a named reason. A later source
+  // that reports zero drafted tokens or a ratio above 1 still returns at once.
+  const sources: readonly (readonly [unknown, unknown])[] = [
+    [timings?.["draft_n"], timings?.["draft_n_accepted"]],
+    [usage?.["draft_tokens"], usage?.["draft_tokens_accepted"]],
+    [gufo?.["draft_tokens"], gufo?.["draft_tokens_accepted"]],
+    [kapitsa?.["draft_tokens"], kapitsa?.["draft_tokens_accepted"]],
   ];
-  const reported = sources.filter(
-    (source): source is readonly [number, number | null] => source[0] !== null,
-  );
-  let firstProblem: string | undefined;
-  for (const [draft, accepted] of reported) {
+  // A MetricValue ends the scan; a string is a skipped source's problem;
+  // undefined is a source with nothing to say.
+  const judge = (rawDraft: unknown, rawAccepted: unknown): MetricValue | string | undefined => {
+    const draft = finiteNumber(rawDraft);
+    const accepted = finiteNumber(rawAccepted);
+    if (draft === null) {
+      if ((rawDraft === undefined || rawDraft === null) && accepted !== null) {
+        return `engine reported ${String(accepted)} accepted draft tokens but no drafted token count`;
+      }
+      return undefined;
+    }
     if (draft === 0) return unavailableMetric("no draft tokens proposed");
     if (!isTokenCount(draft)) {
-      firstProblem ??= `engine reported ${String(draft)} drafted tokens; a drafted token count must be a non-negative integer`;
-      continue;
+      return `engine reported ${String(draft)} drafted tokens; a drafted token count must be a non-negative integer`;
     }
     if (accepted === null) {
-      firstProblem ??= `engine reported ${String(draft)} drafted tokens but no accepted draft token count`;
-      continue;
+      return `engine reported ${String(draft)} drafted tokens but no accepted draft token count`;
     }
     if (!isTokenCount(accepted)) {
-      firstProblem ??= `engine reported ${String(accepted)} accepted draft tokens of ${String(draft)} drafted; an accepted draft token count must be a non-negative integer`;
-      continue;
+      return `engine reported ${String(accepted)} accepted draft tokens of ${String(draft)} drafted; an accepted draft token count must be a non-negative integer`;
     }
-    if (accepted > draft)
+    if (accepted > draft) {
       return unavailableMetric(
         `engine reported ${String(accepted)} accepted draft tokens of ${String(draft)} drafted; acceptance cannot exceed 1`,
       );
+    }
     return okMetric(accepted / draft);
+  };
+  let firstProblem: string | undefined;
+  for (const [rawDraft, rawAccepted] of sources) {
+    const verdict = judge(rawDraft, rawAccepted);
+    if (typeof verdict === "object") return verdict;
+    firstProblem ??= verdict;
   }
   return unavailableMetric(firstProblem ?? "engine reports no draft acceptance");
 }

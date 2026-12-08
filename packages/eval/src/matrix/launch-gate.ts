@@ -33,11 +33,21 @@ function realRelUnder(root: string, ggufPath: string): string | null {
 }
 
 /**
+ * #517: real rel of a catalog-rel `name` under `root` — the same `join(root, name)`
+ * rule as `evalSandboxLaunchRealRel` in packages/cli/src/commands/eval.ts (#517),
+ * or null when either side fails to resolve or the real path escapes the real root.
+ */
+function nameRealRel(root: string, name: string): string | null {
+  return realRelUnder(root, join(root, name));
+}
+
+/**
  * #517: canonical spelling of a catalog-rel `name` under `root` — the same lexical rule
  * as `evalSandboxLaunchRel` (#1087) and `benchLaunchGateRel` (#1116): `./`, `//` and
  * interior `..` spellings that stay inside the root collapse to the canonical rel, a
  * spelling that escapes the root keeps its raw form. Deliberately lexical with no
- * realpath, so a name that only resolves through a symlink stays raw.
+ * realpath; the realpath of the name is tried last, after both lexical spellings miss,
+ * so a real path escaping the real root or a dangling symlink stays unmapped.
  */
 function nameGateRel(root: string, name: string): string {
   const canon = relative(resolve(root), resolve(join(root, name)));
@@ -54,11 +64,14 @@ function nameGateRel(root: string, name: string): string {
  * lexically under that root first, and then by real path, with symlinks resolved
  * on both sides; a rel whose subdirectory is symlinked off the root is matched
  * only by the lexical spelling. When neither match finds a catalogued rel, `name`
- * is the fallback: it is looked up by its canonical spelling under the models root
- * first and by its raw spelling second, the first spelling with a row decides, and a
- * spelling that escapes the root stays raw (#517). The local residency store is read
- * read-only.
+ * is the fallback, tried in order: its canonical spelling under the models root,
+ * its raw spelling (so a raw custom row, even a group-less one, still decides), and
+ * finally its real path under the real models root, so a name that only resolves
+ * through a symlink matches like the gguf realpath branch while a real path escaping
+ * the root or a dangling symlink stays unmapped (#517). The local residency store is
+ * read read-only.
  */
+// eslint-disable-next-line sonarjs/cognitive-complexity -- #517: the lookup order stays inline because the #521 eval perf launch-load doc test pins this body
 export function launchGateRefusal(name: string, ggufPath: string): string | null {
   const rel = relative(resolve(env.resolveEnv().LLAMA_CPP_MODELS), resolve(ggufPath));
   let matchedRel: string | null = null;
@@ -86,6 +99,14 @@ export function launchGateRefusal(name: string, ggufPath: string): string | null
     }
   }
   row ??= catalog.findByRel(name);
+  if (row === null) {
+    const nameReal = nameRealRel(env.resolveEnv().LLAMA_CPP_MODELS, name);
+    const nameRealRow = nameReal === null ? null : catalog.findByRel(nameReal);
+    if (nameRealRow !== null) {
+      matchedRel = nameReal;
+      row = nameRealRow;
+    }
+  }
 
   return exclusiveGroupLaunchRefusal({
     id: matchedRel ?? name,
@@ -107,8 +128,9 @@ export function matrixLaunchRefusal(model: ModelSpec): string | null {
  * #517: the catalog row behind a launch, resolved in exactly the order
  * `launchGateRefusal` resolves it — the gguf's lexical rel under the models root,
  * then its realpath rel, then `name` canonicalized under the root, then `name`
- * raw. Duplicated rather than shared because `launchGateRefusal`'s body is pinned
- * byte-for-byte by the #521 eval perf launch-load doc test.
+ * raw, then `name`'s real path under the real models root. Duplicated rather than
+ * shared because `launchGateRefusal`'s body is pinned byte-for-byte by the #521
+ * eval perf launch-load doc test.
  */
 function launchCatalogRow(name: string, ggufPath: string): ReturnType<typeof catalog.findByRel> {
   const root = env.resolveEnv().LLAMA_CPP_MODELS;
@@ -124,7 +146,12 @@ function launchCatalogRow(name: string, ggufPath: string): ReturnType<typeof cat
     const nameRel = nameGateRel(root, name);
     row = nameRel === name ? null : catalog.findByRel(nameRel);
   }
-  return row ?? catalog.findByRel(name);
+  row ??= catalog.findByRel(name);
+  if (row === null) {
+    const nameReal = nameRealRel(root, name);
+    row = nameReal === null ? null : catalog.findByRel(nameReal);
+  }
+  return row;
 }
 
 /**

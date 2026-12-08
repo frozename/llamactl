@@ -10,10 +10,12 @@
 // dry-run profile switch: it routes one residencyPlan.query and renders budget
 // source, victims, replacements, protected workloads or a refusal reason; a
 // refusal is a successful dry-run answer and exits 0, never starting, stopping,
-// loading or writing the store. status, plan and profiles take --managed; with
-// it, they read the named authenticated managed agent (pinned HTTPS or tunnel)
-// and refuse with ManagedOwnerUnavailable instead of answering from this
-// process. profiles is the read-only manifest read-out of the declared --to
+// loading or writing the store. status, plan, profiles and cancel-operation take
+// --managed; with it, they read the named authenticated managed agent (pinned
+// HTTPS or tunnel) and refuse with ManagedOwnerUnavailable instead of answering
+// from this process. cancel-operation --managed reaches the owner process that
+// holds the in-flight controller of an apply-profile --managed switch.
+// profiles is the read-only manifest read-out of the declared --to
 // targets: it lists each residency profile's members (with their
 // protected/disabled flags), the pinned workloads and any duplicate workload
 // names on the node, without ever opening the store.
@@ -36,6 +38,8 @@
 // drops one session binding by id through residencyReleaseSession — never
 // draining, revoking leases or stopping the workload — so the DF-05 leases of
 // in-flight requests stay held and LeasesActive still fences their stop.
+// --managed routes it to the authenticated managed owner whose session registry
+// holds the binding.
 // Non-JSON load/unload refusals name the blocking lease/session counts when
 // the agent reports them (controlRefusalLine).
 
@@ -61,11 +65,11 @@ Subcommands:
   apply-profile --node <name> --to <profile> [--from <profile>] [--managed] [--json]   Dry-run by default. Use --managed on a managed owner. Add --execute --yes to run the switch and record an operation.
   load <workload> --node <name> [--execute --yes] [--json]   Preview loading an enabled workload on its managed owner. Execution uses the owner admission and readiness gates.
   unload <workload> --node <name> [--wait-seconds <1-60>] [--execute --yes] [--json]   Preview stopping an idle, unprotected workload on its managed owner. A wait drains active leases before stopping. Execution leaves the desired manifest enabled, so eligible workloads can load again.
-  cancel-operation <operationId> --yes [--node <name>] [--json] [--dry-run]   Request an abort of an in-flight profile switch started by apply-profile --execute --yes in the process serving <node> (an agent serve process); it stops before its next step boundary. Process-local: a switch run in-process by a local-endpoint CLI invocation cannot be cancelled from another CLI invocation. Requires --yes. Add --dry-run (in place of --yes) for a read-only preview via one residencyCancelOperationPreview query: what the cancel would answer (would-request-cancel / not-found / already-terminal / not-owned-by-this-process); it never delivers the abort.
+  cancel-operation <operationId> --yes [--node <name>] [--json] [--dry-run] [--managed]   Request an abort of an in-flight profile switch started by apply-profile --execute --yes in the process serving <node> (an agent serve process); it stops before its next step boundary. Process-local: a switch run in-process by a local-endpoint CLI invocation cannot be cancelled from another CLI invocation. Requires --yes. Add --dry-run (in place of --yes) for a read-only preview via one residencyCancelOperationPreview query: what the cancel would answer (would-request-cancel / not-found / already-terminal / not-owned-by-this-process); it never delivers the abort. With --managed, sends the cancel (or the --dry-run preview) to the named authenticated managed agent (pinned HTTPS or tunnel) that runs switches started by apply-profile --managed, and refuses with ManagedOwnerUnavailable instead of answering from this process.
   force-unload <workload> --reason <text> --yes [--node <name>] [--json] [--dry-run]   Operator override of the stop fence: revoke active leases (audited as an operator override), then stop the workload. Destructive; requires --yes. Reports the released session ids when a session registry is installed. Add --dry-run (in place of --yes) for a read-only preview via one residencyForceUnloadPreview query: the lease ids it would revoke and the session ids it would release; it never revokes, releases or stops.
   evict-idle --node <name> [--yes] [--json]   Operator-initiated idle eviction: dry by default (one residencyEvictIdle query reports the window and which residents would be evicted). Add --yes to stamp the durable idle hold on each targeted local manifest and run the fenced stop, keeping the hold only on workloads that come back evicted. Workloads with no local manifest are reported skipped (NotHeld) and never targeted. Destructive with --yes. With --managed, previews the dry run on the named authenticated managed agent (pinned HTTPS or tunnel), showing the owner's rows as reported, and refuses with ManagedOwnerUnavailable instead of answering from this process; --managed with --yes is refused.
   release-idle <workload> [--json]   Clear the durable idle hold from a local ModelRun or ModelHost manifest so the reconciler may start it again. Reports whether the hold was released, absent, or the manifest does not exist.
-  release-session <sessionId> --yes [--force] [--node <name>] [--json] [--dry-run]   Operator release of one session binding by id: drops only the binding; the DF-05 leases of in-flight requests stay held, so LeasesActive still fences their stop. An idle binding drops; an in-flight binding refuses unless --force is given. Requires --yes. Add --dry-run (in place of --yes) for a read-only preview via one residencyReleaseSessionPreview query: what the release would answer (released / SessionInFlight / SessionNotFound / Unavailable / SessionsUnknown); it never drops the binding.
+  release-session <sessionId> --yes [--force] [--node <name>] [--json] [--dry-run] [--managed]   Operator release of one session binding by id: drops only the binding; the DF-05 leases of in-flight requests stay held, so LeasesActive still fences their stop. An idle binding drops; an in-flight binding refuses unless --force is given. Requires --yes. Add --dry-run (in place of --yes) for a read-only preview via one residencyReleaseSessionPreview query: what the release would answer (released / SessionInFlight / SessionNotFound / Unavailable / SessionsUnknown); it never drops the binding. With --managed, sends the release (or the --dry-run preview) to the named authenticated managed agent (pinned HTTPS or tunnel) whose session registry holds the binding, and refuses with ManagedOwnerUnavailable instead of answering from this process.
 
 Example:
   llamactl residency status --node <name> [--json] [--managed]
@@ -73,11 +77,11 @@ Example:
   llamactl residency plan --node <name> --to <profile> [--json] [--managed]
   llamactl residency profiles --node <name> [--json] [--managed]
   llamactl residency apply-profile --node <name> --to <profile> [--from <profile>] [--managed] [--execute --yes]
-  llamactl residency cancel-operation <operationId> --yes
+  llamactl residency cancel-operation <operationId> --yes [--managed]
   llamactl residency force-unload <workload> --reason <text> --yes
   llamactl residency evict-idle --node <name> [--yes] [--json] [--managed]
   llamactl residency release-idle <workload> [--json]
-  llamactl residency release-session <sessionId> --yes [--node <name>]
+  llamactl residency release-session <sessionId> --yes [--node <name>] [--managed]
 `;
 
 export type ResidencyStatusView = Awaited<ReturnType<NodeClient["residencyStatus"]["query"]>>;
@@ -228,6 +232,7 @@ export function renderResidencyStatus(s: ResidencyRenderInput, nowMs: number = D
   lines.push(`Policy:     ${s.policy.present ? JSON.stringify(s.policy.residency) : "none"}`);
   pushEffectivePolicyLine(lines, s.effectivePolicy);
   pushWarningLines(lines, s.knobScopeWarnings);
+  pushWarningLines(lines, s.shadowedNodeRunWarnings);
   pushWarningLines(lines, s.invalidNodeRunWarnings);
   pushWarningLines(lines, s.inertKnobWarnings);
   lines.push(`Budget:     ${s.budget.memoryGiB.toFixed(1)} GiB (source: ${s.budget.source})`);
@@ -585,7 +590,7 @@ export function formatRefusalRetry(retryAfterMs: number | null | undefined): str
 // owner, never from this process; when that owner cannot be named or reached,
 // refuse with ManagedOwnerUnavailable rather than fall back to a local answer.
 function reportManagedOwnerUnavailable(
-  verb: "status" | "plan" | "profiles" | "evict-idle",
+  verb: "status" | "plan" | "profiles" | "cancel-operation" | "release-session" | "evict-idle",
   node: string,
   err: unknown,
   json: boolean,
@@ -1382,6 +1387,7 @@ interface CancelOperationFlags {
   dryRun: boolean;
   json: boolean;
   node: string | undefined;
+  managed: boolean;
 }
 
 function applyCancelOperationArg(args: string[], i: number, flags: CancelOperationFlags): ArgStep {
@@ -1396,6 +1402,10 @@ function applyCancelOperationArg(args: string[], i: number, flags: CancelOperati
   }
   if (arg === "--dry-run") {
     flags.dryRun = true;
+    return { consumed: 1 };
+  }
+  if (arg === "--managed") {
+    flags.managed = true;
     return { consumed: 1 };
   }
   if (arg === "-h" || arg === "--help") {
@@ -1430,6 +1440,7 @@ function parseCancelOperationArgs(args: string[]): CancelOperationFlags | { exit
     dryRun: false,
     json: false,
     node: undefined,
+    managed: false,
   };
   let i = 0;
   while (i < args.length) {
@@ -1525,7 +1536,11 @@ async function runResidencyCancelOperation(args: string[], deps: ResidencyDeps):
   }
 
   try {
-    const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
+    const client =
+      deps.getNodeClientByName?.(node) ??
+      (parsed.managed
+        ? getAuthenticatedAgentClientByName(node, getGlobals())
+        : getNodeClientByName(node));
     if (parsed.dryRun) {
       return await runCancelOperationDryRun(client, node, operationId, parsed.json);
     }
@@ -1535,6 +1550,9 @@ async function runResidencyCancelOperation(args: string[], deps: ResidencyDeps):
     });
     return renderCancelOperation(parsed.json, operationId, result);
   } catch (err) {
+    if (parsed.managed) {
+      return reportManagedOwnerUnavailable("cancel-operation", node, err, parsed.json);
+    }
     process.stderr.write(`residency cancel-operation: ${(err as Error).message}\n`);
     return 1;
   }
@@ -2152,6 +2170,7 @@ interface ReleaseSessionFlags {
   dryRun: boolean;
   json: boolean;
   node: string | undefined;
+  managed: boolean;
 }
 
 function applyReleaseSessionArg(args: string[], i: number, flags: ReleaseSessionFlags): ArgStep {
@@ -2171,6 +2190,10 @@ function applyReleaseSessionArg(args: string[], i: number, flags: ReleaseSession
   }
   if (arg === "--force") {
     flags.force = true;
+    return { consumed: 1 };
+  }
+  if (arg === "--managed") {
+    flags.managed = true;
     return { consumed: 1 };
   }
   if (arg === "-h" || arg === "--help") {
@@ -2205,6 +2228,7 @@ function parseReleaseSessionArgs(args: string[]): ReleaseSessionFlags | { exit: 
     dryRun: false,
     json: false,
     node: undefined,
+    managed: false,
   };
   let i = 0;
   while (i < args.length) {
@@ -2260,6 +2284,13 @@ async function runReleaseSessionDryRun(
   return 0;
 }
 
+function releaseSessionClient(node: string, managed: boolean, deps: ResidencyDeps): NodeClient {
+  return (
+    deps.getNodeClientByName?.(node) ??
+    (managed ? getAuthenticatedAgentClientByName(node, getGlobals()) : getNodeClientByName(node))
+  );
+}
+
 async function runResidencyReleaseSession(args: string[], deps: ResidencyDeps): Promise<number> {
   const parsed = parseReleaseSessionArgs(args);
   if ("exit" in parsed) return parsed.exit;
@@ -2282,7 +2313,7 @@ async function runResidencyReleaseSession(args: string[], deps: ResidencyDeps): 
   }
 
   try {
-    const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
+    const client = releaseSessionClient(node, parsed.managed, deps);
     if (parsed.dryRun) {
       return await runReleaseSessionDryRun(client, node, sessionId, parsed.force, parsed.json);
     }
@@ -2302,6 +2333,9 @@ async function runResidencyReleaseSession(args: string[], deps: ResidencyDeps): 
     process.stdout.write(renderReleaseSession(result));
     return 0;
   } catch (err) {
+    if (parsed.managed) {
+      return reportManagedOwnerUnavailable("release-session", node, err, parsed.json);
+    }
     process.stderr.write(`residency release-session: ${(err as Error).message}\n`);
     return 1;
   }
