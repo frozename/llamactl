@@ -114,6 +114,25 @@ const ADMIT_MEASURE_MODEL_SOURCE_FLAGS: readonly string[] = [
 ];
 const ADMIT_MEASURE_MODEL_SOURCE_FLAG_SET = new Set(ADMIT_MEASURE_MODEL_SOURCE_FLAGS);
 
+// #517: llama.cpp applies a model option's env var when that option is
+// missing from argv. -mu, -hf and -dr are separate options from --model, and
+// their values replace or redownload model.path. LLAMA_ARG_MODEL is
+// overridden by the sandbox's own --model, and LLAMA_ARG_HF_FILE matters only
+// together with a repo. Empty values are ignored.
+const ADMIT_MEASURE_MODEL_SOURCE_ENV: readonly string[] = [
+  "LLAMA_ARG_MODEL_URL",
+  "LLAMA_ARG_HF_REPO",
+  "LLAMA_ARG_DOCKER_REPO",
+];
+
+function modelSourceEnv(env: NodeJS.ProcessEnv): string | null {
+  for (const name of ADMIT_MEASURE_MODEL_SOURCE_ENV) {
+    const value = env[name];
+    if (typeof value === "string" && value.length > 0) return name;
+  }
+  return null;
+}
+
 function modelSourceFlagName(token: string): string {
   if (!token.startsWith("--")) return token;
   const equalsIndex = token.indexOf("=");
@@ -140,8 +159,14 @@ function modelRunModelSourceRefusal(
   const override = modelSourceFlag(
     stripPortHost((spec["extraArgs"] as string[] | undefined) ?? []),
   );
-  if (override === null) return null;
-  return `admit measure: ModelRun spec.extraArgs cannot carry ${override}; the sandbox llama-server takes its model from spec.target, the artifact the #517 exclusive residency-group gate checks and the measured-memory key names`;
+  if (override !== null) {
+    return `admit measure: ModelRun spec.extraArgs cannot carry ${override}; the sandbox llama-server takes its model from spec.target, the artifact the #517 exclusive residency-group gate checks and the measured-memory key names`;
+  }
+  const inherited = modelSourceEnv(process.env);
+  if (inherited !== null) {
+    return `admit measure: ModelRun sandbox launch cannot inherit ${inherited} from the environment; the sandbox llama-server takes its model from spec.target, the artifact the #517 exclusive residency-group gate checks and the measured-memory key names`;
+  }
+  return null;
 }
 
 /** Remove --port / -p / --host and their values from an extraArgs list. */
