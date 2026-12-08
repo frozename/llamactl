@@ -32,6 +32,11 @@ Subcommands:
       ends with 'qualification=<stage>'.
   list
       List every persisted composite with its phase and component count.
+      For each workload whose rel's routing stage (catalog stage plus
+      qualification pin/applied overrides, #518) is experimental or
+      degraded, a 'qualification: composite/<name> workload/<node> is
+      <stage> (...)' note is written to stderr and the stdout table is
+      unchanged.
   get <name>
       Print the stored manifest for <name> as YAML. For each workload whose
       rel's routing stage (catalog stage plus qualification pin/applied
@@ -105,12 +110,11 @@ function reportParseError(error: string): number {
   return error === "help" ? 0 : 1;
 }
 
-function compositeWorkloadStages(
+function flagWorkloadStages(
   workloads: readonly { node: string; target: { kind: string; value: string } }[],
+  stages: ReadonlyMap<string, string>,
 ): Map<string, "experimental" | "degraded"> {
   const stagesByWorkload = new Map<string, "experimental" | "degraded">();
-  if (!workloads.some((w) => w.target.kind === "rel")) return stagesByWorkload;
-  const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
   for (const w of workloads) {
     if (w.target.kind !== "rel") continue;
     const stage = stages.get(w.target.value);
@@ -121,6 +125,15 @@ function compositeWorkloadStages(
     stagesByWorkload.set(w.node, stage);
   }
   return stagesByWorkload;
+}
+
+function compositeWorkloadStages(
+  workloads: readonly { node: string; target: { kind: string; value: string } }[],
+): Map<string, "experimental" | "degraded"> {
+  const stagesByWorkload = new Map<string, "experimental" | "degraded">();
+  if (!workloads.some((w) => w.target.kind === "rel")) return stagesByWorkload;
+  const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+  return flagWorkloadStages(workloads, stages);
 }
 
 function workloadStage(
@@ -500,10 +513,59 @@ async function runList(args: string[]): Promise<number> {
       `${pad(e.name, nameW)}  ${pad(e.phase, phaseW)}  ${pad(e.components, compsW)}  ${e.applied}\n`,
     );
   }
+  writeListQualificationNotes(rows);
   return 0;
 }
 
 // ---- get -----------------------------------------------------------
+
+function qualificationDetail(stage: "experimental" | "degraded"): string {
+  return stage === "experimental"
+    ? "served only on an exact model pin"
+    : "served but ranked behind healthy routes";
+}
+
+type QualifyingWorkload = { node: string; target: { kind: string; value: string } };
+
+/** Narrows an unvalidated manifest workload entry defensively, skipping
+ * malformed ones. */
+function toQualifyingWorkload(entry: unknown): QualifyingWorkload | null {
+  if (typeof entry !== "object" || entry === null) return null;
+  const w = entry as { node?: unknown; target?: unknown };
+  if (typeof w.node !== "string") return null;
+  if (typeof w.target !== "object" || w.target === null) return null;
+  const target = w.target as { kind?: unknown; value?: unknown };
+  if (typeof target.kind !== "string" || typeof target.value !== "string") return null;
+  return { node: w.node, target: { kind: target.kind, value: target.value } };
+}
+
+/** Part of #518: consumer-only qualification notes on stderr for composite
+ * list, after the stdout table is written; a stage-read failure or a
+ * rel-free listing writes nothing. */
+function writeListQualificationNotes(rows: CompositeListRow[]): void {
+  const workloadsByRow = rows.map((row) =>
+    row.spec.workloads.flatMap((entry): QualifyingWorkload[] => {
+      const w = toQualifyingWorkload(entry);
+      return w === null ? [] : [w];
+    }),
+  );
+  if (!workloadsByRow.some((ws) => ws.some((w) => w.target.kind === "rel"))) return;
+  let stages: ReadonlyMap<string, string>;
+  try {
+    stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+  } catch {
+    // A catalog or overrides read failure writes nothing and never changes
+    // the exit code or stdout.
+    return;
+  }
+  for (const [i, row] of rows.entries()) {
+    for (const [node, stage] of flagWorkloadStages(workloadsByRow[i] ?? [], stages)) {
+      process.stderr.write(
+        `qualification: composite/${row.metadata.name} workload/${node} is ${stage} (${qualificationDetail(stage)})\n`,
+      );
+    }
+  }
+}
 
 /** Part of #518: consumer-only qualification notes on stderr, mirroring MCP
  * composite.get, so stdout stays the plain manifest and still pipes into
@@ -524,11 +586,9 @@ function writeGetQualificationNotes(manifest: unknown): void {
     stages = new Map();
   }
   for (const [node, stage] of stages) {
-    const detail =
-      stage === "experimental"
-        ? "served only on an exact model pin"
-        : "served but ranked behind healthy routes";
-    process.stderr.write(`qualification: workload/${node} is ${stage} (${detail})\n`);
+    process.stderr.write(
+      `qualification: workload/${node} is ${stage} (${qualificationDetail(stage)})\n`,
+    );
   }
 }
 
