@@ -326,14 +326,16 @@ const CTX_SIZE_VALUE_RE = /^\d+$/;
 function positiveIntOrNull(raw: string | undefined): number | null {
   if (raw === undefined) return null;
   const n = Number.parseInt(raw, 10);
-  return Number.isInteger(n) && n > 0 ? n : null;
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
 /** Scans `flags` (start_args then extra_args) from the end, so the last
  *  `--ctx-size N` / `--ctx-size=N` / `-c N` occurrence wins.
  *  - An inline `--ctx-size=N` match, or a `--ctx-size`/`-c` followed by an
- *    all-digit argument, ends the scan: N if it is a positive integer,
- *    otherwise null (e.g. `-c 0` yields null, not an earlier value).
+ *    all-digit argument, ends the scan: N if it is a positive safe integer,
+ *    otherwise null. An all-digit value above Number.MAX_SAFE_INTEGER also
+ *    ends the scan as null (e.g. `-c 0` or `-c 99999999999999999999` yield
+ *    null, not an earlier value).
  *  - A `--ctx-size`/`-c` with no following argument, or one that is not
  *    all digits (e.g. `-c auto`), is not a match: the scan falls through
  *    to earlier occurrences. */
