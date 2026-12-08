@@ -320,6 +320,22 @@ refuses when `systemctl --user show-environment` fails. Unlike
 `agent install-systemd`, it skips this read when `systemctl --user show`
 fails for the unit, and the re-check right before the unit write does not
 repeat it.
+Once the first check's refusals pass, the script warns on stderr, without
+refusing, unless the `LLAMACTL_ENGINE_SCOPE` value it resolves is exactly
+`require`: with scopes merely on, an engine whose scope cannot be set up
+still falls back to a direct spawn inside the agent cgroup, where the unit's
+next stop, restart or crash kills it. It resolves that value in systemd's
+order: a drop-in's `EnvironmentFile=` file wins over a drop-in
+`Environment=` setting, which wins over the systemd user manager environment,
+and the warning names where the value came from, or says it is unset. It reads
+drop-ins only for a unit systemd has already loaded, so on a fresh node it
+warns even when a drop-in already sets
+`Environment=LLAMACTL_ENGINE_SCOPE=require`. To clear it, set
+`LLAMACTL_ENGINE_SCOPE=require`, for example with
+`Environment=LLAMACTL_ENGINE_SCOPE=require` in a
+`llamactl-agent.service` drop-in. The warning is skipped when `systemctl
+--user show` fails for the unit, and the re-check right before the unit write
+does not repeat it.
 A refusal at that second check leaves the node registered and the existing
 unit with its current KillMode. The second check fails closed: when a unit
 that was loaded at the first check can no longer be read from systemd, or
