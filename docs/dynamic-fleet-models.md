@@ -4917,6 +4917,11 @@ Rows are matched on suite and metric name (`diffPerfRuns`,
 `load_cold_ms`, `load_warm_ms`, `ttft_ms`, `ssd_read_bytes`,
 `ssd_write_bytes`, `peak_rss_bytes` and `peak_gtt_bytes`. A metric with no
 direction is reported `unavailable` with `no direction for metric <name>`.
+The direction table is read by only its own keys (`diffPerfRuns`,
+`packages/eval/src/perf/diff.ts`), so a metric named after an
+`Object.prototype` member such as `constructor` or `toString` has no
+direction either: it is `unavailable`, never `regressed`, and does not change
+the exit code.
 The verdicts are `improved`, `regressed`, `unchanged` and `unavailable`.
 
 `--tolerance <fraction>` defaults to 0 and must be a finite number >= 0.
