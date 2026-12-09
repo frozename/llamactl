@@ -2791,6 +2791,68 @@ flag afterwards, as the next section describes.
 
 Covered by `packages/mcp/test/catalog-list-qualification-tool.test.ts`.
 
+### Running the audit-fleet runbook: params, steps and output
+
+Part of #522. The command is
+`llamactl runbook run audit-fleet [--dry-run] [--params <json>]`
+(`packages/cli/src/commands/runbook.ts`). The CLI arguments, the `--params`
+refusals and the pretty-JSON printing are the ones described under the
+Running the promote-fastest-vision-model runbook section above, so this
+section covers only what is specific to `audit-fleet`.
+
+The runbook (`packages/agents/src/runbooks/audit-fleet.ts`) is a read-only
+snapshot. It calls five tools in a fixed order: `llamactl.node.ls`,
+`llamactl.promotions.list`, `llamactl.workload.list`,
+`llamactl.server.status` and `llamactl.bench.compare`.
+
+Params. The schema is `z.object({}).default({})`. The params schema
+is an empty object that is not strict, so any `--params` object is accepted
+and its keys are dropped; `audit-fleet` has no params refusal of its own.
+Passing `--params '{"anything":1}'` runs exactly the same snapshot.
+
+Dry run. Every step records `dryRun: false`, and `--dry-run` changes
+nothing, because the runbook calls no mutation tool.
+
+In-process scope. The steps run in-process like every runbook step: they
+read this machine's kubeconfig, preset overrides, workload store and bench
+TSVs. There is no `--node` and no dispatch to an agent.
+
+The `llamactl.node.ls` step. The `llamactl.node.ls` step result is
+`context`, `cluster` and `nodeCount`; `summary.nodes` passes the tool rows
+through with `name`, `endpoint`, `kind`, `hasCloud` and `hasProvider`.
+`context` and `cluster` are `null` when the current context or its cluster
+is not found.
+
+The `llamactl.server.status` quirk. That tool requires a `workload`
+argument (`packages/mcp/src/tools/reads.ts`):
+`llamactl.server.status` requires a non-empty `workload` argument, but the
+runbook calls it with no arguments. The runbook parses the reply with
+`parseToolJson` (`packages/agents/src/types.ts`). The MCP input check
+refuses the call, and the error text is not JSON, so the step result and
+`summary.serverStatus` are `{ error }` with `tool returned non-JSON: MCP
+error -32602: Input validation error: Invalid arguments for tool
+llamactl.server.status: <issues>`. The runbook's try/catch around that one
+step records the message as `{ error }`, so `ok` stays true and the exit
+code stays 0. With the real in-process tools this step always records that
+error. The agents tests only see a status object because they use fake tool
+clients.
+
+Throws elsewhere. The catch lives in `runRunbook`
+(`packages/agents/src/harness.ts`), which wraps the whole runbook execute. Only the
+`llamactl.server.status` step is caught; a throw in any other step makes
+`runRunbook` return `ok: false` with an empty `steps` array.
+
+The installed-and-benched filter. A row counts as installed and benched
+only when it is installed, `tuned` is set and `Number.parseFloat` of its
+`gen_tps` is above 0; `genTps` is the recorded string, unchanged. So a
+`gen_tps` of "0", a missing one or a non-numeric one is excluded. A value
+with a leading number, such as "12.5 t/s", is kept because `parseFloat`
+reads the prefix.
+
+Covered by `packages/agents/test/audit-fleet.test.ts`,
+`packages/agents/test/e2e-golden-path.test.ts` and
+`packages/core/test/docs/dynamic-fleet-models/522-audit-fleet-runbook-params-steps-output.test.ts`.
+
 ### Reading the qualification flag in the audit-fleet runbook
 
 `llamactl runbook run audit-fleet` (`packages/cli/src/commands/runbook.ts`,
