@@ -1884,6 +1884,14 @@ two flagged stages happens only in the human table. With `--node`, the target ag
 the compare rows, so the stage is the one from that node's catalog and qualification overrides
 file.
 
+The human summary also flags the tested rel itself: `candidateSummaryStage` in
+`packages/cli/src/commands/candidate.ts` reads `catalogQualificationStages`
+(`packages/core/src/workloadRuntime.ts`), and when the stage is `experimental` or `degraded` a
+`qualification=<stage>` line follows `rel=<rel>`. This flags the candidate even when it has no
+tuned compare row. It runs on the local node only: with `--node` the header carries no flag,
+because the stages are node-local and the compare rows come from that node. `--json` is
+unchanged, and a catalog or overrides read failure prints nothing.
+
 The MCP tool `llamactl.workload.list` (`packages/mcp/src/tools/reads.ts`) returns `count` and
 `workloads`: the ModelRun and ModelHost rows sorted by `name`. Each row passes through
 `withQualificationStage` (`packages/mcp/src/tools/shared.ts`), using the
@@ -1922,7 +1930,9 @@ happens before the pull and nothing takes it back afterwards, so the rel shows i
 without `--force`: `packages/core/src/uninstall.ts` refuses only a non-candidate scope. The
 add is skipped whenever a row already exists, so a re-run reports `curated_added=no`.
 
-A summary prints only for a success result (`formatCandidateSummary`): `rel=<rel>`, then
+A summary prints only for a success result (`formatCandidateSummary`): `rel=<rel>`, then, on the
+local node only, when that rel's routing stage is `experimental` or `degraded`,
+`qualification=<stage>` (from `candidateSummaryStage`), then
 `machine=<machine> mode=<mode> ctx=<ctx> build=<build>` — the tuned-profile key, from
 `machineLabel`, `defaultModeForRel`, `ctxForModel` and `resolveBuildId` — then
 `curated_added=yes|no`, then `pull_code=<code> wasMissing=<bool>`, where `mmproj=<file>` is
