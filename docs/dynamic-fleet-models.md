@@ -5158,6 +5158,11 @@ when the engine lists exactly one (`resolveModelCtx`,
 `packages/eval/src/perf/runner.ts`). When the engine lists several entries and
 none has that `id`, no context is resolved; another served model's context is
 never borrowed.
+A `/v1/models` context field counts only as a positive safe integer: a
+fractional or unsafe value such as `4096.5`, `1e300` or `2^53` is skipped like
+a missing field, so the next field in that order is read, and an entry whose
+fields are all skipped records the entry reason below (`ctxFromModelsPayload`,
+`packages/eval/src/perf/runner.ts`).
 With `--launch`, the suite `ctx` is the launch flags' context size instead of
 `--ctx` (see Measured load with --launch).
 With no context, each of `prefill_4k_tps`, `prefill_16k_tps`,
