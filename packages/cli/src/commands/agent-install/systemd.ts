@@ -37,6 +37,27 @@ a local bun build --compile, or a caller-supplied path.
 
 Flags (all --key=value):
   --kill-mode=process|mixed    default: process (keep engines alive across restart)
+                                mixed has systemd kill every other process in
+                                the agent cgroup on stop or restart, so it is
+                                refused with --scope=system, with
+                                LLAMACTL_ENGINE_SCOPE=off (from --env, an
+                                --env-file, a drop-in or the systemd user
+                                manager environment), when the agent cgroup
+                                holds a process besides the main one, when a
+                                drop-in EnvironmentFile= uses a systemd
+                                specifier it cannot resolve (only %U, %h, %u,
+                                %t, %i, %I and %% are supported), or when a
+                                drop-in, the systemd user manager environment
+                                or the agent cgroup cannot be read. An
+                                unreadable --env-file or drop-in
+                                EnvironmentFile= (with or without a leading
+                                "-") is skipped, not refused. --dry-run skips
+                                the drop-in, manager environment and cgroup
+                                checks. Once the checks pass, both --dry-run
+                                and live installs warn unless
+                                LLAMACTL_ENGINE_SCOPE is exactly "require"; add
+                                --env=LLAMACTL_ENGINE_SCOPE=require to refuse
+                                unscoped engine launches instead.
   --scope=user|system          default: user
   --binary=<path>              use an existing binary at this path
   --from-release=<tag>         fetch from GitHub Release vX.Y.Z
