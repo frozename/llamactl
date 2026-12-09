@@ -325,6 +325,23 @@ function evalSandboxLaunchCatalogRel(model: string): string {
   return canon;
 }
 
+// Part of #517: llama.cpp applies these variables when -mu/-hf/-dr are missing
+// from argv, and their values replace or redownload the --model path the
+// exclusive residency-group gate resolved. LLAMA_ARG_MODEL is overridden by
+// spawnServer's own --model, LLAMA_ARG_HF_FILE matters only with a repo, and
+// empty values are ignored. The check covers main-model source selectors only:
+// draft and mmproj selectors (e.g. LLAMA_ARG_HFD_REPO, LLAMA_ARG_MMPROJ_URL)
+// add extra artifacts rather than replacing the gated one, and are a follow-up.
+function evalRunModelSourceEnvRefusal(env: NodeJS.ProcessEnv): string | null {
+  for (const name of ["LLAMA_ARG_MODEL_URL", "LLAMA_ARG_HF_REPO", "LLAMA_ARG_DOCKER_REPO"]) {
+    const value = env[name];
+    if (typeof value === "string" && value !== "") {
+      return `${name} is set in the environment; the sandbox llama-server would take its model from it instead of the rel the #517 exclusive residency-group gate checks`;
+    }
+  }
+  return null;
+}
+
 // eslint-disable-next-line sonarjs/cognitive-complexity -- #517: the per-relaunch gate re-check belongs beside the spawn loop, not in a helper
 async function runEvalRun(args: string[]): Promise<number> {
   const model = args[0];
@@ -355,6 +372,14 @@ async function runEvalRun(args: string[]): Promise<number> {
   const refusal = launchRefusal();
   if (refusal !== null) {
     process.stderr.write(`eval run: ${refusal}\n`);
+    return 1;
+  }
+
+  // Part of #517: read the environment once; process.env does not change
+  // between ub passes, so one check ahead of the loop covers --all.
+  const envRefusal = parsed.remoteUrl ? null : evalRunModelSourceEnvRefusal(process.env);
+  if (envRefusal !== null) {
+    process.stderr.write(`eval run: ${envRefusal}\n`);
     return 1;
   }
 
