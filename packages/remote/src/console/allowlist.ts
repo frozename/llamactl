@@ -190,6 +190,15 @@ const residencyDisplayId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
 // Eviction operation ids are `evict:<victim>:<replacement>:<uuid>` (eviction-operation.ts).
 const residencyOperationId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
 const residencyTimestampMs = z.number().nonnegative().optional().catch(undefined);
+// Part of #284: per-workload in-flight request leases and queued waiters, so the console
+// can show a busy Ready/Draining row; a bad or missing count drops only that key.
+const residencyLeaseCount = z
+  .number()
+  .int()
+  .nonnegative()
+  .max(Number.MAX_SAFE_INTEGER)
+  .optional()
+  .catch(undefined);
 
 // A row whose id is not display-safe, or whose state is unknown, is dropped on its own,
 // so one keep-alive rel-keyed lifecycle row or one bad operation row no longer blanks
@@ -230,6 +239,8 @@ const consoleResidencyStatus = z.object({
           z.object({
             workload: residencyDisplayId,
             phase: z.enum(["open", "draining", "unloaded"]),
+            activeLeaseCount: residencyLeaseCount,
+            waiters: residencyLeaseCount,
           }),
         ),
       }),
