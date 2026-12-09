@@ -67,7 +67,7 @@ Subcommands:
   unload <workload> --node <name> [--wait-seconds <1-60>] [--execute --yes] [--json]   Preview stopping an idle, unprotected workload on its managed owner. A wait drains active leases before stopping. Execution leaves the desired manifest enabled, so eligible workloads can load again.
   cancel-operation <operationId> --yes [--node <name>] [--json] [--dry-run] [--managed]   Request an abort of an in-flight profile switch started by apply-profile --execute --yes in the process serving <node> (an agent serve process); it stops before its next step boundary. Process-local: a switch run in-process by a local-endpoint CLI invocation cannot be cancelled from another CLI invocation. Requires --yes. Add --dry-run (in place of --yes) for a read-only preview via one residencyCancelOperationPreview query: what the cancel would answer (would-request-cancel / not-found / already-terminal / not-owned-by-this-process); it never delivers the abort. With --managed, sends the cancel (or the --dry-run preview) to the named authenticated managed agent (pinned HTTPS or tunnel) that runs switches started by apply-profile --managed, and refuses with ManagedOwnerUnavailable instead of answering from this process.
   force-unload <workload> --reason <text> --yes [--node <name>] [--json] [--dry-run] [--managed]   Operator override of the stop fence: revoke active leases (audited as an operator override), then stop the workload. Destructive; requires --yes. Reports the released session ids when a session registry is installed. Add --dry-run (in place of --yes) for a read-only preview via one residencyForceUnloadPreview query: the lease ids it would revoke and the session ids it would release; it never revokes, releases or stops. With --managed, sends the forced unload (or the --dry-run preview) to the named authenticated managed agent (pinned HTTPS or tunnel) and refuses with ManagedOwnerUnavailable instead of answering from this process.
-  evict-idle --node <name> [--yes] [--json]   Operator-initiated idle eviction: dry by default (one residencyEvictIdle query reports the window and which residents would be evicted). Add --yes to stamp the durable idle hold on each targeted local manifest and run the fenced stop, keeping the hold only on workloads that come back evicted. Workloads with no local manifest are reported skipped (NotHeld) and never targeted. Destructive with --yes.
+  evict-idle --node <name> [--yes] [--json]   Operator-initiated idle eviction: dry by default (one residencyEvictIdle query reports the window and which residents would be evicted). Add --yes to stamp the durable idle hold on each targeted local manifest and run the fenced stop, keeping the hold only on workloads that come back evicted. Workloads with no local manifest are reported skipped (NotHeld) and never targeted. Destructive with --yes. With --managed, previews the dry run on the named authenticated managed agent (pinned HTTPS or tunnel), showing the owner's rows as reported, and refuses with ManagedOwnerUnavailable instead of answering from this process; --managed with --yes is refused.
   release-idle <workload> [--json]   Clear the durable idle hold from a local ModelRun or ModelHost manifest so the reconciler may start it again. Reports whether the hold was released, absent, or the manifest does not exist.
   release-session <sessionId> --yes [--force] [--node <name>] [--json] [--dry-run] [--managed]   Operator release of one session binding by id: drops only the binding; the DF-05 leases of in-flight requests stay held, so LeasesActive still fences their stop. An idle binding drops; an in-flight binding refuses unless --force is given. Requires --yes. Add --dry-run (in place of --yes) for a read-only preview via one residencyReleaseSessionPreview query: what the release would answer (released / SessionInFlight / SessionNotFound / Unavailable / SessionsUnknown); it never drops the binding. With --managed, sends the release (or the --dry-run preview) to the named authenticated managed agent (pinned HTTPS or tunnel) whose session registry holds the binding, and refuses with ManagedOwnerUnavailable instead of answering from this process.
 
@@ -79,7 +79,7 @@ Example:
   llamactl residency apply-profile --node <name> --to <profile> [--from <profile>] [--managed] [--execute --yes]
   llamactl residency cancel-operation <operationId> --yes [--managed]
   llamactl residency force-unload <workload> --reason <text> --yes
-  llamactl residency evict-idle --node <name> [--yes] [--json]
+  llamactl residency evict-idle --node <name> [--yes] [--json] [--managed]
   llamactl residency release-idle <workload> [--json]
   llamactl residency release-session <sessionId> --yes [--node <name>] [--managed]
 `;
@@ -590,7 +590,14 @@ export function formatRefusalRetry(retryAfterMs: number | null | undefined): str
 // owner, never from this process; when that owner cannot be named or reached,
 // refuse with ManagedOwnerUnavailable rather than fall back to a local answer.
 function reportManagedOwnerUnavailable(
-  verb: "status" | "plan" | "profiles" | "cancel-operation" | "release-session" | "force-unload",
+  verb:
+    | "status"
+    | "plan"
+    | "profiles"
+    | "cancel-operation"
+    | "release-session"
+    | "force-unload"
+    | "evict-idle",
   node: string,
   err: unknown,
   json: boolean,
@@ -1778,6 +1785,7 @@ async function runResidencyForceUnload(args: string[], deps: ResidencyDeps): Pro
 interface EvictIdleFlags {
   yes: boolean;
   json: boolean;
+  managed: boolean;
   node: string | undefined;
 }
 
@@ -1789,6 +1797,10 @@ function applyEvictIdleArg(args: string[], i: number, flags: EvictIdleFlags): Ar
   }
   if (arg === "--yes") {
     flags.yes = true;
+    return { consumed: 1 };
+  }
+  if (arg === "--managed") {
+    flags.managed = true;
     return { consumed: 1 };
   }
   if (arg === "-h" || arg === "--help") {
@@ -1813,7 +1825,7 @@ function applyEvictIdleArg(args: string[], i: number, flags: EvictIdleFlags): Ar
 }
 
 function parseEvictIdleArgs(args: string[]): EvictIdleFlags | { exit: number } {
-  const flags: EvictIdleFlags = { yes: false, json: false, node: undefined };
+  const flags: EvictIdleFlags = { yes: false, json: false, managed: false, node: undefined };
   let i = 0;
   while (i < args.length) {
     const step = applyEvictIdleArg(args, i, flags);
@@ -2028,6 +2040,17 @@ async function runResidencyEvictIdle(args: string[], deps: ResidencyDeps): Promi
     process.stderr.write("residency evict-idle: --node all is not supported; name one node\n");
     return 1;
   }
+  // #284 (DF-11): --managed previews the named owner's dry run and refuses wet
+  // runs; it never stamps a hold or answers from this process.
+  if (parsed.managed) {
+    if (parsed.yes) {
+      process.stderr.write(
+        "residency evict-idle: --managed is a read-only preview; run evict-idle --yes on the owner node\n",
+      );
+      return 1;
+    }
+    return await runManagedEvictIdlePreview(node, parsed, deps);
+  }
   const dir = deps.workloadsDir ?? workloadStore.defaultWorkloadsDir();
   const now = deps.now ?? ((): Date => new Date());
   const client = (deps.getNodeClientByName ?? getNodeClientByName)(node);
@@ -2063,6 +2086,40 @@ async function runResidencyEvictIdle(args: string[], deps: ResidencyDeps): Promi
     parsed.json,
     nowMs,
   );
+}
+
+// #284 (DF-11): the managed preview asks the owner for the same { node }-only
+// dry run; a local, unpinned or unreachable owner is refused, never answered
+// from here, and the owner's rows are emitted verbatim.
+async function runManagedEvictIdlePreview(
+  node: string,
+  parsed: EvictIdleFlags,
+  deps: ResidencyDeps,
+): Promise<number> {
+  const now = deps.now ?? ((): Date => new Date());
+  try {
+    const client =
+      deps.getNodeClientByName?.(node) ?? getAuthenticatedAgentClientByName(node, getGlobals());
+    const dry = await withNodeQueryDeadline(node, () => client.residencyEvictIdle.mutate({ node }));
+    if (!dry.ok) {
+      process.stderr.write(`residency evict-idle: ${dry.reason}\n`);
+      for (const warning of dry.knobScopeWarnings ?? []) {
+        process.stderr.write(`Warning: ${warning}\n`);
+      }
+      return 1;
+    }
+    emitEvictView(
+      parsed.json,
+      true,
+      dry.windowSeconds,
+      dry.rows,
+      dry.knobScopeWarnings,
+      now().getTime(),
+    );
+    return 0;
+  } catch (err) {
+    return reportManagedOwnerUnavailable("evict-idle", node, err, parsed.json);
+  }
 }
 
 interface ReleaseIdleFlags {
