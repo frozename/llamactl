@@ -39,6 +39,7 @@ import {
   defaultLaunchDeps,
   LAUNCH_IO_REASON,
   LAUNCH_SLOTS_REASON,
+  launchModelSourceEnvRefusal,
   launchRefusal,
   preflightLaunch,
   validateLaunch,
@@ -492,6 +493,9 @@ async function prepareLaunch(
     model: input.model,
   });
   if ("error" in validation) return { ok: false, error: validation.error };
+
+  const envRefusal = launchModelSourceEnvRefusal();
+  if (envRefusal !== null) return { ok: false, error: envRefusal };
 
   const refusal = launchRefusal(input.model, validation.spec.gguf_path);
   if (refusal !== null) return { ok: false, error: refusal };
