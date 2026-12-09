@@ -722,13 +722,50 @@ function registerResidencyReleaseSession(server: McpServer): void {
   );
 }
 
+async function managedForceUnload(
+  node: string | undefined,
+  workload: string,
+  reason: string,
+  dryRun: boolean,
+  signal: AbortSignal,
+): Promise<ReturnType<typeof toTextContent> & { isError?: true }> {
+  let payload: unknown;
+  let isError = true;
+  if (node === undefined) {
+    payload = { reason: "ManagedOwnerUnavailable", detail: "managed: true requires node" };
+  } else {
+    try {
+      const client = getAuthenticatedAgentClientByName(node);
+      const result = dryRun
+        ? await client.residencyForceUnloadPreview.query({ workload, reason }, { signal })
+        : await client.residencyForceUnload.mutate({ workload, reason, confirm: true }, { signal });
+      payload = result;
+      isError = !result.ok;
+    } catch (error) {
+      payload = {
+        reason: "ManagedOwnerUnavailable",
+        node,
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+  appendAudit({
+    server: SERVER_SLUG,
+    tool: "llamactl.residency.forceUnload",
+    input: { dryRun, workload, reason, managed: true, node },
+    dryRun,
+    result: payload,
+  });
+  return { ...toTextContent(payload), ...(isError ? { isError: true } : {}) };
+}
+
 function registerResidencyForceUnload(server: McpServer): void {
   server.registerTool(
     "llamactl.residency.forceUnload",
     {
       title: "Force-unload a workload through the lease fence",
       description:
-        "Operator override of the stop fence: revokes any active leases on the workload, unloads it and audits the action as an operator override ('operator: <reason>'). Destructive — in-flight requests are aborted. `confirm: true` is required. `dryRun: true` sends the read-only residencyForceUnloadPreview query instead (confirm is not required): it returns kind, currentEpoch, wouldRevoke (the lease ids the real call would revoke) and wouldReleaseSessions ([] when no session registry is installed) with dryRun: true, or the same Unavailable, UnknownWorkload, DrainInProgress and AlreadyUnloaded refusals the real call returns, as isError; a session registry that cannot list sessions refuses the preview as Unavailable. It never drains, revokes leases, releases sessions or stops anything, and the real call refuses and releases nothing on those refusals. An idle unload (no leases held) writes no lease audit row. It also drops every session bound to the workload (the override for the stop fence's SessionsActive refusal) and lists their ids in `releasedSessions`. To drop one binding without unloading, use llamactl.residency.releaseSession.",
+        "Operator override of the stop fence: revokes any active leases on the workload, unloads it and audits the action as an operator override ('operator: <reason>'). Destructive — in-flight requests are aborted. `confirm: true` is required. `dryRun: true` sends the read-only residencyForceUnloadPreview query instead (confirm is not required): it returns kind, currentEpoch, wouldRevoke (the lease ids the real call would revoke) and wouldReleaseSessions ([] when no session registry is installed) with dryRun: true, or the same Unavailable, UnknownWorkload, DrainInProgress and AlreadyUnloaded refusals the real call returns, as isError; a session registry that cannot list sessions refuses the preview as Unavailable. It never drains, revokes leases, releases sessions or stops anything, and the real call refuses and releases nothing on those refusals. An idle unload (no leases held) writes no lease audit row. It also drops every session bound to the workload (the override for the stop fence's SessionsActive refusal) and lists their ids in `releasedSessions`. To drop one binding without unloading, use llamactl.residency.releaseSession. Without `managed` both calls run inside this MCP server's own process. With `managed: true` and `node` the preview or the forced unload goes to the authenticated managed agent named by `node` through kubeconfig (the confirm refusal still comes first). A managed runtime currently refuses the wet unload with ManagedForceUnloadRequiresOwner; that refusal, a missing, non-agent or unreachable node, and any other owner-side error return `isError` with reason `ManagedOwnerUnavailable` and a `detail`. An `ok: false` refusal from an agent without the managed marker passes through as `isError`.",
       inputSchema: {
         workload: z.string().min(1).describe("metadata.name of the ModelRun or ModelHost."),
         reason: z
@@ -739,12 +776,25 @@ function registerResidencyForceUnload(server: McpServer): void {
           .describe("Why the operator is forcing the unload; audited."),
         confirm: z.boolean().default(false).describe("Must be true to perform the unload."),
         dryRun: z.boolean().default(false),
+        managed: z
+          .boolean()
+          .optional()
+          .describe(
+            "Send the forced unload (or the dryRun preview) to the authenticated managed owner named by node instead of this MCP process.",
+          ),
+        node: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Authenticated managed agent to force-unload on; required with managed: true."),
       },
       annotations: { destructiveHint: true },
     },
-    async (input) => {
-      const { workload, reason, confirm, dryRun } = input;
+    async ({ workload, reason, confirm, dryRun, managed, node }, { signal }) => {
       if (dryRun) {
+        if (managed === true) {
+          return await managedForceUnload(node, workload, reason, true, signal);
+        }
         const result = await router
           .createCaller({})
           .residencyForceUnloadPreview({ workload, reason });
@@ -767,6 +817,9 @@ function registerResidencyForceUnload(server: McpServer): void {
             },
           ],
         };
+      }
+      if (managed === true) {
+        return await managedForceUnload(node, workload, reason, false, signal);
       }
       const caller = router.createCaller({});
       const result = await caller.residencyForceUnload({ workload, reason, confirm: true });

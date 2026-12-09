@@ -20,7 +20,7 @@ describe("#284 MCP forceUnload dry-run preview", () => {
     const affinity = flat(sectionBody(sectionRe("session affinity")) ?? "");
 
     expectPins(affinity, "session affinity", [
-      "The MCP `llamactl.residency.forceUnload` tool (`packages/mcp/src/tools/residency.ts`) takes `workload`, `reason`, optional `dryRun` and `confirm`. Without `dryRun` it keeps the mutation contract above: it refuses before calling the router unless `confirm: true`, sends one `residencyForceUnload` mutation inside the MCP server's own process, returns a refusal as `isError` with the payload, and audits the confirmed call with `dryRun: false`.",
+      "The MCP `llamactl.residency.forceUnload` tool (`packages/mcp/src/tools/residency.ts`) takes `workload`, `reason`, optional `dryRun`, `confirm`, `managed` and `node`. Without `dryRun` it keeps the mutation contract above: it refuses before calling the router unless `confirm: true`, sends one `residencyForceUnload` mutation inside the MCP server's own process, returns a refusal as `isError` with the payload, and audits the confirmed call with `dryRun: false`.",
       "With `dryRun: true` it instead sends one read-only `residencyForceUnloadPreview` query in the same process and `confirm` is not required; `dryRun` wins over `confirm`.",
       "The preview returns the same `Unavailable`, `UnknownWorkload`, `DrainInProgress` and `AlreadyUnloaded` refusals plus `dryRun: true` (with `wouldRevoke` and `wouldReleaseSessions` in place of `revoked` and `releasedSessions` for an open workload), returns refusals as `isError`, audits the preview with `dryRun: true`, and never drains, revokes leases, releases sessions or stops the workload.",
     ]);
