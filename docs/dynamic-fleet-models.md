@@ -1527,6 +1527,55 @@ Covered by `packages/agents/test/promote-fastest-vision-model.test.ts`,
 `packages/agents/test/promote-fastest-vision-model-experimental.test.ts` and
 `packages/core/test/docs/dynamic-fleet-models/522-promote-fastest-vision-runbook.test.ts`.
 
+### Running the drain-node runbook
+
+Part of #522. `llamactl runbook run drain-node --params '{"node":"<node>"}'` runs
+`packages/agents/src/runbooks/drain-node.ts` through the in-process MCP harness
+(`packages/agents/src/harness.ts`). The CLI arguments, the `--dry-run` flag and the JSON
+printing are the ones described in the section above (`packages/cli/src/commands/runbook.ts`).
+The runbook is registered in `packages/agents/src/runbooks/index.ts`. It acts on this
+machine's workload store and the current kubeconfig context, never on an agent.
+
+`node` is required, a non-empty string. `keepNode` is a boolean and defaults to `false`. A
+missing or empty node, or a non-boolean keepNode such as "true", is refused before any tool
+is mounted with `runbook: runbook drain-node: invalid params — <issues>`, and the command
+exits 1. The schema is not strict, so unknown keys in `--params` are dropped:
+`--params '{"node":"<node>","keep_node":true}'` still removes the node.
+
+Step 1 is `llamactl.workload.list` (`packages/mcp/src/tools/reads.ts`). It records
+`{ total, matching }` with `dryRun: false` even under `--dry-run`. The list holds ModelRun
+and ModelHost rows, and each row's node is matched exactly against `spec.node`. Next comes
+one `llamactl.workload.delete` step per matching row, in list order
+(`packages/mcp/src/tools/mutations.ts`), each with `dryRun` taken from `--dry-run`. When
+nothing matches there is no delete step. The header comment's "single dry-run step" is stale.
+Last is `llamactl.node.remove`, which is skipped when `keepNode` is true.
+
+Every payload is recorded verbatim as that step's result. A wet delete returns
+`{ ok: true, removed, manifest }`; it goes through `deleteWorkload`
+(`packages/remote/src/workload/store.ts`). A dry-run delete carries `found`, `kind`, `node`,
+`rel` and `message`, plus `qualificationStage` for an experimental or degraded rel. A wet
+node.remove returns `ok: true` with `removed: true` and the node row, or `removed: false`
+with `node: null` when the node is absent. Its dry run carries `found`, `node` and `message`,
+where the message is `would remove node ...` or `no node named <node> in the current cluster`.
+Every delete and remove call, dry-run ones included, writes an MCP audit entry through
+`appendAudit`.
+
+`summary` carries `node`, `drainedWorkloads` and `nodeRemoved`. `drainedWorkloads` lists the
+matching names even under `--dry-run`. `nodeRemoved` is `!keepNode`, so it reads true even
+under `--dry-run` and even when node.remove reported `removed: false`; read the step result
+instead. On stderr the runbook logs `drain-node: removed <n> manifest(s) on <node> + node`,
+or the same line ending ` (node kept)`, even under `--dry-run`. The runbook never checks a
+delete or remove payload, so `ok` is true whenever no step throws. A throw is the non-JSON
+reply `tool returned non-JSON: <text>` (`packages/agents/src/types.ts`) or a tool error. On a
+throw, `runRunbook` returns `ok: false`, the `steps` array is empty, node.remove does not
+run, and manifests deleted before the throw stay deleted. The runbook calls no stop tool, so
+a running llama-server keeps running: stop it with `llamactl server stop --node <node>`, as
+the runbook's description says.
+
+Covered by `packages/agents/test/drain-node.test.ts`,
+`packages/agents/test/runbook-drain-onboard-steps.test.ts` and
+`packages/core/test/docs/dynamic-fleet-models/522-drain-node-runbook-params-steps-output.test.ts`.
+
 ### Reading the qualification flag in bench show, history and compare
 
 `llamactl bench show <target>` reads the target rel's effective stage through
@@ -2201,6 +2250,63 @@ removes before the command runs, and there is no remote path, so `init`, `sync` 
 read and write this machine's files: the kubeconfig, the sirius providers, the local bench history
 and the YAML. `--context` and `--cluster-config` are also removed and ignored: generation calls
 `loadConfig()` with no path and uses the kubeconfig's `currentContext`.
+
+Coverage is `packages/cli/test/embersynth-cli.test.ts`.
+
+### Arguments, output and refusals of embersynth connect
+
+Part of #522. `llamactl embersynth connect <url> [--name <n>] [--api-key-ref <ref>]`
+(`packages/cli/src/commands/embersynth.ts`, `runConnect` and `parseConnectFlags`) registers an
+embersynth gateway as a node in this machine's kubeconfig. It is the only embersynth subcommand
+that writes the kubeconfig, and it never reads or writes embersynth.yaml.
+
+The first argument is the URL. argv[0] is the URL, and a missing first argument, or one starting
+with `--`, prints `embersynth connect: base URL is required`, a blank line and the usage on stderr
+and exits 1, so `llamactl embersynth connect --help` exits 1. The check only rejects the `--`
+prefix, and only the `--` prefix is checked, so `-h` in the URL position is taken as the URL.
+
+The remaining flags are scanned by `parseConnectFlags` from index 1. `--name` defaults to
+`embersynth`. `--name` with no value or an empty value refuses with `--name requires a value` and
+exits 1. `--name` takes the next token even when it starts with `--`. `--api-key-ref` with no
+value, or with an empty one, is silently dropped, so no `apiKeyRef` is written. `-h` or `--help`
+after the URL prints the usage on stdout and exits 0 before anything is written; the parser is
+strict: every other token, including a second positional, `--json`, `--path` and `--name=<n>`,
+prints `unknown flag: <arg>` (lowercase), a blank line and the usage on stderr and exits 1, and
+the scan goes left to right and the first refusal or help wins.
+
+`-n` is the global node flag that `extractGlobalFlags` (`packages/cli/src/dispatcher.ts`) removes,
+so `-n <name>` does not set the gateway name; use `--name`. `--node`, `--context` and
+`--cluster-config` are removed and ignored, and the write always goes to `defaultConfigPath()`
+(`LLAMACTL_CONFIG`, else `config` under the llamactl home) and the kubeconfig's own
+`currentContext` (`packages/core/src/config/kubeconfig.ts`).
+
+The URL is normalised: one trailing `/` is stripped and `/v1` is appended unless the URL already
+ends with `/v1`; nothing probes the URL or checks that the embersynth YAML exists. Inside the
+config lock, the node is written to the current context's cluster as `kind: gateway` with
+`endpoint` empty and `cloud: { provider: embersynth, baseUrl, apiKeyRef? }`. `upsertNode` drops a
+node of the same name in that cluster first, so a node of the same name in that cluster is replaced
+whatever its kind (removed and re-appended), so `--name local` replaces the local agent node, and
+with no kubeconfig file it starts from `freshConfig` and creates the file. The write goes through
+`saveConfig` in `packages/core/src/config/kubeconfig.ts`, which runs `ConfigSchema.parse` before
+the atomic write; that schema's `CloudBindingSchema` has `baseUrl: z.url()` in
+`packages/core/src/config/schema.ts`. The order matters: the save validates the whole config
+first, so a `baseUrl` that fails the schema's URL check (as `-h` does) throws before anything is
+written, and the uncaught error exits the CLI non-zero: the throw escapes `main` in
+`packages/cli/src/bin.ts`.
+
+On success it prints two lines and returns exit 0, with the write done before either line prints:
+
+```text
+registered embersynth gateway as node '<name>' → <baseUrl>
+  synthetic models from `<path>` will appear as <name>.fusion-<profile>.
+```
+
+`<path>` is `defaultEmbersynthConfigPath` (`packages/remote/src/config/embersynth.ts`), not a
+`--path` value. The real virtual node names are `<name>.<id>` — a `syntheticModels` key
+`fusion-auto` becomes `embersynth.fusion-auto`: the virtual nodes are made at read time by
+`synthesizeEmbersynthNodes` (`packages/remote/src/config/provider-nodes.ts`), one `<name>.<id>`
+node per key of that YAML's `syntheticModels`, so with no YAML or an empty map the gateway gets
+none.
 
 Coverage is `packages/cli/test/embersynth-cli.test.ts`.
 
@@ -4272,8 +4378,10 @@ concurrency <level>` (`runConcurrencyLevel`,
 
 Every stream in a burst must produce tokens. A stream's count is its
 `usage.completion_tokens`, or its count of content deltas when the
-engine sends no usage or no finite `completion_tokens` in it, and 0 for
-a response with no body
+engine sends no usage or no `completion_tokens` in it that is a
+non-negative safe integer: a fractional, negative, non-finite or
+too-large count is ignored, so it can neither skew nor inflate the
+level's throughput. The count is 0 for a response with no body
 (`readEventStream`, `packages/eval/src/perf/client.ts`). When any stream
 in a c1, c2 or c4 burst ends cleanly with zero or non-finite completion
 tokens, the whole level is recorded `unavailable` as `<empty> of <level>
@@ -4287,7 +4395,9 @@ whose streams all produced tokens, but whose total tokens over elapsed
 seconds is not a positive finite number (zero or negative elapsed
 time), records `no measurable throughput`. These cases, the
 content-delta fallback and the body-less response are pinned in
-`packages/eval/test/perf/runner-concurrency-empty-stream.test.ts`.
+`packages/eval/test/perf/runner-concurrency-empty-stream.test.ts`, and
+the whole-count rule in
+`packages/eval/test/perf/client-stream-completion-count.test.ts`.
 
 Without a declared count — that is, without `--slots`, scheduled suite
 runs set no slot count: the agent gateway forwards only `/v1/*`, so the
@@ -4508,6 +4618,13 @@ Routing semantics: `experimental` is served only on an exact model pin, and
 `degraded` routes are ranked behind healthy routes. The flags are a signal
 only: schedules, firing and exit codes are unchanged.
 
+`bench schedule add` (Part of #518) reads the same `catalogQualificationStages`
+map after the control plane accepts the schedule. When the added `--rel` maps
+to `experimental` or `degraded`, a second stdout line
+`  qualification=experimental` or `  qualification=degraded` follows
+`added <id>`. An unflagged add still prints only `added <id>`, and a refused
+add prints no flag. The schedule input and the exit code are unchanged.
+
 ### Argument refusals for bench schedule add
 
 `llamactl bench schedule add` takes each valued flag as `--flag value` or
@@ -4565,7 +4682,8 @@ required`, `bench schedule add: --every is required`, then
 `invalid --every: <value>` when the duration does not parse, then
 `bench schedule add: --mode must be one of auto, text, vision`, then the
 `--kind` check, then `--suite is required when kind is 'suite'` or
-`--suite is only valid when kind is 'suite'`, then the `--engine` checks,
+`--suite is only valid when kind is 'suite'`, then the suite id check,
+then the `--engine` checks,
 then the slots, quant/ctx, flags and hf-revision checks from the
 declared-field sections above. Each refusal prints
 `bench schedule add: <message>` on stderr and exits 1; the control plane is
@@ -4588,12 +4706,20 @@ refuses as `bench schedule add: schedule with id '<id>' already exists`
 (`addSchedule`, `packages/remote/src/bench/schedule.ts`), and the store is
 unchanged. In every such case nothing is saved.
 
-Success prints `added <id>` on stdout and exits 0. The row is appended
-with `enabled: true`, mode `auto` unless `--mode` is given, and `lastRunAt`
-and `lastError` null.
+Success prints `added <id>` on stdout and exits 0. When the added rel's
+routing stage is experimental or degraded, a second `  qualification=<stage>`
+line follows; see [Qualification flags in bench schedule list and status](#qualification-flags-in-bench-schedule-list-and-status).
+The row is appended with `enabled: true`, mode `auto` unless `--mode` is
+given, and `lastRunAt` and `lastError` null.
 
-Neither the CLI nor the router checks `--suite` against `perf-quick` and
-`perf-full`, so `--suite perf-bogus` is saved. At each fire the suite
+A CLI `add` checks `--suite` against `PERF_SUITE_IDS` (`perf-quick`,
+`perf-full`) in `validateSuiteArgs`, after the two `--suite` kind checks
+and before the `--engine` checks. So `--suite perf-bogus` refuses with
+`bench schedule add: unknown perf suite 'perf-bogus' (known: perf-quick,
+perf-full)`, exits 1, and nothing is saved. The router's
+`benchScheduleAdd` does not check the id, so a schedule saved another way
+(through the router or by editing `bench-schedules.yaml`) still reaches
+the suite runner. At each fire the suite
 runner (`createPerfBenchSuiteRunner`,
 `packages/cli/src/commands/bench-schedule.ts`) runs the engine and
 declared-field checks, then `resolvePerfSuite`, before any endpoint work.
@@ -4601,7 +4727,7 @@ declared-field checks, then `resolvePerfSuite`, before any endpoint work.
 (`packages/eval/src/perf/suites.ts`), and `runWithOutcome`
 (`packages/remote/src/bench/scheduleLoop.ts`) stores that text in the
 schedule's `lastError`. Use `bench schedule rm` and add again with a valid
-preset.
+suite.
 
 Coverage: `packages/cli/test/bench-schedule.test.ts`.
 
@@ -4844,6 +4970,11 @@ Rows are matched on suite and metric name (`diffPerfRuns`,
 `load_cold_ms`, `load_warm_ms`, `ttft_ms`, `ssd_read_bytes`,
 `ssd_write_bytes`, `peak_rss_bytes` and `peak_gtt_bytes`. A metric with no
 direction is reported `unavailable` with `no direction for metric <name>`.
+The direction table is read by only its own keys (`diffPerfRuns`,
+`packages/eval/src/perf/diff.ts`), so a metric named after an
+`Object.prototype` member such as `constructor` or `toString` has no
+direction either: it is `unavailable`, never `regressed`, and does not change
+the exit code.
 The verdicts are `improved`, `regressed`, `unchanged` and `unavailable`.
 
 `--tolerance <fraction>` defaults to 0 and must be a finite number >= 0.
@@ -5454,6 +5585,93 @@ rate with a reason. This measures host-wide swap traffic in page bytes.
 The existing pressure thresholds and routing decisions keep their existing
 inputs.
 
+### Arguments, output and refusals of fleet aggregator serve
+
+Part of #522. `llamactl fleet aggregator serve [--once] [--db <path>]` polls
+the fleet snapshot of every peer agent and writes it to the SQLite cluster
+database that the supervisor and workload placement read. The parsing and
+logging live in `runFleetAggregatorServe` in
+`packages/cli/src/commands/fleet.ts`. Only `aggregator` followed by `serve`
+reaches it: `fleet aggregator` alone, or followed by any other word, prints
+`Unknown fleet subcommand: aggregator` and then the fleet usage on stderr,
+and exits 1. The fleet usage lists
+`aggregator serve [--once] [--db <path>]`, but the top-level
+`llamactl --help` text (`packages/cli/src/bin.ts`) does not list it. There
+is no help form: `--help`, `-h`, unknown flags and positionals after `serve`
+are ignored, so `fleet aggregator serve --help` starts serving.
+
+`--once` is matched as an exact token anywhere after `serve`. `--db` takes
+the next token as the path (`parseFlagValue`), even when that token starts
+with `--`, and the first `--db` wins. Only the separate-token form works:
+`--db=<path>` is silently ignored, and so is a `--db` in last position; both
+use the default path. The default is `~/.llamactl/fleet/cluster.db`
+(`defaultAggregatorDbPath` in
+`packages/fleet-supervisor/src/aggregator-db.ts`); it is built from the home
+directory and does not read `DEV_STORAGE`. `openAggregatorDb` creates the
+parent directory and sets a 15 s `busy_timeout`, so a write waits for a
+concurrent reader instead of failing. Each write keeps the newest 200 rows
+per node (`SNAPSHOT_RETENTION_PER_NODE`). The supervisor
+(`packages/cli/src/commands/supervisor.ts`) and workload placement
+(`packages/remote/src/workload/apply.ts`) always open the default path, so
+they never see a database written with another `--db`.
+
+Peers come from `listPeers` (`packages/core/src/config/peers.ts`): the agent
+nodes of the current context's cluster that have an `https:` endpoint. The
+command calls `listPeers` with no current node name, so it drops only the node
+named `local` and any node whose endpoint is `inproc://local`. An agent node
+with any other name and an `https:` endpoint is polled and gets rows in the
+database, including the machine running the aggregator when its own node is
+configured that way. With no configured cluster the peer list is empty and the
+command still starts, with `peers=0`.
+
+Every line goes to stderr and starts with an ISO-8601 timestamp; nothing is
+written to stdout and there is no JSON form. The first line is
+`<ts> fleet aggregator: serving db=<path> peers=<n> commit=<commit>`, where
+`<commit>` is the commit the running code was loaded from, or `unknown`
+when it cannot be read. This line is printed before the database is opened,
+so it appears even when the open fails. After each write cycle the set of
+stale peers is compared with the previous cycle. A line is printed only
+when the set or a reason changed:
+`<ts> fleet aggregator: all <n> peers fresh`, or
+`<ts> fleet aggregator: stale peers: <node> (<reason>), ...` sorted by node
+id. The first cycle always prints one of the two. A failed fetch gives its
+error as the reason, for example `peer <node> returned <status>` for a reply
+other than 200 or 204, or `peer <node> snapshot timed out after 8000ms`
+after the default 8 s fetch timeout
+(`packages/fleet-supervisor/src/peer-fetch.ts`). A 204 reply gives
+`empty snapshot`, and a peer with no recorded error, such as one whose
+snapshot is older than 90 s, gives `stale`. A row that fails to write prints
+`<ts> fleet aggregator: snapshot write failed for node <node>: <message>`,
+and the other rows are still written.
+
+With `--once` the command polls every peer once, in parallel, writes each
+fetched snapshot, prints the start line and one stale-set line, closes the
+database and exits 0. It exits 0 even when every peer is stale or a write
+failed, so read the stale-set line rather than the exit code.
+
+Without `--once` it runs until it is signalled. `FleetAggregator`
+(`packages/fleet-supervisor/src/aggregator.ts`) polls every peer at start
+and then every 30 s, skipping a peer fetched less than 30 s before. The
+write and the stale-set check run on their own 30 s timer, so the first
+write lands about 30 s after start. A snapshot not refreshed for 90 s is
+reported stale. When a fetch fails, the peer's last good snapshot is kept
+and written again each cycle. `writeSnapshot` keeps its `received_at` when
+the stored JSON is identical, so readers that filter on freshness still drop
+it. SIGINT or SIGTERM stops both timers, closes the database without a final
+write and exits 0.
+
+An error that escapes the command, such as a `--db` path that cannot be
+opened as a database, is not caught: it ends in an uncaught error and a
+non-zero exit after the start line. Under launchd the aggregator runs as
+`com.llamactl.fleet-aggregator`, one of the `CONTROL_PLANE_LABELS` in
+`packages/remote/src/infra/services.ts` that
+`llamactl infra restart-control-plane` restarts.
+
+Coverage: `packages/cli/test/fleet.test.ts`,
+`packages/fleet-supervisor/test/aggregator.test.ts`,
+`packages/fleet-supervisor/test/aggregatorDb.test.ts` and
+`packages/fleet-supervisor/test/peer-fetch-timeout.test.ts`.
+
 ### Arguments, output and refusals of supervisor status
 
 Part of #522. `llamactl supervisor status [flags]` reads the supervisor
@@ -5539,6 +5757,60 @@ readable; the unreadable-journal case above is the exception.
 Coverage: `packages/cli/test/supervisor-status.test.ts` and
 `packages/fleet-supervisor/test/status-reader.test.ts`.
 
+### Reading `llamactl fleet journal-tail` output and arguments
+
+Part of #522.
+
+Usage: `llamactl fleet journal-tail [--journal <path>] [--type <kind>] [--limit <n>]`.
+The command prints the tail of the fleet-supervisor journal that
+`supervisor serve` and `supervisor tick` append to, as a built-in
+alternative to the jq filter in the swap-observations section. It is wired by
+`runFleetJournalTail` and `readJournalEntries` in
+`packages/cli/src/commands/fleet.ts`. The default journal path comes from
+`defaultFleetJournalPath` in `packages/fleet-supervisor/src/journal.ts`:
+`$DEV_STORAGE/fleet-supervisor/journal.jsonl`, or
+`~/.llamactl/fleet-supervisor/journal.jsonl` when DEV_STORAGE is unset. The
+fleet usage lists journal-tail, but the top-level `llamactl --help` text does
+not list journal-tail (`packages/cli/src/bin.ts`).
+
+The flags are all parsed by `parseFlagValue` in
+`packages/cli/src/commands/fleet.ts`. Only the separate-token form works:
+`--journal=<path>` (and likewise `--type=`/`--limit=`) is silently ignored,
+so the default journal is read. The first
+occurrence of a flag wins. The next token is taken as the value even when it
+starts with `--`, and a flag in last position reads as absent. `--limit`
+defaults to 20 when it is absent or empty, and its value goes through
+`Number.parseInt`, so `5x` reads 5 and `2.9` reads 2. A limit of 0 or a
+negative limit prints one entry, and a non-numeric limit prints the whole
+journal. An empty `--type` means no filter. `--help`, `-h`, other flags and
+positionals after journal-tail are ignored and the tail is printed. The
+global `--node`, `-n`, `--context` and `--cluster-config` (the keys of
+`GLOBAL_FLAG_FIELDS`) are removed by `extractGlobalFlags` in
+`packages/cli/src/dispatcher.ts`, so `--node <name>` still reads this
+machine's journal and never selects a remote journal. `-n` is the short form
+of `--node`, not a count: `-n 5` takes 5 as a node name and the limit stays
+at its default, so use `--limit 5` instead.
+
+A missing journal prints nothing and exits 0. Otherwise the whole file is
+read at once with `readFileSync`. Blank lines are skipped. Every other line
+is trimmed. A line that parses as JSON supplies its `ts`, `kind` and `node`;
+a line that is not JSON, or that is JSON `null`, is kept without them. The
+`--type` filter is a strict equality on `kind` and runs before the limit, so
+the output is the last N matching entries in file order. Lines that are not
+JSON never match a `--type`, not even `--type unknown`.
+
+Each entry prints as one stdout line in the form
+`<ts> <kind> <node> <raw>`, with `-` for a missing ts or node, `unknown` for
+a missing kind, and the trimmed original line as raw. There is no JSON form.
+The command exits 0 when the journal is missing or readable. A `--journal`
+path that exists but cannot be read (a directory, or no permission) makes
+`readFileSync` throw uncaught, which ends in a stack trace and a non-zero
+exit. A trailing global `--node`, `-n`, `--context` or `--cluster-config`
+with no value is refused with `--node requires a value` (or the same message
+naming that flag), and the CLI exits 1 before journal-tail runs.
+
+Coverage: `packages/fleet-supervisor/test/journalSchema.test.ts`.
+
 ### Running the eval matrix for an arm
 
 Run the matrix from the repo root with
@@ -5573,8 +5845,13 @@ a token that does not start with `--`. It refuses `missing value for <flag>`
 when a valued flag is last or the next token starts with `--`. It refuses
 `<flag> given more than once` for a repeated flag, `--report-all-runs` included.
 As a result, a mistyped `--out-db` no longer writes to the default db, and a
-valueless `--report-out` no longer swallows the next flag. An empty value is
-still read as given. Then it refuses `unknown report format: <value>` for a
+valueless `--report-out` no longer swallows the next flag. A blank or
+whitespace-only value for `--out-db`, `--run-id` or `--report-out`
+(`MATRIX_RUN_NON_BLANK_FLAGS`) also refuses with `missing value for <flag>`: a
+blank `--out-db` would open a temporary database that keeps nothing after the
+run, a blank `--run-id` would store the cells under an empty id that the report
+filter reads as every run, and a blank `--report-out` would only be refused
+after the cells are written. Any other empty value is still read as given. Then it refuses `unknown report format: <value>` for a
 `--report` value other than `md`, `csv` or `both`, then `--concurrency must be an integer between 1 and 8`, then
 `--run-id and --report-all-runs are mutually exclusive`, then the usage line
 when `--models` or `--workloads` is missing. It then parses

@@ -57,6 +57,8 @@ export type PlannerWorkload = {
   loadedAtMs?: number;
 };
 
+// Boundary input: a present key must be a finite non-negative number or
+// planProfileSwitch refuses it as InvalidRequest; undefined counts as absent.
 export type ProfileSwitchPolicy = {
   minResidencySeconds?: number;
   switchCooldownSeconds?: number;
@@ -234,6 +236,40 @@ function checkTimeouts(request: ProfileSwitchRequest): RefusalPlan | null {
   return null;
 }
 
+// Part of #519: a present minResidencySeconds/switchCooldownSeconds that
+// resolveResidencyPolicy would silently drop (NaN, ±Infinity, negative, null,
+// non-number) refuses as InvalidRequest instead of disabling the gate;
+// undefined counts as absent.
+const PROFILE_SWITCH_POLICY_KEYS = ["minResidencySeconds", "switchCooldownSeconds"] as const;
+
+function checkPolicy(request: ProfileSwitchRequest): RefusalPlan | null {
+  const policy: unknown = request.policy;
+  if (policy === undefined || policy === null) {
+    return null;
+  }
+  if (typeof policy !== "object" || Array.isArray(policy)) {
+    return buildRefusal("InvalidRequest", "policy must be an object", []);
+  }
+  const record = policy as Record<string, unknown>;
+  for (const key of PROFILE_SWITCH_POLICY_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) {
+      continue;
+    }
+    const value = record[key];
+    if (value === undefined) {
+      continue;
+    }
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      return buildRefusal(
+        "InvalidRequest",
+        `policy.${key} must be a finite non-negative number`,
+        [],
+      );
+    }
+  }
+  return null;
+}
+
 function validateRequest(request: ProfileSwitchRequest): RefusalPlan | null {
   const emptyTo = checkEmptyTo(request);
   if (emptyTo) return emptyTo;
@@ -252,6 +288,9 @@ function validateRequest(request: ProfileSwitchRequest): RefusalPlan | null {
 
   const invalidTimeouts = checkTimeouts(request);
   if (invalidTimeouts) return invalidTimeouts;
+
+  const invalidPolicy = checkPolicy(request);
+  if (invalidPolicy) return invalidPolicy;
 
   return null;
 }

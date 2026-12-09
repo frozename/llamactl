@@ -133,7 +133,10 @@ export function diffPerfRuns(
     const metricName = baseRow?.metric_name ?? candRow?.metric_name ?? "";
     const baseline = sideMetric(baseRow, "missing in baseline");
     const candidate = sideMetric(candRow, "missing in candidate");
-    const higherIsBetter = lookup[metricName];
+    // #521: own-key lookup so prototype members (constructor, toString) get no direction.
+    const higherIsBetter = Object.hasOwn(PERF_METRIC_HIGHER_IS_BETTER, metricName)
+      ? lookup[metricName]
+      : undefined;
     if (higherIsBetter === undefined) {
       out.push({
         suite_name: suiteName,

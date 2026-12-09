@@ -28,6 +28,7 @@ import { decodeBootstrap } from "@llamactl/core/config/agent-config";
 import { nonEmpty } from "@llamactl/core/config/env";
 import * as kubecfg from "@llamactl/core/config/kubeconfig";
 import { ENGINES } from "@llamactl/core/engines";
+import { getEngineScopeLauncher, scopeRequiredRefusal } from "@llamactl/core/engines/scope";
 import {
   modelhostPidFile,
   modelhostStateFile,
@@ -1063,6 +1064,7 @@ function residencyPlanFor(
     store: readResidencyStoreSnapshot(defaultResidencyStorePath()),
     residency: node?.spec.residency ?? null,
     nodeRuns,
+    invalidNodeRuns: nodeRunStoreMod.listInvalidNodeRuns(workloadsDir),
   });
   return {
     plan,
@@ -5174,6 +5176,18 @@ export const router = t.router({
       const groupRefusal = keepAliveStartRefusal(input.target);
       if (groupRefusal !== null) {
         return { ok: false, pid: null, error: `keep-alive start: ${groupRefusal}` };
+      }
+      // #806: the keep-alive worker is a separate process that installs no
+      // engine-scope launcher, so its llama-server launches are always direct
+      // spawns inside the agent cgroup. A node that requires engine scopes
+      // must refuse it rather than fall back silently (same rule as the
+      // private oMLX bootstrap refusal in server/modelhost.ts).
+      if (getEngineScopeLauncher()?.required === true) {
+        return {
+          ok: false,
+          pid: null,
+          error: `keep-alive start: ${scopeRequiredRefusal("keep-alive worker has no scoped launch")}`,
+        };
       }
       const llamactlHome =
         process.env["LLAMACTL_HOME"] ?? join(resolved.DEV_STORAGE, "repos", "personal", "llamactl");

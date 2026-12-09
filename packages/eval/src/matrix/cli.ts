@@ -85,6 +85,12 @@ const MATRIX_RUN_VALUED_FLAGS = new Set([
 ]);
 const MATRIX_RUN_BOOLEAN_FLAGS = new Set(["--report-all-runs"]);
 
+// #521: a blank --out-db opens a temporary sqlite db that keeps nothing after
+// the run, a blank --run-id stores cells under "" so the report filter matches
+// every run, and a blank --report-out is otherwise refused only after the
+// cells are written.
+const MATRIX_RUN_NON_BLANK_FLAGS = new Set(["--out-db", "--run-id", "--report-out"]);
+
 // #521: strict argument walk. Only the separate `--flag value` form is read,
 // so `--flag=value` spellings are refused as unknown flags.
 function readMatrixRunFlag(argv: string[], index: number): number {
@@ -99,12 +105,14 @@ function readMatrixRunFlag(argv: string[], index: number): number {
   if (!valued) {
     return index + 1;
   }
-  // An empty value is accepted as given; only a missing or flag-looking next
-  // token means the value was never given.
   const next = argv[index + 1];
   if (next === undefined || next.startsWith("--")) {
     throw new Error(`missing value for ${tok}`);
   }
+  if (MATRIX_RUN_NON_BLANK_FLAGS.has(tok) && next.trim() === "") {
+    throw new Error(`missing value for ${tok}`);
+  }
+  // The other valued flags still accept an empty value as given.
   return index + 2;
 }
 
