@@ -4183,7 +4183,11 @@ Because host counters are read on this machine, `--pid` needs a loopback
 SSD read and write bytes come from `/proc/<pid>/io` and peak RSS comes from
 `VmHWM` in `/proc/<pid>/status`. Without `--pid`, those counters are recorded
 `unavailable` with a reason naming the unknown engine PID
-(`createPerfHostReaders`, `packages/eval/src/perf/readers.ts`). With --launch, peak RSS is read from the launched engine instead; see Measured load with --launch. GTT comes from the GTT probe on
+(`createPerfHostReaders`, `packages/eval/src/perf/readers.ts`). On macOS the unknown-PID reason is
+`engine PID unknown; proc_pid_rusage I/O and lifetime peak-footprint counters need the engine
+process id`; on Linux it is `engine PID unknown; per-process I/O and VmHWM counters need the
+engine process id`; platforms other than Linux and macOS record their no-reader platform reasons
+whether or not `--pid` is given. With --launch, peak RSS is read from the launched engine instead; see Measured load with --launch. GTT comes from the GTT probe on
 any loopback Linux run, with or without `--pid`
 (`hostReaders`, `packages/cli/src/commands/eval-perf.ts`). On macOS with `--pid`,
 `proc_pid_rusage` with flavor `RUSAGE_INFO_V2` fills `ri_diskio_bytesread` and

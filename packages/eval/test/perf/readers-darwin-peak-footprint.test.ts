@@ -211,7 +211,7 @@ describe("#521 darwin peak RSS via proc_pid_rusage RUSAGE_INFO_V4", () => {
     expect(fake.calls).toEqual([]);
   });
 
-  test("G3 guard: a null darwin pid keeps the exact engine-PID reason", () => {
+  test("G3 guard: a null darwin pid reason names proc_pid_rusage", () => {
     // Kills: calling proc_pid_rusage before validating the pid.
     const fake = createRusageFake();
     const { readers, reasons } = hostReaders()({
@@ -223,7 +223,7 @@ describe("#521 darwin peak RSS via proc_pid_rusage RUSAGE_INFO_V4", () => {
 
     expect(readers.peakRss).toBeUndefined();
     expect(reasons.peakRss).toBe(
-      "engine PID unknown; per-process I/O and VmHWM counters need the engine process id",
+      "engine PID unknown; proc_pid_rusage I/O and lifetime peak-footprint counters need the engine process id",
     );
     expect(fake.calls).toEqual([]);
   });
