@@ -215,6 +215,7 @@ describe("#522 eval run, report and leaderboard arguments and output", () => {
       '"help" in parsed',
       "exclusiveGroupLaunchRefusal(",
       "process.stderr.write(`eval run: ${refusal}\\n`);",
+      "evalRunModelSourceEnvRefusal(process.env)",
       "const evalRoot = ensureEvalRoot();",
       "mkdirSync(runDir, { recursive: true });",
       "const db = new Database(dbPath);",
@@ -226,12 +227,20 @@ describe("#522 eval run, report and leaderboard arguments and output", () => {
       'if (!models) throw new Error("LLAMA_CPP_MODELS is not set");',
     );
     expect(body(evalSrc, "function ensureEvalRoot(")).toContain(DEV_STORAGE_MESSAGE);
+    const envFn = body(evalSrc, "function evalRunModelSourceEnvRefusal(");
+    expectNeedles(envFn, [
+      '"LLAMA_ARG_MODEL_URL"',
+      '"LLAMA_ARG_HF_REPO"',
+      '"LLAMA_ARG_DOCKER_REPO"',
+      "is set in the environment; the sandbox llama-server would take its model from it instead of the rel the #517 exclusive residency-group gate checks",
+    ]);
     expect(binSrc).toContain("const code = await main(parsedArgv);");
     expect(doc).toContain("spawning: `eval run: residency lifecycle refused <model> downloaded");
 
     expectNeedles(s, [
       "A local run launches inside the exclusive window, so the refusals in `runEvalRun` happen in a fixed order:",
       "The residency pre-launch gate, the `eval run: <refusal>` line of step 8 of the runbook. It only reads the residency store, so it runs before any filesystem write.",
+      "After the residency pre-launch gate and before `$DEV_STORAGE` is read, a local run refuses when any of `LLAMA_ARG_MODEL_URL`, `LLAMA_ARG_HF_REPO` or `LLAMA_ARG_DOCKER_REPO` is non-empty: it prints `eval run: <name> is set in the environment; the sandbox llama-server would take its model from it instead of the rel the #517 exclusive residency-group gate checks` on stderr and exits 1 without echoing the value or creating `$DEV_STORAGE/eval`; empty values, `LLAMA_ARG_MODEL`, `LLAMA_ARG_HF_FILE` and `--url` runs are not refused.",
       `\`$DEV_STORAGE\` must be set. Unset, it throws the verbatim message \`${DEV_STORAGE_MESSAGE}\`. Neither \`runEval\` nor \`main\` in \`packages/cli/src/bin.ts\` catches it, so the CLI exits non-zero with the unhandled error.`,
       "`$DEV_STORAGE/eval/<run-ts>/` is created and `leaderboard.sqlite` is opened read-write, which creates the file when none existed.",
       "For a local run only, in this order: `LLAMA_CPP_MODELS is not set` (thrown), then `missing model: <path>` when the resolved file does not exist (exit 1), then `LLAMA_CPP_BIN is not set` (exit 1). A `--url` run skips all three because it spawns nothing.",
