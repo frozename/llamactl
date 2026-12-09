@@ -5451,6 +5451,24 @@ runs before the residency gate and the `/health` preflight, so a refused
 launch never reads residency rows or probes the port. Coverage:
 `packages/cli/test/eval-perf-launch-owned-flags.test.ts`.
 
+After validation and before the residency gate, `prepareLaunch`
+(`packages/cli/src/commands/eval-perf.ts`) refuses when
+`LLAMA_ARG_MODEL_URL`, `LLAMA_ARG_HF_REPO` or `LLAMA_ARG_DOCKER_REPO` is set
+to a non-empty value. They are checked in that order and the first one set is
+named, with
+`--launch cannot run with <variable> set in the environment; llama-server reads it when -mu/-hf/-dr are missing from argv and would load an artifact other than --gguf`
+(`LAUNCH_MODEL_SOURCE_ENV` and `launchModelSourceEnvRefusal`,
+`packages/cli/src/commands/eval-perf-launch.ts`). The reason: the launched
+llama-server inherits the environment, and llama.cpp applies those variables
+when the matching flag is absent, so the engine could load an artifact other
+than the `--gguf` the residency gate checked. The message names the variable
+but never its value. Not refused: empty values, `LLAMA_ARG_MODEL` and
+`LLAMA_ARG_HF_FILE` (the launch's own `-m` overrides `LLAMA_ARG_MODEL`, and
+`LLAMA_ARG_HF_FILE` is used only together with a repo). Like the validation
+refusals, it exits 1 before residency rows are
+read, the port is probed or the perf database is opened. Coverage:
+`packages/cli/test/eval-perf-launch-model-source-env.test.ts`.
+
 Before launching, `preflightLaunch` (`packages/cli/src/commands/eval-perf-launch.ts`)
 probes `GET /health`. Any resolved response, even a non-2xx response, means
 the port is occupied and refuses with
