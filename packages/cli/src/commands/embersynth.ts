@@ -43,7 +43,11 @@ connect — register a running embersynth as a gateway node. Its
   synthetic models (from the YAML's \`syntheticModels\`) appear as
   \`<name>.fusion-<profile>\` nodes in llamactl's selector.
 
-show — print the current \`embersynth.yaml\` contents.
+show — print the current \`embersynth.yaml\` contents. Each stored
+  node whose modelId is now at routing stage experimental or degraded
+  (#518) adds a \`qualification=<stage>: node <id> serves <modelId> at
+  priority <priority>\` line on stderr; experimental lines add a sync
+  hint. The stdout stays the JSON and the exit code is unchanged.
 
 promote-private — confirm that a model rel is routable under the
   \`fusion-private-first\` synthetic model: verifies the embersynth
@@ -106,6 +110,25 @@ function degradedNodeLines(nodes: readonly embersynthMod.EmbersynthNode[]): stri
     .join("");
 }
 
+// Part of #518: the stored YAML can be stale — sync never writes an
+// experimental modelId, and a degraded one keeps its old priority.
+function storedNodeStageLines(nodes: readonly embersynthMod.EmbersynthNode[]): string {
+  if (nodes.length === 0) return "";
+  const stages = embersynthMod.embersynthQualificationStages(process.env);
+  return nodes
+    .map((n) => {
+      const stage = stages.get(n.modelId);
+      if (stage === "degraded") {
+        return `qualification=degraded: node ${n.id} serves ${n.modelId} at priority ${String(n.priority)}\n`;
+      }
+      if (stage === "experimental") {
+        return `qualification=experimental: node ${n.id} serves ${n.modelId} at priority ${String(n.priority)}; run \`llamactl embersynth sync\` to regenerate nodes\n`;
+      }
+      return "";
+    })
+    .join("");
+}
+
 // eslint-disable-next-line @typescript-eslint/require-await -- Async signature mirrors the command or client interface.
 async function runInit(argv: string[]): Promise<number> {
   const parsed = parseCommonOpts(argv);
@@ -163,6 +186,10 @@ async function runShow(argv: string[]): Promise<number> {
   }
   process.stdout.write(JSON.stringify(existing, null, 2));
   process.stdout.write("\n");
+  const notes = storedNodeStageLines(existing.nodes);
+  if (notes !== "") {
+    process.stderr.write(notes);
+  }
   return 0;
 }
 
