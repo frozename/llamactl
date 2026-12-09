@@ -179,7 +179,7 @@ describe("#522 residency pending #276 refresh", () => {
     );
     const worker = flat(enclosingBody(keepAliveCli, "async function runWorker("));
     expect(worker, "worker beforeStart gate").toContain(
-      "beforeStart: (rel) => keepAliveLaunchRefusal(rel, target),",
+      "beforeStart: (rel) => keepAliveLaunchRefusal(rel, target) ?? keepAliveModelSourceEnvRefusal(process.env),",
     );
     expect(worker, "worker recorded start").toContain("start: keepAliveRecordedStart,");
     expect(worker, "worker recorded stop").toContain("stop: keepAliveRecordedStop,");
