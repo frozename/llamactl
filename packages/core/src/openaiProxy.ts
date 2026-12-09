@@ -21,6 +21,7 @@ import { listCatalog } from "./catalog.js";
 import { listPeers, type PeerNode } from "./config/peers.js";
 import { LOCAL_NODE_NAME } from "./config/schema.js";
 import { ctxForModel } from "./ctx.js";
+import { carryLibosmosAnthropicThinkingDisabled } from "./engines/libosmos-thinking.js";
 import { clampLibosmosTokenCaps } from "./engines/libosmos-token-cap.js";
 import { sanitizeLibosmosGreedyBody } from "./engines/libosmos.js";
 import { checkServingReadiness } from "./engines/lifecycle.js";
@@ -4140,7 +4141,10 @@ function stripVendorFieldsFromBody(routed: ProxyContext): void {
  * same parsed record; already-greedy bodies and every other engine stay
  * byte-identical. An integer max_completion_tokens or max_tokens above
  * LIBOSMOS_MAX_TOKEN_CAP is clamped to it, since osmos-api only accepts a
- * cap of at most nine digits.
+ * cap of at most nine digits. An Anthropic Messages request with
+ * `thinking.type` "disabled" gets `thinking: {type: "disabled"}` added to the
+ * translated body, because osmos-api reads it natively and the translator
+ * drops it.
  */
 function sanitizeLibosmosGreedyFromBody(routed: ProxyContext): void {
   if (routed.route?.engine !== "libosmos") return;
@@ -4152,7 +4156,15 @@ function sanitizeLibosmosGreedyFromBody(routed: ProxyContext): void {
     return;
   }
   if (!isRecord(parsedBody)) return;
-  const fields = [...sanitizeLibosmosGreedyBody(parsedBody), ...clampLibosmosTokenCaps(parsedBody)];
+  // Hoisted so the carry call stays on one line: the doc pin T4 matches the
+  // `carryLibosmosAnthropicThinkingDisabled(parsedBody,` substring.
+  const routedAnthropic: unknown =
+    routed.isAnthropic === true ? routed.anthropicRequest : undefined;
+  const fields = [
+    ...sanitizeLibosmosGreedyBody(parsedBody),
+    ...clampLibosmosTokenCaps(parsedBody),
+    ...carryLibosmosAnthropicThinkingDisabled(parsedBody, routedAnthropic),
+  ];
   if (fields.length === 0) return;
   const bodyText = JSON.stringify(parsedBody);
   routed.bodyText = bodyText;
