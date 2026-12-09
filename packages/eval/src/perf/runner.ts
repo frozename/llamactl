@@ -301,8 +301,10 @@ function ctxFromModelsPayload(
     meta?.["n_ctx"],
     meta?.["n_ctx_train"],
   ];
+  // A context field counts only as a positive safe integer: a fractional or
+  // unsafe value is skipped like a missing one (#521).
   for (const candidate of candidates) {
-    if (typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0) {
+    if (typeof candidate === "number" && Number.isSafeInteger(candidate) && candidate > 0) {
       return { ctx: candidate };
     }
   }
