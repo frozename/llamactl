@@ -706,6 +706,30 @@ export async function benchPreset(
 
 // ---- orchestration: bench vision --------------------------------------
 
+// Part of #517: llama.cpp's common argument parser, which llama-mtmd-cli uses,
+// applies these variables when -mu/-hf/-dr are missing from argv, and their
+// value replaces or re-downloads the `-m` artifact the exclusive
+// residency-group gate checked. LLAMA_ARG_MODEL is not listed because argv
+// `-m` overrides it. Projector-source variables such as LLAMA_ARG_MMPROJ_URL
+// are deliberately out of scope: they do not change the gated model rel.
+// llama-bench (benchPreset) is not checked because it has its own parser and
+// reads no LLAMA_ARG_* variables.
+const MTMD_MODEL_SOURCE_ENV = [
+  "LLAMA_ARG_MODEL_URL",
+  "LLAMA_ARG_HF_REPO",
+  "LLAMA_ARG_DOCKER_REPO",
+] as const;
+
+function mtmdModelSourceEnvRefusal(env: NodeJS.ProcessEnv, rel: string): string | null {
+  for (const name of MTMD_MODEL_SOURCE_ENV) {
+    const value = env[name];
+    if (value !== undefined && value !== "") {
+      return `${name} is set in the environment; llama-mtmd-cli would take its model from it instead of ${rel}, the rel the #517 exclusive residency-group gate checks`;
+    }
+  }
+  return null;
+}
+
 export interface BenchVisionOptions {
   target: string;
   onEvent?: (e: BenchEvent) => void;
@@ -760,6 +784,9 @@ export async function benchVision(
       error: `No mmproj sibling found for ${rel}; vision bench requires a multimodal projector`,
     };
   }
+
+  const envRefusal = mtmdModelSourceEnvRefusal(process.env, rel);
+  if (envRefusal) return { error: envRefusal };
 
   let image: string;
   try {
