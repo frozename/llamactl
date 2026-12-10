@@ -1,5 +1,6 @@
 {
   "name": "llamactl",
+  "packageManager": "bun@1.4.3",
   "version": "0.0.0",
   "description": "Local-first toolkit for running llama.cpp: discovery, benchmarks, candidate evaluation, shell + web console control surfaces.",
   "repository": "https://github.com/frozename/llamactl",
