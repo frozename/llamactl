@@ -7,7 +7,7 @@ import { createPeerColdHandler } from "../residency/peer-cold.js";
 import { LOCAL_NODE_ID } from "../workload/modelhost-schema.js";
 import { extractBearer, namedBearerFor, unauthorizedResponse } from "./auth.js";
 
-function privilegedCredentialHashes(opts: StartAgentOptions): Set<string> {
+export function privilegedCredentialHashes(opts: StartAgentOptions): Set<string> {
   const hashes = [
     opts.tokenHash,
     ...(opts.bearerTokens?.() ?? []).map((entry) => entry.tokenHash),
