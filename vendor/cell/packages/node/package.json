@@ -1,0 +1,20 @@
+{
+  "name": "@cell/node",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Transport-independent node service",
+  "type": "module",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bun --bun tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@cell/backends": "workspace:*",
+    "@cell/contract": "workspace:*",
+    "@cell/executor": "workspace:*"
+  }
+}

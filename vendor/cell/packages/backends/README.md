@@ -1,0 +1,44 @@
+# Isolation backends
+
+## Linux rootless Podman setup
+
+The backend expects a node-owned workspace root and dependency root that exist before a lease starts. The dependency root is mounted read-only. The configured state root must also contain the backend's Podman state, `HOME`, and config home directories. `HOME` and config home must be writable by the service account, and the containers configuration file must be readable by Podman.
+
+Run rootless Podman as the same service account used by the backend. Configure its cgroup manager in `containers.conf`:
+
+```toml
+[engine]
+cgroup_manager = "systemd"
+```
+
+Use cgroup v2 and delegate the `cpu`, `memory`, and `pids` controllers to the service's user slice. The service account also needs subordinate UID and GID ranges registered in `/etc/subuid` and `/etc/subgid`; Podman's private user namespace uses those ranges. The runtime directory and user D-Bus session must be available to the service account.
+
+The backend optionally accepts a `cgroupParentSlice`: a systemd slice name (for example `cell.slice`) that every isolation unit is created under, passed to Podman as `--cgroup-parent`. It defaults to none. The slice must already be installed as a unit in the service account's user manager before the first unit is created. Whether rootless Podman refuses an unknown slice or silently places the unit in an auto-created cgroup without the slice's limits is a deployment verification item; the repository's tests cover only the flag and its validation against a fake Podman binary, and do not verify the real user-manager behavior. The probe reads the probe unit's `/proc/self/cgroup` and reports the backend unavailable when the unit's cgroup does not actually sit under the configured slice.
+
+For `createLease`, the executor prepares an existing absolute directory that resolves to exactly `<workspaces root>/<leaseId>`. Linux refuses to mount another lease's directory. Provisioning a new lease must allocate its own directory, not adopt a pre-existing orphan at that name. Cross-lease `workspaceKey` reuse is deferred and requires migrating the node's `require_workspace_owner` trigger along with the workspace ownership and acquire/GC exclusion model. Releasing the unit removes the container and leaves the workspace for node GC. The lease's image must be an allowlisted digest reference. Omit it only when the allowlist contains exactly one image.
+
+GC only opts in on backends with both measurement and removal and leaves pre-migration and orphan trees for separate handling. After an upgrade, both caller-scoped and pressure GC remain fenced while any legacy lease is active or has pending cleanup. The collectors report `legacy-units-unproven` to the node's GC diagnostic callback. Let those leases end or release them, then reconcile their backend units. Call `markCleaned` only after the backend proves that the unit is gone. Collecting can then resume for eligible post-migration workspaces.
+
+### Workspace application
+
+Linux lease handles expose `workspaceApplier` for the executor's validated sync plan. A sync transaction refuses pending or running invocations and blocks new launches. Publication is atomic to the sandbox because one container pause covers removals, installation, and the manifest commit. No process inside the unit can observe a partially published tree. This is not host-side atomicity or rollback. A clean helper failure leaves the workspace unready for inspection and resync; an unproven helper or interrupted manifest commit retires the unit. A pause failure leaves the lease usable, and an unpause failure retires it. Removal does not recurse into directories. The plan must name stale source children and the executor must detach managed views before removing their parent.
+
+The helper request's `timeoutMs` is set by the backend's `workspaceStagingTimeoutMs` option, which defaults to 30,000 ms. It covers only helper startup, upload, and staging, up to the helper's readiness signal. Publication has no staging timer, but still stops on lease cancellation. Cancellation closes stdin first so the helper can clear its stage. If it stalls, the backend escalates to SIGTERM and SIGKILL for the helper process group and bounds the wait before teardown continues.
+
+WorkspaceSync first stages the files in a private directory under the workspace root's reserved `.stage` sibling, keyed by a SHA-256 digest of the lease ID. It prepares the manifest without committing it. Immediately before permitting publication, it checks the live lease and abort signal. If admission is denied, the stage is discarded and the previous tree and manifest stay intact. Otherwise the helper uses no-follow directory handles to rename complete files and links into place, then applies directory metadata after descendants. It checks the filesystem's available bytes and entries as well as the executor's optional `workspaceStorageRemaining` budget before creating the batch. Workspaces are flat direct children and cannot mount `.stage`.
+
+After receiving the permit, the helper durably creates a no-follow `<lease-hash>.publish` marker in `.stage`. The backend clears it only after the manifest commit. Staging cleanup does not erase markers left by older batches. On restart, `hasUnfinishedWorkspacePublish(leaseId)` reads the marker from disk. A present, unreadable or malformed marker prevents recovery from restoring readiness. The node may end the lease rather than require a full resync.
+
+One `podman unshare` worker stages and publishes the batch using the node's Bun runtime. Marker clearance after manifest commit uses a separate bounded helper call. The Linux worker requires glibc (`libc.so.6`) and a mounted procfs. The Darwin libc adapter used by portable tests is under `test/linux/` only. The rootless namespace maps the service account to UID/GID 0. The lease's nested `--userns=auto` map is different, so UID/GID 1000 in `unshare` is not necessarily UID/GID 1000 in the lease. Podman's `:U` mount option already sets the workspace root's ownership to the mapped lease UID/GID 1000. The helper reads that owner from the open workspace directory in `unshare` and assigns those IDs to staged entries. [Podman user namespaces and `:U`](https://docs.podman.io/en/v4.9.3/markdown/podman-run.1.html) · [Podman unshare](https://docs.podman.io/en/v4.9.3/markdown/podman-unshare.1.html)
+
+### Podman lifecycle and metrics
+
+The direct `createUnit` API still creates a workspace directory from the lease ID. The backend uses GNU `find` in `podman unshare` to measure allocated bytes and directory entries in one no-follow walk. Removal sweeps the lease's staging residue, clears its publish marker, and runs GNU `rm -rf --one-file-system` from a no-follow handle on the workspace parent. The Linux backend's `workspaceGcTimeoutMs` option bounds each tree walk or removal, defaulting to 300,000 ms. The GC mount guard can see only mounts in the `podman unshare` namespace, including same-device bind mounts there. The node's database eligibility checks and lease-ID-only `createLease` mounts protect live workspaces. Keep the configured root and its mount layout stable while the node operates.
+
+Invocation cleanup does not trust a PID file writable by the sandbox. The backend gives each invocation a fresh marker in an inherited environment variable, matches it in kernel-owned `/proc` environments and command lines, then walks descendants from the management process and signals and verifies their process groups and individual processes. A process that clears its environment (for example with `env -i`) and starts a new session can escape invocation cleanup; lease release still kills everything by removing the unit.
+
+After the primary command exits, the output relays have a 200 ms grace to drain descendant output. Output written later may be dropped. `streamsClosedByBound` reports when the host drain bound or wrapper relay cutoff may have closed streams; it is diagnostic only because sandboxed code can forge the wrapper marker. Do not use this flag for protocol decisions.
+
+Lease-path streams are uncapped by the backend because `runExec` enforces the output cap and classifies reserved stderr prefixes. The executor also owns the deadline and timeout trailer. The backend backstop has an extra second of grace, so a bare backstop rc 124 should never reach the wire. The backend logs if it fires. Direct `spawnInStream` calls still enforce their own output cap and deadline.
+
+`cpuS` is a diagnostic cgroup CPU usage delta measured around the primary invocation. `peakRssKiB` is a diagnostic cgroup memory peak since the invocation reset when the kernel supports resetting `memory.peak`; otherwise it is a lease-scoped upper bound. Either value is zero when unavailable. These metrics are not authoritative and must not drive security or protocol decisions. The final stderr tail is withheld until EOF so the diagnostic framing can be removed.
