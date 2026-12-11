@@ -7,7 +7,9 @@
   "license": "MIT",
   "type": "module",
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "vendor/cell/packages/*",
+    "test/consumers/cell"
   ],
   "scripts": {
     "cli": "bun run --cwd packages/cli src/bin.ts",

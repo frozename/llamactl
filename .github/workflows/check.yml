@@ -44,6 +44,10 @@ jobs:
         working-directory: llamactl
         run: bun install --frozen-lockfile
 
+      - name: Vendored cell drift check
+        working-directory: llamactl
+        run: bun vendor/cell/verify-snapshot.ts vendor/cell --commit "$(jq -r .commit vendor/cell.pin.json)" --tree-digest "$(jq -r .treeDigest vendor/cell.pin.json)"
+
       - name: Secret scan
         working-directory: llamactl
         run: bun run secrets:scan
@@ -91,6 +95,10 @@ jobs:
       - name: Test exec-primitives test consumer
         working-directory: llamactl/test/consumers/exec-primitives
         run: bun install --frozen-lockfile && bun run typecheck && bun run test
+
+      - name: Vendored cell consumer
+        working-directory: llamactl/test/consumers/cell
+        run: bun run typecheck && bun run test
 
       - name: Test train syntax
         working-directory: llamactl/packages/train

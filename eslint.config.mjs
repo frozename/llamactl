@@ -29,6 +29,7 @@ export default tseslint.config(
       "bun.lock",
       "docs/notes/**",
       "packages/train/vendor/**",
+      "vendor/cell/**",
       "packages/train/.spike-work/**",
       "packages/app/test-results/**",
       "packages/app/playwright-report/**",

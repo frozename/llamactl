@@ -1,0 +1,18 @@
+{
+  "name": "@cell/executor",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Node executor: lease-scoped exec, workspace store and backend selection",
+  "type": "module",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bun --bun tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@cell/contract": "workspace:*"
+  }
+}
