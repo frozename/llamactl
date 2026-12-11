@@ -8,6 +8,7 @@
     ".": "./src/index.ts",
     "./cgroupOom": "./src/cgroupOom.ts",
     "./config/agent-config": "./src/config/agent-config.ts",
+    "./config/agent-sandbox-config": "./src/config/agent-sandbox-config.ts",
     "./config/env": "./src/config/env.ts",
     "./config/kubeconfig": "./src/config/kubeconfig.ts",
     "./config/peers": "./src/config/peers.ts",
