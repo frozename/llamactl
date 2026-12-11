@@ -149,6 +149,41 @@ describe("startPeerSnapshotPoller", () => {
     expect([...cap.published!.keys()]).toEqual(["up"]);
   });
 
+  test("a stalled owner cannot prevent healthy snapshots from publishing", async () => {
+    const cap = capture();
+    const stop = startPeerSnapshotPoller({
+      intervalMs: 1_000_000,
+      peerSnapshotFetchTimeoutMs: 25,
+      listPeersFn: () => [peer("up"), peer("stalled")],
+      fetchFn: (p, now) =>
+        p.id === "up"
+          ? Promise.resolve({
+              workloads: [{ modelId: "healthy", port: 1 }],
+              pressure: "NORMAL",
+              fetchedAt: now,
+            })
+          : new Promise<PeerSnapshot>(() => {
+              /* transport never settles */
+            }),
+      publish: cap.publish,
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        cap.done.then(() => [...cap.published!.keys()]),
+        new Promise<string[]>((resolve) => {
+          timer = setTimeout(() => {
+            resolve(["not-published"]);
+          }, 250);
+        }),
+      ]);
+      expect(result).toEqual(["up"]);
+    } finally {
+      clearTimeout(timer);
+      stop();
+    }
+  });
+
   test("retains a peer snapshot across a transient fetch failure (no route flap)", async () => {
     const publishes: Map<string, PeerSnapshot>[] = [];
     let calls = 0;
@@ -464,6 +499,45 @@ describe("startPeerSnapshotPoller", () => {
       pressure: "NORMAL",
       fetchedAt: 1234,
     });
+  });
+
+  test("successive direct snapshots do not reuse a peer TLS socket", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "llamactl-peer-poller-socket-"));
+    const cert = await generateSelfSignedCert({
+      dir,
+      commonName: "127.0.0.1",
+      hostnames: ["127.0.0.1"],
+    });
+    const ports: number[] = [];
+    const owner = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: Bun.file(cert.certPath), key: Bun.file(cert.keyPath) },
+      fetch(req, server) {
+        const client = server.requestIP(req);
+        if (client === null) throw new Error("expected a TCP peer");
+        ports.push(client.port);
+        return Response.json(rawFleetSnapshot());
+      },
+    });
+    try {
+      const binding = {
+        id: "peer",
+        endpoint: owner.url.origin,
+        token: "test-peer-token",
+        certificate: cert.certPem,
+        fingerprint: cert.fingerprint,
+      };
+      for (let i = 0; i < 2; i++) {
+        const snapshot = await __peerSnapshotInternals.fetchPeerSnapshot(binding, i);
+        expect(snapshot?.workloads[0]?.modelId).toBe("granite-mini-3b");
+      }
+      expect(ports).toHaveLength(2);
+      expect(ports[0]).not.toBe(ports[1]);
+    } finally {
+      await owner.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("slow peer fetch does not block healthy peer publishes across ticks", async () => {

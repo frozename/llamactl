@@ -797,6 +797,81 @@ test("/v1/models includes local and peer models from peer routing config", () =>
   }
 });
 
+test("an expired peer snapshot invalidates the cached model catalog without another publish", () => {
+  const t = tempEnv();
+  const publishedAt = 100_000;
+  const clock = spyOn(Date, "now").mockReturnValue(publishedAt);
+  try {
+    openaiProxy.__setOpenAIProxyClusterRoutingForTests({
+      clusterPeers: [{ id: "peer", endpoint: "https://peer.test:7843" }],
+      peerSnapshots: new Map([
+        [
+          "peer",
+          {
+            workloads: [{ modelId: "leased-peer-model", port: 8086 }],
+            pressure: "NORMAL",
+            fetchedAt: publishedAt,
+          },
+        ],
+      ]),
+    });
+    expect(openaiProxy.listOpenAIModels(t.env).data.map((x) => x.id)).toEqual([
+      "leased-peer-model",
+    ]);
+    clock.mockReturnValue(publishedAt + workloadRuntimeModule.PEER_ROUTE_STALE_MS + 1);
+    expect(openaiProxy.listOpenAIModels(t.env).data).toEqual([]);
+  } finally {
+    clock.mockRestore();
+    t.cleanup();
+  }
+});
+
+test("a stale exact peer embedding pin does not fall through to a local default alias", async () => {
+  const model = "previously-routed-peer-embedding";
+  const t = tempEnv({ LLAMA_CPP_DEFAULT_MODEL: model });
+  const publishedAt = 100_000;
+  const clock = spyOn(Date, "now").mockReturnValue(publishedAt);
+  try {
+    openaiProxy.__setOpenAIProxyClusterRoutingForTests({
+      clusterPeers: [{ id: "peer", endpoint: "https://peer.test:7843" }],
+      peerSnapshots: new Map([
+        [
+          "peer",
+          {
+            workloads: [{ modelId: model, port: 8086 }],
+            pressure: "NORMAL",
+            fetchedAt: publishedAt,
+          },
+        ],
+      ]),
+    });
+    const routes: string[] = [];
+    globalThis.fetch = ((input: Request | URL | string) => {
+      routes.push(input instanceof Request ? input.url : input.toString());
+      return Promise.resolve(Response.json({ ok: true }));
+    }) as unknown as typeof fetch;
+    const run = (): Promise<Response> =>
+      openaiProxy.proxyOpenAI(
+        new Request("http://localhost/v1/embeddings", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ model, input: "test" }),
+        }),
+        t.env,
+      );
+    expect((await run()).status).toBe(200);
+    expect(routes).toEqual(["https://peer.test:7843/v1/embeddings"]);
+    clock.mockReturnValue(publishedAt + workloadRuntimeModule.PEER_ROUTE_STALE_MS + 1);
+    const stale = await run();
+    expect(stale.status).toBe(503);
+    expect(await stale.json()).toMatchObject({ error: { code: "model_not_loaded" } });
+    expect(routes).toEqual(["https://peer.test:7843/v1/embeddings"]);
+  } finally {
+    clock.mockRestore();
+    t.cleanup();
+  }
+});
+
 test("POST /v1/chat/completions forwards peer-only model to peer endpoint", async () => {
   const t = tempEnv();
   try {
