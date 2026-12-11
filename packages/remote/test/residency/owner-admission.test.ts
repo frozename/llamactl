@@ -4,6 +4,7 @@ import { inferenceContracts, inferenceRpc, openaiProxy } from "@llamactl/core";
 import { AgentConfigSchema } from "@llamactl/core/config/agent-config";
 import { writeModelHostState } from "@llamactl/core/engines/state";
 import { resolveEnv } from "@llamactl/core/env";
+import { installLocalEngineForwarder } from "@llamactl/core/residency/engine-forwarder";
 import {
   createResidencyLeases,
   getResidencyLeaseRegistry,
@@ -14,9 +15,15 @@ import { expect, test } from "bun:test";
 import type { InferenceHoldReceipt } from "../../src/residency/inference-holds.js";
 
 import { envForTemp, makeTempRuntime } from "../../../core/test/helpers.js";
-import { currentWorkerRpcHost } from "../../src/inference/procedures.js";
+import {
+  createWorkerRpcHost,
+  currentWorkerRpcHost,
+  publishWorkerRpcHost,
+} from "../../src/inference/procedures.js";
+import { residencyApplyProfileRefusal } from "../../src/residency/apply-profile.js";
 import { createOmlxOwnerFetch } from "../../src/residency/omlx-owner-http.js";
 import { createOwnerAdmission } from "../../src/residency/owner-admission.js";
+import { OwnerProfileCutoff } from "../../src/residency/owner-profile-cutoff.js";
 import { startAgentServer } from "../../src/server/serve.js";
 
 const group = (
@@ -113,11 +120,12 @@ const RPC_CLAIMS = {
   credentialScopeId: "test",
 };
 
-async function* workerChat(
+function submitWorkerChat(
   attemptId: string,
-): AsyncGenerator<inferenceRpc.InferenceRpcStreamFrameV1> {
+  claims = RPC_CLAIMS,
+): ReturnType<ReturnType<typeof currentWorkerRpcHost>["submit"]> {
   const host = currentWorkerRpcHost();
-  const catalog = host.catalog(RPC_CLAIMS);
+  const catalog = host.catalog(claims);
   if (catalog.outcome !== "catalog") throw new Error("worker catalog not available");
   const deployment = catalog.deployments.find((d) => d.deploymentId === "deploy/worker/qwen");
   const epoch = deployment?.deploymentEpoch;
@@ -148,7 +156,7 @@ async function* workerChat(
     tenantId: "test",
     nativeBody: { model: "rpc", stream: true, messages: [] },
   });
-  const receipt = host.submit(RPC_CLAIMS, {
+  return host.submit(claims, {
     version: V1,
     envelope,
     cancelId: attemptId,
@@ -159,8 +167,13 @@ async function* workerChat(
       catalogGeneration: catalog.catalogGeneration,
     },
   });
-  expect(receipt.outcome).toBe("accepted");
-  yield* host.stream(RPC_CLAIMS, { attemptId }, new AbortController().signal);
+}
+
+async function* workerChat(
+  attemptId: string,
+): AsyncGenerator<inferenceRpc.InferenceRpcStreamFrameV1> {
+  expect(submitWorkerChat(attemptId).outcome).toBe("accepted");
+  yield* currentWorkerRpcHost().stream(RPC_CLAIMS, { attemptId }, new AbortController().signal);
 }
 
 test("worker RPC shares the HTTP queue and passes queued background work", async () => {
@@ -913,5 +926,142 @@ test("an agent refuses a private selector without configured execution admission
     }).toThrow("ManagedEngineTransportAdmissionRequired");
   } finally {
     await running?.stop();
+  }
+});
+
+test("the same cutoff limits warm HTTP and Worker RPC before either can keep the owner busy", async () => {
+  const temp = makeTempRuntime();
+  const env = envForTemp(temp);
+  const saved = Object.keys(env).map((key) => [key, process.env[key]] as const);
+  Object.assign(process.env, env);
+  const calls: string[] = [];
+  const fg = engine(calls, "fg");
+  const cutoff = new OwnerProfileCutoff({
+    maxSwitchWaitMs: 2000,
+    verifyExclusiveIngress: (): boolean => true,
+    classify: (): { ordering: { kind: "independent" } } => ({ ordering: { kind: "independent" } }),
+  });
+  const leases = createResidencyLeases();
+  const priorLeases = getResidencyLeaseRegistry();
+  let httpLeaseAcquisitions = 0;
+  let afterFirstLease: (() => void) | undefined;
+  setResidencyLeaseRegistry({
+    ...leases,
+    acquire(workload): ReturnType<typeof leases.acquire> {
+      httpLeaseAcquisitions++;
+      const granted = leases.acquire(workload);
+      const notify = afterFirstLease;
+      afterFirstLease = undefined;
+      if (granted.ok) notify?.();
+      return granted;
+    },
+  });
+  const owner = createOwnerAdmission([group(fg.server.port!, 18210)], { profileCutoff: cutoff });
+  const uninstall = installLocalEngineForwarder(owner.forward);
+  const host = createWorkerRpcHost({
+    workerId: "worker",
+    versions: [V1],
+    residencyLeases: leases,
+    ownerAdmission: owner,
+  });
+  const restore = publishWorkerRpcHost(host);
+  const shutdown = new AbortController();
+  let old: AsyncIterator<inferenceRpc.InferenceRpcStreamFrameV1> | undefined;
+  let first: Response | undefined;
+  try {
+    writeModelHostState(
+      {
+        kind: "ModelHost",
+        engine: "llamacpp",
+        pid: process.pid,
+        host: "127.0.0.1",
+        port: fg.server.port!,
+        modelAliases: ["rpc", "old-http", "later-http"],
+        startedAt: "2026-11-27T15:00:00.000Z",
+      },
+      { name: "qwen" },
+      resolveEnv(),
+    );
+    expect(submitWorkerChat("old-rpc").outcome).toBe("accepted");
+    let switches = 0;
+    const switchProfile = cutoff.apply(
+      "worker",
+      ({ from, to }) => {
+        const idle = owner.isQuiescent() && leases.isQuiescent?.() === true;
+        if (idle) switches++;
+        return Promise.resolve(
+          residencyApplyProfileRefusal({
+            node: "worker",
+            from,
+            to,
+            reason: idle ? "FixtureSwitchReached" : "OwnerNotIdle",
+            detail: "fixture",
+          }),
+        );
+      },
+      shutdown.signal,
+    );
+    const parkedAtMs = Date.now();
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof switchProfile>>>();
+    afterFirstLease = (): void => {
+      pending.resolve(
+        switchProfile({
+          requestId: "gateway-a:cold",
+          independent: true,
+          from: "resident",
+          to: "cold",
+          expectedOperationId: "old-selection",
+          parkedAtMs,
+          firstResponseDeadlineMs: parkedAtMs + 1000,
+          switchMs: 80,
+          readinessMs: 80,
+          prefillMs: 80,
+        }),
+      );
+    };
+    first = await chat(fg.server.port!, "old-http");
+    expect(first.status).toBe(200);
+    const beforeLaterIngress = httpLeaseAcquisitions;
+    const gatewayB = { ...RPC_CLAIMS, serviceId: "gateway-b" };
+    for (let i = 0; i < 4; i++) {
+      expect(submitWorkerChat(`later-rpc-${String(i)}`, gatewayB)).toMatchObject({
+        outcome: "rejected",
+        rejection: { code: "overloaded" },
+      });
+      expect((await chat(fg.server.port!, "later-http")).status).toBe(429);
+    }
+    expect(httpLeaseAcquisitions).toBe(beforeLaterIngress);
+    expect(switches).toBe(0);
+    old = host
+      .stream(RPC_CLAIMS, { attemptId: "old-rpc" }, shutdown.signal)
+      [Symbol.asyncIterator]();
+    expect((await old.next()).value).toMatchObject({ frame: "event", event: { type: "accepted" } });
+    expect((await old.next()).value).toMatchObject({ frame: "event", event: { type: "content" } });
+    expect(calls).toEqual(["fg:old-http", "fg:later-http"]);
+    fg.bodyEnd.resolve(undefined);
+    await first.text();
+    expect((await old.next()).value).toMatchObject({
+      frame: "event",
+      event: { type: "terminal", terminal: { outcome: "completed" } },
+    });
+    await old.next();
+    expect(await pending.promise).toMatchObject({ refusal: { reason: "FixtureSwitchReached" } });
+    expect(switches).toBe(1);
+  } finally {
+    shutdown.abort();
+    fg.bodyEnd.resolve(undefined);
+    await old?.return?.(undefined);
+    if (first?.bodyUsed === false) await first.text();
+    host.close();
+    restore();
+    uninstall();
+    setResidencyLeaseRegistry(priorLeases);
+    owner.stop();
+    await fg.server.stop(true);
+    for (const [key, value] of saved) {
+      if (value === undefined) Reflect.deleteProperty(process.env, key);
+      else process.env[key] = value;
+    }
+    temp.cleanup();
   }
 });

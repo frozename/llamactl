@@ -1440,3 +1440,127 @@ test("the managed proxy dials the exact private transport and refuses a lost bin
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a cutoff across owner ingress preserves accepted work and gives its cold head the next durable switch", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "llamactl-cutoff-profile-"));
+  const restore = isolate(dir);
+  const path = join(dir, "operations.sqlite");
+  let running: RunningAgent | undefined;
+  const terminal = Promise.withResolvers<Response>();
+  const entered = Promise.withResolvers<undefined>();
+  try {
+    const manifest = parseWorkload(`
+apiVersion: llamactl/v1
+kind: ModelRun
+metadata:
+  name: ${WORKLOAD}
+  annotations: { llamactl.io/residency-profiles: 'interactive,maintenance' }
+spec:
+  node: local
+  enabled: false
+  target: { kind: rel, value: ${MODEL} }
+  resources: { expectedMemoryGiB: 1 }
+`);
+    const workloads = join(dir, "workloads");
+    saveWorkload(manifest, workloads);
+    const opts = await ownerFixtureOptions(dir, () =>
+      fixtureOwner(() => Promise.resolve("refused")),
+    );
+    running = await startManagedAgentServer(opts, NODE, {
+      ...capacity,
+      ownerProfileCutoff: {
+        verifyExclusiveIngress: () => true,
+        maxSwitchWaitMs: 2000,
+        classify: () => ({ ordering: { kind: "independent" } }),
+      },
+    });
+    const apply = running.tryApplyCutoffProfile;
+    expect(typeof apply).toBe("function");
+    if (apply === undefined || running.handleRequest === undefined) {
+      throw new Error("fixture cutoff is unavailable");
+    }
+    const selected = await running.handleRequest(
+      new Request(`${running.url}/trpc/residencyApplyManagedProfile`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          node: NODE,
+          to: "interactive",
+          dryRun: false,
+          confirm: true,
+          version: 1,
+        }),
+      }),
+    );
+    expect(await selected.json()).toMatchObject({ result: { data: { ok: true } } });
+    const initial = readManagedProfileSelection(path, NODE);
+    if (initial.kind !== "selected") throw new Error("fixture initial profile missing");
+
+    saveWorkload({ ...manifest, spec: { ...manifest.spec, enabled: true } }, workloads);
+    const active = dispatchWarm(() => {
+      entered.resolve(undefined);
+      return terminal.promise;
+    });
+    await entered.promise;
+    const parkedAtMs = Date.now();
+    const head = {
+      requestId: "gateway-a:cold-head",
+      independent: true,
+      from: "interactive",
+      to: "maintenance",
+      expectedOperationId: initial.operationId,
+      parkedAtMs,
+      firstResponseDeadlineMs: parkedAtMs + 1800,
+      switchMs: 300,
+      readinessMs: 100,
+      prefillMs: 100,
+    };
+    const reserve = apply(head);
+    expect(apply({ ...head })).toBe(reserve);
+    expect(await apply({ ...head, firstResponseDeadlineMs: parkedAtMs + 5000 })).toMatchObject({
+      ok: false,
+      refusal: { reason: "ReservationHeadChanged" },
+    });
+    expect(
+      await apply({ ...head, requestId: "infeasible", firstResponseDeadlineMs: parkedAtMs + 250 }),
+    ).toMatchObject({
+      ok: false,
+      refusal: { reason: "ReservationDeadlineExceeded" },
+    });
+    expect(await apply({ ...head, requestId: "gateway-b:later" })).toMatchObject({
+      ok: false,
+      refusal: { reason: "NodeBusy" },
+    });
+    let laterDials = 0;
+    for (let i = 0; i < 4; i++) {
+      const later = await dispatchWarm(() => {
+        laterDials++;
+        return Promise.resolve(new Response(null, { status: 204 }));
+      });
+      expect(later.status).toBe(429);
+    }
+    expect(laterDials).toBe(0);
+    expect(readManagedProfileSelection(path, NODE)).toEqual(initial);
+    saveWorkload(manifest, workloads);
+    terminal.resolve(new Response(null, { status: 204 }));
+    expect((await active).status).toBe(204);
+    const applied = await reserve;
+    expect(applied).toMatchObject({ ok: true, from: "interactive", to: "maintenance" });
+    if (typeof applied.operationId !== "string") throw new Error("fixture operation id missing");
+    expect(readManagedProfileSelection(path, NODE)).toEqual({
+      kind: "selected",
+      profile: "maintenance",
+      operationId: applied.operationId,
+    });
+    expect(await apply({ ...head })).toEqual(applied);
+    expect(await apply({ ...head, requestId: "stale-predecessor" })).toMatchObject({
+      ok: false,
+      refusal: { reason: "ProfileSelectionChanged" },
+    });
+  } finally {
+    terminal.resolve(new Response(null, { status: 204 }));
+    await running?.stop();
+    restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

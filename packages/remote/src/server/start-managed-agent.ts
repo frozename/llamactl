@@ -34,6 +34,7 @@ export interface ManagedAgentDependencies {
   nowMs?: () => number;
   onCapacityAudit?: (entry: ManagedCapacityAudit) => void;
   ownerActivity?: StartAgentOptions["managedOwnerActivity"];
+  ownerProfileCutoff?: StartAgentOptions["managedOwnerProfileCutoff"];
   selectEngineTransport?: StartAgentOptions["selectManagedEngineTransport"];
   validateParkedCredit?: ValidateParkedCredit;
 }
@@ -272,6 +273,9 @@ export async function startManagedAgentServer(
       selectManagedEngineTransport: deps.selectEngineTransport ?? nativeOwner?.select,
       selectManagedEngineReadiness: nativeOwner?.readiness,
       ...(deps.ownerActivity === undefined ? {} : { managedOwnerActivity: deps.ownerActivity }),
+      ...(deps.ownerProfileCutoff === undefined
+        ? {}
+        : { managedOwnerProfileCutoff: deps.ownerProfileCutoff }),
     });
     attach();
     const swapMonitor = setInterval(runtime.refreshQuietSwapProof, QUIET_SWAP_WINDOW_MS).unref();
