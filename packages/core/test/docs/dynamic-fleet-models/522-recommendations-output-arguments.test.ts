@@ -103,6 +103,10 @@ describe("#522 llamactl recommendations output and arguments", () => {
       "balanced",
       "macbook-pro-48g",
       "large-128g",
+      "small-16g",
+      "standard-48g",
+      "large-64g",
+      "large-96g",
     ]);
     for (const requested of [undefined, "", "current"]) {
       expect(expandRequestedProfile(requested, env)).toEqual(["balanced"]);

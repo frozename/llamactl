@@ -289,6 +289,20 @@ describe("#557 libosmos model architecture", () => {
     expect(preflight(REL)).toEqual({ ok: false, error: refusal(REL, "(none)") });
   });
 
+  test("preflight distinguishes an architecture ending at the scan limit from one byte past it", () => {
+    const header = (padding: number): Buffer =>
+      ggufHeader(3, [
+        strKv("general.padding", "x".repeat(padding)),
+        strKv("general.architecture", "glm4moe"),
+      ]);
+    const padding = (1 << 20) - header(0).length;
+    writeModelBytes(REL, header(padding));
+    expect(preflight(REL)).toEqual({ ok: false, error: refusal(REL, "glm4moe") });
+
+    writeModelBytes(REL, header(padding + 1));
+    expect(preflight(REL)).toEqual({ ok: true });
+  });
+
   test("G10: stops scanning at 1 MiB and accepts an architecture past it", () => {
     writeModelBytes(
       REL,

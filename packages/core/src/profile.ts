@@ -10,6 +10,10 @@ const OMLX_MAX_MODEL_MEMORY_GIB_BY_PROFILE: Record<MachineProfile, number> = {
   balanced: 24,
   "macbook-pro-48g": 32,
   "large-128g": 96,
+  "small-16g": 12,
+  "standard-48g": 32,
+  "large-64g": 48,
+  "large-96g": 72,
 };
 
 function darwinMemoryBytes(): number | null {
@@ -82,9 +86,7 @@ export function platformFromNode(p: NodeJS.Platform): MachinePlatform {
 export type MemoryTier = "16g" | "32g" | "48g" | "64g" | "96g" | "128g+" | "unknown";
 
 /**
- * Classify memory bytes into a descriptive tier. This tier is separate
- * from the platform-specific profile buckets — the profile id keeps its
- * historical values for backward compatibility.
+ * Classify detected memory independently of the configured tuning profile.
  */
 export function memoryTierFromBytes(bytes: number | null): MemoryTier {
   if (bytes === null) return "unknown";
@@ -121,9 +123,10 @@ export function describeMachine(
   probe: MachineProbe = {},
 ): MachineDescription {
   const p = probe.platform ?? platform();
-  const memoryBytes = "memoryBytes" in probe ? (probe.memoryBytes ?? null) : detectMemoryBytes();
-  const override = normalizeProfile(env["LLAMA_CPP_MACHINE_PROFILE"]);
-  const profile = override ?? profileFromMemory(memoryBytes);
+  const memoryBytes =
+    "memoryBytes" in probe ? (probe.memoryBytes ?? null) : detectMemoryBytes({ platform: p });
+  const override = normalizeProfile(env["LLAMA_CPP_MACHINE_PROFILE"], p);
+  const profile = override ?? profileFromMemory(memoryBytes, p);
   const profileSource = override ? "env" : "detected";
   return {
     platform: platformFromNode(p),
@@ -141,34 +144,60 @@ export function formatMachineSummary(d: MachineDescription): string {
   return `platform=${d.platform} memory=${memStr} tier=${d.memoryTier} profile=${d.profile} source=${d.profileSource}`;
 }
 
-/**
- * Pick a machine profile from detected memory. The lower thresholds
- * match the historical zsh values exactly so bench records key into
- * the same buckets:
- *   <= 16 GiB  -> mac-mini-16g
- *   <= 32 GiB  -> balanced
- *   <= 64 GiB  -> macbook-pro-48g
- *   > 64 GiB   -> large-128g
- * Unknown memory (every probe, including os.totalmem, failed) defaults
- * to macbook-pro-48g to avoid over-restricting context on unidentified
- * hardware.
- */
-export function profileFromMemory(memoryBytes: number | null): MachineProfile {
-  if (memoryBytes === null) return "macbook-pro-48g";
-  if (memoryBytes <= 17_179_869_184) return "mac-mini-16g";
-  if (memoryBytes <= 34_359_738_368) return "balanced";
-  if (memoryBytes <= 68_719_476_736) return "macbook-pro-48g";
-  return "large-128g";
+/** Preserve existing Mac bench keys at their original capacities. */
+export function profileFromMemory(
+  memoryBytes: number | null,
+  os: NodeJS.Platform = process.platform,
+): MachineProfile {
+  switch (memoryTierFromBytes(memoryBytes)) {
+    case "16g":
+      return os === "darwin" ? "mac-mini-16g" : "small-16g";
+    case "32g":
+    case "unknown":
+      return "balanced";
+    case "48g":
+      return os === "darwin" ? "macbook-pro-48g" : "standard-48g";
+    case "64g":
+      return "large-64g";
+    case "96g":
+      return "large-96g";
+    case "128g+":
+      return "large-128g";
+  }
+}
+
+export type TuningProfile = "mac-mini-16g" | "balanced" | "macbook-pro-48g" | "large-128g";
+
+/** New capacities reuse the established model and context defaults for their class. */
+export function tuningProfile(profile: MachineProfile): TuningProfile {
+  switch (profile) {
+    case "small-16g":
+      return "mac-mini-16g";
+    case "standard-48g":
+    case "large-64g":
+      return "macbook-pro-48g";
+    case "large-96g":
+      return "large-128g";
+    case "mac-mini-16g":
+    case "balanced":
+    case "macbook-pro-48g":
+    case "large-128g":
+      return profile;
+  }
 }
 
 /** Normalise any user-facing alias onto the canonical profile name. */
-export function normalizeProfile(raw: string | undefined): MachineProfile | null {
+export function normalizeProfile(
+  raw: string | undefined,
+  os: NodeJS.Platform = process.platform,
+): MachineProfile | null {
   if (!raw) return null;
   switch (raw) {
     case "mac-mini-16g":
     case "mini":
-    case "16g":
       return "mac-mini-16g";
+    case "16g":
+      return os === "darwin" ? "mac-mini-16g" : "small-16g";
     case "balanced":
     case "mid":
     case "32g":
@@ -179,14 +208,22 @@ export function normalizeProfile(raw: string | undefined): MachineProfile | null
     case "laptop":
     case "desktop-48g":
     case "desktop":
-    case "48g":
     case "best":
-    case "64g":
       return "macbook-pro-48g";
+    case "48g":
+      return os === "darwin" ? "macbook-pro-48g" : "standard-48g";
+    case "small-16g":
+    case "standard-48g":
+      return raw;
+    case "large-64g":
+    case "64g":
+      return "large-64g";
+    case "large-96g":
+    case "96g":
+      return "large-96g";
     case "large-128g":
     case "large":
     case "128g":
-    case "96g":
     case "128g+":
       return "large-128g";
     default:

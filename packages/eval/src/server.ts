@@ -1,11 +1,15 @@
+import type { bench } from "@llamactl/core";
+
 import { spawn, type Subprocess } from "bun";
 
 import type { WriteStream } from "./safe-fs.js";
 
+import { launchGateRefusal } from "./matrix/launch-gate.js";
 import { createWriteStream } from "./safe-fs.js";
 
 export interface ServerOptions {
   modelPath: string;
+  catalogName?: string;
   port: number;
   ub: 256 | 512;
   ctxSize?: number;
@@ -55,10 +59,24 @@ async function pipeStream(stream: ReadableStream<Uint8Array>, writer: WriteStrea
 }
 
 export function spawnServer(binary: string, opts: ServerOptions, logPath: string): SpawnedServer {
-  const proc = spawn([binary, ...buildServerArgs(opts)], {
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const lease: bench.BenchLease = {};
+  const refusal = launchGateRefusal(opts.catalogName ?? opts.modelPath, opts.modelPath, lease);
+  if (refusal) throw new Error(refusal);
+  let proc;
+  try {
+    proc = spawn([binary, ...buildServerArgs(opts)], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  } catch (error) {
+    lease.release?.();
+    throw error;
+  }
+  if (lease.release) {
+    void proc.exited.then(lease.release).catch((err: unknown) => {
+      console.warn("Could not release the exclusive evaluation group", err);
+    });
+  }
   const log = createWriteStream(logPath, { flags: "a" });
   void pipeStream(proc.stdout, log);
   void pipeStream(proc.stderr, log);

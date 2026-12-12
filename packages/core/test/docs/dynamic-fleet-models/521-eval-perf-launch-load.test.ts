@@ -116,7 +116,8 @@ describe("#521 eval perf launch load", () => {
     );
     const deps = enclosingBody(launchSrc, "export const defaultLaunchDeps");
     expect(deps, "defaultLaunchDeps body").not.toBe("");
-    expect(deps).toContain("ensure: ensureModelServing");
+    expect(deps).toContain("ensureModelServing(spec,");
+    expect(deps).toContain("launchGateRefusal(candidate.name, candidate.gguf_path, lease)");
     expect(deps).toContain("teardown: teardownIfOwned");
     expect(launchSrc).not.toContain("spawnServer");
   });
@@ -146,9 +147,9 @@ describe("#521 eval perf launch load", () => {
     expect(flat(enclosingBody(launchSrc, "export function launchRefusal("))).toContain(
       "return launchGateRefusal(model, gguf);",
     );
-    const gate = enclosingBody(gateSrc, "export function launchGateRefusal(");
+    const gate = flat(enclosingBody(gateSrc, "export function launchGateRefusal("));
     expect(gate, "launchGateRefusal body").not.toBe("");
-    expect(gate).toContain("return exclusiveGroupLaunchRefusal({");
+    expect(gate).toContain("return exclusiveGroupLaunchRefusal(");
     const needles = [
       "env.resolveEnv().LLAMA_CPP_MODELS",
       "catalog.findByRel(rel)",

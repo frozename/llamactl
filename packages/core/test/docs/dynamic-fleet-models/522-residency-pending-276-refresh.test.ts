@@ -10,7 +10,7 @@ const PENDING276 =
 const RECONCILER =
   "`applyOne` and `applyOneModelHost` (`packages/remote/src/workload/apply.ts`), which the reconciler calls, start a ModelRun's coordinator and a ModelHost through the node agent's `serverStart` and `modelHostStart` procedures, so the fenced direct-start lifecycle refusal covers those starts; the rpc-server workers `applyOne` starts for a ModelRun with `spec.workers` go through the agent's `rpcServerStart` procedure, which calls `startRpcServer` without `runDirectResidencyStart` and records no `residency_states` row, and the reconciler passes `applyOne` no gateway dispatcher, so it leaves a `spec.gateway` ModelRun `Pending` without starting it.";
 const ITEM4_NEW =
-  "Launches read the local residency store before they spawn and refuse when any `loading`, `warming` or `ready` row holds the declared-exclusive residency group of what they launch. Sandbox launches record no `residency_states` row and count a row for the same id: `llamactl eval run <model>` without `--url`, `llamactl eval perf --launch` and `llamactl admit measure` exit 1; the eval matrix runner spawns no refused engine, and writes an error cell for every workload of a refused model and for the one workload whose judge is refused; `llamactl bench preset` and `bench vision` exit 1, and the agent's bench subscriptions return the refusal as a stream error; the post-pull auto-tune records the preset or vision step as skipped with kind `exclusive-group-occupied`, and `llamactl candidate test` reports the step not run with the refusal as its reason. `llamactl keep-alive start` exits 1, locally or through the agent's `keepAliveStart` procedure, and the keep-alive worker's pre-start gate records `start-refused`; these keep-alive gates pass `ignoreModel` so only the target's own row is ignored, because the worker records that row itself through `runDirectResidencyStart` and `runDirectResidencyStop` (`keepAliveRecordedStart`, `keepAliveRecordedStop`).";
+  "Launches read the local residency store before they spawn and refuse when any `loading`, `warming` or `ready` row holds the declared-exclusive residency group of what they launch. Sandbox launches count a row for the same id and hold a `loading` row in an existing journal until process exit: `llamactl eval run <model>` without `--url`, `llamactl eval perf --launch` and `llamactl admit measure` exit 1; the eval matrix runner spawns no refused engine, and writes an error cell for every workload of a refused model and for the one workload whose judge is refused; `llamactl bench preset` and `bench vision` exit 1, and the agent's bench subscriptions return the refusal as a stream error; the post-pull auto-tune records the preset or vision step as skipped with kind `exclusive-group-occupied`, and `llamactl candidate test` reports the step not run with the refusal as its reason. `llamactl keep-alive start` exits 1, locally or through the agent's `keepAliveStart` procedure, and the keep-alive worker's pre-start gate records `start-refused`; these keep-alive gates pass `ignoreModel` so only the target's own row is ignored, because the worker records that row itself through `runDirectResidencyStart` and `runDirectResidencyStop` (`keepAliveRecordedStart`, `keepAliveRecordedStop`).";
 
 function procedureBody(src: string, key: string): string {
   const start = src.indexOf(`  ${key}: t.procedure`);
@@ -195,7 +195,7 @@ describe("#522 residency pending #276 refresh", () => {
 
     const sharedGate = flat(enclosingBody(launchGate, "export function launchGateRefusal("));
     expect(sharedGate, "shared gate delegates to the exclusive-group gate").toContain(
-      "return exclusiveGroupLaunchRefusal({",
+      "return exclusiveGroupLaunchRefusal(",
     );
     expect(sharedGate, "shared gate resolves the models root").toContain(
       "env.resolveEnv().LLAMA_CPP_MODELS",
@@ -203,7 +203,7 @@ describe("#522 residency pending #276 refresh", () => {
     expect(sharedGate, "shared gate counts self rows").not.toContain("ignoreModel");
     const matrixGate = flat(enclosingBody(launchGate, "export function matrixLaunchRefusal("));
     expect(matrixGate, "matrix delegates to the shared gate").toContain(
-      "return launchGateRefusal(model.name, model.gguf_path);",
+      "return launchGateRefusal(model.name, model.gguf_path, lease);",
     );
     expect(matrixGate, "matrix gate counts self rows").not.toContain("ignoreModel");
     const perfGate = flat(enclosingBody(evalPerfLaunch, "export function launchRefusal("));

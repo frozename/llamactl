@@ -1356,7 +1356,7 @@ function directStartGroupRels(rel: string): string[] {
 }
 
 /**
- * Read-only exclusive-group gate for an agent-side bench launch (#517). Resolves
+ * Exclusive-group gate for an agent-side bench launch (#517). Resolves
  * `<target>` with `resolveTarget`, canonicalizes that rel under `LLAMA_CPP_MODELS`
  * before the catalog lookup and delegates to `exclusiveGroupLaunchRefusal` with
  * the local store, so the refusal names the canonical rel. A canonical spelling
@@ -1368,7 +1368,7 @@ function directStartGroupRels(rel: string): string[] {
  * rel with no catalog row returns null, so the bench launches as before; a
  * node with no store file launches as before.
  */
-function benchLaunchRefusal(target: string): string | null {
+function benchLaunchRefusal(target: string, lease?: bench.BenchLease): string | null {
   const rel = targetMod.resolveTarget(target);
   if (rel === null) return null;
   const gateRel = agentBenchGateRel(rel);
@@ -1376,22 +1376,28 @@ function benchLaunchRefusal(target: string): string | null {
   for (const candidate of candidates) {
     const entry = catalog.findByRel(candidate);
     if (entry) {
-      return exclusiveGroupLaunchRefusal({
-        id: candidate,
-        group: entry.residencyGroup,
-        storePath: defaultResidencyStorePath(),
-      });
+      return exclusiveGroupLaunchRefusal(
+        {
+          id: candidate,
+          group: entry.residencyGroup,
+          storePath: defaultResidencyStorePath(),
+        },
+        lease,
+      );
     }
   }
   const real = agentLaunchRealRel(rel);
   if (real !== null && !candidates.includes(real)) {
     const entry = catalog.findByRel(real);
     if (entry) {
-      return exclusiveGroupLaunchRefusal({
-        id: real,
-        group: entry.residencyGroup,
-        storePath: defaultResidencyStorePath(),
-      });
+      return exclusiveGroupLaunchRefusal(
+        {
+          id: real,
+          group: entry.residencyGroup,
+          storePath: defaultResidencyStorePath(),
+        },
+        lease,
+      );
     }
   }
   return null;
@@ -2858,7 +2864,7 @@ function readOwnedWorkloadToggle(
 }
 
 export const router = t.router({
-  env: t.procedure.query(() => envMod.resolveEnv()),
+  env: t.procedure.query(() => envMod.resolveMachineEnv()),
 
   nodeFacts: t.procedure.query(() => nodeFactsMod.collectNodeFacts()),
 
@@ -5395,6 +5401,7 @@ export const router = t.router({
         const refusal = benchLaunchRefusal(input.target);
         if (refusal !== null) throw new Error(refusal);
         const result = await bench.benchVision({
+          launchRefusal: benchLaunchRefusal,
           target: input.target,
           signal: sig,
           onEvent: emit,

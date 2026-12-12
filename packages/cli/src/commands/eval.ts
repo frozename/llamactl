@@ -180,7 +180,7 @@ async function runSingleUb(opts: {
     ? { proc: null, url: remoteUrl, logPath: "" }
     : spawnServer(
         binary,
-        { modelPath, port: 18181, ub: currentUb, ctxSize: 20480 },
+        { modelPath, catalogName: model, port: 18181, ub: currentUb, ctxSize: 20480 },
         join(runDir, `server-ub${String(currentUb)}.log`),
       );
   try {
@@ -405,7 +405,7 @@ async function runEvalRun(args: string[]): Promise<number> {
   const ubs: (256 | 512)[] = parsed.all ? [256, 512] : [parsed.ub];
   try {
     for (const currentUb of ubs) {
-      // #517: a sandbox eval records no residency_states row, so a group peer
+      // #517: a sandbox releases the group after exit, so a group peer
       // admitted during the -ub 256 pass must be re-checked before the -ub 512 spawn.
       const ubRefusal = launchRefusal();
       if (ubRefusal !== null) {

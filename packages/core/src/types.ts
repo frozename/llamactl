@@ -3,20 +3,17 @@
  * default quant preferences, and preset mappings. Values kept in sync
  * with the historical zsh library so tuned bench records keep matching.
  */
-export type MachineProfile = "mac-mini-16g" | "balanced" | "macbook-pro-48g" | "large-128g";
-
-/**
- * Runtime tuple of every machine profile. `satisfies` pins the array to
- * the canonical type so adding a profile to `MachineProfile` without
- * extending the tuple fails to compile — preventing hand-copied
- * `z.enum([...])` lists from silently rejecting a new profile.
- */
 export const MACHINE_PROFILES = [
   "mac-mini-16g",
   "balanced",
   "macbook-pro-48g",
   "large-128g",
-] as const satisfies readonly MachineProfile[];
+  "small-16g",
+  "standard-48g",
+  "large-64g",
+  "large-96g",
+] as const;
+export type MachineProfile = (typeof MACHINE_PROFILES)[number];
 
 /**
  * Which local AI provider is active. `llama.cpp` talks to a local
