@@ -598,7 +598,7 @@ function agentYamlBlockReader<T>(
   };
 }
 
-function otherCredentialHashes(config: AgentConfig, raw: unknown): string[] {
+export function otherCredentialHashes(config: AgentConfig, raw: unknown): string[] {
   const bearers = AgentBearerTokensSchema.safeParse(config.bearerTokens);
   const worker = AgentWorkerRpcSchema.safeParse(config.workerRpc);
   const workerHashes: string[] = [];
