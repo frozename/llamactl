@@ -703,6 +703,8 @@ describe("I1: clean install", () => {
       // None is the worker RPC.
       "residency",
       "runbook",
+      // D34: sandbox client CLI.
+      "sandbox",
       "server",
       "sirius",
       "supervisor",

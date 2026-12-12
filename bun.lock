@@ -91,6 +91,8 @@
       },
       "dependencies": {
         "@cell/backends": "workspace:*",
+        "@cell/contract": "workspace:*",
+        "@cell/sdk": "workspace:*",
         "@llamactl/agents": "workspace:*",
         "@llamactl/core": "workspace:*",
         "@llamactl/eval": "workspace:*",
