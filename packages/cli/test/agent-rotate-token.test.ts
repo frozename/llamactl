@@ -352,6 +352,99 @@ describe("agent rotate-token --grace", () => {
     return tokenHash;
   }
 
+  test("named rotation preserves the primary, sibling and original expiry across the grace window", async () => {
+    captureStdout();
+    const d = mkdtempSync(join(tmpdir(), "rotate-named-"));
+    try {
+      const primary = seed(d);
+      const configPath = join(d, "agent.yaml");
+      const expiry = new Date(Date.now() + 60_000).toISOString();
+      const ci = {
+        name: "ci",
+        createdAt: "2026-01-01T00:00:00Z",
+        tokenHash: auth.hashToken("ci-fixture"),
+        expiresAt: expiry,
+      };
+      const peer = { ...ci, name: "peer", tokenHash: auth.hashToken("peer-fixture") };
+      const cfg = agentConfigMod.loadAgentConfig(configPath);
+      agentConfigMod.saveAgentConfig({ ...cfg, bearerTokens: [ci, peer] }, configPath);
+      const out = join(d, "replacement");
+      expect(
+        await runAgent([
+          "rotate-token",
+          `--dir=${d}`,
+          "--name=ci",
+          "--grace=2h",
+          `--token-out=${out}`,
+          "--json",
+        ]),
+      ).toBe(0);
+      const entries = bearerTokensYaml(configPath);
+      expect(entries).toHaveLength(3);
+      expect(agentConfigMod.loadAgentConfig(configPath).tokenHash).toBe(primary);
+      expect(entries.find((e) => e.name === "peer")).toEqual(peer);
+      expect(entries.find((e) => e.name === "ci")).toMatchObject({
+        tokenHash: auth.hashToken(readFileSync(out, "utf8").trim()),
+        expiresAt: expiry,
+      });
+      const prior = entries.find((e) => e.tokenHash === ci.tokenHash);
+      expect(prior?.name).toMatch(/^rotated-/);
+      expect(prior?.expiresAt).toBe(expiry);
+    } finally {
+      restore();
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  test("rotates a legacy named default without changing the primary or retaining the old hash", async () => {
+    captureStdout();
+    const d = mkdtempSync(join(tmpdir(), "rotate-named-default-"));
+    try {
+      const primary = seed(d);
+      const path = join(d, "agent.yaml");
+      const cfg = agentConfigMod.loadAgentConfig(path);
+      const previous = auth.hashToken("legacy-named-fixture");
+      agentConfigMod.saveAgentConfig(
+        {
+          ...cfg,
+          bearerTokens: [
+            { name: "default", tokenHash: previous, createdAt: "2026-01-01T00:00:00Z" },
+          ],
+        },
+        path,
+      );
+      expect(await runAgent(["rotate-token", `--dir=${d}`, "--name=default"])).toBe(0);
+      expect(agentConfigMod.loadAgentConfig(path).tokenHash).toBe(primary);
+      const entries = bearerTokensYaml(path);
+      expect(entries).toHaveLength(1);
+      expect(entries[0]?.name).toBe("default");
+      expect(entries[0]?.tokenHash).not.toBe(previous);
+      expect(stdoutBuf).not.toContain("pkill");
+    } finally {
+      restore();
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  test("an unknown name refuses rotation before writing a token or config", async () => {
+    captureStdout();
+    const d = mkdtempSync(join(tmpdir(), "rotate-missing-"));
+    try {
+      seed(d);
+      const configPath = join(d, "agent.yaml");
+      const before = readFileSync(configPath, "utf8");
+      expect(
+        await runAgent(["rotate-token", `--dir=${d}`, "--name=absent", `--token-out=${d}/unused`]),
+      ).toBe(1);
+      expect(stderrBuf).toContain("no token named absent");
+      expect(readFileSync(configPath, "utf8")).toBe(before);
+      expect(await Bun.file(join(d, "unused")).exists()).toBe(false);
+    } finally {
+      restore();
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+
   test("--json records the old hash under a rotated-* name with a grace expiry", async () => {
     // Kills: recording the new hash instead of the old one, dropping the
     // append, a wrong grace arithmetic or unit, or leaving the --json
