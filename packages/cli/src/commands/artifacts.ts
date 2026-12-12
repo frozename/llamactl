@@ -17,6 +17,11 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync } from "../safe-
  */
 export const MIN_BUILD_BUN_VERSION = "1.4.3";
 
+export const AGENT_COMPILE_FLAGS = [
+  "--no-compile-autoload-dotenv",
+  "--no-compile-autoload-bunfig",
+] as const;
+
 const USAGE = `llamactl artifacts — manage pre-built llamactl-agent binaries
 
 USAGE:
@@ -406,6 +411,7 @@ export async function buildAgentBinary(
     bun.path,
     "build",
     "--compile",
+    ...AGENT_COMPILE_FLAGS,
     `--target=bun-${opts.target}`,
     ...Object.entries(nodeFacts.buildStampDefines(stamp)).flatMap(([key, value]) => [
       "--define",

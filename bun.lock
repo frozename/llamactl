@@ -90,6 +90,7 @@
         "llamactl": "./src/bin.ts",
       },
       "dependencies": {
+        "@cell/backends": "workspace:*",
         "@llamactl/agents": "workspace:*",
         "@llamactl/core": "workspace:*",
         "@llamactl/eval": "workspace:*",

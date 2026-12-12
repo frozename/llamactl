@@ -12,6 +12,7 @@
     "test": "bun test"
   },
   "dependencies": {
+    "@cell/backends": "workspace:*",
     "@llamactl/agents": "workspace:*",
     "@llamactl/core": "workspace:*",
     "@llamactl/eval": "workspace:*",
