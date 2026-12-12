@@ -398,7 +398,7 @@ export function resolveCustomCatalogFile(env: NodeJS.ProcessEnv = process.env): 
   );
 }
 
-interface MachineEnv extends ResolvedEnv {
+export interface MachineEnv extends ResolvedEnv {
   LLAMA_CPP_MACHINE_PLATFORM: MachineDescription["platform"];
   LLAMA_CPP_MACHINE_MEMORY_BYTES: string;
   LLAMA_CPP_MACHINE_MEMORY_TIER: MachineDescription["memoryTier"];
