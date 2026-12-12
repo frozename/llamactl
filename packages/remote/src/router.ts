@@ -199,6 +199,7 @@ import {
   rmSync,
   writeFileSync,
 } from "./safe-fs.js";
+import { sandboxRouter } from "./sandbox/procedures.js";
 import { searchLogs } from "./search/logs.js";
 import { resolveDefaultRagNode } from "./search/rag-node.js";
 import { searchSessions } from "./search/sessions.js";
@@ -6802,6 +6803,7 @@ export const router = t.router({
 
   // P4.1 worker RPC (InferenceRpcV1); handlers live in inference/procedures.ts.
   inferenceRpc: inferenceRpcRouter,
+  sandbox: sandboxRouter,
 });
 
 export type AppRouter = typeof router;

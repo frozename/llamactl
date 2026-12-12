@@ -144,7 +144,7 @@ afterAll(async () => {
 
 type Credential = keyof typeof credentials;
 type Method = "GET" | "POST";
-type Status = "admitted" | 200 | 401 | 403;
+type Status = 200 | 400 | 401 | 403 | 405 | 412;
 type Probe = readonly [Credential, Method, string, Status];
 
 function fetchAgent(
@@ -209,13 +209,13 @@ const sandboxProbes: readonly Probe[] = [
   ["sandbox", "POST", "/agent/update", 401],
   ["sandbox", "POST", "/agent/rollback", 401],
   ["sandbox", "POST", "/tunnel-relay/x", 401],
-  ["sandbox", "GET", "/trpc/sandbox.acquire", "admitted"],
-  ["sandbox", "GET", "/trpc/sandbox.list", "admitted"],
-  ["sandbox", "GET", "/trpc/sandbox.list,sandbox.acquire?batch=1", "admitted"],
-  ["sandbox", "GET", "/trpc/sandbox.list%2Csandbox.acquire?batch=1", "admitted"],
-  ["sandbox", "GET", "/trpc/%73andbox.acquire", "admitted"],
-  ["sandbox", "GET", "/trpc/x/../sandbox.acquire", "admitted"],
-  ["sandbox", "GET", "/trpc/x/%2e%2e/sandbox.acquire", "admitted"],
+  ["sandbox", "GET", "/trpc/sandbox.acquire", 405],
+  ["sandbox", "GET", "/trpc/sandbox.list", 412],
+  ["sandbox", "GET", "/trpc/sandbox.list,sandbox.acquire?batch=1", 400],
+  ["sandbox", "GET", "/trpc/sandbox.list%2Csandbox.acquire?batch=1", 400],
+  ["sandbox", "GET", "/trpc/%73andbox.acquire", 405],
+  ["sandbox", "GET", "/trpc/x/../sandbox.acquire", 405],
+  ["sandbox", "GET", "/trpc/x/%2e%2e/sandbox.acquire", 405],
 ];
 
 const operatorProbes: readonly (readonly [Method, string, Status])[] = [
@@ -232,9 +232,9 @@ const operatorProbes: readonly (readonly [Method, string, Status])[] = [
   ["GET", "/trpc/x/%2e%2e/sandbox.acquire", 403],
   ["GET", "/trpcsandbox.acquire", 403],
   ["GET", "/trpc/env,sandbox.release?batch=1", 403],
-  ["GET", "/trpc/sandbox.list", "admitted"],
-  ["POST", "/trpc/sandbox.drain", "admitted"],
-  ["GET", "/trpc/sandbox.list,sandbox.drain?batch=1", "admitted"],
+  ["GET", "/trpc/sandbox.list", 412],
+  ["POST", "/trpc/sandbox.drain", 412],
+  ["GET", "/trpc/sandbox.list,sandbox.drain?batch=1", 400],
 ];
 
 const probes: readonly Probe[] = [
@@ -263,8 +263,7 @@ for (const [credential, method, path, expected] of probes) {
         ? await rawStatus(agent, path, token)
         : (await fetchAgent(agent, credential, method, path, method === "POST" ? {} : undefined))
             .status;
-    if (expected === "admitted") expect(status).toBe(404);
-    else expect([credential, method, path, status]).toEqual([credential, method, path, expected]);
+    expect([credential, method, path, status]).toEqual([credential, method, path, expected]);
   });
 }
 
@@ -306,15 +305,15 @@ test("one sandboxConfigReader observes revocation, re-addition, disablement and 
   saveAgentConfig(config, path);
   const running = fixtureAgent({ sandbox: sandboxConfigReader(path) });
   try {
-    expect(await sandboxStatus(running)).toBe(404);
+    expect(await sandboxStatus(running)).toBe(412);
     saveAgentConfig(agentConfig(sandboxBlock([otherClient])), path);
     expect(await sandboxStatus(running)).toBe(401);
     saveAgentConfig(config, path);
-    expect(await sandboxStatus(running)).toBe(404);
+    expect(await sandboxStatus(running)).toBe(412);
     saveAgentConfig(agentConfig({ enabled: false }), path);
     expect(await sandboxStatus(running)).toBe(401);
     saveAgentConfig(config, path);
-    expect(await sandboxStatus(running)).toBe(404);
+    expect(await sandboxStatus(running)).toBe(412);
     writeFileSync(path, stringify({ ...config, sandbox: { enabled: true, clients: [client] } }));
     expect(await sandboxStatus(running)).toBe(401);
   } finally {
@@ -424,11 +423,11 @@ test("live named bearer overlap is checked without a change to the sandbox YAML"
     bearerTokens: () => (collides ? [{ name: "live", tokenHash: otherClient.tokenHash }] : []),
   });
   try {
-    expect(await sandboxStatus(running)).toBe(404);
+    expect(await sandboxStatus(running)).toBe(412);
     collides = true;
     expect(await sandboxStatus(running)).toBe(401);
     collides = false;
-    expect(await sandboxStatus(running)).toBe(404);
+    expect(await sandboxStatus(running)).toBe(412);
   } finally {
     await running.stop();
   }
@@ -551,7 +550,7 @@ test("revoked sandbox tokens return SDK client errors for single and batched cal
   saveAgentConfig(agentConfig(sandboxBlock()), path);
   const running = fixtureAgent({ sandbox: sandboxConfigReader(path) });
   try {
-    expect(await sandboxStatus(running)).toBe(404);
+    expect(await sandboxStatus(running)).toBe(412);
     saveAgentConfig(agentConfig(sandboxBlock([otherClient])), path);
     await expectSandboxRefusals(running, "sandbox");
   } finally {

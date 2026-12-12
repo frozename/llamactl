@@ -42,6 +42,7 @@ import type { ResidencyApplyProfileResult } from "../residency/apply-profile.js"
 import type { InferenceHolds } from "../residency/inference-holds.js";
 import type { ManagedLaunchAdmission } from "../residency/managed-launch-admission.js";
 import type { RequestAdmission } from "../residency/request-admission.js";
+import type { RunningSandboxService, SandboxServiceFactory } from "../sandbox/service.js";
 import type { ModelRun } from "../workload/schema.js";
 
 import {
@@ -106,6 +107,7 @@ import {
 } from "../router.js";
 import { type FleetSnapshotRouteOptions, handleFleetSnapshotRoute } from "../routes/fleet.js";
 import { existsSync, readFileSync } from "../safe-fs.js";
+import { publishSandboxService, withSandboxErrorFormatter } from "../sandbox/procedures.js";
 import { type SearchIngestStop, startSearchIngest } from "../search/ingest/lifecycle.js";
 import {
   type ClientWebSocketConstructor,
@@ -194,6 +196,7 @@ export interface StartAgentOptions {
    */
   bearerTokens?: () => readonly NamedBearerToken[] | undefined;
   sandbox?: () => SandboxSettings;
+  sandboxServiceFactory?: SandboxServiceFactory;
   /**
    * Per-request audit hook (#218), called once for each request the
    * bearer gate admits, with the matched token's name ('default' for
@@ -1109,12 +1112,23 @@ function directReservedProfileApply(
 
 function sandboxRequestClaims(opts: StartAgentOptions, token: string): SandboxClientClaims | null {
   try {
-    const hashes = sandboxLiveHashes(opts);
-    const settings = opts.sandbox?.() ?? { enabled: false };
-    return sandboxClientFor(token, liveSandboxClients(settings, hashes));
+    return sandboxClientFor(token, currentSandboxClients(opts));
   } catch {
     return null;
   }
+}
+
+function readSandboxSettings(opts: StartAgentOptions): SandboxSettings {
+  try {
+    return opts.sandbox?.() ?? { enabled: false };
+  } catch {
+    return { enabled: false };
+  }
+}
+
+function currentSandboxClients(opts: StartAgentOptions): ReturnType<typeof liveSandboxClients> {
+  const settings = readSandboxSettings(opts);
+  return liveSandboxClients(settings, settings.enabled ? sandboxLiveHashes(opts) : []);
 }
 
 function sandboxUnauthorizedResponse(url: URL, procedures: readonly string[]): Response {
@@ -1132,14 +1146,16 @@ function sandboxUnauthorizedResponse(url: URL, procedures: readonly string[]): R
   });
 }
 
-/** The router argument lets tests exercise the sandbox context before sandbox procedures ship. */
+const agentTrpcRouter = withSandboxErrorFormatter(appRouter);
+
+/** The router argument lets tests inspect the authenticated sandbox context. */
 export function handleSandboxRequest(
   req: Request,
   url: URL,
   endpoint: string,
   token: string,
   opts: StartAgentOptions,
-  router: AnyRouter = appRouter,
+  router: AnyRouter = agentTrpcRouter,
 ): Promise<Response> | Response {
   const procedures = sandboxPathElements(url.pathname, endpoint);
   if (procedures === null) return unauthorizedResponse();
@@ -1191,7 +1207,7 @@ function handleAgentTrpc(
   return fetchRequestHandler({
     req,
     endpoint,
-    router: appRouter,
+    router: agentTrpcRouter,
     createContext: () => requestContext(opts, claims, reservedProfile),
   });
 }
@@ -1543,16 +1559,86 @@ interface WorkerRpcServing {
   unpublish(): void;
 }
 
+interface SandboxServing {
+  settled: Promise<void>;
+  closing: boolean;
+  started?: RunningSandboxService;
+  restore?: () => void;
+  closed?: Promise<void>;
+}
+
+function sandboxWarning(action: string, error: unknown): void {
+  console.warn(`[sandbox] ${action} failed:`, error instanceof Error ? error.message : error);
+}
+
+async function loadSandboxFactory(): Promise<SandboxServiceFactory> {
+  // Bun bundles the literal after erasing the type expression. TypeScript uses the local factory
+  // interface so importing the remote package does not pull Cell into browser projects.
+  const implementation = (await import("../sandbox/node.js" satisfies string)) as {
+    createSandboxService: SandboxServiceFactory;
+  };
+  return implementation.createSandboxService;
+}
+
+function maybeStartSandbox(opts: StartAgentOptions, nodeName: string): SandboxServing | null {
+  // Enabling a disabled block or changing structural settings requires an agent restart.
+  const settings = readSandboxSettings(opts);
+  if (!settings.enabled) return null;
+
+  const handle: SandboxServing = { settled: Promise.resolve(), closing: false };
+  // Until startup publishes the service, PRECONDITION_FAILED lets the Cell client fall back.
+  const start = async (): Promise<void> => {
+    const factory = opts.sandboxServiceFactory ?? (await loadSandboxFactory());
+    const started = await factory({
+      settings,
+      liveSettings: () => readSandboxSettings(opts),
+      liveClients: () => {
+        try {
+          return currentSandboxClients(opts);
+        } catch {
+          return [];
+        }
+      },
+      nodeName,
+    });
+    if (handle.closing) {
+      await started.close();
+      return;
+    }
+    handle.started = started;
+    handle.restore = publishSandboxService(started.service);
+  };
+  handle.settled = start().catch((error: unknown) => {
+    sandboxWarning(handle.closing ? "shutdown" : "startup", error);
+  });
+  return handle;
+}
+
+async function closeSandbox(handle: SandboxServing | null): Promise<void> {
+  if (handle === null) return;
+  handle.closing = true;
+  handle.closed ??= handle.settled
+    .then(() => handle.started?.close())
+    .catch((error: unknown) => {
+      sandboxWarning("shutdown", error);
+    })
+    .finally(() => handle.restore?.());
+  await handle.closed;
+}
+
+interface StartedAgentResources {
+  server?: { stop(closeActive?: boolean): unknown };
+  unregisterDeclaredModels?: (() => void) | null;
+  mdns?: ReturnType<typeof maybePublishAgentMdns>;
+  tunnelClient?: ReturnType<typeof maybeStartTunnelClient>;
+  sandbox?: SandboxServing | null;
+}
+
 // Rollback helpers started during startup: best-effort, each step
 // individually try/catch'd so one failure cannot mask the original
 // error or skip the others.
 function rollbackStartupResources(
-  started: {
-    server?: { stop(closeActive?: boolean): unknown };
-    unregisterDeclaredModels?: (() => void) | null;
-    mdns?: ReturnType<typeof maybePublishAgentMdns>;
-    tunnelClient?: ReturnType<typeof maybeStartTunnelClient>;
-  },
+  started: StartedAgentResources,
   workerRpc: WorkerRpcServing | null,
   leases: ReturnType<typeof maybePublishResidencyLeases> | null,
   engineScope: ReturnType<typeof maybePublishEngineScope> | null,
@@ -1569,6 +1655,11 @@ function rollbackStartupResources(
   }
   try {
     void started.server?.stop(true);
+  } catch {
+    /* ignore */
+  }
+  try {
+    void closeSandbox(started.sandbox ?? null);
   } catch {
     /* ignore */
   }
@@ -1600,6 +1691,7 @@ function rollbackStartupResources(
 // unregister declared-models.
 async function stopAgentServerResources(
   workerRpc: WorkerRpcServing | null,
+  sandbox: SandboxServing | null,
   onUncaughtException: (err: Error) => void,
   onUnhandledRejection: (err: Error) => void,
   stopPeerSnapshotPoller: (() => void) | null,
@@ -1647,6 +1739,7 @@ async function stopAgentServerResources(
       }
     }
     void server.stop(true);
+    if (sandbox !== null) await closeSandbox(sandbox);
     workerRpc?.unpublish();
     // Guarded at the call site: awaiting even an empty async function
     // costs a microtask, and the default stop() (no opt-in, no mDNS) must
@@ -2319,13 +2412,10 @@ function startAgentServerAfterHandlers(
   const workerRpc = maybePublishWorkerRpc(opts, leases?.registry ?? null, execution.owner);
   const idleProfile = ownerAdmissionPause(opts, nodeName, execution, cold, leases?.registry);
 
-  const started: {
-    server?: { stop(closeActive?: boolean): unknown };
-    unregisterDeclaredModels?: (() => void) | null;
-    mdns?: ReturnType<typeof maybePublishAgentMdns>;
-    tunnelClient?: ReturnType<typeof maybeStartTunnelClient>;
-  } = {};
+  const started: StartedAgentResources = {};
   try {
+    const sandbox = maybeStartSandbox(opts, nodeName);
+    started.sandbox = sandbox;
     applyAgentRuntimeIdentity(opts);
 
     const baseFetchHandler = createAgentFetchHandler({
@@ -2391,10 +2481,12 @@ function startAgentServerAfterHandlers(
         });
       },
       stop: async (): Promise<void> => {
+        if (sandbox !== null) sandbox.closing = true;
         execution.activity?.stop();
         cold?.stop();
         await stopAgentServerResources(
           workerRpc,
+          sandbox,
           onUncaughtException,
           onUnhandledRejection,
           stopPeerSnapshotPoller,
