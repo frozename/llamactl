@@ -4,6 +4,11 @@ import { server } from "@llamactl/core";
 import { modelhostStateFile, readModelHostStarting } from "@llamactl/core/engines/state";
 import { resolveEnv } from "@llamactl/core/env";
 import {
+  createResidencyLeases,
+  getResidencyLeaseRegistry,
+  setResidencyLeaseRegistry,
+} from "@llamactl/core/residency/leases";
+import {
   managedRuntimeRefusesMutation,
   withManagedRuntimeMutation,
 } from "@llamactl/core/residency/managed-runtime";
@@ -21,7 +26,9 @@ import { join } from "node:path";
 import type { InferenceHolds, InferenceHoldState } from "../../src/residency/inference-holds.js";
 
 import { openAdmissionStore } from "../../src/residency/admission-store.js";
+import { readManagedProfileSelection } from "../../src/residency/managed-profile-selection.js";
 import { openLocalAdmissionRuntime } from "../../src/residency/process-generation.js";
+import { openResidencyOperationStore } from "../../src/residency/store.js";
 import {
   managedAdmissionStorePath,
   type ManagedCapacityAudit,
@@ -953,6 +960,139 @@ spec:
 `,
   );
 }
+
+test("managed profile settles an exact budget refusal after quiet-swap preflight and before launch", async () => {
+  let monotonicAtMs = 0;
+  let swapUsedBytes = 48 * 1024 ** 2;
+  let preflights = 0;
+  let changeDuringSwitch = false;
+  const audits: ManagedCapacityAudit[] = [];
+  await withCapacityOwner(
+    () => ({
+      ...localCapacity(56),
+      swapUsedBytes,
+      swapIo: { monotonicAtMs: ++monotonicAtMs, inPages: 10, outPages: 30 },
+    }),
+    async ({ admission, authority, verifyActivation }, request, runtimeDir) => {
+      const dir = join(runtimeDir, "..");
+      const path = join(dir, "operations.sqlite");
+      const env = {
+        LLAMACTL_RESIDENCY_STORE: path,
+        LLAMACTL_WORKLOADS_DIR: dir,
+        LLAMACTL_CONFIG: join(dir, "missing-config"),
+      };
+      const before = Object.keys(env).map((key) => [key, process.env[key]] as const);
+      const leases = getResidencyLeaseRegistry();
+      const caller = router.createCaller({ managedLaunchAdmission: admission });
+      const manifest = request.launch.manifest;
+      const binary = join(dir, "fixture-engine");
+      const launched = join(dir, "fixture-engine-launched");
+      writeFileSync(binary, '#!/bin/sh\n: > "$FIXTURE_LAUNCH_SENTINEL"\nexit 1\n', { mode: 0o700 });
+      const profiled = {
+        ...manifest,
+        spec: { ...manifest.spec, binary, env: { FIXTURE_LAUNCH_SENTINEL: launched } },
+        metadata: {
+          ...manifest.metadata,
+          annotations: { "llamactl.io/residency-profiles": "interactive,maintenance" },
+        },
+      };
+      try {
+        Object.assign(process.env, env);
+        setResidencyLeaseRegistry(createResidencyLeases());
+        openResidencyOperationStore({ path }).close();
+        saveNodeRun(
+          parseNodeRun(`
+apiVersion: llamactl/v1
+kind: NodeRun
+metadata: { name: ${node} }
+spec:
+  node: ${node}
+  budget: { memoryGiB: 48 }
+  residency: { maxQuietSwapMiB: 64 }
+`),
+          dir,
+        );
+        expect(verifyActivation()).toBe("ManagedCapacity: SwapIoWindowPending");
+        monotonicAtMs += 1_000;
+        expect(verifyActivation()).toBeUndefined();
+        saveModelHost({ ...profiled, spec: { ...profiled.spec, enabled: false } }, dir);
+        const selected = await caller.residencyApplyManagedProfile({
+          version: 1,
+          node,
+          to: "interactive",
+          confirm: true,
+          dryRun: false,
+        });
+        expect(selected).toMatchObject({ ok: true, outcome: "noop" });
+        const prior = readManagedProfileSelection(path, node);
+        expect(prior).toMatchObject({ kind: "selected", profile: "interactive" });
+        saveModelHost(profiled, dir);
+        changeDuringSwitch = true;
+        const refused = await caller.residencyApplyManagedProfile({
+          version: 1,
+          node,
+          from: "interactive",
+          to: "maintenance",
+          confirm: true,
+          dryRun: false,
+        });
+        expect(preflights).toBe(2);
+        expect(audits.at(-1)).toMatchObject({
+          phase: "reservation",
+          refusal: "ManagedCapacity: SwapUsed",
+        });
+        expect(refused).toMatchObject({
+          outcome: "failed",
+          steps: [
+            {
+              action: "start",
+              status: "failed",
+              detail: "BudgetUnknown: managed apply requires a finite target budget",
+            },
+          ],
+        });
+        expect(existsSync(launched)).toBe(false);
+        expect(authority.snapshot()).toEqual([]);
+        expect(readModelHostStarting({ name: workload })).toBeNull();
+        if (typeof refused.operationId !== "string")
+          throw new Error("fixture operation is missing");
+        const store = openResidencyOperationStore({ path });
+        try {
+          expect(store.getOperation(refused.operationId)).toMatchObject({
+            phase: "terminal",
+            outcome: "failed",
+          });
+          expect(store.listNonterminal()).toEqual([]);
+        } finally {
+          store.close();
+        }
+        expect(readManagedProfileSelection(path, node)).toEqual(prior);
+        expect(
+          await caller.residencyCancelOperation({
+            operationId: refused.operationId,
+            confirm: true,
+          }),
+        ).toMatchObject({ outcome: "already-terminal", recordedOutcome: "failed" });
+      } finally {
+        setResidencyLeaseRegistry(leases);
+        for (const [key, value] of before) {
+          if (value === undefined) Reflect.deleteProperty(process.env, key);
+          else process.env[key] = value;
+        }
+      }
+    },
+    (entry) => {
+      audits.push(entry);
+      if (
+        changeDuringSwitch &&
+        entry.phase === "profile-preflight" &&
+        entry.refusal === undefined
+      ) {
+        if (++preflights === 2) swapUsedBytes = 80 * 1024 ** 2;
+      }
+    },
+  );
+});
 
 test("Darwin requires a separate bounded quiet swap opt-in and one verified boot", async () => {
   const bootId = "01234567-89ab-cdef-0123-456789abcdef";

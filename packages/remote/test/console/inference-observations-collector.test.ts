@@ -12,7 +12,15 @@ import { join } from "node:path";
 import type { KapitsaObservation } from "../../src/workload/kapitsa-observations.js";
 import type { ObservedModels } from "../../src/workload/observed-models.js";
 
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "../../src/safe-fs.js";
+import {
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "../../src/safe-fs.js";
 
 // mock.module patches live bindings process-wide. Copy the real exports before
 // registering seams, then restore them for any test file loaded after this one.
@@ -476,6 +484,162 @@ test("R5: libosmos capacity accepts an osmos.json one byte under one MiB", async
   });
 });
 
+// Part of #557
+test("O1: libosmos capacity refuses a .osmos dir symlinked outside the runtime root", async () => {
+  const root = useTempRuntime();
+  const outsideHome = join(root, "outside-osmos-home");
+  mkdirSync(outsideHome, { recursive: true });
+  writeFileSync(join(outsideHome, "osmos.json"), osmosConfig({ max_context: 65536, parallel: 2 }));
+  const workload = join(fixture.runtimeRoot, "osmos-dirlink");
+  mkdirSync(workload, { recursive: true });
+  symlinkSync(outsideHome, join(workload, ".osmos"));
+  fixture.routes = [libosmosRoute("osmos-dirlink")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-dirlink").capacity).toBeNull();
+});
+
+test("O2: libosmos capacity refuses a .osmos dir symlinked to another workload's .osmos", async () => {
+  useTempRuntime();
+  writeOsmosConfig("osmos-owner", osmosConfig({ max_context: 32768, parallel: 3 }));
+  const borrower = join(fixture.runtimeRoot, "osmos-borrower");
+  mkdirSync(borrower, { recursive: true });
+  symlinkSync(join(fixture.runtimeRoot, "osmos-owner", ".osmos"), join(borrower, ".osmos"));
+  fixture.routes = [libosmosRoute("osmos-owner"), libosmosRoute("osmos-borrower")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-borrower").capacity).toBeNull();
+  expect(requireWorkload(observations, "osmos-owner").capacity).toEqual({
+    slots: 3,
+    context: 32768,
+  });
+});
+
+test("O4: libosmos capacity refuses a .osmos dir symlinked to a workload whose name extends its own", async () => {
+  useTempRuntime();
+  writeOsmosConfig("osmos-ab", osmosConfig({ max_context: 32768, parallel: 3 }));
+  const borrower = join(fixture.runtimeRoot, "osmos-a");
+  mkdirSync(borrower, { recursive: true });
+  symlinkSync(join(fixture.runtimeRoot, "osmos-ab", ".osmos"), join(borrower, ".osmos"));
+  fixture.routes = [libosmosRoute("osmos-ab"), libosmosRoute("osmos-a")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-a").capacity).toBeNull();
+  expect(requireWorkload(observations, "osmos-ab").capacity).toEqual({
+    slots: 3,
+    context: 32768,
+  });
+});
+
+test("O5: libosmos capacity refuses a .osmos dir symlinked to a subdirectory of the same workload", async () => {
+  useTempRuntime();
+  const workload = join(fixture.runtimeRoot, "osmos-innerlink");
+  const innerHome = join(workload, "inner-osmos-home");
+  mkdirSync(innerHome, { recursive: true });
+  writeFileSync(join(innerHome, "osmos.json"), osmosConfig({ max_context: 65536, parallel: 2 }));
+  symlinkSync(innerHome, join(workload, ".osmos"));
+  fixture.routes = [libosmosRoute("osmos-innerlink")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-innerlink").capacity).toBeNull();
+});
+
+test("O3: a symlinked .osmos dir falls back to the HTTP slots capacity", async () => {
+  const root = useTempRuntime();
+  const outsideHome = join(root, "outside-osmos-home");
+  mkdirSync(outsideHome, { recursive: true });
+  writeFileSync(join(outsideHome, "osmos.json"), osmosConfig({ max_context: 65536, parallel: 2 }));
+  const workload = join(fixture.runtimeRoot, "osmos-dirlink");
+  mkdirSync(workload, { recursive: true });
+  symlinkSync(outsideHome, join(workload, ".osmos"));
+  fixture.slots = { available: true, slots: slotFixture(4) };
+  fixture.routes = [libosmosRoute("osmos-dirlink")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-dirlink").capacity).toEqual({
+    slots: 4,
+    context: 4096,
+  });
+});
+
+test("H1: libosmos capacity refuses a hard-linked osmos.json", async () => {
+  const root = useTempRuntime();
+  const outside = join(root, "outside-osmos.json");
+  writeFileSync(outside, osmosConfig({ max_context: 65536, parallel: 2 }));
+  const directory = join(fixture.runtimeRoot, "osmos-hardlink", ".osmos");
+  mkdirSync(directory, { recursive: true });
+  linkSync(outside, join(directory, "osmos.json"));
+  fixture.routes = [libosmosRoute("osmos-hardlink")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-hardlink").capacity).toBeNull();
+});
+
+test("H2: a hard-linked libosmos osmos.json falls back to HTTP slots", async () => {
+  const root = useTempRuntime();
+  const outside = join(root, "outside-osmos.json");
+  writeFileSync(outside, osmosConfig({ max_context: 65536, parallel: 2 }));
+  const directory = join(fixture.runtimeRoot, "osmos-hardlink-slots", ".osmos");
+  mkdirSync(directory, { recursive: true });
+  linkSync(outside, join(directory, "osmos.json"));
+  fixture.slots = { available: true, slots: slotFixture(1) };
+  fixture.routes = [libosmosRoute("osmos-hardlink-slots")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-hardlink-slots").capacity).toEqual({
+    slots: 1,
+    context: 4096,
+  });
+});
+
+test("H3: a hard link whose second name was removed is read again", async () => {
+  const root = useTempRuntime();
+  writeOsmosConfig("osmos-relinked", osmosConfig({ max_context: 65536, parallel: 2 }));
+  const config = join(fixture.runtimeRoot, "osmos-relinked", ".osmos", "osmos.json");
+  const extraLink = join(root, "extra-link.json");
+  linkSync(config, extraLink);
+  unlinkSync(extraLink);
+  fixture.routes = [libosmosRoute("osmos-relinked")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-relinked").capacity).toEqual({
+    slots: 2,
+    context: 65536,
+  });
+});
+
+test("G8: a dangling .osmos symlink gives a null capacity (guard, passes at base)", async () => {
+  useTempRuntime();
+  const workload = join(fixture.runtimeRoot, "osmos-dangling");
+  mkdirSync(workload, { recursive: true });
+  symlinkSync(join(fixture.runtimeRoot, "missing-osmos-home"), join(workload, ".osmos"));
+  fixture.routes = [libosmosRoute("osmos-dangling")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-dangling").capacity).toBeNull();
+});
+
+test("G9: a regular file named .osmos gives a null capacity (guard, passes at base)", async () => {
+  useTempRuntime();
+  const workload = join(fixture.runtimeRoot, "osmos-file");
+  mkdirSync(workload, { recursive: true });
+  writeFileSync(join(workload, ".osmos"), "not a directory");
+  fixture.routes = [libosmosRoute("osmos-file")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-file").capacity).toBeNull();
+});
+
 test("G7: libosmos capacity is null when osmos.json is a directory", async () => {
   useTempRuntime();
   mkdirSync(join(fixture.runtimeRoot, "osmos-dir", ".osmos", "osmos.json"), { recursive: true });
@@ -543,6 +707,219 @@ test("falls back from the Kapitsa socket to HTTP capacity and the boot log", asy
     expect(workload.capacity).toEqual({ slots: 7, context: 8192 });
     expect(workload.queued).toBe(3);
     expect(workload.runs?.map((run) => run.id)).toEqual(["r4"]);
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});
+
+function kapitsaModelJson(): string {
+  return JSON.stringify({ active: true, slots: 7, context_length: 8192 });
+}
+
+function paddedKapitsaModel(size: number): string {
+  const json = kapitsaModelJson();
+  const body = `${json}${" ".repeat(size - Buffer.byteLength(json))}`;
+  expect(Buffer.byteLength(body)).toBe(size);
+  return body;
+}
+
+test("refuses a Kapitsa model capacity body over 64 KiB", async () => {
+  useTempRuntime();
+  fixture.routes = [
+    routeFor("kapitsa", {
+      engine: "kapitsa",
+      host: "127.0.0.1",
+      model: "kapitsa-model",
+      port: 18200,
+    }),
+  ];
+  const body = paddedKapitsaModel(64 * 1024 + 1);
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+    asFetch((input) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      expect(url.pathname).toBe("/v1/models/kapitsa-model");
+      return Promise.resolve(
+        new Response(body, { headers: { "content-type": "application/json" } }),
+      );
+    }),
+  );
+  try {
+    const observations = await inferenceObservations();
+
+    expect(requireWorkload(observations, "kapitsa").capacity).toBeNull();
+    expect(fetchSpy.mock.calls).toHaveLength(1);
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});
+
+test("accepts a Kapitsa model capacity body of exactly 64 KiB", async () => {
+  useTempRuntime();
+  fixture.routes = [
+    routeFor("kapitsa", {
+      engine: "kapitsa",
+      host: "127.0.0.1",
+      model: "kapitsa-model",
+      port: 18200,
+    }),
+  ];
+  const body = paddedKapitsaModel(64 * 1024);
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+    asFetch((input) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      expect(url.pathname).toBe("/v1/models/kapitsa-model");
+      return Promise.resolve(
+        new Response(body, { headers: { "content-type": "application/json" } }),
+      );
+    }),
+  );
+  try {
+    const observations = await inferenceObservations();
+
+    expect(requireWorkload(observations, "kapitsa").capacity).toEqual({ slots: 7, context: 8192 });
+    expect(fetchSpy.mock.calls).toHaveLength(1);
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});
+
+test("cancels an unread non-ok Kapitsa model capacity body", async () => {
+  useTempRuntime();
+  fixture.routes = [
+    routeFor("kapitsa", {
+      engine: "kapitsa",
+      host: "127.0.0.1",
+      model: "kapitsa-model",
+      port: 18200,
+    }),
+  ];
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller): void {
+      controller.enqueue(new Uint8Array(1024));
+    },
+    cancel(): void {
+      cancelled = true;
+    },
+  });
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+    asFetch((input) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      expect(url.pathname).toBe("/v1/models/kapitsa-model");
+      return Promise.resolve(new Response(stream, { status: 503 }));
+    }),
+  );
+  try {
+    const observations = await inferenceObservations();
+
+    expect(requireWorkload(observations, "kapitsa").capacity).toBeNull();
+    expect(cancelled).toBe(true);
+    expect(fetchSpy.mock.calls).toHaveLength(1);
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});
+
+test.each([404, 429, 503])(
+  "rejects a non-ok (%i) Kapitsa model capacity response with a valid body and cancels it",
+  async (status) => {
+    useTempRuntime();
+    fixture.routes = [
+      routeFor("kapitsa", {
+        engine: "kapitsa",
+        host: "127.0.0.1",
+        model: "kapitsa-model",
+        port: 18200,
+      }),
+    ];
+    const bytes = new TextEncoder().encode(kapitsaModelJson());
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller): void {
+        controller.enqueue(bytes);
+      },
+      pull(controller): void {
+        controller.close();
+      },
+      cancel(): void {
+        cancelled = true;
+      },
+    });
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+      asFetch((input) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        expect(url.pathname).toBe("/v1/models/kapitsa-model");
+        return Promise.resolve(
+          new Response(stream, { status, headers: { "content-type": "application/json" } }),
+        );
+      }),
+    );
+    try {
+      const observations = await inferenceObservations();
+
+      expect(requireWorkload(observations, "kapitsa").capacity).toBeNull();
+      expect(cancelled).toBe(true);
+      expect(fetchSpy.mock.calls).toHaveLength(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  },
+);
+
+test("stops pulling a streamed Kapitsa model capacity body past the cap", async () => {
+  useTempRuntime();
+  fixture.routes = [
+    routeFor("kapitsa", {
+      engine: "kapitsa",
+      host: "127.0.0.1",
+      model: "kapitsa-model",
+      port: 18200,
+    }),
+  ];
+  const encoder = new TextEncoder();
+  const json = kapitsaModelJson();
+  const padding = new Uint8Array(16 * 1024).fill(32);
+  let prefixSent = false;
+  let pulled = 0;
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller): void {
+      if (!prefixSent) {
+        prefixSent = true;
+        const bytes = encoder.encode(json);
+        pulled += bytes.byteLength;
+        controller.enqueue(bytes);
+        return;
+      }
+      const remaining = 4 * 1024 * 1024 - pulled;
+      if (remaining <= 0) {
+        controller.close();
+        return;
+      }
+      const chunk = remaining < padding.byteLength ? padding.subarray(0, remaining) : padding;
+      pulled += chunk.byteLength;
+      controller.enqueue(chunk);
+    },
+    cancel(): void {
+      cancelled = true;
+    },
+  });
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+    asFetch((input) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      expect(url.pathname).toBe("/v1/models/kapitsa-model");
+      return Promise.resolve(
+        new Response(stream, { headers: { "content-type": "application/json" } }),
+      );
+    }),
+  );
+  try {
+    const observations = await inferenceObservations();
+
+    expect(requireWorkload(observations, "kapitsa").capacity).toBeNull();
+    expect(pulled).toBeLessThanOrEqual(64 * 1024 + 2 * 16 * 1024 + json.length);
+    expect(cancelled).toBe(true);
+    expect(fetchSpy.mock.calls).toHaveLength(1);
   } finally {
     fetchSpy.mockRestore();
   }
@@ -624,4 +1001,342 @@ test("passes the observed-models override or runtime-root default to the reader"
     { override: undefined, defaultFile },
     { override, defaultFile },
   ]);
+});
+
+// Part of #557
+test("W1: libosmos capacity refuses a workload dir symlinked to another workload's dir", async () => {
+  useTempRuntime();
+  writeOsmosConfig("osmos-dir-owner", osmosConfig({ max_context: 32768, parallel: 3 }));
+  symlinkSync(
+    join(fixture.runtimeRoot, "osmos-dir-owner"),
+    join(fixture.runtimeRoot, "osmos-dir-borrower"),
+  );
+  fixture.routes = [libosmosRoute("osmos-dir-owner"), libosmosRoute("osmos-dir-borrower")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-dir-borrower").capacity).toBeNull();
+  expect(requireWorkload(observations, "osmos-dir-owner").capacity).toEqual({
+    slots: 3,
+    context: 32768,
+  });
+});
+
+test("W2: libosmos capacity refuses a workload dir symlinked into a subdirectory of another workload", async () => {
+  useTempRuntime();
+  const nestedHome = join(fixture.runtimeRoot, "osmos-nest-host", "nested", ".osmos");
+  mkdirSync(nestedHome, { recursive: true });
+  writeFileSync(join(nestedHome, "osmos.json"), osmosConfig({ max_context: 65536, parallel: 2 }));
+  symlinkSync(
+    join(fixture.runtimeRoot, "osmos-nest-host", "nested"),
+    join(fixture.runtimeRoot, "osmos-nest-link"),
+  );
+  fixture.routes = [libosmosRoute("osmos-nest-link")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-nest-link").capacity).toBeNull();
+});
+
+test("W3: a symlinked workload dir falls back to the HTTP slots capacity", async () => {
+  useTempRuntime();
+  writeOsmosConfig("osmos-dir-owner", osmosConfig({ max_context: 65536, parallel: 2 }));
+  symlinkSync(
+    join(fixture.runtimeRoot, "osmos-dir-owner"),
+    join(fixture.runtimeRoot, "osmos-dir-borrower"),
+  );
+  fixture.slots = { available: true, slots: slotFixture(4) };
+  fixture.routes = [libosmosRoute("osmos-dir-borrower")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-dir-borrower").capacity).toEqual({
+    slots: 4,
+    context: 4096,
+  });
+});
+
+test("W4: a workloads root that is itself a symlink still reads a real workload's osmos.json", async () => {
+  const root = useTempRuntime();
+  const realRoot = join(root, "real-workloads");
+  mkdirSync(realRoot, { recursive: true });
+  symlinkSync(realRoot, join(root, "linked-workloads"));
+  fixture.runtimeRoot = join(root, "linked-workloads");
+  writeOsmosConfig("osmos-rooted", osmosConfig({ max_context: 65536, parallel: 2 }));
+  fixture.routes = [libosmosRoute("osmos-rooted")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-rooted").capacity).toEqual({
+    slots: 2,
+    context: 65536,
+  });
+});
+
+// Part of #557
+test("C1: libosmos capacity refuses osmos.json with a key osmos-api does not know", async () => {
+  useTempRuntime();
+  writeOsmosConfig(
+    "osmos-c1-unknown-key",
+    osmosConfig({ max_context: 65536, parallel: 2, max_ctx: 4096 }),
+  );
+  fixture.routes = [libosmosRoute("osmos-c1-unknown-key")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-c1-unknown-key").capacity).toBeNull();
+});
+
+test("C2: libosmos capacity refuses osmos.json without a pack", async () => {
+  useTempRuntime();
+  writeOsmosConfig(
+    "osmos-c2-missing-pack",
+    JSON.stringify({ model: "/m/p.gguf", max_context: 65536, parallel: 2 }),
+  );
+  fixture.routes = [libosmosRoute("osmos-c2-missing-pack")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-c2-missing-pack").capacity).toBeNull();
+});
+
+test("C3: libosmos capacity refuses osmos.json without a model", async () => {
+  useTempRuntime();
+  writeOsmosConfig(
+    "osmos-c3-missing-model",
+    JSON.stringify({ pack: "p", max_context: 65536, parallel: 2 }),
+  );
+  fixture.routes = [libosmosRoute("osmos-c3-missing-model")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-c3-missing-model").capacity).toBeNull();
+});
+
+test("C4: libosmos capacity refuses an empty pack or model", async () => {
+  useTempRuntime();
+  const variants = [
+    [
+      "empty-pack",
+      JSON.stringify({ pack: "", model: "/m/p.gguf", max_context: 65536, parallel: 2 }),
+    ],
+    ["empty-model", JSON.stringify({ pack: "p", model: "", max_context: 65536, parallel: 2 })],
+  ] as const;
+  for (const [suffix, content] of variants) {
+    writeOsmosConfig(`osmos-c4-${suffix}`, content);
+    fixture.routes.push(libosmosRoute(`osmos-c4-${suffix}`));
+  }
+
+  const observations = await inferenceObservations();
+
+  for (const [suffix] of variants) {
+    expect(requireWorkload(observations, `osmos-c4-${suffix}`).capacity).toBeNull();
+  }
+});
+
+test("C5: libosmos capacity refuses a pack at osmos-api's 64 byte limit", async () => {
+  useTempRuntime();
+  writeOsmosConfig(
+    "osmos-c5-long-pack",
+    JSON.stringify({
+      pack: "a".repeat(64),
+      model: "/m/p.gguf",
+      max_context: 65536,
+      parallel: 2,
+    }),
+  );
+  fixture.routes = [libosmosRoute("osmos-c5-long-pack")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-c5-long-pack").capacity).toBeNull();
+});
+
+test("C6: libosmos capacity refuses known osmos-api keys with invalid values", async () => {
+  useTempRuntime();
+  const variants = [
+    ["no-guess-string", { no_guess: "true" }],
+    ["zero-budget", { budget_gib: 0 }],
+    ["negative-drafted-budget", { drafted_budget_gib: -1 }],
+    ["string-budget", { budget_gib: "80" }],
+    ["fractional-max-tokens", { max_tokens: 1.5 }],
+    ["zero-max-tokens", { max_tokens: 0 }],
+    ["oversized-max-tokens", { max_tokens: 10_000_001 }],
+    ["empty-picks", { picks: "" }],
+    ["numeric-drafter", { drafter: 42 }],
+    ["empty-overlay", { overlay: "" }],
+    ["numeric-title", { title: 7 }],
+  ] as const;
+  for (const [suffix, fields] of variants) {
+    writeOsmosConfig(
+      `osmos-c6-${suffix}`,
+      osmosConfig({ max_context: 65536, parallel: 2, ...fields }),
+    );
+    fixture.routes.push(libosmosRoute(`osmos-c6-${suffix}`));
+  }
+
+  const observations = await inferenceObservations();
+
+  for (const [suffix] of variants) {
+    expect(requireWorkload(observations, `osmos-c6-${suffix}`).capacity).toBeNull();
+  }
+});
+
+test("C7: osmos.json with an unknown key falls back to the HTTP slots capacity", async () => {
+  useTempRuntime();
+  writeOsmosConfig(
+    "osmos-c7-unknown-key",
+    osmosConfig({ max_context: 65536, parallel: 2, max_ctx: 4096 }),
+  );
+  fixture.slots = { available: true, slots: slotFixture(1) };
+  fixture.routes = [libosmosRoute("osmos-c7-unknown-key")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-c7-unknown-key").capacity).toEqual({
+    slots: 1,
+    context: 4096,
+  });
+});
+
+test("C8: a complete valid osmos.json yields its configured capacity (guard, passes at base)", async () => {
+  useTempRuntime();
+  writeOsmosConfig(
+    "osmos-c8-complete-valid",
+    JSON.stringify({
+      pack: "a".repeat(63),
+      title: "t",
+      model: "/m/p.gguf",
+      picks: "/m/picks.bin",
+      drafter: "/m/dspark",
+      overlay: "/m/overlay",
+      budget_gib: 80.5,
+      drafted_budget_gib: 100,
+      no_guess: true,
+      max_context: 65536,
+      parallel: 2,
+      max_tokens: 4096,
+    }),
+  );
+  fixture.routes = [libosmosRoute("osmos-c8-complete-valid")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-c8-complete-valid").capacity).toEqual({
+    slots: 2,
+    context: 65536,
+  });
+});
+
+test("C9: libosmos capacity accepts osmos.json paths one UTF-8 byte under osmos-api's 4096 byte limit", async () => {
+  useTempRuntime();
+  const atLimit = "a".repeat(4095);
+  // 2047 two-byte characters plus one ASCII byte: 2048 characters, 4095 bytes.
+  const multiByteAtLimit = "é".repeat(2047) + "a";
+  expect(Buffer.byteLength(multiByteAtLimit, "utf8")).toBe(4095);
+  const variants = [
+    ["model", { model: atLimit }],
+    ["model-multibyte", { model: multiByteAtLimit }],
+    ["picks", { picks: atLimit }],
+    ["drafter", { drafter: atLimit }],
+    ["overlay", { overlay: atLimit }],
+  ] as const;
+  for (const [suffix, fields] of variants) {
+    writeOsmosConfig(
+      `osmos-c9-${suffix}`,
+      osmosConfig({ max_context: 65536, parallel: 2, ...fields }),
+    );
+    fixture.routes.push(libosmosRoute(`osmos-c9-${suffix}`));
+  }
+
+  const observations = await inferenceObservations();
+
+  for (const [suffix] of variants) {
+    expect(requireWorkload(observations, `osmos-c9-${suffix}`).capacity).toEqual({
+      slots: 2,
+      context: 65536,
+    });
+  }
+});
+
+test("C10: libosmos capacity refuses osmos.json paths of 4096 UTF-8 bytes", async () => {
+  useTempRuntime();
+  const overLimit = "a".repeat(4096);
+  // 2048 two-byte characters: under 4096 characters but exactly 4096 bytes.
+  const multiByteOverLimit = "é".repeat(2048);
+  expect(multiByteOverLimit.length).toBe(2048);
+  expect(Buffer.byteLength(multiByteOverLimit, "utf8")).toBe(4096);
+  const variants = [
+    ["model", { model: overLimit }],
+    ["model-multibyte", { model: multiByteOverLimit }],
+    ["picks", { picks: overLimit }],
+    ["drafter", { drafter: overLimit }],
+    ["overlay", { overlay: overLimit }],
+  ] as const;
+  for (const [suffix, fields] of variants) {
+    writeOsmosConfig(
+      `osmos-c10-${suffix}`,
+      osmosConfig({ max_context: 65536, parallel: 2, ...fields }),
+    );
+    fixture.routes.push(libosmosRoute(`osmos-c10-${suffix}`));
+  }
+
+  const observations = await inferenceObservations();
+
+  for (const [suffix] of variants) {
+    expect(requireWorkload(observations, `osmos-c10-${suffix}`).capacity).toBeNull();
+  }
+});
+
+// Part of #557
+test("F1: libosmos capacity refuses integral max_context, parallel and max_tokens written as float literals", async () => {
+  useTempRuntime();
+  // osmos-api 934b51b9: tools/api/config.c needs JSON_INT for max_context,
+  // parallel and max_tokens, and src/text/json.c makes any literal with a
+  // fraction or an exponent a JSON_FLOAT.
+  const variants = [
+    ["context-fraction", '{"pack":"p","model":"/m/p.gguf","max_context":65536.0,"parallel":2}'],
+    [
+      "context-lower-exponent",
+      '{"pack":"p","model":"/m/p.gguf","max_context":6.5536e4,"parallel":2}',
+    ],
+    [
+      "context-upper-exponent",
+      '{"pack":"p","model":"/m/p.gguf","max_context":65536E0,"parallel":2}',
+    ],
+    ["parallel-fraction", '{"pack":"p","model":"/m/p.gguf","max_context":65536,"parallel":2.0}'],
+    ["parallel-exponent", '{"pack":"p","model":"/m/p.gguf","max_context":65536,"parallel":2e0}'],
+    [
+      "max-tokens-fraction",
+      '{"pack":"p","model":"/m/p.gguf","max_context":65536,"parallel":2,"max_tokens":4096.0}',
+    ],
+  ] as const;
+  for (const [suffix, content] of variants) {
+    writeOsmosConfig(`osmos-f1-${suffix}`, content);
+    fixture.routes.push(libosmosRoute(`osmos-f1-${suffix}`));
+  }
+
+  const observations = await inferenceObservations();
+
+  for (const [suffix] of variants) {
+    expect(requireWorkload(observations, `osmos-f1-${suffix}`).capacity).toBeNull();
+  }
+});
+
+test("F2: libosmos capacity keeps plain integer literals and float budgets", async () => {
+  useTempRuntime();
+  // config.c num() accepts a JSON_FLOAT for budget_gib and drafted_budget_gib;
+  // a string that only looks like a float is not a number.
+  writeOsmosConfig(
+    "osmos-f2-valid-literals",
+    '{"pack":"p","model":"/m/p.gguf","title":"max_context 65536.0","budget_gib":80.0,"drafted_budget_gib":1e2,"max_context":65536,"parallel":2,"max_tokens":4096}',
+  );
+  fixture.routes = [libosmosRoute("osmos-f2-valid-literals")];
+
+  const observations = await inferenceObservations();
+
+  expect(requireWorkload(observations, "osmos-f2-valid-literals").capacity).toEqual({
+    slots: 2,
+    context: 65536,
+  });
 });

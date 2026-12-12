@@ -6,9 +6,9 @@ import { sourceRevision } from "@llamactl/core";
 import { infraServices, workloadStore } from "@llamactl/remote";
 import { join } from "node:path";
 
-import type { UpdateDeps } from "./deps.js";
 import type { UpdateFlags } from "./flags.js";
 
+import { ownerTransportRestartRefusal, type UpdateDeps } from "./deps.js";
 import {
   type CheckoutState,
   fetchArgs,
@@ -306,6 +306,42 @@ function engineScopeKillModeWarnings(services: ServicesState): string[] {
 }
 
 /**
+ * #806 phase 4: the same hazard when the unit itself says nothing and the
+ * systemd user manager's environment is what disables engine scopes: a unit
+ * inherits `LLAMACTL_ENGINE_SCOPE=off` from the manager unless it sets the
+ * variable itself, since a unit-level `Environment=`/`EnvironmentFile=` value
+ * overrides the manager's. Advisory like the unit-level warning: a manager
+ * that will not answer stays silent, and the cgroup KillMode guard still
+ * refuses at stop time.
+ */
+async function managerEnvEngineScopeWarnings(
+  deps: UpdateDeps,
+  services: ServicesState,
+): Promise<string[]> {
+  if (services.kind !== "systemd") return [];
+  const agent = services.agent;
+  if (agent?.loaded !== true || !killsChildren(agent)) return [];
+  // The unit's own value (in either direction) wins over the manager's.
+  if (Object.hasOwn(agent.env, "LLAMACTL_ENGINE_SCOPE")) return [];
+  const shown = await deps.exec(["systemctl", "--user", "show-environment"], {
+    timeoutMs: 10_000,
+  });
+  if (shown.code !== 0) return [];
+  let value: string | null = null;
+  for (const line of shown.stdout.split("\n")) {
+    const entry = line.endsWith("\r") ? line.slice(0, -1) : line;
+    const eq = entry.indexOf("=");
+    if (eq <= 0 || !entry.startsWith("LLAMACTL_ENGINE_SCOPE=")) continue;
+    value = entry.slice(eq + 1);
+  }
+  // Mirrors engineScopeOptIn in commands/agent.ts: exact, no trim, no case folding.
+  if (value !== "off") return [];
+  return [
+    `${agent.name} has KillMode=${String(agent.killMode)} but the systemd user manager environment (systemctl --user show-environment) sets LLAMACTL_ENGINE_SCOPE=off, which the unit inherits: engines it launches after this restart are direct spawns inside its cgroup, so its next stop or restart would kill them (and 'llamactl update' refuses then); run systemctl --user unset-environment LLAMACTL_ENGINE_SCOPE, set LLAMACTL_ENGINE_SCOPE in the unit, or set KillMode=process on the unit`,
+  ];
+}
+
+/**
  * #806 phase 4: the controller runs local applies in-process and never uses
  * engine scopes, so KillMode=process is the only setting keeping its model
  * hosts alive across a stop; advisory, never a refusal.
@@ -379,6 +415,11 @@ export async function openSession(flags: UpdateFlags, deps: UpdateDeps): Promise
   const settingEnv = { ...managerEnv, ...deps.env };
   const stateEnv = { ...deps.env, ...managerEnv };
   const hosts = await snapshotHosts(deps, stateEnv);
+  if (services.agent?.loaded === true) {
+    const ownerHosts = deps.listPrivateOwnerHosts(services.agent.env);
+    const refusal = ownerTransportRestartRefusal(ownerHosts);
+    if (refusal !== null) services.problems.push(refusal);
+  }
   services.problems.push(
     ...killModeProblems(deps, services, hosts),
     ...hostUnitProblems(services, hosts),
@@ -392,6 +433,7 @@ export async function openSession(flags: UpdateFlags, deps: UpdateDeps): Promise
           env: { ...deps.env, ...services.agent.env },
           readFile: deps.readFile,
         });
+  const managerScopeWarnings = await managerEnvEngineScopeWarnings(deps, services);
   const bun =
     [services.controller, services.agent]
       .map((u) => (u === null ? null : serviceBun(u, repo)))
@@ -428,6 +470,7 @@ export async function openSession(flags: UpdateFlags, deps: UpdateDeps): Promise
       ...services.warnings,
       ...missingHostsWarning(deps, stateEnv, hosts),
       ...engineScopeKillModeWarnings(services),
+      ...managerScopeWarnings,
       ...controllerKillModeWarnings(services),
     ],
   };

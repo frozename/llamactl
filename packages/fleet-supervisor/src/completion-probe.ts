@@ -316,6 +316,9 @@ export async function probeCompletion(
       signal: controller.signal,
     });
     const latencyMs = Date.now() - start;
+    // #367: only the status classifies the probe; reading the body would buffer it and
+    // discarding it without cancelling leaves the transfer running past this tick.
+    void res.body?.cancel().catch(() => undefined);
     const classification = classify(res.status);
     return {
       ok: classification === "ok",

@@ -11,6 +11,7 @@ import {
   deriveEmbersynthEntries,
   updateGatewayCatalog,
 } from "../gateway-catalog/index.js";
+import { readReloadErrorPreview, releaseReloadReply } from "./reload-reply.js";
 
 /**
  * Embersynth gateway handler.
@@ -181,7 +182,7 @@ async function performEmbersynthReload(
       }),
     });
     if (!res.ok) {
-      const body = (await res.text().catch(() => "")).slice(0, 500);
+      const body = await readReloadErrorPreview(res);
       return failure(
         opts,
         "EmbersynthReloadFailed",
@@ -189,6 +190,7 @@ async function performEmbersynthReload(
         now,
       );
     }
+    await releaseReloadReply(res);
   } catch (err) {
     return failure(
       opts,

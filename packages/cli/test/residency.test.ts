@@ -400,6 +400,30 @@ describe("llamactl residency status", () => {
     expect(rec.inputs).toEqual([{ node: "gpu1" }]);
   });
 
+  test("status includes native generation capture only when requested as JSON", async () => {
+    const residency = await loadResidency();
+    const payload = { ...OK_STATUS, nativeGenerationsObservedAtMs: 100, nativeGenerations: [] };
+    const rec = setupResidency({
+      "residencyStatus.query": (): Promise<unknown> => Promise.resolve(payload),
+    });
+
+    const { result, stdout } = await withCapturedIo(() =>
+      residency.runResidency(
+        ["status", "--node", "gpu1", "--json", "--include-generations"],
+        rec.deps,
+      ),
+    );
+
+    expect(result).toBe(0);
+    expect(rec.inputs).toEqual([{ node: "gpu1", includeGenerations: true }]);
+    expect(JSON.parse(stdout)).toEqual(payload);
+    await expectRefusal(
+      residency,
+      ["status", "--node", "gpu1", "--include-generations"],
+      "--include-generations requires --json",
+    );
+  });
+
   test("status takes --node from globals and prefers an explicit local --node", async () => {
     const residency = await loadResidency();
     const rec = setupResidency({

@@ -14,8 +14,9 @@
  * transaction before the executor can run steps. The wet run also passes
  * `operation.lifecycle` (the operation store plus a `groupOf` that reads the
  * `llamactl.io/residency-group` manifest label, falling back to the catalog
- * `residencyGroup` of the resolved target rel or the first hosted rel) into the
- * executor, so each stop
+ * `residencyGroup` of the resolved target rel or the first hosted rel through
+ * a canonical-first, then raw, `catalogResidencyGroupOf` lookup (#517), so the
+ * executor agrees with the planner) into the executor, so each stop
  * and start drives its `residency_states` row, a corroborated exclusive-group
  * occupant refuses the start, and a stale same-group occupant is reconciled only
  * when it is a `ready` row that `args.isProvenDown` proves down.
@@ -37,7 +38,6 @@ import { server as serverMod } from "@llamactl/core";
 import { omitUndefined } from "@llamactl/core/object";
 import { randomUUID } from "node:crypto";
 
-import type { ManagedLaunchAdmission } from "./managed-launch-admission.js";
 import type { ResidencyPlan } from "./procedures.js";
 
 import { existsSync } from "../safe-fs.js";
@@ -51,6 +51,10 @@ import {
   withWorkloadsMutex,
 } from "../workload/store.js";
 import { catalogResidencyGroupOf, residencyGroupLabelOf } from "./coordinator.js";
+import {
+  ManagedApplyBudgetUnavailableError,
+  type ManagedLaunchAdmission,
+} from "./managed-launch-admission.js";
 import {
   managedProfileTargetState,
   withManagedProfilePermit,
@@ -132,6 +136,10 @@ export type ResidencyApplyProfileResult = {
   operationId?: string | null;
   inFlightOperationId?: string | null;
   controllerPid?: number;
+  // Part of #519: copied from the plan when a NodeRun's knobs are mis-scoped; omitted otherwise
+  knobScopeWarnings?: string[];
+  // Part of #519: copied from the plan when its noderun budget makes safetyMarginRatio inert; omitted otherwise
+  inertKnobWarnings?: string[];
 };
 
 export type ResidencyCancelOperationOutcome =
@@ -152,7 +160,6 @@ export interface ProfileExecutionGuard {
   signal: AbortSignal;
   check: () => string | undefined;
   trackActuator: (actuator: Promise<ProfileSwitchStepOutcome>) => void;
-  didActuate: () => boolean;
 }
 
 export type ResidencyCancelOperationPreviewOutcome =
@@ -378,7 +385,15 @@ async function startWorkload(
       ? { ok: true }
       : { ok: false, detail: started.error ?? "modelHost start failed" };
   }
-  const applied = await opts.applyModelRun(manifest, signal);
+  let applied: unknown;
+  try {
+    applied = await opts.applyModelRun(manifest, signal);
+  } catch (error: unknown) {
+    if (error instanceof ManagedApplyBudgetUnavailableError) {
+      return { ok: false, detail: error.message, unstarted: true };
+    }
+    throw error;
+  }
   if (!isRecord(applied)) {
     return { ok: false, detail: "apply returned a non-object result" };
   }
@@ -737,7 +752,6 @@ async function runFencedSwitch(
             : {
                 checkBeforePublish: args.guard.check,
                 trackActuator: args.guard.trackActuator,
-                didActuate: args.guard.didActuate,
               }),
           lifecycle: {
             store,
@@ -788,11 +802,32 @@ function artifactPrefetchTarget(
   });
 }
 
+function withKnobWarnings(
+  result: ResidencyApplyProfileResult,
+  knobScopeWarnings: readonly string[] | undefined,
+  inertKnobWarnings: readonly string[] | undefined,
+): ResidencyApplyProfileResult {
+  const hasKnobScopeWarnings = knobScopeWarnings !== undefined && knobScopeWarnings.length > 0;
+  const hasInertKnobWarnings = inertKnobWarnings !== undefined && inertKnobWarnings.length > 0;
+  if (!hasKnobScopeWarnings && !hasInertKnobWarnings) {
+    return result;
+  }
+  return {
+    ...result,
+    ...(hasKnobScopeWarnings ? { knobScopeWarnings: [...knobScopeWarnings] } : {}),
+    ...(hasInertKnobWarnings ? { inertKnobWarnings: [...inertKnobWarnings] } : {}),
+  };
+}
+
 export async function applyResidencyProfile(
   args: ApplyResidencyProfileArgs,
 ): Promise<ResidencyApplyProfileResult> {
   if (!args.plan.ok) {
-    return plannerRefusal(args.plan, args);
+    return withKnobWarnings(
+      plannerRefusal(args.plan, args),
+      args.plan.knobScopeWarnings,
+      args.plan.inertKnobWarnings,
+    );
   }
   const plan = args.plan;
   const steps = resolveResidencyApplyProfileSteps(() =>
@@ -805,8 +840,10 @@ export async function applyResidencyProfile(
     }),
   );
   if (args.dryRun) {
-    return mapReport(
-      await executeProfileSwitch(plan, steps, { dryRun: true, registry: args.registry }),
+    return withKnobWarnings(
+      mapReport(await executeProfileSwitch(plan, steps, { dryRun: true, registry: args.registry })),
+      plan.knobScopeWarnings,
+      plan.inertKnobWarnings,
     );
   }
   const prefetchRefusal = (): string | undefined => {
@@ -817,23 +854,31 @@ export async function applyResidencyProfile(
   };
   const unsupported = prefetchRefusal();
   if (unsupported !== undefined) {
-    return residencyApplyProfileRefusal({
-      reason: "ArtifactPrefetchRequiresDirectStart",
-      detail: unsupported,
-      node: plan.node,
-      to: plan.to,
-      from: plan.from,
-    });
+    return withKnobWarnings(
+      residencyApplyProfileRefusal({
+        reason: "ArtifactPrefetchRequiresDirectStart",
+        detail: unsupported,
+        node: plan.node,
+        to: plan.to,
+        from: plan.from,
+      }),
+      plan.knobScopeWarnings,
+      plan.inertKnobWarnings,
+    );
   }
   const stale = checkDesiredProfile(plan, args);
   if (stale !== null) {
-    return residencyApplyProfileRefusal({
-      node: plan.node,
-      to: plan.to,
-      from: plan.from,
-      reason: "DesiredStateChanged",
-      detail: stale,
-    });
+    return withKnobWarnings(
+      residencyApplyProfileRefusal({
+        node: plan.node,
+        to: plan.to,
+        from: plan.from,
+        reason: "DesiredStateChanged",
+        detail: stale,
+      }),
+      plan.knobScopeWarnings,
+      plan.inertKnobWarnings,
+    );
   }
   const managed = args.managedLaunchAdmission;
   if (managed !== undefined) {
@@ -846,23 +891,35 @@ export async function applyResidencyProfile(
     };
     const refusal = preflight();
     if (refusal !== undefined) {
-      return residencyApplyProfileRefusal({
-        reason: "ManagedProfilePreflight",
-        detail: refusal,
-        node: plan.node,
-        from: plan.from,
-        to: plan.to,
-      });
+      return withKnobWarnings(
+        residencyApplyProfileRefusal({
+          reason: "ManagedProfilePreflight",
+          detail: refusal,
+          node: plan.node,
+          from: plan.from,
+          to: plan.to,
+        }),
+        plan.knobScopeWarnings,
+        plan.inertKnobWarnings,
+      );
     }
-    return await runWet(plan, { ...steps, beforeTeardown: preflight }, args);
+    return withKnobWarnings(
+      await runWet(plan, { ...steps, beforeTeardown: preflight }, args),
+      plan.knobScopeWarnings,
+      plan.inertKnobWarnings,
+    );
   }
-  return await runWet(
-    plan,
-    {
-      ...steps,
-      beforeTeardown: () => prefetchRefusal() ?? steps.beforeTeardown?.(),
-    },
-    args,
+  return withKnobWarnings(
+    await runWet(
+      plan,
+      {
+        ...steps,
+        beforeTeardown: () => prefetchRefusal() ?? steps.beforeTeardown?.(),
+      },
+      args,
+    ),
+    plan.knobScopeWarnings,
+    plan.inertKnobWarnings,
   );
 }
 

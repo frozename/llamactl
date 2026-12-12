@@ -14,14 +14,31 @@ process identity can corroborate it during status and teardown. The endpoint
 host must be exactly `127.0.0.1`: osmos-api binds IPv4 through `inet_pton`, so
 `localhost` and `::1` are refused even though other engines accept them.
 
+osmos-api starts the model by exec-ing `osmos-serve` from the directory of its
+own resolved binary, with any symlink followed, and `--engine` is adapter-owned,
+so `osmos-serve` must be an executable regular file beside the real `osmos-api`,
+not merely beside the path a manifest names. A missing, non-regular or
+non-executable `osmos-serve` is refused at `validateSpec`, before the manifest is
+saved or a prior host is reaped.
+
+`osmos-api` itself must be an executable regular file, with any symlink followed:
+a directory or a non-executable file is refused at `validateSpec`, before the
+manifest is saved or a prior host is reaped. It is checked before its
+`osmos-serve` sibling.
+
 ## Model and identity
 
 - Exactly one hosted model, and its `rel` must name a `.gguf` file.
 - A split model's `rel` must name its first shard (`-00001-of-NNNNN.gguf`, where NNNNN is the zero-padded shard count): osmos-api reads the tokenizer and architecture from that one file's header and finds the sibling shards by name, so any other shard, or a shard count of zero, is refused at `validateSpec` and again at launch.
+- The model file's GGUF header must declare a `general.architecture` that osmos-api has a chat dialect for, `deepseek41` or `qwen4exp`: a header that names any other architecture is refused before the manifest is saved or a prior host is reaped, and again at launch. A file whose header cannot be read is left to osmos-api.
 - The `rel` must stay lexically inside the models dir. An absolute `rel`, or one
   that walks out with `..`, is refused at `validateSpec` — before the manifest is
   saved or a prior host is reaped — and the file's existence is checked again at
   launch.
+- A missing model file, or a `rel` that names anything other than a regular file
+  (symlinks followed), is refused by the launch preflight before the manifest is
+  saved or a prior host is reaped, and again at launch before `osmos.json` is
+  written.
 - The pack is the `rel` basename without `.gguf`, and it must be 1-63 bytes.
 - osmos-api advertises the model as `osmos-<pack>`. The readiness probe folds
   that id back to `<pack>.gguf`, which is the hosted `rel` basename, so the
@@ -39,7 +56,9 @@ runtime directory (`<runtime>/workloads/<name>/.osmos`), which it creates and
 holds at mode 0700. The file is replaced atomically: a same-directory temp file
 written with mode 0600, then renamed over the target. It is never written
 through a symlink or a hard link, and a concurrent capacity reader never sees a
-torn config.
+torn config. A `.osmos` that is already a symlink, live or dangling, or anything
+other than a directory when launch starts is refused before anything is chmodded
+or written.
 
 `osmos.json` always carries `pack` (the `rel` basename without `.gguf`) and
 `model` (the resolved absolute model path), plus the keys in the table below.
@@ -73,8 +92,27 @@ anything:
   whitespace. `"auto"` writes no budget key at all and leaves the choice to
   osmos-api.
 - The asset flags `--picks` and `--dspark` take a path that is absolute or
-  inside the models dir, and it must exist at launch. A directory is allowed,
-  because the shipped DSpark drafter assets are directories.
+  inside the models dir, and it must exist at launch. `--picks` must name a
+  regular file (osmos-serve reads a ranking file); `--dspark` must name a
+  directory (the drafter's directory, as the shipped DSpark assets are). Both
+  are checked with symlinks followed before the manifest is saved or a prior
+  host is reaped, and again at launch before `osmos.json` is replaced. A
+  `--dspark` directory must also hold `dspark.json` and `dspark.bin` as
+  regular files (symlinks followed), because osmos-serve loads the drafter's
+  index and weights from them; a directory missing either is refused at the
+  same two points.
+
+osmos-api runs osmos-serve with its own env. With `OSMOS_SLOT_KEEP` set,
+osmos-serve keeps conversations in `OSMOS_SLOT_DIR`, by default a `slots`
+folder beside the model's shards in the shared models root, and prunes another
+model/build identity's slots at start, so arms of the same rel would delete
+each other's kept conversations. The adapter therefore points `OSMOS_SLOT_DIR`
+at the workload's `.osmos/slots` and leaves `OSMOS_SLOT_KEEP` to the manifest.
+Because spec.env is merged after engine overrides, a `spec.env`
+`OSMOS_SLOT_DIR` still wins. The kept-slot store (up to `OSMOS_SLOT_GB`, 16 GiB by
+default) therefore counts against the runtime dir's disk, so a manifest that
+wants it on another volume or smaller sets `OSMOS_SLOT_DIR` and
+`OSMOS_SLOT_GB` in `spec.env`.
 
 ## Readiness
 
@@ -95,23 +133,59 @@ request before the body feeds the response-cache key and the upstream fetch:
 generation runs past client stop strings — a semantic change accepted for a
 benchmark arm, and never a silent one: every rewrite logs a `libosmos_greedy_rewrite`
 line naming the workload and the rewritten fields.
-An already-greedy body stays byte-identical, absent keys are never added, and
+An already-greedy body whose token caps are at most 999,999,999 stays
+byte-identical, absent sampling keys are never added, and
 null values, an empty `stop` list and a non-integer `n` are left alone because
 osmos-api accepts them. The rewrite runs on the routed body, so it applies to
 translated Messages and Responses requests too.
+
+osmos-api reads the token cap — `max_completion_tokens`, or `max_tokens` when
+that is absent or null — only as a non-negative JSON integer of at most nine
+digits and answers 400 on a longer one, though it trims the cap to the context
+that is left anyway. So on a libosmos route the proxy clamps an integer
+`max_completion_tokens` or `max_tokens` above 999,999,999 to 999,999,999 and
+names it in the same `libosmos_greedy_rewrite` line; an in-range, null,
+negative or fractional cap is left for osmos-api to judge.
+
+osmos-api also reads a top-level `thinking` whose `type` is `disabled` and
+then answers in its plain mode, without reasoning. The Anthropic Messages
+translation has no chat field for `thinking`, so when a `/v1/messages` request
+on a libosmos route sets `thinking.type` to `disabled`, the proxy adds
+`"thinking": {"type": "disabled"}` to the translated chat body and names
+`thinking` in the same `libosmos_greedy_rewrite` line. An enabled or absent
+`thinking`, a native chat body and every other engine are left as they are.
 
 ## Capabilities
 
 `LIBOSMOS_PROXY_CAPABILITIES` advertises the `generate` operation only, served
 on `/v1/chat/completions` (Anthropic Messages and OpenAI Responses are
 translated to that endpoint), with text modalities only. There are no embeddings,
-no token counting and no structured output. `tools` is true, but only
-`tool_choice: auto` works upstream, so a forced tool choice stays an upstream
-error. Sessions and cancellation are proxy-side, the same as the legacy surface.
+no token counting and no structured output. `tools` is true, but osmos-api
+accepts only an absent, null or `auto` `tool_choice`, so the proxy refuses any
+other `tool_choice` (`none`, `required` or a named function) with a 400
+`unsupported-tool-choice` before forwarding, rather than letting osmos-api answer
+it with a 400. Like the endpoint refusal below, an admitted libosmos arm on the
+unified path gets this refusal rather than falling through to another arm.
+Sessions and cancellation are proxy-side, the same as the legacy surface.
 The capability gate rejects the libosmos arm for anything outside that surface,
 so unified routing falls through to another arm of the same rel — a `llamacpp`
 arm, where one is deployed — for embeddings, token counting and structured
 output.
+
+Anthropic Messages requests count too: an `output_config.format`, or the
+deprecated top-level `output_format`, whose `type` is a string other than
+`text` needs structured output, so the libosmos arm refuses it with
+`unsupported-structured-output` instead of letting osmos-api ignore the schema.
+
+osmos-api serves no other POST endpoint, so the proxy refuses any other endpoint
+a request names for a libosmos route — `/v1/completions` or
+`/v1/messages/count_tokens`, for example — with a 400 `unsupported-endpoint`
+before osmos-api sees it. Route capabilities do not model endpoints, so a
+unified request the libosmos arm admits gets the same refusal rather than
+falling through to another arm.
+
+Only `/v1/chat/completions` reaches osmos-api; `/v1/completions` and every other
+untranslated endpoint are refused with `unsupported-endpoint` before forwarding.
 
 ## Capacity
 
@@ -120,7 +194,18 @@ observation reads capacity from the `osmos.json` the adapter wrote: `parallel`
 (defaults to 1) is the slot count and `max_context` is the context length, and
 each `parallel` lane is bounded by the full `max_context`. The reader keeps the
 workload directory inside the runtime root and opens the config `O_NOFOLLOW`, so
-a symlinked config yields no observation rather than an escaped read.
+a symlinked config yields no observation rather than an escaped read. The adapter
+always replaces `osmos.json` through a same-directory temp file and a rename, so
+the config it wrote has exactly one link: a hard-linked config, one with more than
+one link, yields no observation either, and the HTTP slots fallback applies.
+
+The reader also refuses a config osmos-api would not boot from, so it never
+describes a server that cannot be running: an unknown or mistyped key, a missing
+`pack`, `model` or `max_context`, a `pack` over 63 bytes, a `model`, `picks`,
+`drafter` or `overlay` path that is empty or 4096 bytes or longer, a
+non-positive `budget_gib` or `drafted_budget_gib`, or a config file of 1 MiB or
+more yields no observation, and the HTTP slots fallback applies. A symlinked
+workload directory or `.osmos` yields no observation either.
 
 ## Example manifest
 

@@ -27,6 +27,17 @@ binaries land under `$LLAMACTL_ARTIFACTS_DIR` or
 `agent/<platform>/llamactl-agent`. `llamactl artifacts list` prints
 the current layout.
 
+`build-agent` needs Bun 1.4.3 or newer — the same `bun-version` that
+`check.yml` and `release-agent.yml` pin. The binary embeds the Bun
+that compiles it, and older Bun (1.3.14 included) cancels an
+`AbortSignal.timeout` timer once its last abort listener is removed,
+so the agent's llama.cpp wake readiness deadline never fires. The
+build refuses an older Bun (or one whose version it cannot read) and
+exits non-zero before compiling. It compiles with the Bun running
+llamactl, not whatever `bun` is first on `PATH`, so when the default
+`bun` is too old, `bun upgrade` or invoke a newer one directly:
+`~/.bun/versions/1.4.3/bun run packages/cli/src/bin.ts artifacts build-agent`.
+
 ## What the workflow produces
 
 The `.github/workflows/release-agent.yml` workflow runs on any pushed
@@ -34,6 +45,7 @@ The `.github/workflows/release-agent.yml` workflow runs on any pushed
 
 1. Installs Bun + the workspace's frozen deps.
 2. Runs `bun build --compile --target=bun-<platform>
+--no-compile-autoload-dotenv --no-compile-autoload-bunfig
 packages/cli/src/bin.ts` — produces a single-file binary
    (~60 MB) that needs no runtime on the target host.
 3. Writes `<binary>.sha256` alongside.

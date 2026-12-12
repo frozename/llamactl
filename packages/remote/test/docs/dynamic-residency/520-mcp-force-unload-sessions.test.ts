@@ -19,12 +19,17 @@ describe("#520 MCP force-unload session release", () => {
     const affinity = flat(sectionBody(sectionRe("session affinity")) ?? "");
     expectPins(affinity, "session affinity", [
       "MCP `llamactl.residency.forceUnload`",
+      "residencyForceUnloadPreview",
+      "`wouldRevoke`",
       "`wouldReleaseSessions`",
-      "`sessionsDetail`",
+      "the same `Unavailable`, `UnknownWorkload`, `DrainInProgress` and `AlreadyUnloaded` refusals",
     ]);
+    expect(affinity, "session affinity has no sessionsDetail preview contract").not.toContain(
+      "`sessionsDetail`",
+    );
   });
 
-  test("D2 forceUnload wires the session preview into its dry-run payload", () => {
+  test("D2 forceUnload wires the session preview through the preview query", () => {
     const src = readOrEmpty(join(REPO, "packages/mcp/src/tools/residency.ts"));
     const registration = enclosingBody(
       src,
@@ -32,24 +37,35 @@ describe("#520 MCP force-unload session release", () => {
     );
     expect(registration, "registerResidencyForceUnload signature").not.toBe("");
     expectPins(registration, "registerResidencyForceUnload", [
-      "previewForceUnloadSessions(workload)",
+      "residencyForceUnloadPreview(",
       "wouldReleaseSessions",
     ]);
   });
 
-  test("D3 the session preview only reads the installed registry", () => {
+  test("D3 the dry-run branch never touches sessions or leases directly", () => {
     const src = readOrEmpty(join(REPO, "packages/mcp/src/tools/residency.ts"));
-    const helper = enclosingBody(src, "function previewForceUnloadSessions(");
+    const registration = enclosingBody(
+      src,
+      "function registerResidencyForceUnload(server: McpServer): void {",
+    );
 
-    expect(helper, "previewForceUnloadSessions signature").not.toBe("");
-    expectPins(helper, "previewForceUnloadSessions", [
+    expect(registration, "registerResidencyForceUnload signature").not.toBe("");
+    const dryIdx = registration.indexOf("if (dryRun");
+    const refusalIdx = registration.indexOf("refusing without confirm: true");
+    expect(dryIdx, "dryRun branch present").toBeGreaterThanOrEqual(0);
+    expect(refusalIdx, "confirm refusal follows the dryRun branch").toBeGreaterThan(dryIdx);
+    const branch = registration.slice(dryIdx, refusalIdx);
+    expect(branch).toContain("residencyForceUnloadPreview(");
+    for (const forbidden of [
       "currentSessionRefcounts()",
       "activeSessions(",
-      "could not list sessions",
-    ]);
-    expect(helper).not.toContain("forceRelease(");
-    expect(helper).not.toContain("checkUnload(");
-    expect(helper).not.toContain("releaseSession(");
-    expect(helper).not.toContain("residencyForceUnload(");
+      "forceRelease(",
+      "checkUnload(",
+      "releaseSession(",
+      "residencyForceUnload({",
+      "previewForceUnloadSessions(",
+    ]) {
+      expect(branch, `forceUnload dryRun ${forbidden}`).not.toContain(forbidden);
+    }
   });
 });

@@ -68,6 +68,21 @@ export interface ModelHostSpecForEngine {
 export interface EngineAdapter {
   name: EngineName;
   validateSpec(spec: ModelHostSpecForEngine): { ok: true } | { ok: false; error: string };
+  /**
+   * #557: a read-only check of the launch inputs that only the boot env can
+   * resolve; it must create or write nothing. `startModelHost` runs it after
+   * `validateSpec` and after the bind, apiKeyRef and residency-group refusals,
+   * but before the manifest save and before any reap or adopt of a prior host,
+   * so a refusal leaves the running host and its saved desired state untouched.
+   * It is skipped when `opts.restart` is not true and the recorded state or the
+   * starting record carries the current spec hash: an unchanged-spec adopt
+   * never reaches `prepareLaunch` and must not be gated on launch inputs.
+   * `prepareLaunch` keeps its own checks.
+   */
+  preflightLaunch?(
+    spec: ModelHostSpecForEngine,
+    env: EngineBootEnv,
+  ): { ok: true } | { ok: false; error: string };
   prepareLaunch?(spec: ModelHostSpecForEngine, env: EngineBootEnv): Promise<void>;
   buildBootCommand(
     spec: ModelHostSpecForEngine,

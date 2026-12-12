@@ -33,6 +33,7 @@ export const {
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   readSync,
   renameSync,
   rmSync,

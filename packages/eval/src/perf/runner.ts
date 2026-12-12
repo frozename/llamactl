@@ -30,6 +30,9 @@ export interface PerfSuiteLoadHooks {
    *  starts, e.g. to tear the cold boot down, so load_warm_ms brackets only
    *  the warm model-load window. A throw records load_warm_ms as failed. */
   beforeWarm?: () => void | Promise<void>;
+  /** Timed as load_warm_ms, but recorded `unavailable` when the cold load
+   *  before it threw: a relaunch that follows a failed cold boot is not a
+   *  warm load (#521). */
   warm?: () => void | Promise<void>;
 }
 
@@ -70,7 +73,8 @@ interface PerfSuiteRun {
   readonly concurrencyWords: number;
   readonly rows: PerfRunRow[];
   record(name: string, metric: MetricValue): void;
-  step(names: readonly string[], fn: () => Promise<void>): Promise<void>;
+  /** Returns the caught error message, or undefined when fn resolved. */
+  step(names: readonly string[], fn: () => Promise<void>): Promise<string | undefined>;
   sampleIo(): Promise<IoSample>;
   sampleIoReason(): string | undefined;
   /** Fold one GTT sample into the in-memory peak (recorded once, at the end). */
@@ -98,8 +102,8 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 function validIoSample(sample: IoByteCounts | null): sample is IoByteCounts {
   return (
     sample !== null &&
-    Number.isFinite(sample.readBytes) &&
-    Number.isFinite(sample.writeBytes) &&
+    Number.isSafeInteger(sample.readBytes) &&
+    Number.isSafeInteger(sample.writeBytes) &&
     sample.readBytes >= 0 &&
     sample.writeBytes >= 0
   );
@@ -109,6 +113,7 @@ type IoSample =
   | { readonly kind: "absent" }
   | { readonly kind: "empty" }
   | { readonly kind: "failed"; readonly message: string }
+  | { readonly kind: "invalid"; readonly value: IoByteCounts }
   | { readonly kind: "sample"; readonly value: IoByteCounts };
 
 function readerErrorMessage(err: unknown): string {
@@ -148,9 +153,13 @@ function createPerfSuiteRun(db: Database, opts: PerfSuiteOptions): PerfSuiteRun 
     recorded.add(name);
   };
 
-  const step = async (names: readonly string[], fn: () => Promise<void>): Promise<void> => {
+  const step = async (
+    names: readonly string[],
+    fn: () => Promise<void>,
+  ): Promise<string | undefined> => {
     try {
       await fn();
+      return undefined;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       for (const name of names) {
@@ -158,6 +167,7 @@ function createPerfSuiteRun(db: Database, opts: PerfSuiteOptions): PerfSuiteRun 
           record(name, unavailableMetric(`${name} failed: ${message}`));
         }
       }
+      return message;
     }
   };
 
@@ -166,7 +176,9 @@ function createPerfSuiteRun(db: Database, opts: PerfSuiteOptions): PerfSuiteRun 
     if (io === undefined) return { kind: "absent" };
     try {
       const sample = await io();
-      return validIoSample(sample) ? { kind: "sample", value: sample } : { kind: "empty" };
+      if (sample === null) return { kind: "empty" };
+      if (!validIoSample(sample)) return { kind: "invalid", value: sample };
+      return { kind: "sample", value: sample };
     } catch (err) {
       return { kind: "failed", message: readerErrorMessage(err) };
     }
@@ -202,8 +214,9 @@ async function runLoadHook(
   run: PerfSuiteRun,
   hookName: "cold" | "warm",
   metricName: string,
-): Promise<void> {
-  await run.step([metricName], async () => {
+  coldFailure?: string,
+): Promise<string | undefined> {
+  return await run.step([metricName], async () => {
     const hook = run.opts.load?.[hookName];
     if (hook === undefined) {
       run.record(
@@ -218,6 +231,18 @@ async function runLoadHook(
     if (prepare !== undefined) await prepare();
     const t0 = run.clock.now();
     await hook();
+    // A warm hook that follows a failed cold load relaunches the engine from
+    // scratch, so its time brackets cold work: keep it out of load_warm_ms
+    // but still let the hook serve the rest of the suite (#521).
+    if (coldFailure !== undefined) {
+      run.record(
+        metricName,
+        unavailableMetric(
+          `${metricName} is not a warm load: the cold load before it failed: ${coldFailure}`,
+        ),
+      );
+      return;
+    }
     const elapsed = run.clock.now() - t0;
     run.record(
       metricName,
@@ -229,30 +254,44 @@ async function runLoadHook(
 }
 
 async function runLoadPhase(run: PerfSuiteRun): Promise<void> {
-  await runLoadHook(run, "cold", "load_cold_ms");
-  await runLoadHook(run, "warm", "load_warm_ms");
+  const coldFailure = await runLoadHook(run, "cold", "load_cold_ms");
+  await runLoadHook(run, "warm", "load_warm_ms", coldFailure);
   run.observeGtt(await readPeakGtt(run.opts.readers, run.opts.readerReasons));
 }
 
-// The /v1/models entry for the model under test: the entry whose id is
-// modelName, else the only entry when the engine lists exactly one (e.g. a
-// llama-server alias such as "local"). Several entries with no match yield
-// null: another served model's context is never borrowed (#521).
-function modelsPayloadEntry(payload: unknown, modelName: string): Record<string, unknown> | null {
+// Every path that fails to resolve a context names its cause so a recorded
+// `unavailable` prefill metric reads the same as the payload that produced
+// it (#521).
+function ctxFromModelsPayload(
+  payload: unknown,
+  modelName: string,
+): { readonly ctx: number | null; readonly unknownReason?: string } {
   const data = asRecord(payload)?.["data"];
-  if (!Array.isArray(data)) return null;
+  if (!Array.isArray(data)) {
+    return {
+      ctx: null,
+      unknownReason: "model context unknown: /v1/models returned no data array",
+    };
+  }
   const entries = (data as unknown[]).flatMap((item) => {
     const record = asRecord(item);
     return record === null ? [] : [record];
   });
+  if (entries.length === 0) {
+    return { ctx: null, unknownReason: "model context unknown: /v1/models lists no models" };
+  }
+  // The entry whose id is modelName, else the only entry when the engine
+  // lists exactly one (e.g. a llama-server alias such as "local"). Several
+  // entries with no match yield no entry: another served model's context is
+  // never borrowed.
   const match = entries.find((entry) => entry["id"] === modelName);
-  if (match !== undefined) return match;
-  return entries.length === 1 ? (entries[0] ?? null) : null;
-}
-
-function ctxFromModelsPayload(payload: unknown, modelName: string): number | null {
-  const entry = modelsPayloadEntry(payload, modelName);
-  if (entry === null) return null;
+  const entry = match ?? (entries.length === 1 ? entries[0] : undefined);
+  if (entry === undefined) {
+    return {
+      ctx: null,
+      unknownReason: `model context unknown: /v1/models lists ${String(entries.length)} models and none has id '${modelName}'`,
+    };
+  }
   const meta = asRecord(entry["meta"]);
   // meta.n_ctx_train is only an upper bound for the served -c; any
   // overshoot is caught by step isolation when the engine rejects.
@@ -262,39 +301,64 @@ function ctxFromModelsPayload(payload: unknown, modelName: string): number | nul
     meta?.["n_ctx"],
     meta?.["n_ctx_train"],
   ];
+  // A context field counts only as a positive safe integer: a fractional or
+  // unsafe value is skipped like a missing one (#521).
   for (const candidate of candidates) {
-    if (typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0) {
-      return candidate;
+    if (typeof candidate === "number" && Number.isSafeInteger(candidate) && candidate > 0) {
+      return { ctx: candidate };
     }
   }
-  return null;
+  const id = typeof entry["id"] === "string" ? entry["id"] : String(entry["id"]);
+  return {
+    ctx: null,
+    unknownReason: `model context unknown: the /v1/models entry '${id}' has no positive context_length, max_model_len, meta.n_ctx or meta.n_ctx_train`,
+  };
 }
 
-async function resolveModelCtx(run: PerfSuiteRun): Promise<number | null> {
+async function resolveModelCtx(
+  run: PerfSuiteRun,
+): Promise<{ readonly ctx: number | null; readonly unknownReason?: string }> {
   const explicit = run.opts.ctx ?? null;
-  if (explicit !== null && explicit > 0) return explicit;
+  if (explicit !== null && explicit > 0) return { ctx: explicit };
   const fromProvenance = run.opts.provenance.ctx;
-  if (fromProvenance !== null && fromProvenance > 0) return fromProvenance;
+  if (fromProvenance !== null && fromProvenance > 0) return { ctx: fromProvenance };
   try {
     return ctxFromModelsPayload(await run.client.listModels(), run.opts.model_name);
-  } catch {
-    return null;
+  } catch (err) {
+    return {
+      ctx: null,
+      unknownReason: `model context unknown: /v1/models failed: ${readerErrorMessage(err)}`,
+    };
   }
 }
 
+type TokenExactPrompt = { readonly prompt: string } | { readonly reason: string };
+
+// The cause is returned without the metric's label so the two tokenizer
+// mismatches read as one reason family at the record site.
 async function buildTokenExactPrompt(
   client: PerfEngineClient,
   tokens: number,
-): Promise<string | null> {
-  const filler = wordPrompt(`perf-${String(tokens)}`, tokens + 16);
+): Promise<TokenExactPrompt> {
+  const fillerWords = tokens + 16;
+  const filler = wordPrompt(`perf-${String(tokens)}`, fillerWords);
   const first = await client.tokenize(filler);
-  if (first.length < tokens) return null;
+  if (first.length < tokens) {
+    return {
+      reason: `the tokenizer split a ${String(fillerWords)}-word filler into ${String(first.length)} tokens, fewer than the ${String(tokens)}-token target`,
+    };
+  }
   const prompt = first
     .slice(0, tokens)
     .map((token) => token.piece)
     .join("");
   const second = await client.tokenize(prompt);
-  return second.length === tokens ? prompt : null;
+  if (second.length !== tokens) {
+    return {
+      reason: `the first ${String(tokens)} token pieces re-tokenize to ${String(second.length)} tokens`,
+    };
+  }
+  return { prompt };
 }
 
 function prefillMetric(stream: PerfStreamResult, tokens: number): MetricValue {
@@ -306,6 +370,7 @@ async function runPrefillSize(
   run: PerfSuiteRun,
   ctx: number | null,
   step: { tokens: number; metricName: string },
+  ctxUnknownReason: string | undefined,
 ): Promise<void> {
   const { tokens, metricName } = step;
   // `tokens` counts content tokens only; BOS/special tokens are excluded
@@ -317,17 +382,19 @@ async function runPrefillSize(
       return;
     }
     if (ctx === null) {
-      run.record(metricName, unavailableMetric("model context unknown"));
+      run.record(metricName, unavailableMetric(ctxUnknownReason ?? "model context unknown"));
       return;
     }
     // The token-exact build runs before the context guard so a missing or
     // broken tokenize endpoint reports uniformly across every prefill
     // size instead of being masked by the context bound on large N.
-    const prompt = await buildTokenExactPrompt(run.client, tokens);
-    if (prompt === null) {
-      run.record(metricName, unavailableMetric("could not build a token-exact prompt"));
+    const built = await buildTokenExactPrompt(run.client, tokens);
+    if ("reason" in built) {
+      const label = "could not build a token-exact prompt";
+      run.record(metricName, unavailableMetric(`${label}: ${built.reason}`));
       return;
     }
+    const { prompt } = built;
     if (tokens + run.decodeTokens > ctx) {
       run.record(
         metricName,
@@ -349,9 +416,12 @@ async function runPrefillSize(
   });
 }
 
-async function runPrefillPhase(run: PerfSuiteRun, ctx: number | null): Promise<void> {
+async function runPrefillPhase(
+  run: PerfSuiteRun,
+  modelCtx: { readonly ctx: number | null; readonly unknownReason?: string },
+): Promise<void> {
   for (const step of PREFILL_STEPS) {
-    await runPrefillSize(run, ctx, step);
+    await runPrefillSize(run, modelCtx.ctx, step, modelCtx.unknownReason);
     run.observeGtt(await readPeakGtt(run.opts.readers, run.opts.readerReasons));
   }
 }
@@ -448,6 +518,23 @@ async function runConcurrencyPhase(run: PerfSuiteRun): Promise<void> {
   }
 }
 
+function ioReaderReason(io0: IoSample, io1: IoSample, absentReason: string | undefined): string {
+  const samples = [io0, io1];
+  for (const sample of samples) {
+    if (sample.kind === "failed") return `I/O reader failed: ${sample.message}`;
+  }
+  for (const sample of samples) {
+    if (sample.kind === "invalid") {
+      const value = sample.value;
+      return `I/O reader returned an invalid sample (read_bytes ${String(
+        value.readBytes,
+      )}, write_bytes ${String(value.writeBytes)}); I/O byte counts must be non-negative safe integers`;
+    }
+  }
+  if (io0.kind !== "absent") return "I/O reader returned no sample";
+  return absentReason ?? "no I/O reader for this platform";
+}
+
 async function runIoPhase(run: PerfSuiteRun, io0: IoSample): Promise<void> {
   await run.step(["ssd_read_bytes", "ssd_write_bytes"], async () => {
     const io1 = await run.sampleIo();
@@ -481,18 +568,7 @@ async function runIoPhase(run: PerfSuiteRun, io0: IoSample): Promise<void> {
       run.record("ssd_write_bytes", okMetric(writeDelta));
       return;
     }
-    let failureMessage: string | undefined;
-    for (const sample of [io0, io1]) {
-      if (sample.kind === "failed") {
-        failureMessage = sample.message;
-        break;
-      }
-    }
-    const reason = failureMessage
-      ? `I/O reader failed: ${failureMessage}`
-      : io0.kind !== "absent"
-        ? "I/O reader returned no sample"
-        : (run.sampleIoReason() ?? "no I/O reader for this platform");
+    const reason = ioReaderReason(io0, io1, run.sampleIoReason());
     run.record("ssd_read_bytes", unavailableMetric(reason));
     run.record("ssd_write_bytes", unavailableMetric(reason));
   });
@@ -502,6 +578,7 @@ type PeakRssSample =
   | { readonly kind: "absent" }
   | { readonly kind: "empty" }
   | { readonly kind: "failed"; readonly message: string }
+  | { readonly kind: "invalid"; readonly value: number }
   | { readonly kind: "sample"; readonly value: number };
 
 async function readPeakRss(readers: PerfSuiteReaders | undefined): Promise<PeakRssSample> {
@@ -509,11 +586,29 @@ async function readPeakRss(readers: PerfSuiteReaders | undefined): Promise<PeakR
   if (peakRss === undefined) return { kind: "absent" };
   try {
     const value = await peakRss();
-    return value !== null && Number.isFinite(value) && value > 0
-      ? { kind: "sample", value }
-      : { kind: "empty" };
+    if (value === null) return { kind: "empty" };
+    if (Number.isSafeInteger(value) && value > 0) return { kind: "sample", value };
+    return { kind: "invalid", value };
   } catch (err) {
     return { kind: "failed", message: readerErrorMessage(err) };
+  }
+}
+
+function peakRssReason(
+  sample: Exclude<PeakRssSample, { kind: "sample" }>,
+  absentReason: string | undefined,
+): string {
+  switch (sample.kind) {
+    case "failed":
+      return `peak-RSS reader failed: ${sample.message}`;
+    case "invalid":
+      return `peak-RSS reader returned ${String(
+        sample.value,
+      )}; a peak RSS must be a positive safe integer byte count`;
+    case "empty":
+      return "peak-RSS reader returned no sample";
+    case "absent":
+      return absentReason ?? "no peak-RSS reader";
   }
 }
 
@@ -528,11 +623,12 @@ async function readPeakGtt(
   try {
     const obs = await gtt();
     // GTT is a shared device counter: recorded as-is, never added to RSS.
+    // Like peak RSS and I/O, GTT must be a whole safe byte count (#521).
     if (
       obs !== null &&
       obs.status === "ok" &&
       obs.usedBytes !== null &&
-      Number.isFinite(obs.usedBytes) &&
+      Number.isSafeInteger(obs.usedBytes) &&
       obs.usedBytes >= 0
     ) {
       return okMetric(obs.usedBytes);
@@ -553,17 +649,9 @@ async function runMemoryPhase(run: PerfSuiteRun): Promise<void> {
       run.record("peak_rss_bytes", okMetric(sample.value));
       return;
     }
-    if (sample.kind === "failed") {
-      run.record("peak_rss_bytes", unavailableMetric(`peak-RSS reader failed: ${sample.message}`));
-      return;
-    }
     run.record(
       "peak_rss_bytes",
-      unavailableMetric(
-        sample.kind === "absent"
-          ? (run.opts.readerReasons?.peakRss ?? "no peak-RSS reader")
-          : "peak-RSS reader returned no sample",
-      ),
+      unavailableMetric(peakRssReason(sample, run.opts.readerReasons?.peakRss)),
     );
   });
   // record() is first-write-wins, so the peak is folded in memory across
@@ -589,8 +677,8 @@ export async function runPerfSuite(db: Database, opts: PerfSuiteOptions): Promis
   const run = createPerfSuiteRun(db, opts);
   const io0 = await run.sampleIo();
   await runLoadPhase(run);
-  const ctx = await resolveModelCtx(run);
-  await runPrefillPhase(run, ctx);
+  const modelCtx = await resolveModelCtx(run);
+  await runPrefillPhase(run, modelCtx);
   await runDecodePhase(run);
   await runConcurrencyPhase(run);
   await runIoPhase(run, io0);

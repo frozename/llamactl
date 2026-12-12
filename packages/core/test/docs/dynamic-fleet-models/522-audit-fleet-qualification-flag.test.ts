@@ -124,14 +124,22 @@ describe("#522 audit-fleet runbook qualification flag", () => {
       "`flagPromotionStages`",
       "`withQualificationStage`",
       "`audit-fleet: <n> nodes, <n> promotions, <n> workloads, <n> benched models`",
+      "The `llamactl.workload.list` step result is `count`, `experimental` and `degraded`",
       "never changes routing",
     ]);
 
-    expect(AUDIT).toContain("result: { count: workloads.count },");
+    expect(AUDIT).toContain("count: workloads.count,");
     expect(AUDIT).toContain("workloads: workloads.workloads,");
     expect(AUDIT).toContain(
       'experimental: benchStages.filter((stage) => stage === "experimental").length,',
     );
+    expect(AUDIT).toContain(
+      'experimental: workloadStages.filter((stage) => stage === "experimental").length,',
+    );
+    expect(AUDIT).toContain(
+      'degraded: workloadStages.filter((stage) => stage === "degraded").length,',
+    );
+    expect(S).not.toContain("step result is `{ count }` only");
     expect(AUDIT).not.toContain("catalogQualificationStages");
     expect(AUDIT).not.toContain("writeQualificationOverride(");
     expect(AUDIT).not.toContain("writeAppliedStage(");

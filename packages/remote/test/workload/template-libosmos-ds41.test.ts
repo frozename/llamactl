@@ -231,11 +231,16 @@ for (const arm of ARMS) {
       const rt = mkTmpDir("llamactl-libosmos-rt-");
       const stub = join(mkTmpDir("llamactl-libosmos-bin-"), "osmos-api");
       writeFileSync(stub, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      writeFileSync(join(dirname(stub), "osmos-serve"), "#!/bin/sh\nexit 0\n", {
+        mode: 0o755,
+      });
       mkdirSync(dirname(join(models, arm.rel)), { recursive: true });
       writeFileSync(join(models, arm.rel), "");
       mkdirSync(dirname(join(models, arm.picks)), { recursive: true });
       writeFileSync(join(models, arm.picks), "");
       mkdirSync(join(models, DRAFTER), { recursive: true });
+      writeFileSync(join(models, DRAFTER, "dspark.json"), "");
+      writeFileSync(join(models, DRAFTER, "dspark.bin"), "");
       const spec = { ...specForEngine(manifest.spec), binary: stub };
       expect(ENGINES.libosmos.validateSpec(spec)).toEqual({ ok: true });
       await ENGINES.libosmos.prepareLaunch!(spec, {

@@ -55,6 +55,8 @@ interface WorkloadRow {
   rel: string;
   gateway: boolean;
   status: { phase?: string } | null;
+  /** Routing stage from the catalog qualification with pin/applied overrides (#518). */
+  qualificationStage?: unknown;
 }
 
 interface WorkloadListPayload {
@@ -86,7 +88,7 @@ function routingFlag(stage: unknown): "experimental" | "degraded" | null {
 export const auditFleet: Runbook<Params> = {
   name: "audit-fleet",
   description:
-    "Read-only fleet snapshot — nodes + promotions + workloads + local llama-server status + installed+benched model count. Rels whose catalog qualification stage is experimental (served only on an exact model pin, never a default) or degraded (still served but ranked behind healthy routes) carry qualificationStage on their installedAndBenched entry, and the promotions and bench.compare steps count experimental and degraded rows; the stage comes from the tools, the runbook does no stage lookup of its own. No mutations; safe to run on any cadence.",
+    "Read-only fleet snapshot — nodes + promotions + workloads + local llama-server status + installed+benched model count. Rels whose catalog qualification stage is experimental (served only on an exact model pin, never a default) or degraded (still served but ranked behind healthy routes) carry qualificationStage on their installedAndBenched entry, and the promotions, workload.list and bench.compare steps count experimental and degraded rows; the stage comes from the tools, the runbook does no stage lookup of its own. No mutations; safe to run on any cadence.",
   paramsSchema: ParamsSchema,
   async execute(ctx) {
     const steps: RunbookStep[] = [];
@@ -121,10 +123,15 @@ export const auditFleet: Runbook<Params> = {
     const workloads = parseToolJson<WorkloadListPayload>(
       await ctx.tools.callTool({ name: "llamactl.workload.list", arguments: {} }),
     );
+    const workloadStages = workloads.workloads.map((r) => routingFlag(r.qualificationStage));
     steps.push({
       tool: "llamactl.workload.list",
       dryRun: false,
-      result: { count: workloads.count },
+      result: {
+        count: workloads.count,
+        experimental: workloadStages.filter((stage) => stage === "experimental").length,
+        degraded: workloadStages.filter((stage) => stage === "degraded").length,
+      },
     });
 
     let serverStatus: ServerStatusPayload | { error: string };

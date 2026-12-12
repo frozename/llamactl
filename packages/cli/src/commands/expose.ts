@@ -1,6 +1,10 @@
+import { env as envMod, workloadRuntime } from "@llamactl/core";
 import {
+  invalidNodeRunWarnings,
   config as kubecfg,
-  type noderunStore,
+  nodeRunKnobScopeWarnings,
+  noderunSchema,
+  noderunStore,
   workloadApply,
   type workloadSchema,
   workloadStore,
@@ -8,6 +12,7 @@ import {
 
 import { getNodeClientByName, resolveEffectiveNodeName } from "../dispatcher.js";
 import { required } from "../required.js";
+import { modelSourceFlag } from "./_model-source-flags.js";
 import { nodeRunBudgetLookup, nodeRunResidencyLookup } from "./noderun-helpers.js";
 
 const USAGE = `Usage: llamactl expose <target> [--node <name>]
@@ -30,9 +35,31 @@ defaultNode.
 Flags:
   --node <n>         node to deploy on
   --name <w>         workload manifest name; defaults to a slug of target
-  --extra-args="..." forwarded to llama-server verbatim
+  --extra-args="..." forwarded to llama-server verbatim, except the
+                     model-source flags -m/--model, -mu/--model-url,
+                     -hf/-hfr/--hf-repo and -dr/--docker-repo (inline =
+                     and _ spellings included), which are refused with
+                     exit 1 before the manifest is written
   --timeout=<s>      startServer timeout (default 60)
   --json             machine-readable output
+
+When <target> is a rel whose routing stage (catalog stage with qualification
+pin/applied overrides, #518) is experimental or degraded, the summary prints
+'qualification=<stage>' after the manifest line and --json adds
+'qualificationStage'.
+
+An experimental rel is served only on an exact model pin, so clients must
+request that rel by name. A degraded rel is still served but ranked behind
+healthy routes.
+
+The stage is read from this machine's catalog and overrides file, even with
+--node naming another node. A preset alias target is never flagged.
+
+Before admission, expose prints NodeRun advisories for --node on stderr as
+'expose: warning:' lines: mis-scoped knobs first, then NodeRun files for the
+node that failed validation (their declared budget and residency policy are
+ignored), then knobs made inert by an explicit budget. They never change
+stdout, --json output or the exit code, and nothing is refused.
 `;
 
 interface ExposeFlags {
@@ -183,6 +210,45 @@ function parseFlags(args: string[]): ExposeFlags | { error: string } {
   };
 }
 
+/**
+ * Part of #518, consumer signal only: the routing stage behind the two stages
+ * that change serving (experimental needs an exact pin, degraded ranks behind
+ * healthy routes). Never touches the manifest, the apply or the exit code.
+ */
+function exposeStageFlag(
+  targetKind: "rel" | "alias",
+  target: string,
+): { qualificationStage?: "experimental" | "degraded" } {
+  if (targetKind !== "rel") return {};
+  const stage = workloadRuntime.catalogQualificationStages(envMod.resolveEnv()).get(target);
+  return stage === "experimental" || stage === "degraded" ? { qualificationStage: stage } : {};
+}
+
+// Part of #519: advisory only, and it also covers the invalid-file and the
+// inert-knob advisories. The same nodeRunKnobScopeMismatch, invalidNodeRunWarning
+// and nodeRunInertKnobWarnings texts that `llamactl apply -f` and residencyStatus
+// report — the invalid advisory matches metadata.name, spec.node or <node>.yaml —
+// reach stderr as `expose: warning:` lines, scope first, before admission and in
+// human and --json mode alike. A listing failure is not an outcome change: it
+// warns about nothing.
+function writeNodeRunKnobScopeWarnings(node: string, deps: ExposeDeps): void {
+  let warnings: string[];
+  try {
+    const nodeRuns = (deps.listNodeRuns ?? noderunStore.listNodeRuns)();
+    const selected = nodeRuns.find((run) => run.metadata.name === node);
+    warnings = [
+      ...nodeRunKnobScopeWarnings(node, nodeRuns),
+      ...invalidNodeRunWarnings(node, noderunStore.listInvalidNodeRuns()),
+      ...(selected === undefined ? [] : noderunSchema.nodeRunInertKnobWarnings(selected)),
+    ];
+  } catch {
+    return;
+  }
+  for (const warning of warnings) {
+    process.stderr.write(`expose: warning: ${warning}\n`);
+  }
+}
+
 export async function runExpose(args: string[], deps: ExposeDeps = {}): Promise<number> {
   const parsed = parseFlags(args);
   if ("error" in parsed) {
@@ -192,6 +258,14 @@ export async function runExpose(args: string[], deps: ExposeDeps = {}): Promise<
   }
 
   const { target, node, workloadName, extraArgs, timeoutSeconds, json } = parsed;
+
+  const override = modelSourceFlag(extraArgs);
+  if (override !== null) {
+    process.stderr.write(
+      `expose: --extra-args cannot carry ${override}; llama-server takes its model from <target> (${target}), the rel the #517 exclusive residency-group gate checks\n`,
+    );
+    return 1;
+  }
 
   // A rel looks like "<repo-dir>/<file>.gguf"; anything else is treated
   // as a preset alias that the target node resolves locally.
@@ -215,12 +289,16 @@ export async function runExpose(args: string[], deps: ExposeDeps = {}): Promise<
     },
   };
 
+  writeNodeRunKnobScopeWarnings(node, deps);
+
   const result = await applyExposeManifest(manifest, deps);
   if (result === null) return 1;
   if (result.error) {
     process.stderr.write(`expose: ${result.error}\n`);
     return 1;
   }
+
+  const flag = exposeStageFlag(targetKind, target);
 
   const persisted: workloadSchema.ModelRun = { ...manifest, status: result.statusSection };
   const save = deps.saveWorkload ?? workloadStore.saveWorkload;
@@ -249,6 +327,7 @@ export async function runExpose(args: string[], deps: ExposeDeps = {}): Promise<
           manifest: savedPath,
           advertisedEndpoint: advertised,
           openaiBaseUrl: openaiUrl,
+          ...flag,
         },
         null,
         2,
@@ -257,7 +336,7 @@ export async function runExpose(args: string[], deps: ExposeDeps = {}): Promise<
     return 0;
   }
 
-  printExposeSummary({ result, workloadName, node, savedPath, advertised, openaiUrl });
+  printExposeSummary({ result, workloadName, node, savedPath, advertised, openaiUrl, ...flag });
   return 0;
 }
 
@@ -314,10 +393,14 @@ function printExposeSummary(opts: {
   savedPath: string;
   advertised: string | null;
   openaiUrl: string | null;
+  qualificationStage?: "experimental" | "degraded" | undefined;
 }): void {
-  const { result, workloadName, node, savedPath, advertised, openaiUrl } = opts;
+  const { result, workloadName, node, savedPath, advertised, openaiUrl, qualificationStage } = opts;
   process.stdout.write(`${result.action} modelrun/${workloadName} on node ${node}\n`);
   process.stdout.write(`  manifest:  ${savedPath}\n`);
+  if (qualificationStage !== undefined) {
+    process.stdout.write(`  qualification=${qualificationStage}\n`);
+  }
   if (result.statusSection.serverPid) {
     process.stdout.write(`  pid:       ${String(result.statusSection.serverPid)}\n`);
   }

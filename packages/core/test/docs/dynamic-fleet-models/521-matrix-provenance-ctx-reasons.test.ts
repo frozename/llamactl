@@ -24,6 +24,8 @@ const PINNED = [
   "packages/eval/src/perf/provenance.ts",
   "packages/eval/test/matrix-engine-provenance.test.ts",
   "packages/eval/test/matrix-provenance-ctx-reasons.test.ts",
+  "packages/eval/test/matrix-provenance-ctx-safe-integer.test.ts",
+  "packages/eval/test/perf/provenance-ctx-safe-integer.test.ts",
 ] as const;
 
 function citedPackagePaths(): string[] {

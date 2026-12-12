@@ -40,6 +40,7 @@ afterAll(() => {
 
 const binary = join(dir, "osmos-api");
 writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+writeFileSync(join(dir, "osmos-serve"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 
 const modelsDir = join(dir, "models");
 const REL = "DS/UD-IQ1_M/DS-UD-IQ1_M-00001-of-00005.gguf";

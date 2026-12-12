@@ -211,6 +211,63 @@ const mustAdmit = (
   return { claimId: outcome.claimId, fenceToken: outcome.fenceToken };
 };
 
+test("only the tracked, live native birth receives a current generation id", () => {
+  const h = openAuthority();
+  try {
+    const specDigest = "a".repeat(64);
+    const { claimId, fenceToken } = mustAdmit(
+      h.authority,
+      request("worker", specDigest, "ModelHost", 2),
+    );
+    const recorded = { pid: 42, birthId: "native-birth" };
+    h.pidFiles.set("worker", recorded.pid);
+    h.observations.set(recorded.pid, { ...recorded, alive: true });
+    expect(h.authority.recordGeneration(claimId, fenceToken, recorded)).toBe(true);
+    expect(h.authority.readCurrentGenerations()).toEqual([]);
+    expect(h.authority.completeReady(claimId, fenceToken)).toBe(true);
+
+    const current = h.authority.readCurrentGenerations();
+    expect(current).toMatchObject([
+      {
+        workload: "worker",
+        kind: "ModelHost",
+        specDigest,
+        pid: 42,
+      },
+    ]);
+    expect(current[0]?.generationId).toMatch(/^[a-f0-9]{64}$/);
+    expect(h.authority.readCurrentGenerations()).toEqual(current);
+    expect(JSON.stringify(current)).not.toContain(recorded.birthId);
+
+    h.observations.set(recorded.pid, { ...recorded, alive: false });
+    expect(h.authority.readCurrentGenerations()).toEqual([]);
+    h.observations.set(recorded.pid, { ...recorded, alive: true, birthId: "reused-pid" });
+    expect(h.authority.readCurrentGenerations()).toEqual([]);
+    h.observations.set(recorded.pid, { ...recorded, alive: true });
+    h.pidFiles.set("worker", 43);
+    expect(h.authority.readCurrentGenerations()).toEqual([]);
+    expect(h.authority.snapshot()).toHaveLength(1);
+    h.pidFiles.set("worker", recorded.pid);
+
+    h.observations.set(recorded.pid, { ...recorded, alive: false });
+    expect(h.authority.tryRelease(claimId)).toMatchObject({ kind: "released" });
+    const nextClaim = mustAdmit(h.authority, request("worker", specDigest, "ModelHost", 2));
+    const replacement = { pid: 42, birthId: "native-replacement" };
+    expect(h.authority.recordGeneration(nextClaim.claimId, nextClaim.fenceToken, replacement)).toBe(
+      true,
+    );
+    expect(h.authority.completeReady(nextClaim.claimId, nextClaim.fenceToken)).toBe(true);
+    expect(h.authority.readCurrentGenerations()).toEqual([]);
+    h.observations.set(replacement.pid, { ...replacement, alive: true });
+    const next = h.authority.readCurrentGenerations();
+    expect(next).toHaveLength(1);
+    expect(next[0]?.generationId).not.toBe(current[0]?.generationId);
+  } finally {
+    h.authority.close();
+    h.cleanup();
+  }
+});
+
 const row = (authority: AdmissionAuthority, claimId: string): AuthorityClaimRow | undefined =>
   authority.snapshot().find((r) => r.claimId === claimId);
 

@@ -4,7 +4,11 @@ import type { SelectLocalEngineReadiness } from "@llamactl/core/residency/engine
 import { getResidencyLeaseRegistry } from "@llamactl/core/residency/leases";
 import { AsyncLocalStorage } from "node:async_hooks";
 
-import type { NativeRuntimeGeneration } from "../residency/admission-authority.js";
+import type {
+  AdmissionAuthority,
+  CurrentManagedGeneration,
+  NativeRuntimeGeneration,
+} from "../residency/admission-authority.js";
 import type { NativeStatus, OmlxNativeBinding } from "../residency/engine-client.js";
 import type { ReadOwnedOmlxStatus } from "../residency/omlx-capability.js";
 import type { ConnectOmlxOwnerSocket } from "../residency/omlx-owner-socket.js";
@@ -19,13 +23,21 @@ import {
 } from "../residency/durable-omlx-parking.js";
 import { buildBaseUrl, createOmlxNativeClient } from "../residency/engine-client.js";
 import { createOmlxOwnerFetch } from "../residency/omlx-owner-http.js";
+import {
+  type OmlxOwnerLaunchReceipt,
+  writeVerifiedOmlxOwnerLaunchReceipt,
+} from "./omlx-owner-launch-receipt.js";
 
 type OwnerParkingDeps = Pick<
   DurableOmlxParkingOptions,
   "authority" | "readLimits" | "readInferenceHold"
-> & { verifyOwner(workload: string): boolean };
+> & {
+  authority: AdmissionAuthority;
+  verifyOwner(workload: string): boolean;
+  journalIdentity(): string | undefined;
+};
 
-interface OmlxOwnerRegistration {
+export interface OmlxOwnerRegistration {
   apiKey: string;
   binding: OmlxNativeBinding;
   connect: ConnectOmlxOwnerSocket;
@@ -173,6 +185,73 @@ function capturePrefixCacheRelease(
   };
 }
 
+function findGeneration(
+  deps: OwnerParkingDeps | undefined,
+  runtime: NativeRuntimeGeneration,
+  includeNativeTransitions = false,
+): CurrentManagedGeneration | undefined {
+  return deps?.authority
+    .readCurrentGenerations({
+      workload: runtime.workload,
+      birthId: runtime.birthId,
+      includeNativeTransitions,
+    })
+    .find(
+      (generation) =>
+        generation.kind === "ModelHost" &&
+        generation.pid === runtime.pid &&
+        generation.specDigest === runtime.specDigest,
+    );
+}
+
+function confirmsReceipt(
+  deps: OwnerParkingDeps | undefined,
+  receipt: OmlxOwnerLaunchReceipt,
+  entering: boolean,
+): boolean {
+  const { runtime, journal, generation } = receipt;
+  return (
+    deps?.journalIdentity() === journal &&
+    deps.verifyOwner(runtime.workload) &&
+    (!entering || deps.readInferenceHold(runtime.workload) === "clear") &&
+    findGeneration(deps, runtime, !entering)?.generationId === generation &&
+    deps.journalIdentity() === journal
+  );
+}
+
+function nativeOmlxObservations(
+  registered: Map<string, RegisteredOmlxHost>,
+  isProtected: (workload: string) => boolean,
+): { verifyParked: VerifyParkedOmlxProbe; readOwnedStatus: ReadOwnedOmlxStatus } {
+  return {
+    async verifyParked(identity, signal): Promise<boolean> {
+      const registration = registered.get(identity.workload);
+      const parking = registration?.parking;
+      if (
+        signal.aborted ||
+        registration?.runtime.pid !== identity.pid ||
+        registration.specHash !== identity.specHash ||
+        registration.origin !==
+          new URL(buildBaseUrl(identity.endpoint.host, identity.endpoint.port)).origin ||
+        parking === undefined
+      )
+        return false;
+      return await parking.verifyParked(signal);
+    },
+    async readOwnedStatus(workload, endpoint, signal): Promise<NativeStatus | null | undefined> {
+      if (!isProtected(workload)) return undefined;
+      const binding = registered.get(workload);
+      if (binding?.origin !== new URL(buildBaseUrl(endpoint.host, endpoint.port)).origin)
+        return null;
+      const current = (): boolean =>
+        !signal.aborted && registered.get(workload) === binding && binding.current();
+      if (!current()) return null;
+      const status = await binding.readNativeStatus(signal);
+      return current() ? status : null;
+    },
+  };
+}
+
 export function createNativeOmlxOwner(
   protectedWorkloads: readonly string[],
   ports: ReadonlySet<number>,
@@ -183,6 +262,12 @@ export function createNativeOmlxOwner(
   protect(workload: string): void;
   clear(workload: string): void;
   configureParking(deps: OwnerParkingDeps): void;
+  recordLaunch(
+    base: string,
+    launch: Pick<OmlxOwnerLaunchReceipt, "runtime" | "launch" | "build" | "state" | "signing">,
+    apiKey: string,
+  ): void;
+  confirmsReceipt(receipt: OmlxOwnerLaunchReceipt, entering: boolean): boolean;
   register(registration: OmlxOwnerRegistration): void;
   preparePrefixCacheRelease(
     workload: string,
@@ -221,6 +306,13 @@ export function createNativeOmlxOwner(
     configureParking(deps: OwnerParkingDeps): void {
       parkingDeps = deps;
     },
+    recordLaunch(base, launch, apiKey): void {
+      writeVerifiedOmlxOwnerLaunchReceipt(base, launch, apiKey, () => ({
+        journal: parkingDeps?.journalIdentity(),
+        generation: findGeneration(parkingDeps, launch.runtime)?.generationId,
+      }));
+    },
+    confirmsReceipt: (receipt, entering) => confirmsReceipt(parkingDeps, receipt, entering),
     register(registration: OmlxOwnerRegistration): void {
       const { workload } = registration.runtime;
       protectedNames.add(workload);
@@ -237,31 +329,7 @@ export function createNativeOmlxOwner(
       if (parking === undefined || registration?.current() !== true) return undefined;
       return action === "park" ? await parking.unload() : await parking.load();
     },
-    async verifyParked(identity, signal): Promise<boolean> {
-      const registration = registered.get(identity.workload);
-      const parking = registration?.parking;
-      if (
-        signal.aborted ||
-        registration?.runtime.pid !== identity.pid ||
-        registration.specHash !== identity.specHash ||
-        registration.origin !==
-          new URL(buildBaseUrl(identity.endpoint.host, identity.endpoint.port)).origin ||
-        parking === undefined
-      )
-        return false;
-      return await parking.verifyParked(signal);
-    },
-    async readOwnedStatus(workload, endpoint, signal): Promise<NativeStatus | null | undefined> {
-      if (!isProtected(workload)) return undefined;
-      const binding = registered.get(workload);
-      if (binding?.origin !== new URL(buildBaseUrl(endpoint.host, endpoint.port)).origin)
-        return null;
-      const current = (): boolean =>
-        !signal.aborted && registered.get(workload) === binding && binding.current();
-      if (!current()) return null;
-      const status = await binding.readNativeStatus(signal);
-      return current() ? status : null;
-    },
+    ...nativeOmlxObservations(registered, isProtected),
     readiness(
       route: { workload: string; host: string; port: number },
       path: string,

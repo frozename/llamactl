@@ -11,6 +11,7 @@ import type {
   AdmissionAuthority,
   AdmitRequest,
   AuthorityClaimRow,
+  CurrentManagedGeneration,
   GenerationRecord,
   NativeRuntimeGeneration,
 } from "./admission-authority.js";
@@ -45,6 +46,13 @@ type StartManagedLaunch<T> = (
   checkSpawn?: () => string | undefined,
 ) => Promise<DirectLifecycleOutcome<T>>;
 
+// This refusal comes from desired-manifest admission before the launch callback.
+export class ManagedApplyBudgetUnavailableError extends Error {
+  constructor() {
+    super("BudgetUnknown: managed apply requires a finite target budget");
+  }
+}
+
 export interface ManagedApplyBudget {
   ok: true;
   budget: number;
@@ -78,6 +86,11 @@ export interface ManagedCalibrationReadout {
   measured: boolean;
 }
 
+export interface ManagedNativeGenerationStatus {
+  nativeGenerationsObservedAtMs: number;
+  nativeGenerations: Omit<CurrentManagedGeneration, "pid">[];
+}
+
 export interface ManagedLaunchAdmission {
   prepareStopRelease?: AdmissionAuthority["prepareStopRelease"];
   storeInactiveModelHost?: (workload: string, signal?: AbortSignal) => Promise<string | undefined>;
@@ -85,6 +98,7 @@ export interface ManagedLaunchAdmission {
   ownsNode?: (name: string) => boolean;
   ownerNodeId?: string;
   readStatus?: () => ManagedAdmissionReadout;
+  readNativeGenerationStatus?: () => ManagedNativeGenerationStatus | undefined;
   readCalibration?: (workload: string) => ManagedCalibrationReadout | undefined;
   allowsProfileServing?: (workload: string) => boolean;
   allowsManagedServing?: (workload: string) => boolean;

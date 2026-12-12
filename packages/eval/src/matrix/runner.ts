@@ -34,6 +34,10 @@ export interface RunMatrixOpts {
   // returns the refusal text for a model whose exclusive residency group is
   // occupied, or null to let the boot proceed.
   launchRefusal?: ((model: ModelSpec) => string | null) | undefined;
+  // #517: returns a model's declared-exclusive residency group, or null when it
+  // has none; used to keep a judge boot out of the group this run's own model
+  // engine holds.
+  exclusiveGroupOf?: ((model: ModelSpec) => string | null) | undefined;
 }
 
 async function loadCorpusRows(
@@ -78,12 +82,14 @@ async function runWorkloadRows(
   totalCompletionTokens: number;
   totalWallMs: number;
   errors: number;
+  firstError: unknown;
 }> {
   const predictions: { pred: string; gold: string }[] = [];
   const rowMetrics: Record<string, number>[] = [];
   const wallMsArr: number[] = [];
   let totalCompletionTokens = 0;
   let errors = 0;
+  let firstError: unknown;
   const runRow = async (rowIndex: number): Promise<void> => {
     const row = rows[rowIndex];
     try {
@@ -131,6 +137,7 @@ async function runWorkloadRows(
       });
     } catch (err) {
       errors += 1;
+      firstError ??= err;
       const message = err instanceof Error ? err.message : String(err);
       console.warn(
         `[matrix] inference failed for ${workload.name} row ${String(rowIndex + 1)}: ${message}`,
@@ -159,7 +166,15 @@ async function runWorkloadRows(
   }
   const totalWallMs = Date.now() - batchStartMs;
 
-  return { predictions, rowMetrics, wallMsArr, totalCompletionTokens, totalWallMs, errors };
+  return {
+    predictions,
+    rowMetrics,
+    wallMsArr,
+    totalCompletionTokens,
+    totalWallMs,
+    errors,
+    firstError,
+  };
 }
 
 function numberOrZero(value: number | undefined): number {
@@ -311,14 +326,16 @@ const CTX_SIZE_VALUE_RE = /^\d+$/;
 function positiveIntOrNull(raw: string | undefined): number | null {
   if (raw === undefined) return null;
   const n = Number.parseInt(raw, 10);
-  return Number.isInteger(n) && n > 0 ? n : null;
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
 /** Scans `flags` (start_args then extra_args) from the end, so the last
  *  `--ctx-size N` / `--ctx-size=N` / `-c N` occurrence wins.
  *  - An inline `--ctx-size=N` match, or a `--ctx-size`/`-c` followed by an
- *    all-digit argument, ends the scan: N if it is a positive integer,
- *    otherwise null (e.g. `-c 0` yields null, not an earlier value).
+ *    all-digit argument, ends the scan: N if it is a positive safe integer,
+ *    otherwise null. An all-digit value above Number.MAX_SAFE_INTEGER also
+ *    ends the scan as null (e.g. `-c 0` or `-c 99999999999999999999` yield
+ *    null, not an earlier value).
  *  - A `--ctx-size`/`-c` with no following argument, or one that is not
  *    all digits (e.g. `-c auto`), is not a match: the scan falls through
  *    to earlier occurrences. */
@@ -435,19 +452,67 @@ function recordBootError(
   return cellsWritten;
 }
 
+/** #521: a cell where no corpus rows are scored — because inference failed
+ *  every row or the corpus yielded no rows — is stored unscored, never as a
+ *  scored 0; inference failures store only the first error's first line. */
+function recordAllRowsFailedCell(
+  opts: RunMatrixOpts,
+  model: ModelSpec,
+  workload: WorkloadEval,
+  runId: string,
+  started: string,
+  finished: string,
+  reason: string,
+  errors: number,
+): void {
+  insertCellRow(opts.db, {
+    run_id: runId,
+    runner_version: 1,
+    model_name: model.name,
+    workload_name: workload.name,
+    model_spec_json: JSON.stringify(model),
+    n_rows: 0,
+    primary_metric_name: workload.primary_metric_name ?? "macro_f1",
+    primary_metric_value: 0,
+    per_class_metrics_json: JSON.stringify({ error: reason }),
+    latency_p50_ms: 0,
+    latency_p95_ms: 0,
+    throughput_tps: 0,
+    errors,
+    started_at: started,
+    finished_at: finished,
+    host_machine: os.hostname(),
+  });
+}
+
+/** #521: the reason stored on a cell whose corpus loaded but yielded no rows. */
+function emptyCorpusReason(corpusErrors: number): string {
+  return corpusErrors > 0
+    ? `every corpus line failed to parse as JSON (${String(corpusErrors)})`
+    : "corpus has no rows";
+}
+
 async function runWorkloadCell(
   opts: RunMatrixOpts,
   model: ModelSpec,
   workload: WorkloadEval,
   runId: string,
   concurrency: number,
+  heldGroup: string | null,
 ): Promise<void> {
   let judgeBoot: Awaited<ReturnType<typeof ensureModelServing>> | undefined;
   const judge = workload.judge_model;
+  // #517: when this run spawned the model under test, its engine is invisible to
+  // the residency store, so a judge that declares the same exclusive group is
+  // refused here; every other judge falls through to the store gate.
+  const judgeLaunchRefusal = (candidate: ModelSpec): string | null =>
+    heldGroup !== null && opts.exclusiveGroupOf?.(candidate) === heldGroup
+      ? `residency lifecycle refused ${candidate.name} downloaded -> loading: ExclusiveGroupOccupied: exclusive group ${heldGroup} is held by ${model.name} (booted by this eval matrix run)`
+      : (opts.launchRefusal?.(candidate) ?? null);
   if (judge) {
     try {
       judgeBoot = await ensureModelServing(judge, {
-        launchRefusal: opts.launchRefusal,
+        launchRefusal: judgeLaunchRefusal,
       });
     } catch (err) {
       const reason = bootErrorReason(`judge ${judge.name} boot failed`, err);
@@ -487,8 +552,37 @@ async function runWorkloadCell(
       });
       return;
     }
+    if (rows.length === 0) {
+      recordAllRowsFailedCell(
+        opts,
+        model,
+        workload,
+        runId,
+        started,
+        new Date().toISOString(),
+        emptyCorpusReason(corpusErrors),
+        corpusErrors,
+      );
+      return;
+    }
     const result = await runWorkloadRows(model, workload, rows, concurrency, runId, opts.db);
     const finished = new Date().toISOString();
+    if (rows.length > 0 && result.rowMetrics.length === 0) {
+      recordAllRowsFailedCell(
+        opts,
+        model,
+        workload,
+        runId,
+        started,
+        finished,
+        bootErrorReason(
+          `inference failed on every corpus row (${String(rows.length)})`,
+          result.firstError,
+        ),
+        corpusErrors + result.errors,
+      );
+      return;
+    }
     const agg = aggregateWorkloadMetrics(workload, result.predictions, result.rowMetrics);
     const wallSec = result.totalWallMs / 1000;
     const throughput = wallSec > 0 ? result.totalCompletionTokens / wallSec : 0;
@@ -551,8 +645,11 @@ async function runModelCells(
   }
   let cellsWritten = 0;
   try {
+    // #517: resolved inside the try so a throwing resolver still tears down the
+    // engine this run just booted.
+    const heldGroup = boot.owned ? (opts.exclusiveGroupOf?.(model) ?? null) : null;
     for (const workload of opts.workloads) {
-      await runWorkloadCell(opts, model, workload, runId, concurrency);
+      await runWorkloadCell(opts, model, workload, runId, concurrency, heldGroup);
       cellsWritten += 1;
     }
   } finally {

@@ -106,22 +106,26 @@ describe("#521 darwin peak RSS via proc_pid_rusage RUSAGE_INFO_V4", () => {
     expect(fake.calls).toEqual([{ pid: 4242, flavor: 4, byteLength: 296 }]);
   });
 
-  test("F3 a non-zero rusage return resolves null", async () => {
-    // Kills: decoding an unfilled buffer.
+  test("F3 a non-zero rusage return rejects with pid flavor and rc", async () => {
+    // Kills: decoding an unfilled buffer, or omitting the pid/flavor/rc.
     const fake = createRusageFake({ flavor4Rc: 1 });
     const { readers } = darwinHost(fake.procPidRusage);
 
     expect(typeof readers.peakRss).toBe("function");
-    expect(await readers.peakRss!()).toBeNull();
+    const err = await rejectionOf(Promise.resolve().then(() => readers.peakRss!()));
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe("proc_pid_rusage(4242, RUSAGE_INFO_V4) returned 1");
   });
 
-  test("F4 a throwing rusage loader resolves null rather than rejecting", async () => {
-    // Kills: letting loader errors escape.
+  test("F4 a throwing rusage loader rejects with its own error", async () => {
+    // Kills: flattening loader errors to null, or wrapping them.
     const fake = createRusageFake({ throwError: new Error("dlopen failed") });
     const { readers } = darwinHost(fake.procPidRusage);
 
     expect(typeof readers.peakRss).toBe("function");
-    expect(await readers.peakRss!()).toBeNull();
+    const err = await rejectionOf(Promise.resolve().then(() => readers.peakRss!()));
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe("dlopen failed");
   });
 
   test("F5 a zero lifetime maximum resolves null", async () => {
@@ -207,7 +211,7 @@ describe("#521 darwin peak RSS via proc_pid_rusage RUSAGE_INFO_V4", () => {
     expect(fake.calls).toEqual([]);
   });
 
-  test("G3 guard: a null darwin pid keeps the exact engine-PID reason", () => {
+  test("G3 guard: a null darwin pid reason names proc_pid_rusage", () => {
     // Kills: calling proc_pid_rusage before validating the pid.
     const fake = createRusageFake();
     const { readers, reasons } = hostReaders()({
@@ -219,7 +223,7 @@ describe("#521 darwin peak RSS via proc_pid_rusage RUSAGE_INFO_V4", () => {
 
     expect(readers.peakRss).toBeUndefined();
     expect(reasons.peakRss).toBe(
-      "engine PID unknown; per-process I/O and VmHWM counters need the engine process id",
+      "engine PID unknown; proc_pid_rusage I/O and lifetime peak-footprint counters need the engine process id",
     );
     expect(fake.calls).toEqual([]);
   });

@@ -3,6 +3,8 @@ import { getHTTPStatusCodeFromError } from "@trpc/server/http";
 
 import type { AppRouter } from "../router.js";
 
+import { CHAT_MAX_QUEUED_BYTES } from "./chat-admission.js";
+
 /**
  * Thin server-side wrapper over the OpenAI-compatible
  * `POST /v1/chat/completions` surface. Accepts a plain OpenAI request
@@ -122,6 +124,13 @@ export interface ChatCompleteInput {
     providerOptions?: Record<string, unknown>;
   };
 }
+
+/**
+ * Chat admission is opt-in: with LLAMACTL_CHAT_ADMISSION_MAX_EXECUTIONS unset,
+ * serve.ts hands /v1/chat/completions straight to this handler, so the body read
+ * here has to carry the same bound admission would have enforced (#367).
+ */
+export const RAG_CHAT_MAX_BODY_BYTES = CHAT_MAX_QUEUED_BYTES;
 
 const DEFAULT_TOP_K = 3;
 const DEFAULT_SYSTEM_PROMPT_PREFIX =
@@ -498,6 +507,55 @@ export async function handleRagChatCompletions(
   });
 }
 
+/**
+ * Reads the request body without buffering past `maxBytes`: an over-cap declared
+ * content-length is refused unread, and a streamed body is refused the moment its
+ * running byte count passes the cap. The chunks are concatenated and decoded once
+ * so a multibyte character split across chunks survives. A reader error
+ * propagates so the caller keeps its own error mapping.
+ *
+ * Mirrors `readBoundedChatBody` in `./chat-admission.ts` (same cap, same
+ * one-chunk-past-the-cap cancel), but is kept separate on purpose: that reader
+ * swallows a stream error into `{ kind: "failed" }` and parses content-length
+ * with `Number`, while this endpoint keeps the error detail in its 400 and its
+ * `parseInt` header parse. Keep the two bounds in step when changing either.
+ */
+async function readBoundedRagChatBodyText(
+  req: Request,
+  maxBytes: number,
+): Promise<{ kind: "ok"; text: string } | { kind: "too-large" }> {
+  const contentLength = req.headers.get("content-length");
+  if (contentLength) {
+    const parsedContentLength = Number.parseInt(contentLength, 10);
+    if (Number.isFinite(parsedContentLength) && parsedContentLength > maxBytes) {
+      return { kind: "too-large" };
+    }
+  }
+  if (req.body === null) return { kind: "ok", text: "" };
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) break;
+    total += next.value.byteLength;
+    if (total > maxBytes) {
+      void reader.cancel().catch(() => undefined);
+      return { kind: "too-large" };
+    }
+    chunks.push(next.value);
+  }
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { kind: "ok", text: new TextDecoder().decode(bytes) };
+}
+
 /** Read + JSON-decode the request body, keeping the raw text for replay. */
 async function readJsonBody(
   req: Request,
@@ -506,7 +564,18 @@ async function readJsonBody(
 > {
   let bodyText: string;
   try {
-    bodyText = await req.text();
+    const read = await readBoundedRagChatBodyText(req, RAG_CHAT_MAX_BODY_BYTES);
+    if (read.kind === "too-large") {
+      return {
+        ok: false,
+        response: jsonError(
+          413,
+          `request body exceeds ${String(RAG_CHAT_MAX_BODY_BYTES)} bytes`,
+          "invalid_request_error",
+        ),
+      };
+    }
+    bodyText = read.text;
   } catch (err) {
     return {
       ok: false,

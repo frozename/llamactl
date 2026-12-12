@@ -19,7 +19,12 @@ import {
 } from "./bench/index.js";
 import { resolveBuildId } from "./build.js";
 import { ctxForModel } from "./ctx.js";
-import { hasDraftModelPathArg, resolveDraftModelPathArgs } from "./engines/llamacpp.js";
+import { ENGINE_PROBE_MAX_BODY_BYTES, readProbeBodyText } from "./engines/lifecycle.js";
+import {
+  hasDraftModelPathArg,
+  llamacppModelSourceFlag,
+  resolveDraftModelPathArgs,
+} from "./engines/llamacpp.js";
 import {
   awaitScopeExec,
   buildScopeArgv,
@@ -65,15 +70,7 @@ import {
 } from "./residency/leases.js";
 import { managedRuntimeRefusesMutation } from "./residency/managed-runtime.js";
 import { currentSessionRefcounts, type SessionRefcounts } from "./residency/sessions.js";
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readFileSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from "./safe-fs.js";
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, unlinkSync } from "./safe-fs.js";
 import { resolveTarget } from "./target.js";
 import { ensureWorkloadRuntimeDir, workloadRuntimeDir } from "./workloadRuntime.js";
 
@@ -248,9 +245,14 @@ export function readServerPid(
   }
 }
 
+// These records are the adopt handoff a restarted agent rebuilds routes
+// from (#806). A torn record parses as "no record", and rename replaces a
+// symlink planted at the record path instead of following it. Pid identity
+// is unaffected because rename still sets a fresh mtime (verifyPidFile reads
+// the record mtime).
 function writeServerPid(resolved: ResolvedEnv, key: WorkloadKey, pid: number): void {
   ensureWorkloadRuntimeDir(resolved, key);
-  writeFileSync(pidFile(resolved, key), `${String(pid)}\n`);
+  atomicWriteFile(pidFile(resolved, key), `${String(pid)}\n`);
 }
 
 function removeServerPid(resolved: ResolvedEnv, key: WorkloadKey): void {
@@ -417,8 +419,7 @@ export function readServerState(
 
 function writeServerState(resolved: ResolvedEnv, key: WorkloadKey, state: ServerState): void {
   ensureWorkloadRuntimeDir(resolved, key);
-  const write = state.publicationPending === true ? atomicWriteFile : writeFileSync;
-  write(serverStateFile(resolved, key), JSON.stringify(state, null, 2));
+  atomicWriteFile(serverStateFile(resolved, key), JSON.stringify(state, null, 2));
 }
 
 function removeServerState(resolved: ResolvedEnv, key: WorkloadKey): void {
@@ -528,6 +529,8 @@ export async function serverStatus(
       signal: AbortSignal.timeout(1500),
     });
     httpCode = res.status;
+    // #367: release the unread /health body
+    await res.body?.cancel().catch(() => undefined);
   } catch {
     httpCode = null;
   }
@@ -736,6 +739,8 @@ async function detectPortConflict(endpointUrl: string): Promise<string | null> {
       method: "GET",
       signal: AbortSignal.timeout(500),
     });
+    // #367: release the unread /health body
+    await res.body?.cancel().catch(() => undefined);
     // Anything that answers means the port is taken. 200 = a stale
     // llama-server somehow survived our stopServer; everything else
     // = a foreign listener (Docker forwards, etc.).
@@ -761,14 +766,20 @@ async function detectPortConflict(endpointUrl: string): Promise<string | null> {
 
 const ADOPT_PROBE_TIMEOUT_MS = 3000;
 
+// #367: the adoption /v1/models probe body is decoded under ENGINE_PROBE_MAX_BODY_BYTES.
 async function probeServerModelIds(endpointUrl: string, timeoutMs: number): Promise<string[]> {
   try {
     const res = await fetch(`${endpointUrl}/v1/models`, {
       method: "GET",
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!res.ok) return [];
-    const body = (await res.json()) as { data?: { id?: unknown }[] };
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      return [];
+    }
+    const body = JSON.parse(await readProbeBodyText(res, ENGINE_PROBE_MAX_BODY_BYTES)) as {
+      data?: { id?: unknown }[];
+    };
     return (body.data ?? [])
       .map((m) => (typeof m.id === "string" ? m.id : ""))
       .filter((id): id is string => id.length > 0);
@@ -901,6 +912,8 @@ async function probeHealthOnce(
       signal: AbortSignal.timeout(1000),
     });
     const httpCode = String(res.status);
+    // #367: release the unread /health body
+    await res.body?.cancel().catch(() => undefined);
     if (res.status === 200) return { kind: "ready", httpCode };
     // 503 is the documented "loading" code llama-server emits
     // while loading the model. Any other non-200 (401/403/404)
@@ -1112,6 +1125,21 @@ function resolveAndValidateTarget(
         null,
         false,
         `llama-server binary not found: ${bin}`,
+      ),
+    };
+  }
+  // Part of #517: llama-server keeps the last model source it is handed, so an
+  // override here would load an artifact the exclusive residency-group gate never
+  // resolved under the group's lease.
+  const modelSource = llamacppModelSourceFlag(opts.extraArgs ?? []);
+  if (modelSource !== null) {
+    return {
+      result: startServerError(
+        resolved,
+        launchEndpoint,
+        null,
+        false,
+        `extraArgs model-source flag ${modelSource} is refused: the start target selects the model`,
       ),
     };
   }
@@ -2294,7 +2322,7 @@ export function prepareManagedServerStart(
   };
   const launchHost = opts.endpoint?.host ?? resolved.LLAMA_CPP_HOST;
   const launchPort = opts.endpoint?.port ?? resolved.LLAMA_CPP_PORT;
-  if (hasFlag(opts.extraArgs ?? [], "-m", "--model")) {
+  if (llamacppModelSourceFlag(opts.extraArgs ?? []) !== null) {
     return {
       result: startServerError(
         resolved,

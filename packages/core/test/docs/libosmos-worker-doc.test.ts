@@ -187,6 +187,30 @@ describe("#557 libosmos worker doc", () => {
     );
   });
 
+  test("L-endpoint", () => {
+    const start = DOC.indexOf("## Capabilities");
+    const fromHeading = start === -1 ? "" : DOC.slice(start);
+    const nextHeading = fromHeading.indexOf("\n## ", 1);
+    const section = flat(nextHeading === -1 ? fromHeading : fromHeading.slice(0, nextHeading));
+    expect(section).toContain(
+      "Only `/v1/chat/completions` reaches osmos-api; `/v1/completions` and every other untranslated endpoint are refused with `unsupported-endpoint` before forwarding.",
+    );
+    expect(section).toContain("`unsupported-endpoint`");
+    expect(section).toContain("`/v1/completions`");
+    expect(section).not.toContain("`/infill`");
+    expect(PROXY).toContain('"unsupported-endpoint"');
+  });
+
+  test("L-structured-output", () => {
+    const start = DOC.indexOf("## Capabilities");
+    const fromHeading = start === -1 ? "" : DOC.slice(start);
+    const nextHeading = fromHeading.indexOf("\n## ", 1);
+    const section = flat(nextHeading === -1 ? fromHeading : fromHeading.slice(0, nextHeading));
+    expect(section).toContain(
+      "Anthropic Messages requests count too: an `output_config.format`, or the deprecated top-level `output_format`, whose `type` is a string other than `text` needs structured output, so the libosmos arm refuses it with `unsupported-structured-output` instead of letting osmos-api ignore the schema.",
+    );
+  });
+
   test("L9: identity and models root", () => {
     expect(DOC).not.toBe("");
     expect(SRC).toContain('const OS_ID_PREFIX = "osmos-";');
@@ -209,6 +233,16 @@ describe("#557 libosmos worker doc", () => {
     expect(flat(DOC)).toMatch(/parallel[^.]*defaults? to `?1`?/i);
   });
 
+  test("L10b: capacity refuses a hard-linked config", () => {
+    expect(OBS).toContain("nlink");
+    expect(flat(DOC)).toMatch(/hard[- ]link/i);
+    const start = DOC.indexOf("## Capacity");
+    const fromHeading = start === -1 ? "" : DOC.slice(start);
+    const nextHeading = fromHeading.indexOf("\n## ", 1);
+    const section = flat(nextHeading === -1 ? fromHeading : fromHeading.slice(0, nextHeading));
+    expect(section).toMatch(/hard[- ]link/i);
+  });
+
   test("L11: example manifest", () => {
     expect(DOC).not.toBe("");
     const yaml = /```yaml\n([\s\S]*?)```/.exec(DOC)?.[1] ?? "";
@@ -226,5 +260,30 @@ describe("#557 libosmos worker doc", () => {
     for (const flag of flags) {
       expect(osFlags()).toContain(flag);
     }
+  });
+
+  test("L-osmos-serve", () => {
+    const start = DOC.indexOf("## Binary and endpoint");
+    const fromHeading = start === -1 ? "" : DOC.slice(start);
+    const nextHeading = fromHeading.indexOf("\n## ", 1);
+    const section = flat(nextHeading === -1 ? fromHeading : fromHeading.slice(0, nextHeading));
+    expect(section).toContain("`osmos-serve`");
+    expect(section).toContain("symlink");
+    expect(section).toContain("validateSpec");
+    expect(section).toContain(
+      "so `osmos-serve` must be an executable regular file beside the real `osmos-api`, not merely beside the path a manifest names",
+    );
+    expect(SRC).toContain('"osmos-serve"');
+  });
+
+  test("L-osmos-dir", () => {
+    const start = DOC.indexOf("## Config and launch");
+    const fromHeading = start === -1 ? "" : DOC.slice(start);
+    const nextHeading = fromHeading.indexOf("\n## ", 1);
+    const section = flat(nextHeading === -1 ? fromHeading : fromHeading.slice(0, nextHeading));
+    expect(section).toContain(
+      "A `.osmos` that is already a symlink, live or dangling, or anything other than a directory when launch starts is refused before anything is chmodded or written.",
+    );
+    expect(SRC).toContain("libosmos refuses a symlinked or non-directory runtime dir");
   });
 });

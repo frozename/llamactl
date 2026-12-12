@@ -33,6 +33,7 @@ afterAll(() => {
 
 const binary = join(dir, "osmos-api");
 writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+writeFileSync(join(dir, "osmos-serve"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 
 const modelsDir = join(dir, "models");
 const REL = "asset-family/asset-model.gguf";
@@ -41,6 +42,8 @@ writeFileSync(join(modelsDir, REL), "");
 mkdirSync(join(modelsDir, "picks"), { recursive: true });
 writeFileSync(join(modelsDir, "picks", "picks.bin"), "");
 mkdirSync(join(modelsDir, "dspark", "dspark-iq2xs"), { recursive: true });
+writeFileSync(join(modelsDir, "dspark", "dspark-iq2xs", "dspark.json"), "");
+writeFileSync(join(modelsDir, "dspark", "dspark-iq2xs", "dspark.bin"), "");
 
 const LIBOSMOS = "libosmos" as EngineName;
 const BASE_ARGS = ["--max-context", "65536"];

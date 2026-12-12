@@ -152,12 +152,13 @@ function digestGeneration(paths: readonly string[], onFile?: ArtifactFile): stri
   return hash.digest("hex");
 }
 
-interface InstalledBuild {
-  version: string;
-  paths: string[];
-  launcherGeneration: string;
-  slotAvailable: boolean;
-}
+export const OmlxLaunchBuildSchema = z.strictObject({
+  version: z.string().min(1).max(512),
+  paths: z.array(z.string().min(1).max(4096).refine(isAbsolute)).min(1).max(128),
+  launcherGeneration: z.string().regex(/^[a-f0-9]{64}$/),
+  slotAvailable: z.boolean(),
+});
+type InstalledBuild = z.infer<typeof OmlxLaunchBuildSchema>;
 
 function inspectInstalledBuild(binary: string, env: NodeJS.ProcessEnv): InstalledBuild | undefined {
   if (!isAbsolute(binary) || Object.keys(env).some((key) => CACHE_ENV.test(key))) return undefined;
@@ -262,12 +263,12 @@ function readModelSettings(base: string, modelId: string): Record<string, unknow
     : {};
 }
 
-function protectedCacheDir(base: string, segments: readonly string[]): string {
+function protectedCacheDir(base: string, segments: readonly string[], create = true): string {
   let path = base;
   if (!lstatSync(base).isDirectory()) throw new Error("oMLX cache base must be a real directory");
   for (const segment of segments) {
     path = join(path, segment);
-    mkdirSync(path, { recursive: true, mode: 0o700 });
+    if (create) mkdirSync(path, { recursive: true, mode: 0o700 });
     if (!lstatSync(path).isDirectory()) throw new Error("oMLX cache path must be a real directory");
   }
   return path;
@@ -288,6 +289,7 @@ export interface OmlxCacheLaunch {
   args: string[];
   slotSavePath: string | null;
   prefixCachePath?: string;
+  build?: InstalledBuild;
   verifyCacheInputs?: () => void;
 }
 
@@ -374,6 +376,7 @@ export function prepareOmlxCacheLaunch(
   env: NodeJS.ProcessEnv,
   modelRel: string,
   cacheEpoch: number,
+  recordedBuild?: InstalledBuild,
 ): OmlxCacheLaunch {
   const { binary, args: originalArgs } = launch;
   const { slot, args } = separatedSlots(originalArgs);
@@ -383,7 +386,8 @@ export function prepareOmlxCacheLaunch(
   if (modelDir.includes(",")) {
     throw new Error("oMLX cache mode requires one model directory");
   }
-  const build = requireInstalledBuild(binary, env);
+  const build = recordedBuild ?? requireInstalledBuild(binary, env);
+  const createPaths = recordedBuild === undefined;
   if (slot && !build.slotAvailable) {
     throw new Error("oMLX cache mode requires slot support for --slot-save-path");
   }
@@ -400,6 +404,7 @@ export function prepareOmlxCacheLaunch(
   if (identity === undefined) {
     return {
       binary,
+      build,
       args: [...args.filter((arg) => arg !== "--no-cache"), "--no-hf-cache", "--no-cache"],
       slotSavePath: null,
       verifyCacheInputs(): void {
@@ -413,8 +418,10 @@ export function prepareOmlxCacheLaunch(
   }
 
   const key = identity.slice("omlx-cache-v1:".length);
-  const prefix = protectedCacheDir(base, ["cache-by-identity", key, "prefix"]);
-  const slotSavePath = slot ? protectedCacheDir(base, ["cache-by-identity", key, "slots"]) : null;
+  const prefix = protectedCacheDir(base, ["cache-by-identity", key, "prefix"], createPaths);
+  const slotSavePath = slot
+    ? protectedCacheDir(base, ["cache-by-identity", key, "slots"], createPaths)
+    : null;
   return {
     binary,
     args: [
@@ -425,13 +432,14 @@ export function prepareOmlxCacheLaunch(
       ...(slotSavePath === null ? [] : ["--slot-save-path", slotSavePath]),
     ],
     slotSavePath,
+    build,
     prefixCachePath: prefix,
     verifyCacheInputs(): void {
       if (readCacheIdentity(input, requireInstalledBuild(binary, env)) !== identity) {
         throw new Error("oMLX cache inputs changed before spawn");
       }
-      protectedCacheDir(base, ["cache-by-identity", key, "prefix"]);
-      if (slot) protectedCacheDir(base, ["cache-by-identity", key, "slots"]);
+      protectedCacheDir(base, ["cache-by-identity", key, "prefix"], createPaths);
+      if (slot) protectedCacheDir(base, ["cache-by-identity", key, "slots"], createPaths);
     },
   };
 }
@@ -478,7 +486,12 @@ function readPrivateNativeSettings(base: string): Record<string, unknown> {
 export function prepareOmlxNativeAuth(
   base: string,
   env: NodeJS.ProcessEnv,
-): { env: NodeJS.ProcessEnv; apiKey: string; verify: () => boolean } {
+): {
+  env: NodeJS.ProcessEnv;
+  apiKey: string;
+  signing: string;
+  verify: () => boolean;
+} {
   if (env["OMLX_API_KEY"] !== undefined || env["OMLX_SECRET_KEY"] !== undefined) {
     throw new Error("oMLX native launch owns its authentication environment");
   }
@@ -507,6 +520,7 @@ export function prepareOmlxNativeAuth(
   return {
     env: { ...env, OMLX_API_KEY: apiKey, OMLX_SECRET_KEY: signingKey },
     apiKey,
+    signing: createHash("sha256").update(signingKey).digest("hex"),
     verify(): boolean {
       try {
         const current = nativeAuthSchema.safeParse(readPrivateNativeSettings(base)["auth"]);
@@ -601,19 +615,24 @@ function readExclusiveNativeModelSettings(base: string, modelId: string): Record
   return settings;
 }
 
-export function prepareOmlxOwnerLaunch(
+export function omlxOwnerBase(args: readonly string[]): string {
+  return argvValue(args, "--base-path");
+}
+
+export function readOmlxOwnerLaunchInputs(
   launch: OmlxCacheLaunch,
-  env: NodeJS.ProcessEnv,
   modelRel: string,
   reclaimCheckpointCache = false,
-): ReturnType<typeof prepareOmlxNativeAuth> & {
+): {
+  base: string;
   modelId: string;
   modelPath: string;
   artifactRevision: string;
   checkpointFiles: readonly OmlxCheckpointFile[];
-  verifyLaunchInputs(): boolean;
+  verify: () => boolean;
+  digest: () => string | undefined;
 } {
-  const base = argvValue(launch.args, "--base-path");
+  const base = omlxOwnerBase(launch.args);
   const modelDir = argvValue(launch.args, "--model-dir");
   const modelId = basename(modelRel);
   const modelPath = join(modelDir, modelId);
@@ -639,23 +658,87 @@ export function prepareOmlxOwnerLaunch(
         }
       : undefined,
   );
-  const auth = prepareOmlxNativeAuth(base, env);
+  const verify = (): boolean => {
+    try {
+      return (
+        isDeepStrictEqual(readExclusiveNativeModelSettings(base, modelId), settings) &&
+        digestModelArtifact(modelDir, modelId) === artifactRevision
+      );
+    } catch {
+      return false;
+    }
+  };
   return {
-    ...auth,
+    base,
     modelId,
     modelPath,
     artifactRevision,
     checkpointFiles,
-    verifyLaunchInputs(): boolean {
+    verify,
+    digest(): string | undefined {
       try {
-        return (
-          auth.verify() &&
-          isDeepStrictEqual(readExclusiveNativeModelSettings(base, modelId), settings) &&
-          digestModelArtifact(modelDir, modelId) === artifactRevision
-        );
+        const build = launch.build;
+        if (build === undefined || readOptional(join(base, "model_profiles.json")) !== undefined)
+          return undefined;
+        const { auth: _auth, ...global } = readPrivateNativeSettings(base);
+        if (!verify()) return undefined;
+        return createHash("sha256")
+          .update(
+            JSON.stringify([
+              launch.binary,
+              launch.args,
+              build,
+              digestGeneration(build.paths),
+              artifactRevision,
+              global,
+              settings,
+              cacheDraftGeneration(settings),
+            ]),
+          )
+          .digest("hex");
       } catch {
-        return false;
+        return undefined;
       }
     },
+  };
+}
+
+export function readOmlxOwnerSigningDigest(base: string): string | undefined {
+  try {
+    const auth = nativeAuthSchema.safeParse(readPrivateNativeSettings(base)["auth"]);
+    const key = auth.success ? auth.data.secret_key : undefined;
+    return key === undefined || key === null || !/^[a-f0-9]{64}$/.test(key)
+      ? undefined
+      : createHash("sha256").update(key).digest("hex");
+  } catch {
+    return undefined;
+  }
+}
+
+export function prepareOmlxOwnerLaunch(
+  launch: OmlxCacheLaunch,
+  env: NodeJS.ProcessEnv,
+  modelRel: string,
+  reclaimCheckpointCache = false,
+): ReturnType<typeof prepareOmlxNativeAuth> &
+  Omit<ReturnType<typeof readOmlxOwnerLaunchInputs>, "verify" | "digest"> & {
+    launchDigest: string | undefined;
+    verifyLaunchInputs(): boolean;
+    verifyLaunchDigest(): boolean;
+  } {
+  const { verify, digest, ...inputs } = readOmlxOwnerLaunchInputs(
+    launch,
+    modelRel,
+    reclaimCheckpointCache,
+  );
+  const auth = prepareOmlxNativeAuth(inputs.base, env);
+  const launchDigest = digest();
+  return {
+    ...inputs,
+    ...auth,
+    launchDigest,
+    verifyLaunchInputs: () => auth.verify() && verify(),
+    verifyLaunchDigest: () =>
+      launchDigest !== undefined && auth.verify() && digest() === launchDigest,
   };
 }

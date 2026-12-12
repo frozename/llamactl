@@ -110,6 +110,7 @@ async function setupRoot(root: string, arms: ArmTemplates): Promise<TestRoot> {
     `#!/bin/bash\nexec -a osmos-api "${process.execPath}" "${fakeOsmsApi}" "$@"\n`,
     { mode: 0o755 },
   );
+  writeFileSync(join(binDir, "osmos-serve"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 
   for (const template of [arms.a, arms.b]) {
     for (const hosted of template.manifest.spec.hostedModels) {

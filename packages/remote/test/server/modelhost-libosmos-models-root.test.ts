@@ -98,6 +98,7 @@ beforeAll(async () => {
   binDir = join(tmp, "bin");
   mkdirSync(binDir, { recursive: true });
   writeFileSync(join(binDir, "osmos-api"), "", { mode: 0o755 });
+  writeFileSync(join(binDir, "osmos-serve"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   writeFileSync(join(binDir, "llama-server"), "", { mode: 0o755 });
   libosmosPort = await freePort();
   llamacppPort = await freePort();

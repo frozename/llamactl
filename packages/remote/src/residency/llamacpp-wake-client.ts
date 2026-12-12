@@ -9,8 +9,13 @@ import { resolveEnv } from "@llamactl/core/env";
 import { getResidencyLeaseRegistry } from "@llamactl/core/residency/leases";
 import { hasManagedRuntimeMarker } from "@llamactl/core/residency/managed-runtime";
 
+import { readBoundedJson } from "../workload/bounded-json.js";
 import { applyAuth, buildBaseUrl, classifyFetchError } from "./engine-client.js";
-import { type LlamacppWakeOutcome, wakeLlamacppMember } from "./llamacpp-sleep-client.js";
+import {
+  LLAMACPP_CONTROL_MAX_BODY_BYTES,
+  type LlamacppWakeOutcome,
+  wakeLlamacppMember,
+} from "./llamacpp-sleep-client.js";
 
 // ── Public types ──────────────────────────────────────────────────────────
 
@@ -389,24 +394,45 @@ async function probeReadiness(
   ctx: WakeDriverContext,
   external: AbortSignal | undefined,
 ): Promise<WakeStartOutcome> {
-  const deadline = AbortSignal.timeout(ctx.readinessTimeoutMs);
+  const { signal: deadline, clear } = readinessDeadline(ctx.readinessTimeoutMs);
   const signal = external === undefined ? deadline : AbortSignal.any([external, deadline]);
-  for (;;) {
-    if (external?.aborted) {
-      return "cancelled";
+  try {
+    for (;;) {
+      if (external?.aborted) {
+        return "cancelled";
+      }
+      if (deadline.aborted) {
+        return "readiness-failed";
+      }
+      const step = await readinessStep(ctx, signal, external, deadline);
+      if (step === "ready") {
+        return "ready";
+      }
+      if (step !== "retry") {
+        return step;
+      }
+      await abortableDelay(ctx.readinessPollMs, external, deadline);
     }
-    if (deadline.aborted) {
-      return "readiness-failed";
-    }
-    const step = await readinessStep(ctx, signal, external, deadline);
-    if (step === "ready") {
-      return "ready";
-    }
-    if (step !== "retry") {
-      return step;
-    }
-    await abortableDelay(ctx.readinessPollMs, external, deadline);
+  } finally {
+    clear();
   }
+}
+
+/**
+ * The readiness deadline owns its timer instead of using
+ * AbortSignal.timeout: under Bun 1.3.14 removing the last abort listener
+ * from a timeout signal cancels its timer, and the poll sleep adds and
+ * removes one on every iteration, so the deadline would never fire.
+ */
+function readinessDeadline(ms: number): { signal: AbortSignal; clear: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException("The readiness deadline elapsed.", "TimeoutError"));
+  }, ms);
+  const clear = (): void => {
+    clearTimeout(timer);
+  };
+  return { signal: controller.signal, clear };
 }
 
 async function readinessStep(
@@ -439,8 +465,12 @@ async function probeOnce(ctx: WakeDriverContext, signal: AbortSignal): Promise<b
     }
     return false;
   }
-  const body: unknown = await response.json();
-  return isAwakeProps(body) && (ctx.managed === undefined || ctx.managed.qualifiedReady(body));
+  const read = await readBoundedJson(response, LLAMACPP_CONTROL_MAX_BODY_BYTES);
+  if (!read.ok) return false;
+  return (
+    isAwakeProps(read.value) &&
+    (ctx.managed === undefined || ctx.managed.qualifiedReady(read.value))
+  );
 }
 
 function isAwakeProps(body: unknown): boolean {
@@ -524,23 +554,24 @@ async function readSlotRestoreBody(
   external: AbortSignal | undefined,
   signal: AbortSignal,
 ): Promise<SlotRestoreResult | "cancelled"> {
-  let body: unknown;
+  const readFailure = (): SlotRestoreResult | "cancelled" =>
+    external?.aborted
+      ? "cancelled"
+      : signal.aborted
+        ? { ok: false, failure: { ok: false, reason: "SlotRestoreTimedOut" } }
+        : { ok: false, failure: { ok: false, reason: "SlotRestoreInvalidResponse" } };
   try {
-    body = await response.json();
+    const read = await readBoundedJson(response, LLAMACPP_CONTROL_MAX_BODY_BYTES);
+    // An over-cap or unparseable body is as unusable as a thrown read.
+    if (!read.ok) return readFailure();
+    const nRestored = readFiniteNRestored(read.value);
+    if (nRestored === null) {
+      return { ok: false, failure: { ok: false, reason: "SlotRestoreInvalidResponse" } };
+    }
+    return { ok: true, tokensRestored: nRestored };
   } catch {
-    if (external?.aborted) {
-      return "cancelled";
-    }
-    if (signal.aborted) {
-      return { ok: false, failure: { ok: false, reason: "SlotRestoreTimedOut" } };
-    }
-    return { ok: false, failure: { ok: false, reason: "SlotRestoreInvalidResponse" } };
+    return readFailure();
   }
-  const nRestored = readFiniteNRestored(body);
-  if (nRestored === null) {
-    return { ok: false, failure: { ok: false, reason: "SlotRestoreInvalidResponse" } };
-  }
-  return { ok: true, tokensRestored: nRestored };
 }
 
 function readFiniteNRestored(body: unknown): number | null {

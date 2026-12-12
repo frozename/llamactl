@@ -16,6 +16,13 @@
  * failures (ENOENT on socket path, ECONNREFUSED) map to
  * `'backend-unreachable'`.
  *
+ * Response reads are bounded (#367): JSON bodies cap at
+ * `DOCKER_MAX_RESPONSE_BYTES`, error bodies at
+ * `DOCKER_MAX_ERROR_BYTES`, and any single NDJSON line at
+ * `DOCKER_MAX_NDJSON_LINE_BYTES`. A local unix socket is trusted for
+ * correctness, not for memory safety — a confused daemon or proxy must
+ * not be able to grow the control plane without bound.
+ *
  * All endpoints in this module cite their swagger operationId. The
  * authoritative source is `moby/moby/api/swagger.yaml` at basePath
  * `/v1.54`.
@@ -35,6 +42,23 @@ export const DOCKER_API_VERSION = "v1.54";
  * Docker-compatible.
  */
 export const DEFAULT_SOCKET_PATH = "/var/run/docker.sock";
+
+/**
+ * Maximum successful Docker API response body buffered by the control
+ * plane. Part of #367.
+ */
+export const DOCKER_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Maximum error response body read for operator-facing context. Part of
+ * #367.
+ */
+export const DOCKER_MAX_ERROR_BYTES = 64 * 1024;
+
+/**
+ * Maximum UTF-8 byte length of one NDJSON progress line. Part of #367.
+ */
+export const DOCKER_MAX_NDJSON_LINE_BYTES = 1024 * 1024;
 
 export interface DockerClientOptions {
   socketPath?: string;
@@ -98,11 +122,64 @@ function wrapTransportError(err: unknown, socketPath: string): RuntimeError {
   return new RuntimeError(code, `docker daemon unreachable (${msg})`, { socketPath, cause: err });
 }
 
+function declaredOverCap(res: Response, maxBytes: number): boolean {
+  const declared = res.headers.get("content-length");
+  if (declared === null) return false;
+  const bytes = Number(declared);
+  return Number.isFinite(bytes) && bytes > maxBytes;
+}
+
+type CappedText = { kind: "ok"; text: string } | { kind: "too-large" };
+
+/**
+ * Read a response body without buffering more than `maxBytes` (#367).
+ * Non-truncating callers treat an over-cap body as unusable; truncating
+ * callers receive the byte prefix and the remainder is cancelled.
+ */
+async function readCappedText(
+  res: Response,
+  maxBytes: number,
+  truncate: boolean,
+): Promise<CappedText> {
+  if (res.body === null) return { kind: "ok", text: "" };
+
+  if (!truncate && declaredOverCap(res, maxBytes)) {
+    await res.body.cancel().catch(() => undefined);
+    return { kind: "too-large" };
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let seen = 0;
+  let text = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!truncate && seen + value.byteLength > maxBytes) {
+        return { kind: "too-large" };
+      }
+      const room = Math.max(0, maxBytes - seen);
+      if (truncate && value.byteLength > room) {
+        text += decoder.decode(value.subarray(0, room));
+        return { kind: "ok", text };
+      }
+      text += decoder.decode(value, { stream: true });
+      seen += value.byteLength;
+    }
+    text += decoder.decode();
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  return { kind: "ok", text };
+}
+
 /**
  * Read a JSON body from a Docker response. On non-2xx, surface the
  * `{ message }` field as a `RuntimeError` with the caller-supplied
  * code. Swagger: every error response uses schema `ErrorResponse`
- * with a single `message` string.
+ * with a single `message` string. Successful bodies are capped at
+ * `DOCKER_MAX_RESPONSE_BYTES` (#367).
  */
 export async function parseJsonOrThrow<T>(
   res: Response,
@@ -111,7 +188,14 @@ export async function parseJsonOrThrow<T>(
 ): Promise<T> {
   if (res.ok) {
     // Some endpoints (204, 304) return empty bodies. Defensive parse.
-    const text = await res.text();
+    const capped = await readCappedText(res, DOCKER_MAX_RESPONSE_BYTES, false);
+    if (capped.kind === "too-large") {
+      throw new RuntimeError(
+        "create-failed",
+        `docker response exceeds ${String(DOCKER_MAX_RESPONSE_BYTES)} bytes (${context})`,
+      );
+    }
+    const text = capped.text;
     if (text.length === 0) return undefined as unknown as T;
     try {
       return JSON.parse(text) as T;
@@ -127,7 +211,10 @@ export async function failWith(
   res: Response,
   context: string,
 ): Promise<RuntimeError> {
-  const body = await res.text().catch(() => "");
+  const capped = await readCappedText(res, DOCKER_MAX_ERROR_BYTES, true).catch(
+    (): CappedText => ({ kind: "ok", text: "" }),
+  );
+  const body = capped.kind === "ok" ? capped.text : "";
   let message = body;
   try {
     const parsed = JSON.parse(body) as { message?: string };
@@ -147,6 +234,12 @@ export async function failWith(
  * JSON object per line. Any line carrying `{ error: string }`
  * short-circuits with a `RuntimeError`.
  *
+ * One line may not exceed `DOCKER_MAX_NDJSON_LINE_BYTES` UTF-8 bytes;
+ * crossing the cap or encountering an error line cancels the remaining
+ * stream (#367). `keepLines: false` still validates and parses every
+ * line but drops successful progress objects so long pulls do not
+ * accumulate an array the caller never uses.
+ *
  * Swagger: `POST /images/create` response schema is
  * `ProgressDetail | ImagePullError`, NDJSON framed, content-type
  * `application/json`.
@@ -155,23 +248,71 @@ export async function drainNdjson(
   res: Response,
   errorCode: "image-pull-failed" | "create-failed",
   context: string,
+  opts: { keepLines?: boolean } = {},
 ): Promise<Record<string, unknown>[]> {
   if (!res.ok) {
     throw await failWith(errorCode, res, context);
   }
   if (!res.body) return [];
+  const keepLines = opts.keepLines ?? true;
   const lines: Record<string, unknown>[] = [];
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    buf = drainCompleteLines(buf, lines, errorCode, context);
+  let pendingLineBytes = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      pendingLineBytes = accountNdjsonLineBytes(value, pendingLineBytes, errorCode, context);
+      buf += decoder.decode(value, { stream: true });
+      buf = drainCompleteLines(buf, lines, errorCode, context, keepLines);
+    }
+    collectTrailingLine(buf, lines, errorCode, context, keepLines);
+    return lines;
+  } finally {
+    await reader.cancel().catch(() => undefined);
   }
-  collectTrailingLine(buf, lines, errorCode, context);
-  return lines;
+}
+
+/**
+ * Count newline-delimited bytes directly on the wire representation.
+ * ASCII newline cannot occur inside a multibyte UTF-8 sequence, so this
+ * stays accurate even when a character straddles two chunks.
+ */
+function accountNdjsonLineBytes(
+  chunk: Uint8Array,
+  pendingLineBytes: number,
+  errorCode: "image-pull-failed" | "create-failed",
+  context: string,
+): number {
+  let pending = pendingLineBytes;
+  let start = 0;
+  for (;;) {
+    const newline = chunk.indexOf(0x0a, start);
+    if (newline === -1) break;
+    pending += newline - start;
+    if (pending > DOCKER_MAX_NDJSON_LINE_BYTES) {
+      throw ndjsonLineTooLarge(errorCode, context);
+    }
+    pending = 0;
+    start = newline + 1;
+  }
+  pending += chunk.byteLength - start;
+  if (pending > DOCKER_MAX_NDJSON_LINE_BYTES) {
+    throw ndjsonLineTooLarge(errorCode, context);
+  }
+  return pending;
+}
+
+function ndjsonLineTooLarge(
+  errorCode: "image-pull-failed" | "create-failed",
+  context: string,
+): RuntimeError {
+  return new RuntimeError(
+    errorCode,
+    `${context}: NDJSON line exceeds ${String(DOCKER_MAX_NDJSON_LINE_BYTES)} bytes`,
+  );
 }
 
 function parseNdjsonLine(line: string): Record<string, unknown> | null {
@@ -184,15 +325,17 @@ function parseNdjsonLine(line: string): Record<string, unknown> | null {
 
 /**
  * Consume every complete (newline-terminated) NDJSON line in `buf`,
- * appending decoded objects to `lines`. Any line carrying
- * `{ error: string }` short-circuits with a `RuntimeError`. Returns
- * the unconsumed tail (a partial line awaiting more bytes).
+ * appending decoded objects to `lines` when `keepLines` is true. Any
+ * line carrying `{ error: string }` short-circuits with a
+ * `RuntimeError`. Returns the unconsumed tail (a partial line awaiting
+ * more bytes).
  */
 function drainCompleteLines(
   buf: string,
   lines: Record<string, unknown>[],
   errorCode: "image-pull-failed" | "create-failed",
   context: string,
+  keepLines: boolean,
 ): string {
   let rest = buf;
   let newline = rest.indexOf("\n");
@@ -206,7 +349,7 @@ function drainCompleteLines(
     if (typeof parsed["error"] === "string") {
       throw new RuntimeError(errorCode, `${context}: ${parsed["error"]}`);
     }
-    lines.push(parsed);
+    if (keepLines) lines.push(parsed);
   }
   return rest;
 }
@@ -223,6 +366,7 @@ function collectTrailingLine(
   lines: Record<string, unknown>[],
   errorCode: "image-pull-failed" | "create-failed",
   context: string,
+  keepLines: boolean,
 ): void {
   const trailing = buf.trim();
   if (trailing.length === 0) return;
@@ -231,5 +375,5 @@ function collectTrailingLine(
   if (typeof parsed["error"] === "string") {
     throw new RuntimeError(errorCode, `${context}: ${parsed["error"]}`);
   }
-  lines.push(parsed);
+  if (keepLines) lines.push(parsed);
 }

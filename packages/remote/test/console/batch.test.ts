@@ -137,6 +137,13 @@ describe("console allowlist", () => {
     expect(denied.status).toBe(400);
     expect(spy.calls).toEqual([]);
 
+    const captureDenied = await fetch(
+      trpcUrl(h, "residencyStatus", { input: { node: "local", includeGenerations: true } }),
+      { headers: apiHeaders(h) },
+    );
+    expect(captureDenied.status).toBe(400);
+    expect(spy.calls).toEqual([]);
+
     const allowed = await fetch(trpcUrl(h, "residencyStatus", { input: { node: "local" } }), {
       headers: apiHeaders(h),
     });

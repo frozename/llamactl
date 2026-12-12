@@ -9,6 +9,8 @@ import { PEER_FETCH_MAX_BODY_BYTES } from "@llamactl/fleet-supervisor/peer-fetch
 import { describe, expect, test } from "bun:test";
 import { join, resolve } from "node:path";
 
+import * as ragFilesystemFetcher from "../../src/rag/pipeline/fetchers/filesystem.js";
+import * as ragHttpFetcher from "../../src/rag/pipeline/fetchers/http.js";
 import { existsSync, readFileSync } from "../../src/safe-fs.js";
 import {
   SESSIONS_INGEST_MAX_QUEUED_BYTES,
@@ -17,6 +19,7 @@ import {
 import * as chatAdmission from "../../src/server/chat-admission.js";
 import { registry } from "../../src/server/metrics.js";
 import { PEER_SNAPSHOT_MAX_BODY_BYTES } from "../../src/server/peer-snapshot-poller.js";
+import * as ragChatEndpoint from "../../src/server/rag-chat-endpoint.js";
 import { REGISTER_MAX_BODY_BYTES } from "../../src/server/register.js";
 import { TUNNEL_RELAY_MAX_BODY_BYTES } from "../../src/server/tunnel-relay.js";
 
@@ -262,7 +265,52 @@ describe("docs/agent-runtime-memory.md (#367)", () => {
             ? chatAdmission.CHAT_MAX_QUEUED_BYTES
             : undefined,
       },
+      {
+        name: "RAG_CHAT_MAX_BODY_BYTES",
+        expected: 32 * 1024 * 1024,
+        label: "32 MiB",
+        file: "packages/remote/src/server/rag-chat-endpoint.ts",
+        imported:
+          "RAG_CHAT_MAX_BODY_BYTES" in ragChatEndpoint
+            ? ragChatEndpoint.RAG_CHAT_MAX_BODY_BYTES
+            : undefined,
+      },
+      {
+        name: "RAG_FILE_MAX_BYTES",
+        expected: 8 * 1024 * 1024,
+        label: "8 MiB",
+        file: "packages/remote/src/rag/pipeline/fetchers/filesystem.ts",
+        imported:
+          "RAG_FILE_MAX_BYTES" in ragFilesystemFetcher
+            ? ragFilesystemFetcher.RAG_FILE_MAX_BYTES
+            : undefined,
+      },
+      {
+        name: "RAG_HTTP_PAGE_MAX_BODY_BYTES",
+        expected: 8 * 1024 * 1024,
+        label: "8 MiB",
+        file: "packages/remote/src/rag/pipeline/fetchers/http.ts",
+        imported:
+          "RAG_HTTP_PAGE_MAX_BODY_BYTES" in ragHttpFetcher
+            ? ragHttpFetcher.RAG_HTTP_PAGE_MAX_BODY_BYTES
+            : undefined,
+      },
+      {
+        name: "RAG_HTTP_ROBOTS_MAX_BODY_BYTES",
+        expected: 512 * 1024,
+        label: "512 KiB",
+        file: "packages/remote/src/rag/pipeline/fetchers/http.ts",
+        imported:
+          "RAG_HTTP_ROBOTS_MAX_BODY_BYTES" in ragHttpFetcher
+            ? ragHttpFetcher.RAG_HTTP_ROBOTS_MAX_BODY_BYTES
+            : undefined,
+      },
     ];
+
+    expect(doc).toContain("robots.txt is parsed from its first 512 KiB only");
+    expect(doc).toContain(
+      "a filesystem or git source file larger than 8 MiB is skipped with a warning before it is read",
+    );
 
     for (const row of rows) {
       expect(doc).toContain(`| \`${row.name}\` | ${row.label} | \`${row.file}\` |`);

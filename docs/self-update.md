@@ -46,6 +46,33 @@ Runs `git fetch` and changes nothing else. It reports:
 `--json` prints the same as one JSON object on stdout; progress lines go to
 stderr.
 
+### Native oMLX owner restart preflight
+
+`llamactl update` reports resident native oMLX workloads that require the
+owner's private transport. It refuses to restart the owner while those
+workloads remain resident, and checks again immediately before restart.
+The scan uses the runtime resolved from the agent unit's declared environment.
+When a wrapper sets its own runtime directory, expose that same setting in
+the unit environment or verify the wrapper's actual runtime before using
+the updater.
+
+Before restarting a managed owner, use `llamactl residency status --node
+<owner> --json` and the owner's workload configuration to identify resident
+native oMLX ModelHosts. A running host can still require its private owner
+transport after its desired manifest changes. The existing runtime record
+marks that requirement as `requiresOwnerTransport`.
+
+A detached native oMLX engine can keep its PID through an owner restart.
+Both owner versions must support reattachment, and the incumbent must have a
+valid launch receipt and pass the
+[native oMLX checks](dynamic-residency.md#model-artifact-and-cache-identity).
+The updater still refuses these restarts because its preflight cannot verify
+that the target or rollback build will recover this binding. For a host
+launched without a receipt, plan a verified managed relaunch in a drained
+window. Check that its exact alias is present in the owner's authenticated
+serving catalog before resuming traffic. See
+[reattachment tracking](https://github.com/frozename/llamactl/issues/1217).
+
 ## `--apply`
 
 `--apply` refuses, and changes nothing, when:
@@ -223,8 +250,12 @@ environment turns this off, so engines are direct spawns inside the agent
 cgroup again. With scopes on, an engine whose scope cannot be set up (an
 environment conflict or a failed systemd check) falls back to a direct spawn
 inside the agent cgroup. `LLAMACTL_ENGINE_SCOPE=require` refuses an engine
-start that cannot get a scope instead of falling back to a direct spawn. With
-scopes on, the agent unit can run `KillMode=mixed`: the same check applies
+start that cannot get a scope instead of falling back to a direct spawn. Any
+other value is treated as on, and the agent prints a startup warning that
+quotes it; an empty value, `on`, `off` and `require` give no warning, and
+the value is not trimmed or case-folded, so `OFF` or `required` is treated
+as on. With scopes on, the agent unit can run `KillMode=mixed`: the same
+check applies
 (the updater refuses while the cgroup holds any process besides the main one,
 such as an engine that fell back to a direct spawn, with the same pid-file
 fallback), and a unit whose cgroup holds only its main process is stopped and
@@ -239,6 +270,27 @@ for a loaded unit and refuses when their `Environment=` and `EnvironmentFile=`
 settings, applied in drop-in order, leave `LLAMACTL_ENGINE_SCOPE=off`, or when
 a drop-in that systemd lists cannot be read. `--dry-run` skips the drop-in and
 cgroup checks.
+Every user unit also inherits the systemd user manager environment
+(`systemctl --user set-environment`), so a live `--kill-mode=mixed` install
+reads `systemctl --user show-environment` before it copies the binary or
+probes the cgroup, and starts from its `LLAMACTL_ENGINE_SCOPE`. `--env`,
+`--env-file` and the drop-ins' `Environment=` and `EnvironmentFile=` settings
+override that value, and an empty drop-in `Environment=` falls back to it. The
+install refuses when the manager environment leaves `LLAMACTL_ENGINE_SCOPE=off`,
+and the refusal names the manager environment and
+`systemctl --user unset-environment LLAMACTL_ENGINE_SCOPE` as the fix; it
+refuses when `systemctl --user show-environment` fails, recommending
+`--kill-mode=process`. `--dry-run` skips this read too. In drop-in
+`EnvironmentFile=` paths it expands `%h`, `%u`, `%U`, `%t`, `%i`/`%I` and `%%`,
+and refuses a path with any other specifier or one it cannot resolve, such as
+`%t` without `XDG_RUNTIME_DIR`.
+When those checks pass, a `--kill-mode=mixed` install warns, without refusing,
+unless the `LLAMACTL_ENGINE_SCOPE` value they resolve is exactly `require`:
+with scopes merely on, an engine whose scope cannot be set up still falls back
+to a direct spawn inside the agent cgroup, where the unit's next stop,
+restart or crash kills it. Pass `--env=LLAMACTL_ENGINE_SCOPE=require` to
+refuse such a launch instead. Under `--dry-run` the warning considers only
+`--env` and `--env-file`.
 It checks the cgroup again right before it writes the unit, and
 refuses when a unit that was loaded at the first check can no longer be read
 from systemd. On hosts set up with the install script, use
@@ -248,7 +300,42 @@ and checks it again on Linux right before it writes the unit file. Like
 `agent install-systemd`, the script also reads the drop-ins systemd lists for
 a loaded unit before the download, and refuses when their `Environment=`
 settings, applied in drop-in order, leave `LLAMACTL_ENGINE_SCOPE=off`, or when
-a listed drop-in cannot be read; it does not read `EnvironmentFile=` settings.
+a listed drop-in cannot be read. It also reads the files those drop-ins name in
+`EnvironmentFile=` settings, after every `Environment=` setting, and refuses
+when one of them leaves `LLAMACTL_ENGINE_SCOPE=off`; it skips a file it cannot
+read, like `agent install-systemd`.
+Before it reads one, it expands `%h`, `%u`, `%U`, `%t` and `%%` in the
+path, with `%i` and `%I` expanding to nothing since the agent unit is not a
+template, and refuses a path with any other specifier or one it cannot
+resolve, such as `%t` without `XDG_RUNTIME_DIR`. The script joins drop-in
+lines continued with a trailing backslash before it reads them, as systemd
+does. When `systemctl --user show` can read the unit, including on a fresh
+install, the first check also reads `systemctl --user show-environment` and
+refuses when the systemd user manager environment sets
+`LLAMACTL_ENGINE_SCOPE=off` (the last value wins) and no drop-in
+`Environment=` or `EnvironmentFile=` setting assigns it; the refusal names
+`systemctl --user unset-environment LLAMACTL_ENGINE_SCOPE` as the fix. An
+empty drop-in `Environment=` falls back to the manager value, and the script
+refuses when `systemctl --user show-environment` fails. Unlike
+`agent install-systemd`, it skips this read when `systemctl --user show`
+fails for the unit, and the re-check right before the unit write does not
+repeat it.
+Once the first check's refusals pass, the script warns on stderr, without
+refusing, unless the `LLAMACTL_ENGINE_SCOPE` value it resolves is exactly
+`require`: with scopes merely on, an engine whose scope cannot be set up
+still falls back to a direct spawn inside the agent cgroup, where the unit's
+next stop, restart or crash kills it. It resolves that value in systemd's
+order: a drop-in's `EnvironmentFile=` file wins over a drop-in
+`Environment=` setting, which wins over the systemd user manager environment,
+and the warning names where the value came from, or says it is unset. It reads
+drop-ins only for a unit systemd has already loaded, so on a fresh node it
+warns even when a drop-in already sets
+`Environment=LLAMACTL_ENGINE_SCOPE=require`. To clear it, set
+`LLAMACTL_ENGINE_SCOPE=require`, for example with
+`Environment=LLAMACTL_ENGINE_SCOPE=require` in a
+`llamactl-agent.service` drop-in. The warning is skipped when `systemctl
+--user show` fails for the unit, and the re-check right before the unit write
+does not repeat it.
 A refusal at that second check leaves the node registered and the existing
 unit with its current KillMode. The second check fails closed: when a unit
 that was loaded at the first check can no longer be read from systemd, or
@@ -256,6 +343,120 @@ that was loaded at the first check can no longer be read from systemd, or
 `KillMode=mixed` unit.
 `llamactl deploy-node <name> --kill-mode=mixed` mints the bootstrap token and
 prints that install one-liner with `&killMode=mixed` added.
+
+`--check` and `--apply` warn, without refusing, when the agent unit has
+`KillMode=mixed` or `KillMode=control-group` and its environment
+(`Environment=` and `EnvironmentFile=` settings, drop-ins included) sets
+`LLAMACTL_ENGINE_SCOPE=off`: engines the agent launches after the restart are
+direct spawns inside its cgroup, so its next stop or restart would kill them,
+and `llamactl update` refuses at that point. The warning covers every run that
+reads the agent unit, including `--agent-only`. It matches only exactly `off`
+(no trimming or case folding, like the agent itself), and the controller unit's
+`LLAMACTL_ENGINE_SCOPE` is ignored. To clear it, drop
+`LLAMACTL_ENGINE_SCOPE=off` from the unit, drop-in or environment file, or set
+`KillMode=process` on the agent unit.
+
+When the agent unit sets no `LLAMACTL_ENGINE_SCOPE` itself, `--check` and
+`--apply` read `systemctl --user show-environment` and give the same warning
+when the systemd user manager environment sets `LLAMACTL_ENGINE_SCOPE=off`,
+which the unit inherits; the last value wins, and only exactly `off` counts. A
+value set in the unit, either way, wins over the manager's and skips the read,
+and when the manager environment cannot be read the warning is skipped (the
+cgroup check still refuses at stop time). To clear it, run
+`systemctl --user unset-environment LLAMACTL_ENGINE_SCOPE`, set
+`LLAMACTL_ENGINE_SCOPE` in the unit, or set `KillMode=process` on the agent
+unit.
+
+`--check` and `--apply` also warn, without refusing, when the controller unit
+has `KillMode=mixed` or `KillMode=control-group`, even when its cgroup holds
+only its main process and the update goes ahead: the controller never launches
+model hosts in their own systemd scopes, so every host it starts after the
+restart lives in its cgroup, its next stop or restart would kill them, and
+`llamactl update` refuses at that point. This warning does not depend on the
+controller's environment. `--agent-only` drops the controller unit, so it never
+gives this warning. To clear it, set `KillMode=process` on the controller unit.
+
+`llamactl controller handover --to=<central> --node=<name>` applies the same
+controller rule before it stops the local controller. When a local controller
+holds the workloads lock, the hand-over describes its unit before it queries
+the central or writes any label, `--dry-run` included, and refuses when the
+unit has `KillMode=mixed` or `KillMode=control-group` and its `cgroup.procs`
+lists any process besides its main one, or when that cgroup cannot be read:
+unlike `llamactl update`, it has no pid-file fallback. `LLAMACTL_ENGINE_SCOPE`
+does not change this, since the controller never launches model hosts in their
+own systemd scopes. It also refuses a loaded systemd unit for which systemd
+reports no KillMode, and a controller whose unit is not loaded. Each of these
+refusals exits 1 with nothing labelled and the local controller still running;
+the fix is to set `KillMode=process` on the controller unit. The hand-over
+checks the unit again right before `systemctl --user stop`; a refusal there
+exits 1 and leaves the hosts labelled `llamactl.io/managed-by=<central>`, and
+the still-running local controller skips them. A unit that passes is stopped,
+then disabled with `systemctl --user disable`, and the hand-over waits for the
+controller lock to clear. launchd jobs carry no KillMode, so on macOS the job
+is booted out and disabled without this check.
+
+`llamactl doctor` reports the controller unit's effective KillMode, so it is
+worth running before an update. On Linux its `units` check reads
+`llamactl-controller.service` and its `.d/*.conf` drop-ins (in file name
+order) from `$XDG_CONFIG_HOME/systemd/user`, or `~/.config/systemd/user`, and
+merges the `[Service]` `KillMode=` settings the way systemd does: the last
+assignment wins, an empty one resets it, and an unknown value is ignored. It
+warns on `KillMode=mixed` or `KillMode=control-group`, and when no file sets
+`KillMode`, since systemd's default `control-group` kills every model host the
+controller started when the unit stops or restarts; `process` and `none` pass.
+The fix it prints adds a `killmode.conf` drop-in with `KillMode=process` in
+`[Service]`, then `systemctl --user daemon-reload` before the next stop or
+restart, since restarting the unit first would kill the hosts. The probe reads
+only that directory: drop-ins under `/etc/systemd/user`, `user.control` and
+`/run` are not read. The probe joins backslash line continuations the way
+systemd does: a line ending in an odd number of backslashes continues on the
+next, and comment lines inside a continuation are dropped. This applies to
+the agent check as well. It
+reports nothing on non-Linux hosts, with `--skip=units`, or when neither the
+unit file nor a drop-in is installed there.
+
+The same `units` check reads `llamactl-agent.service` and its `.d/*.conf`
+drop-ins from that directory and warns when the agent unit's KillMode kills
+its cgroup while its environment sets `LLAMACTL_ENGINE_SCOPE=off`: engines
+the agent launches are then direct spawns inside its cgroup, so stopping or
+restarting it kills them. It warns on `KillMode=mixed`,
+`KillMode=control-group` and when no file sets `KillMode`; `KillMode=process`
+and `KillMode=none` stay quiet whatever the scope. It merges the
+`Environment=` settings in the same file order (an empty `Environment=`
+resets them), then reads the files that `EnvironmentFile=` settings name (a
+leading `-` marks an optional file, and an empty `EnvironmentFile=` clears
+the list), and a value from those files overrides `Environment=`. A file it
+cannot read is skipped. `EnvironmentFile=` paths have `%h`, `%u`, `%U`, `%t`,
+`%i`/`%I` and `%%` expanded, and a path with any other specifier, or one it
+cannot resolve, is skipped the same way. When the unit, its drop-ins and its
+environment files leave `LLAMACTL_ENGINE_SCOPE` unset, the check reads
+`systemctl --user show-environment` and uses the systemd user manager
+environment's value, which the unit inherits (the last line wins); when that
+read fails, it stays quiet. Only exactly `off` counts, as in `llamactl update`.
+The warning names the file that set each value, and its fix is to remove
+`LLAMACTL_ENGINE_SCOPE=off` or add the same `killmode.conf` drop-in with
+`KillMode=process`. For a value from the manager environment, the warning
+names the `systemd user manager environment` instead, and the fix is
+`systemctl --user unset-environment LLAMACTL_ENGINE_SCOPE` or setting
+`LLAMACTL_ENGINE_SCOPE` in the unit, alongside the same `killmode.conf`
+drop-in. Like any doctor warning, it makes `llamactl doctor`
+exit 1.
+The same `units` check also reads the live agent unit with `systemctl --user show`
+(`LoadState`, `KillMode`, `MainPID`, `ControlGroup`) and that unit's `cgroup.procs`,
+and warns when that live KillMode kills its cgroup and `cgroup.procs` lists any
+process besides the unit's main one: stopping or restarting the agent kills those
+processes, and `llamactl update` refuses until they are gone. It applies the same
+rule as `llamactl update`: any KillMode other than `process` or `none` counts as
+killing, and with no main pid every listed process counts. It stays quiet when
+`systemctl --user show` fails, the unit is not loaded, its `ControlGroup` is empty,
+systemd reports no KillMode, or `cgroup.procs` cannot be read, and like the file
+checks it runs only on Linux and only when the agent unit file or a drop-in is
+installed in that directory. Its fix is to stop those workloads and start them again
+so each engine relaunches in its own systemd scope (an unchanged re-apply adopts the
+running engine and does not move it; check `LLAMACTL_ENGINE_SCOPE` and the user bus
+first), or to add the same `killmode.conf` drop-in with `KillMode=process`. The
+process list is a point-in-time read, so re-run `llamactl doctor` to confirm before
+acting. Like the other doctor warnings, it makes `llamactl doctor` exit 1.
 
 **launchd (macOS)**: default labels `com.llamactl.controller` and
 `com.llamactl.agent` in `gui/<uid>`. The controller is stopped with

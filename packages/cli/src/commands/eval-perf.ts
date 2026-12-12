@@ -32,12 +32,14 @@ import { Database } from "bun:sqlite";
 
 import type { EvalPerfLaunchDeps } from "./eval-perf-launch.js";
 
+import { existsSync } from "../safe-fs.js";
 import { defaultPerfDbPath, HF_COMMIT_RE, servedModelIds } from "./bench-schedule.js";
 import {
   createLaunchLoadHooks,
   defaultLaunchDeps,
   LAUNCH_IO_REASON,
   LAUNCH_SLOTS_REASON,
+  launchModelSourceEnvRefusal,
   launchRefusal,
   preflightLaunch,
   validateLaunch,
@@ -240,6 +242,25 @@ function resolveSuite(id: string): { preset: PerfSuitePreset } | { error: string
   }
 }
 
+/** #521: without --launch, a llamacpp or gufo --flags list declares the serving engine's context size the way matrix provenance reads ModelSpec flags (lastCtxSize). */
+function flagsCtx(
+  launch: boolean,
+  engine: string,
+  ctx: number | null,
+  flags: readonly string[] | null,
+): { ctx: number | null } | { error: string } {
+  if (launch || flags === null || (engine !== "llamacpp" && engine !== "gufo")) return { ctx };
+  const declared = lastCtxSize(flags);
+  if (declared === null) return { ctx };
+  if (ctx === null) return { ctx: declared };
+  if (ctx !== declared) {
+    return {
+      error: `--ctx ${String(ctx)} disagrees with the context size ${String(declared)} that --flags declares (--ctx-size/-c); pass one context size`,
+    };
+  }
+  return { ctx };
+}
+
 function resolveRunInput(values: Record<string, string>, launch = false): ResolveResult {
   const url = values["--url"];
   const model = values["--model"];
@@ -263,6 +284,9 @@ function resolveRunInput(values: Record<string, string>, launch = false): Resolv
       error: `--pid needs a loopback --url (got ${location.hostname}); host counters are read on this machine`,
     };
   }
+  const flags = splitFlags(values["--flags"]);
+  const declared = flagsCtx(launch, engineRaw, ints.ctx, flags);
+  if ("error" in declared) return { error: declared.error };
   const suite = resolveSuite(values["--suite"] ?? "perf-quick");
   if ("error" in suite) return { error: suite.error };
   return {
@@ -271,11 +295,11 @@ function resolveRunInput(values: Record<string, string>, launch = false): Resolv
     engine: engineRaw as EvalEngine,
     preset: suite.preset,
     pid: ints.pid,
-    ctx: ints.ctx,
+    ctx: declared.ctx,
     slots: ints.slots,
     loopback: location.loopback,
     hostname: location.hostname,
-    flags: splitFlags(values["--flags"]),
+    flags,
   };
 }
 
@@ -470,6 +494,9 @@ async function prepareLaunch(
   });
   if ("error" in validation) return { ok: false, error: validation.error };
 
+  const envRefusal = launchModelSourceEnvRefusal();
+  if (envRefusal !== null) return { ok: false, error: envRefusal };
+
   const refusal = launchRefusal(input.model, validation.spec.gguf_path);
   if (refusal !== null) return { ok: false, error: refusal };
 
@@ -525,6 +552,45 @@ function launchExitStatus(launch: LaunchHooks | null, url: string, runId: string
   return 0;
 }
 
+type ServedModelsRead = { payload: unknown } | { error: string };
+
+async function readServedModels(client: PerfEngineClientLike): Promise<ServedModelsRead> {
+  try {
+    return { payload: await client.listModels() };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+// #521: a run id + model pair that is already stored must not be measured
+// again into the same rows, so the guard refuses before provenance is
+// collected and before the suite (or a --launch boot) runs. It reads through a
+// read-only handle, which is why it queries sqlite_master and perf_runs
+// directly: listPerfRuns and ensureMatrixSchema both write the schema, and a
+// read-only handle refuses that write.
+function existingRunRefusal(dbPath: string, runId: string, model: string): string | null {
+  if (!existsSync(dbPath)) return null;
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    const table = db
+      .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'perf_runs'")
+      .get();
+    if (table === null) return null;
+    const hit = db
+      .query("SELECT 1 FROM perf_runs WHERE run_id = ? AND model_name = ? LIMIT 1")
+      .get(runId, model);
+    if (hit === null) return null;
+    return `run '${runId}' already has perf rows for model '${model}' in ${dbPath}; pass a new --run-id`;
+  } finally {
+    db.close();
+  }
+}
+
+async function resolveSlotsForRun(input: RunInput, launch: boolean): Promise<SlotResolution> {
+  if (launch) return resolveLaunchSlots(input);
+  return await resolveSlots(input);
+}
+
 export async function runEvalPerf(argv: string[]): Promise<number> {
   const parsed = parsePerfArgv(argv);
   if ("error" in parsed) return fail(parsed.error);
@@ -540,12 +606,17 @@ export async function runEvalPerf(argv: string[]): Promise<number> {
     ...(seams.fetchImpl !== undefined ? { fetchImpl: seams.fetchImpl } : {}),
   });
   const runId = values["--run-id"] ?? `perf-${resolved.model}-${new Date().toISOString()}`;
+  const dbPath = values["--db"] ?? defaultPerfDbPath();
 
   const launchContext = await prepareRequestedLaunch(parsed.launch, values, resolved);
   if ("error" in launchContext) return fail(launchContext.error);
 
   if (!parsed.launch) {
-    const served = servedModelIds(await client.listModels());
+    const models = await readServedModels(client);
+    if ("error" in models) {
+      return fail(`could not list the models served at ${resolved.url}: ${models.error}`);
+    }
+    const served = servedModelIds(models.payload);
     if (!served.includes(resolved.model)) {
       return fail(
         `engine at ${resolved.url} is not serving '${resolved.model}' (serving: ${served.join(", ") || "nothing"})`,
@@ -553,11 +624,14 @@ export async function runEvalPerf(argv: string[]): Promise<number> {
     }
   }
 
+  // No launch has booted yet: the launch hooks only run inside the suite, so
+  // this refusal needs no teardown.
+  const reuse = existingRunRefusal(dbPath, runId, resolved.model);
+  if (reuse !== null) return fail(reuse);
+
   const runInput = provenanceRunInput(resolved, launchContext.spec);
   const provenance = await buildProvenance(values, runInput, parsed.launch);
-  const { slots, slotsReason } = parsed.launch
-    ? resolveLaunchSlots(resolved)
-    : await resolveSlots(resolved);
+  const { slots, slotsReason } = await resolveSlotsForRun(resolved, parsed.launch);
   const launchPid = pidForRun(resolved, launchContext.launch);
   const { readers: hostReadersResult, reasons: readerReasons } = hostReaders(
     resolved.url,
@@ -570,7 +644,7 @@ export async function runEvalPerf(argv: string[]): Promise<number> {
     launchContext.launch,
   );
 
-  const db = new Database(values["--db"] ?? defaultPerfDbPath());
+  const db = new Database(dbPath);
   try {
     const runner = seams.runPerfSuite ?? runPerfSuite;
     await runner(
@@ -589,7 +663,7 @@ export async function runEvalPerf(argv: string[]): Promise<number> {
       }),
     );
     process.stdout.write(`run_id: ${runId}\n`);
-    printPerfTable(listPerfRuns(db, { run_id: runId }));
+    printPerfTable(listPerfRuns(db, { run_id: runId, model_name: resolved.model }));
     return launchExitStatus(launchContext.launch, resolved.url, runId);
   } finally {
     await launchContext.launch?.teardown();

@@ -315,9 +315,10 @@ describe("matrix/diff parseArgs", () => {
     expect(filtered).toEqual(unfiltered);
   });
 
-  test("--models as last argument leaves models key absent", () => {
-    const args = parseArgs(["--db", "/tmp/x.db", "--models"]);
-    expect("models" in args).toBe(false);
+  test("--models as last argument throws missing value for --models", () => {
+    expect(() => parseArgs(["--db", "/tmp/x.db", "--models"])).toThrow(
+      "missing value for --models",
+    );
   });
 
   test("--format csv and --format json are accepted", () => {

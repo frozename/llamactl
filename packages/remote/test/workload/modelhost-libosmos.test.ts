@@ -87,12 +87,15 @@ beforeAll(async () => {
     `#!/bin/bash\nexec -a osmos-api "${process.execPath}" "${fakeOsmsApi}" "$@"\n`,
     { mode: 0o755 },
   );
+  writeFileSync(join(binDir, "osmos-serve"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 
   modelsDir = join(tmp, "models");
   mkdirSync(dirname(join(modelsDir, REL)), { recursive: true });
   writeFileSync(join(modelsDir, REL), "");
   mkdirSync(join(modelsDir, "dspark"), { recursive: true });
-  writeFileSync(join(modelsDir, "dspark", "drafter.gguf"), "");
+  mkdirSync(join(modelsDir, "dspark", "drafter.gguf"), { recursive: true });
+  writeFileSync(join(modelsDir, "dspark", "drafter.gguf", "dspark.json"), "");
+  writeFileSync(join(modelsDir, "dspark", "drafter.gguf", "dspark.bin"), "");
 
   const probe = Bun.serve({
     hostname: "127.0.0.1",
