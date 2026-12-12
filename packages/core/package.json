@@ -42,6 +42,7 @@
     "./residency/profile-selection": "./src/residency/profile-selection.ts",
     "./residency/parked-queue-shadow": "./src/residency/parked-queue-shadow.ts",
     "./residency/queue-policy": "./src/residency/queue-policy.ts",
+    "./residency/session-phases": "./src/residency/session-phases.ts",
     "./residency/sessions": "./src/residency/sessions.ts",
     "./residency/types": "./src/residency/types.ts",
     "./resources/components": "./src/resources/components.ts",
