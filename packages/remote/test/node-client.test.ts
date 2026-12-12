@@ -14,6 +14,7 @@ describe("createNodeClient (local sentinel path)", () => {
     const client = createNodeClient(cfg);
     const env = await client.env.query();
     expect(env).toBeDefined();
+    expect(env.LLAMA_CPP_MACHINE_MEMORY_TIER).toBeDefined();
     expect(typeof env.LOCAL_AI_RUNTIME_DIR).toBe("string");
   });
 

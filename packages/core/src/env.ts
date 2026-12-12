@@ -1,20 +1,27 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import type { MachineProfile, Provider, ResolvedEnv } from "./types.js";
+import type { Provider, ResolvedEnv } from "./types.js";
 
-import { resolveProfile } from "./profile.js";
+import {
+  describeMachine,
+  type MachineDescription,
+  type MachineProbe,
+  resolveProfile,
+  tuningProfile,
+  type TuningProfile,
+} from "./profile.js";
 import { existsSync, mkdirSync } from "./safe-fs.js";
 import { MANAGED_DIRS } from "./types.js";
 
-const GEMMA_CTX_BY_PROFILE: Record<MachineProfile, string> = {
+const GEMMA_CTX_BY_PROFILE: Record<TuningProfile, string> = {
   "mac-mini-16g": "16384",
   balanced: "24576",
   "macbook-pro-48g": "32768",
   "large-128g": "65536",
 };
 
-const QWEN_CTX_BY_PROFILE: Record<MachineProfile, string> = {
+const QWEN_CTX_BY_PROFILE: Record<TuningProfile, string> = {
   "mac-mini-16g": "16384",
   balanced: "32768",
   "macbook-pro-48g": "65536",
@@ -26,7 +33,7 @@ const QWEN_CTX_BY_PROFILE: Record<MachineProfile, string> = {
  * first existing relative path wins. Mirrors the historical zsh ladder so
  * freshly booted shells resolve to the same rel as before the port.
  */
-const DEFAULT_MODEL_CHOICES: Record<MachineProfile, readonly string[]> = {
+const DEFAULT_MODEL_CHOICES: Record<TuningProfile, readonly string[]> = {
   "mac-mini-16g": [
     "gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q8_0.gguf",
     "gemma-4-E4B-it-GGUF/gemma-4-E4B-it-UD-Q4_K_XL.gguf",
@@ -50,7 +57,7 @@ const DEFAULT_MODEL_CHOICES: Record<MachineProfile, readonly string[]> = {
 } as const;
 
 /** First choice used when no file in the ladder exists on disk. */
-const DEFAULT_MODEL_FALLBACK: Record<MachineProfile, string> = {
+const DEFAULT_MODEL_FALLBACK: Record<TuningProfile, string> = {
   "mac-mini-16g": "gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q8_0.gguf",
   balanced: "gemma-4-26B-A4B-it-GGUF/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
   "macbook-pro-48g": "gemma-4-31B-it-GGUF/gemma-4-31B-it-UD-Q4_K_XL.gguf",
@@ -323,7 +330,7 @@ export function resolveInternalProxyEndpoint(env: NodeJS.ProcessEnv = process.en
 
 function resolveDefaultModel(
   env: NodeJS.ProcessEnv,
-  profile: MachineProfile,
+  profile: TuningProfile,
   llamaCppModels: string,
 ): string {
   const override = env["LLAMA_CPP_DEFAULT_MODEL"];
@@ -391,15 +398,39 @@ export function resolveCustomCatalogFile(env: NodeJS.ProcessEnv = process.env): 
   );
 }
 
-export function resolveEnv(env: NodeJS.ProcessEnv = process.env): ResolvedEnv {
+interface MachineEnv extends ResolvedEnv {
+  LLAMA_CPP_MACHINE_PLATFORM: MachineDescription["platform"];
+  LLAMA_CPP_MACHINE_MEMORY_BYTES: string;
+  LLAMA_CPP_MACHINE_MEMORY_TIER: MachineDescription["memoryTier"];
+  LLAMA_CPP_MACHINE_PROFILE_SOURCE: MachineDescription["profileSource"];
+}
+
+export function resolveMachineEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  probe?: MachineProbe,
+): MachineEnv {
+  const machine = describeMachine(env, probe);
+  return {
+    ...resolveEnv(env, machine.profile),
+    LLAMA_CPP_MACHINE_PLATFORM: machine.platform,
+    LLAMA_CPP_MACHINE_MEMORY_BYTES: machine.memoryBytes?.toString() ?? "unknown",
+    LLAMA_CPP_MACHINE_MEMORY_TIER: machine.memoryTier,
+    LLAMA_CPP_MACHINE_PROFILE_SOURCE: machine.profileSource,
+  };
+}
+
+export function resolveEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  profile = resolveProfile(env),
+): ResolvedEnv {
   const testProfile = testProfileDefaults(env);
   const basics = computeEnvBasics(env, testProfile);
-  const profile = resolveProfile(env);
 
   const runtimeDir = resolveRuntimeDir(env);
-  const defaultModel = resolveDefaultModel(env, profile, basics.llamaCppModels);
-  const gemmaCtx = pick(env["LLAMA_CPP_GEMMA_CTX_SIZE"], GEMMA_CTX_BY_PROFILE[profile]);
-  const qwenCtx = pick(env["LLAMA_CPP_QWEN_CTX_SIZE"], QWEN_CTX_BY_PROFILE[profile]);
+  const tuning = tuningProfile(profile);
+  const defaultModel = resolveDefaultModel(env, tuning, basics.llamaCppModels);
+  const gemmaCtx = pick(env["LLAMA_CPP_GEMMA_CTX_SIZE"], GEMMA_CTX_BY_PROFILE[tuning]);
+  const qwenCtx = pick(env["LLAMA_CPP_QWEN_CTX_SIZE"], QWEN_CTX_BY_PROFILE[tuning]);
 
   const provider = resolveProvider(env["LOCAL_AI_PROVIDER"]);
   const sourceModel = pick(env["LOCAL_AI_SOURCE_MODEL"], defaultModel);

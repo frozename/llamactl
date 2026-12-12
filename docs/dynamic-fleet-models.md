@@ -1312,14 +1312,21 @@ Usage is `llamactl recommendations [current|all|<profile>]`. `-h` or `--help` an
 arguments prints the usage on stdout and exits 0. The first argument is the requested profile and
 defaults to `current` (`args[0] ?? "current"`); later arguments are ignored.
 `expandRequestedProfile` (`packages/core/src/recommendations.ts`) maps that argument: `all` prints
-one block per profile, in the order `mac-mini-16g`, `balanced`, `macbook-pro-48g`, `large-128g`;
+one block per profile, in the order `mac-mini-16g`, `balanced`, `macbook-pro-48g`, `large-128g`,
+`small-16g`, `standard-48g`, `large-64g`, `large-96g`;
 `current` or an empty string uses the active profile. The active profile comes from
 `resolveProfile` (`packages/core/src/profile.ts`): `LLAMA_CPP_MACHINE_PROFILE` when it normalizes,
 and when `LLAMA_CPP_MACHINE_PROFILE` is unset or does not normalize, the active profile is
 detected from installed memory (`profileFromMemory`). Any other name goes through
 `normalizeProfile`, which accepts aliases such as `mini` and `16g`, `mid` and `32g`, `mbp`, `48g`
-and `64g`, and `large`, `128g` and `96g`, so an unrecognized profile name is not refused and falls
+and `large`. The `64g`, `96g` and `128g` aliases select their respective large profiles;
+an unrecognized profile name is not refused and falls
 back to the active profile. Every local path exits 0.
+
+Automatic detection preserves the 16 and 48 GiB Mac profile IDs on macOS. Other platforms use
+`small-16g` and `standard-48g` at those capacities. Unknown memory selects `balanced`.
+The `env --json` response includes `LLAMA_CPP_MACHINE_PLATFORM`, `LLAMA_CPP_MACHINE_MEMORY_BYTES`,
+`LLAMA_CPP_MACHINE_MEMORY_TIER` and `LLAMA_CPP_MACHINE_PROFILE_SOURCE` from the selected node.
 
 Each block is a `profile=<profile>` line, then one row per slot in the order `best`, `vision`,
 `balanced`, `fast`, `qwen`, `qwen27`, then a blank line after each profile block. A row is two
@@ -1343,7 +1350,8 @@ the ctx of the profile it is showing, not of the machine running the command. A 
 `Qwen3.6-35B-A3B-GGUF/` or `Qwen3.5-27B-GGUF/` uses the qwen table: 16384 for `mac-mini-16g`,
 32768 for `balanced`, 65536 for `macbook-pro-48g`, 131072 for `large-128g`. Every other rel uses
 the gemma table: 16384, 24576, 32768 and 65536 for the same four profiles, which is why a promoted
-custom rel shows a gemma-sized ctx.
+custom rel shows a gemma-sized ctx. The new 16 GiB profile uses the 16 GiB context defaults,
+48 and 64 GiB profiles use the 48 GiB defaults, and 96 GiB uses the 128 GiB defaults.
 
 Under each row, an `hf=` line is indented 13 spaces and reads
 `hf=repo=<repo> downloads=<downloads> likes=<likes> updated=<updated> task=<task> file=<file>`,
@@ -1525,12 +1533,12 @@ stderr and both exit 1.
 
 The params schema of `promote-fastest-vision-model`
 (`packages/agents/src/runbooks/promote-fastest-vision-model.ts`) has one key, `profile`, one of
-`mac-mini-16g`, `balanced`, `macbook-pro-48g` and `large-128g` — a hand-copied mirror of
+`mac-mini-16g`, `balanced`, `macbook-pro-48g`, `large-128g`, `small-16g`, `standard-48g`, `large-64g` and `large-96g` — a hand-copied mirror of
 `MACHINE_PROFILES` (`packages/core/src/types.ts`), because `packages/agents` does not depend on
-`@llamactl/core`. Without it the runbook promotes on all four profiles, in that order; with
+`@llamactl/core`. Without it the runbook promotes on all eight profiles, in that order; with
 `--params '{"profile":"<profile>"}'` it promotes on that one only. The schema is not strict, so
 unknown keys in `--params` are dropped rather than refused: a misspelled `profile` key fans out to
-all four profiles, so `--params '{"profle":"balanced"}'` promotes everywhere.
+all eight profiles, so `--params '{"profle":"balanced"}'` promotes everywhere.
 
 Because the MCP server runs in-process, every step acts on the machine that ran the command: the
 bench rows come from this node's bench TSVs through `llamactl.bench.compare`
