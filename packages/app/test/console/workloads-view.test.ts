@@ -71,12 +71,23 @@ const residencyCalls: unknown[] = [];
 const stopCalls: unknown[] = [];
 const invalidatedKeys: string[] = [];
 let queryResults: Record<string, unknown> = {};
+const queryErrors = new Set<string>();
 let consoleNode = CONSOLE_NODE;
 
 function queryResult(procedure: string, input: unknown, enabled: unknown): Record<string, unknown> {
   if (procedure === "workloadDescribe") describeCalls.push({ input, enabled });
   if (procedure === "serverStatus") statusCalls.push(input);
   if (procedure === "residencyStatus") residencyCalls.push(input);
+  if (queryErrors.has(procedure)) {
+    return {
+      data: undefined,
+      error: { message: "connect ECONNREFUSED /Users/x/.llamactl/agent.sock" },
+      isError: true,
+      isLoading: false,
+      isPending: false,
+      isSuccess: false,
+    };
+  }
   return {
     data: queryResults[procedure],
     error: null,
@@ -215,6 +226,7 @@ beforeEach(() => {
   renderedButtons.length = 0;
   renderedInputs.length = 0;
   consoleNode = CONSOLE_NODE;
+  queryErrors.clear();
   queryResults = { workloadList: ROWS };
 });
 
@@ -276,6 +288,16 @@ function rowIds(markup: string): string[] {
   return [...markup.matchAll(/data-testid="console-workload-row-([^"]+)"/g)]
     .map((m) => m[1] ?? "")
     .sort();
+}
+
+function noticeInner(markup: string): string | null {
+  const marker = 'data-testid="console-residency-unavailable-notice"';
+  const start = markup.indexOf(marker);
+  if (start === -1) return null;
+  const openEnd = markup.indexOf(">", start);
+  const closeIndex = markup.indexOf("</", openEnd);
+  if (openEnd === -1 || closeIndex === -1) return null;
+  return markup.slice(openEnd + 1, closeIndex);
 }
 
 // Walks the un-rendered element tree WorkloadsView returns and reports
@@ -476,6 +498,114 @@ describe("workloads view (#410 P5a-3b)", () => {
     expect(markup).toContain("metal · 1 active · 2 queued · oldest 185 ms · fenced");
   });
 
+  test("lease activity counts extend draining rows while idle rows stay bare", () => {
+    queryResults["residencyStatus"] = {
+      node: "local",
+      lifecycle: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [
+          { model: "qwen", state: "ready" },
+          { model: "big", state: "ready" },
+        ],
+      },
+      leases: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [
+          { workload: "big", phase: "draining", epoch: 1, activeLeaseCount: 2, waiters: 1 },
+          { workload: "qwen", phase: "open", epoch: 1, activeLeaseCount: 0, waiters: 0 },
+        ],
+        auditCount: 0,
+        recentAudit: [],
+      },
+      managed: {
+        ownerNodeId: "local",
+        ledger: "available",
+        profile: { kind: "selected", profile: "interactive" },
+        budgetGiB: 24,
+        claims: [{ workload: "big", kind: "ModelRun", state: "resident", allocationGiB: 4 }],
+        execution: null,
+      },
+      omlxNative: {
+        scope: "serving-process",
+        workloads: [{ workload: "big", mode: "native" }],
+      },
+    };
+
+    const markup = renderView({ view: "workloads" });
+    const qwenRow = rowBlock(markup, "qwen");
+
+    expect(rowBlock(markup, "big")).toContain(
+      "Residency: Draining · 2 active requests · 1 waiting · Managed resident · 4.0 GiB · Native mode",
+    );
+    expect(qwenRow).toContain("Residency: Ready");
+    expect(qwenRow).not.toContain("active request");
+    expect(qwenRow).not.toContain("waiting");
+  });
+
+  test("managed claims label exact workload rows only when the ledger is available", () => {
+    const fixture = (ledger: "available" | "unavailable"): Record<string, unknown> => ({
+      node: "local",
+      lifecycle: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [
+          { model: "qwen", state: "warming" },
+          { model: "big", state: "ready" },
+        ],
+      },
+      leases: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [],
+      },
+      store: {
+        present: true,
+        scope: "serving-process",
+        nonterminal: [],
+      },
+      managed: {
+        ownerNodeId: "local",
+        ledger,
+        profile: { kind: "selected", profile: "interactive" },
+        budgetGiB: 24,
+        claims: [
+          { workload: "qwen", kind: "ModelRun", state: "resident", allocationGiB: 8 },
+          { workload: "big", kind: "ModelRun", state: "pending", allocationGiB: 4 },
+        ],
+        execution: null,
+      },
+      omlxNative: {
+        scope: "serving-process",
+        workloads: [],
+      },
+    });
+
+    queryResults["residencyStatus"] = fixture("available");
+    const availableMarkup = renderView({ view: "workloads" });
+    const qwenRow = rowBlock(availableMarkup, "qwen");
+    const bigRow = rowBlock(availableMarkup, "big");
+    const omlxRow = rowBlock(availableMarkup, "omlx");
+
+    expect(qwenRow).toContain("Residency: Loading");
+    expect(qwenRow).toContain("Managed resident · 8.0 GiB");
+    expect(bigRow).toContain("Running");
+    expect(bigRow).toContain("Managed pending · 4.0 GiB");
+    expect(omlxRow).not.toContain("Managed");
+
+    queryResults["residencyStatus"] = fixture("unavailable");
+    const unavailableMarkup = renderView({ view: "workloads" });
+
+    expect(rowBlock(unavailableMarkup, "qwen")).not.toContain("Managed resident");
+    expect(rowBlock(unavailableMarkup, "qwen")).not.toContain("Managed pending");
+    expect(rowBlock(unavailableMarkup, "big")).not.toContain("Managed resident");
+    expect(rowBlock(unavailableMarkup, "big")).not.toContain("Managed pending");
+    expect(rowBlock(unavailableMarkup, "omlx")).not.toContain("Managed resident");
+    expect(rowBlock(unavailableMarkup, "omlx")).not.toContain("Managed pending");
+    expect(unavailableMarkup).toContain("Managed residency ledger unavailable");
+  });
+
   test("a different node’s residency snapshot cannot mark a process ready", () => {
     queryResults["residencyStatus"] = {
       node: "remote1",
@@ -491,6 +621,76 @@ describe("workloads view (#410 P5a-3b)", () => {
     expect(rowBlock(markup, "qwen")).not.toContain("Residency: Ready");
   });
 
+  test("V-U1: a residency query error renders the sanitized unavailable notice", () => {
+    queryErrors.add("residencyStatus");
+
+    const markup = renderView({ view: "workloads" });
+
+    expect(noticeInner(markup)).toBe(
+      "Residency status unavailable: the node did not answer the status request",
+    );
+    expect(markup).not.toContain("ECONNREFUSED");
+    expect(markup).not.toContain("/Users/x");
+  });
+
+  test("V-U2: a null residency payload renders the no-displayable-status notice", () => {
+    queryResults["residencyStatus"] = null;
+
+    const markup = renderView({ view: "workloads" });
+
+    expect(markup).toContain(
+      "Residency status unavailable: the node returned no displayable status",
+    );
+  });
+
+  test("V-U3: a payload for another node renders the wrong-node notice while rows stay Unknown", () => {
+    queryResults["residencyStatus"] = {
+      node: "remote1",
+      lifecycle: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [{ model: "qwen", state: "ready" }],
+      },
+    };
+
+    const markup = renderView({ view: "workloads" });
+
+    expect(markup).toContain("Residency status unavailable: the status answered for another node");
+    expect(rowBlock(markup, "qwen")).toContain("Residency: Unknown");
+  });
+
+  test("V-U4: an unavailable lifecycle section renders the lifecycle notice", () => {
+    queryResults["residencyStatus"] = {
+      node: "local",
+      lifecycle: {
+        status: "unavailable",
+        scope: "serving-process",
+        reason: "StoreUnreadable",
+      },
+    };
+
+    const markup = renderView({ view: "workloads" });
+
+    expect(markup).toContain(
+      "Residency lifecycle unavailable on this node; workload rows show Unknown",
+    );
+  });
+
+  test("V-U5: a healthy local lifecycle renders no unavailable notice", () => {
+    queryResults["residencyStatus"] = {
+      node: "local",
+      lifecycle: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [{ model: "qwen", state: "ready" }],
+      },
+    };
+
+    const markup = renderView({ view: "workloads" });
+
+    expect(markup).not.toContain('data-testid="console-residency-unavailable-notice"');
+  });
+
   test("oMLX inventory is shown separately from coordinator readiness", () => {
     queryResults["residencyStatus"] = {
       node: "local",
@@ -503,6 +703,46 @@ describe("workloads view (#410 P5a-3b)", () => {
     expect(row).toContain("Native mode");
     expect(row).toContain("Engine inventory discovered");
     expect(row).not.toContain("Residency: Ready");
+  });
+
+  test("WV-U1: unknown oMLX engine mode renders explicit unknown wording", () => {
+    queryResults["residencyStatus"] = {
+      node: "local",
+      omlxNative: {
+        scope: "serving-process",
+        workloads: [{ workload: "omlx", mode: "unknown", modelState: "unknown" }],
+      },
+    };
+
+    const row = rowBlock(renderView({ view: "workloads" }), "omlx");
+    expect(row).toContain("Native/process mode unknown");
+    expect(row).not.toContain("Native mode");
+    expect(row).not.toContain("Whole-process mode");
+    expect(row).toContain("Engine inventory unknown");
+    expect(row).not.toContain("Residency: Ready");
+  });
+
+  test("WV-U2: unknown engine wording matches exactly and never bleeds onto non-oMLX rows", () => {
+    queryResults["residencyStatus"] = {
+      node: "local",
+      omlxNative: {
+        scope: "serving-process",
+        workloads: [{ workload: "omlx-2", mode: "unknown", modelState: "unknown" }],
+      },
+    };
+    const prefixedMarkup = renderView({ view: "workloads" });
+    expect(rowBlock(prefixedMarkup, "omlx")).not.toContain("mode unknown");
+
+    // GUARD: passes at base by design; the RED half of this pin is WV-U1.
+    queryResults["residencyStatus"] = {
+      node: "local",
+      omlxNative: {
+        scope: "serving-process",
+        workloads: [{ workload: "omlx", mode: "unknown", modelState: "unknown" }],
+      },
+    };
+    const exactMarkup = renderView({ view: "workloads" });
+    expect(rowBlock(exactMarkup, "qwen")).not.toContain("mode unknown");
   });
 
   test("phaseTone maps each phase bucket to its status tone", () => {
@@ -555,6 +795,101 @@ describe("workloads view (#410 P5a-3b)", () => {
     expect(cardKeyIn(plainTree, "big")).toBe(workloadCardKey("big", null));
     expect(cardKeyIn(bigTree, "omlx")).toBe(cardKeyIn(qwenTree, "omlx"));
     expect(cardKeyIn(bigTree, "omlx")).toBe(workloadCardKey("omlx", null));
+  });
+
+  test("V1: active operations render independent started and last-progress ages", () => {
+    const nowMs = Date.now();
+    queryResults["residencyStatus"] = {
+      node: "local",
+      store: {
+        present: true,
+        scope: "serving-process",
+        nonterminal: [
+          {
+            operationId: "op-switch",
+            phase: "committed",
+            createdAtMs: nowMs - 5 * 3_600_000,
+            updatedAtMs: nowMs - 2 * 3_600_000,
+          },
+          { operationId: "op-old", phase: "pending" },
+        ],
+      },
+    };
+
+    const markup = renderView({ view: "workloads" });
+    const items = [...markup.matchAll(/<li>([^<]*)<\/li>/g)].map((match) => match[1] ?? "");
+    const oldItem = items.find((text) => text.includes("op-old"));
+
+    expect(items).toContain(
+      "In progress · op-switch · started 5h 0m ago · last progress 2h 0m ago",
+    );
+    expect(oldItem).toBe("Pending · op-old");
+    expect(oldItem ?? "").not.toContain("started");
+    expect(oldItem ?? "").not.toContain("last progress");
+  });
+
+  test("V2: active operations render model, target and reservation", () => {
+    queryResults["residencyStatus"] = {
+      node: "local",
+      lifecycle: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [],
+      },
+      leases: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [],
+      },
+      store: {
+        present: true,
+        scope: "serving-process",
+        nonterminal: [
+          {
+            operationId: "op-load",
+            phase: "pending",
+            model: "qwen",
+            targetState: "ready",
+            reservationGiB: 8,
+          },
+        ],
+      },
+    };
+
+    const markup = renderView({ view: "workloads" });
+    const items = [...markup.matchAll(/<li>([^<]*)<\/li>/g)].map((match) =>
+      (match[1] ?? "").replaceAll("&gt;", ">").replaceAll("&lt;", "<").replaceAll("&amp;", "&"),
+    );
+
+    expect(items).toContain("Pending · op-load · qwen -> ready · reserves 8.0 GiB");
+  });
+
+  test("V3: an unreadable store renders the error notice without the path or operations list", () => {
+    queryResults["residencyStatus"] = {
+      node: "local",
+      lifecycle: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [],
+      },
+      leases: {
+        status: "available",
+        scope: "serving-process",
+        workloads: [],
+      },
+      store: {
+        path: "/tmp/r.db",
+        present: true,
+        scope: "serving-process",
+        error: "database is locked",
+      },
+    };
+
+    const markup = renderView({ view: "workloads" });
+
+    expect(markup).toContain("Residency store unreadable: database is locked");
+    expect(markup).not.toContain("/tmp/r.db");
+    expect(markup).not.toContain("Active residency operations");
   });
 
   test("the view touches only the allowed procedures and renders no Delete or Apply actions", () => {

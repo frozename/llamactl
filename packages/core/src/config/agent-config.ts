@@ -23,6 +23,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "../safe-fs.js";
+import { resolveSandboxBlock, type SandboxSettings } from "./agent-sandbox-config.js";
 import { llamactlHome, nonEmpty } from "./env.js";
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
@@ -359,6 +360,12 @@ export const AgentConfigSchema = z.object({
    * it was read.
    */
   bearerTokens: z.unknown().optional(),
+  /**
+   * The optional sandbox block stays opaque here so a malformed block
+   * never stops the agent, its token rotation or its status. Only
+   * sandboxConfigReader validates it, and re-saves preserve its source.
+   */
+  sandbox: z.unknown().optional(),
 });
 
 export type AgentConfig = z.infer<typeof AgentConfigSchema>;
@@ -372,6 +379,7 @@ const OPAQUE_BLOCKS = [
   "workerRpcRelay",
   "bearerTokens",
   "managedPeerColdGateway",
+  "sandbox",
 ] as const;
 
 interface BlockSource {
@@ -413,7 +421,10 @@ function blockSources(raw: string, value: unknown): Map<string, BlockSource> {
     if (span === null || !(OPAQUE_BLOCKS as readonly string[]).includes(span[0])) continue;
     const [key, start, end] = span;
     const json = JSON.stringify((value as Record<string, unknown>)[key]) as string | undefined;
-    if (json !== undefined) out.set(key, { json, text: raw.slice(start, end).trimEnd() });
+    if (json === undefined) continue;
+    const text = raw.slice(start, end);
+    const preserved = key === "sandbox" ? text : text.trimEnd();
+    out.set(key, { json, text: preserved.endsWith("\n") ? preserved : `${preserved}\n` });
   }
   return out;
 }
@@ -456,7 +467,7 @@ function serialize(config: AgentConfig, path: string): string {
     const json = JSON.stringify(rest[key]) as string | undefined;
     if (source === undefined || json !== source.json) continue;
     Reflect.deleteProperty(rest, key);
-    kept.push(`${source.text}\n`);
+    kept.push(source.text);
   }
   if (kept.length === 0) return plain;
   const spliced = `${stringifyYaml(rest)}${kept.join("")}`;
@@ -562,7 +573,7 @@ function firstIssue(error: z.ZodError): string {
  */
 function agentYamlBlockReader<T>(
   path: string,
-  select: (config: AgentConfig) => T | undefined,
+  select: (config: AgentConfig, raw: unknown) => T | undefined,
 ): () => T | undefined {
   let stamp: string | null = null;
   let value: T | undefined;
@@ -578,12 +589,51 @@ function agentYamlBlockReader<T>(
     if (next === stamp) return value;
     stamp = next;
     try {
-      value = select(LiveCredentialConfigSchema.parse(parseYaml(readFileSync(path, "utf8"))));
+      const raw: unknown = parseYaml(readFileSync(path, "utf8"));
+      value = select(LiveCredentialConfigSchema.parse(raw), raw);
     } catch {
       value = undefined;
     }
     return value;
   };
+}
+
+function otherCredentialHashes(config: AgentConfig, raw: unknown): string[] {
+  const bearers = AgentBearerTokensSchema.safeParse(config.bearerTokens);
+  const worker = AgentWorkerRpcSchema.safeParse(config.workerRpc);
+  const workerHashes: string[] = [];
+  if (worker.success) {
+    for (const { tokenHash, tunnelKey } of worker.data.serviceCredentials) {
+      workerHashes.push(tokenHash);
+      if (tunnelKey !== undefined) workerHashes.push(tunnelKey);
+    }
+  }
+  const relay = AgentWorkerRpcRelaySchema.safeParse(config.workerRpcRelay);
+  // The live schema strips this startup-only block so malformed edits cannot revoke other credentials.
+  const peerBlock = raw as { managedPeerColdCredentials?: unknown };
+  const peers = managedPeerColdCredentials.safeParse(peerBlock.managedPeerColdCredentials);
+  return [
+    config.tokenHash,
+    ...(bearers.success ? bearers.data.map(({ tokenHash }) => tokenHash) : []),
+    ...workerHashes,
+    ...(relay.success ? relay.data.tokenHashes : []),
+    ...(peers.success ? peers.data.map(({ tokenHash }) => tokenHash) : []),
+  ];
+}
+
+export function sandboxConfigReader(
+  path: string = defaultAgentConfigPath(),
+): () => SandboxSettings {
+  const read = agentYamlBlockReader(path, (config, raw) => {
+    if (config.sandbox === undefined) return undefined;
+    const { settings, warning } = resolveSandboxBlock(
+      config.sandbox,
+      otherCredentialHashes(config, raw),
+    );
+    if (warning !== undefined) warnIgnored(path, "sandbox", warning);
+    return settings;
+  });
+  return () => read() ?? { enabled: false };
 }
 
 export function peerColdGatewayConfigReader(

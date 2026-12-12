@@ -5,8 +5,63 @@ import { isProcessAlive, psColumn, type SignalIdentity, verifyPidFile } from "..
 const POLL_MS = 100;
 // A SIGKILLed process can take seconds to release model memory and its port, and must be reaped before kill(pid, 0) fails.
 const KILL_WAIT_MS = 5_000;
+// #367: an engine readiness or /v1/models probe body is decoded under this cap.
+export const ENGINE_PROBE_MAX_BODY_BYTES = 1024 * 1024;
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function readProbeBodyText(
+  response: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error(
+      `engine probe body declares ${String(declared)} bytes, cap is ${String(maxBytes)}`,
+    );
+  }
+  if (response.body === null) return "";
+  if (signal?.aborted === true) {
+    await response.body.cancel().catch(() => undefined);
+    throw new Error("engine probe body read aborted");
+  }
+
+  const reader = response.body.getReader();
+  const abortRead = (): void => {
+    void reader.cancel().catch(() => undefined);
+  };
+  signal?.addEventListener("abort", abortRead, { once: true });
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let done = false;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        done = true;
+        break;
+      }
+      total += chunk.value.byteLength;
+      if (total > maxBytes) {
+        throw new Error(`engine probe body exceeded ${String(maxBytes)} bytes`);
+      }
+      chunks.push(chunk.value);
+    }
+  } finally {
+    signal?.removeEventListener("abort", abortRead);
+    if (!done) await reader.cancel().catch(() => undefined);
+  }
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
 }
 
 export function formatHostForUrl(host: string): string {
@@ -38,6 +93,40 @@ function shutdownSignalTarget(pid: number): number {
 function signalGenerationMatches(pid: number, identity: SignalIdentity | undefined): boolean {
   const exact = identity?.deps?.verifyGeneration;
   return exact === undefined || exact(pid) === "alive";
+}
+
+function isGroupAlive(target: number): boolean {
+  try {
+    process.kill(target, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+function trySignal(target: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(target, signal);
+  } catch {
+    // Best-effort cleanup; failures are not actionable here.
+  }
+}
+
+function identityGatePasses(pid: number, identity: SignalIdentity | undefined): boolean {
+  if (identity?.recordPath === undefined) return true;
+  const verdict = verifyPidFile(identity.recordPath, pid, {
+    ...identity.deps,
+    ...(identity.expectCommand !== undefined ? { expectCommand: identity.expectCommand } : {}),
+  });
+  return verdict === "alive";
+}
+
+async function awaitGone(gone: () => boolean, deadlineMs: number): Promise<void> {
+  while (!gone()) {
+    const remaining = deadlineMs - Date.now();
+    if (remaining <= 0) return;
+    await sleep(Math.min(POLL_MS, remaining));
+  }
 }
 
 // Resolving a teardown while the pid is still alive would report a shutdown
@@ -97,6 +186,52 @@ export async function gracefulShutdown(
   await awaitProcessExit(pid, Date.now() + KILL_WAIT_MS);
 }
 
+/**
+ * #557: like gracefulShutdown, but when `pid` leads its own process group,
+ * the stop is confirmed only once every group member has exited. An engine
+ * whose leader exits at once can leave a forked worker that still holds the
+ * model.
+ *
+ * Assumption: orphaned members are reaped by init/launchd once the leader
+ * dies. A zombie still answers kill(-pgid, 0), the same assumption
+ * `isProcessAlive` already makes for the leader. Under a non-reaping PID 1
+ * or subreaper, it would time out and throw.
+ *
+ * A worker that calls setsid/setpgid leaves the group and is not covered;
+ * such an engine needs a pid-tracked teardown instead.
+ */
+export async function gracefulShutdownGroup(
+  pid: number,
+  graceMs = 10_000,
+  identity?: SignalIdentity,
+): Promise<void> {
+  // Same identity gate as gracefulShutdown: recycled or unverifiable pids are
+  // left running.
+  if (!identityGatePasses(pid, identity)) return;
+  // Decide group-vs-direct once, while the leader is alive: after it dies its
+  // pgid is unreadable, but the group id (== the original pid) stays valid.
+  const target = shutdownSignalTarget(pid);
+  if (!signalGenerationMatches(pid, identity)) return;
+  trySignal(target, "SIGTERM");
+
+  const gone = (): boolean => !isProcessAlive(pid) && (target > 0 || !isGroupAlive(target));
+  await awaitGone(gone, Date.now() + graceMs);
+  if (gone()) return;
+
+  if (isProcessAlive(pid) && !signalGenerationMatches(pid, identity)) return;
+  // If the leader is already dead, the group id cannot be reused while members
+  // remain, so a group SIGKILL is still safe.
+  trySignal(target, "SIGKILL");
+
+  await awaitGone(gone, Date.now() + KILL_WAIT_MS);
+  if (gone()) return;
+
+  if (target < 0) {
+    throw new Error(`process group ${String(pid)} still alive after SIGKILL`);
+  }
+  throw new Error(`process ${String(pid)} still alive after SIGKILL`);
+}
+
 async function fetchModelIds(
   endpoint: { host: string; port: number },
   timeoutMs: number,
@@ -108,9 +243,12 @@ async function fetchModelIds(
     },
   );
   if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
     return [];
   }
-  const body = (await response.json()) as { data?: { id?: string }[] };
+  const body = JSON.parse(await readProbeBodyText(response, ENGINE_PROBE_MAX_BODY_BYTES)) as {
+    data?: { id?: string }[];
+  };
   return (body.data ?? []).map((model) => model.id ?? "").filter(Boolean);
 }
 
@@ -134,9 +272,11 @@ export async function checkServingReadiness(
       { signal },
     );
     if (response.status !== (readiness.expectStatus ?? 200)) {
+      await response.body?.cancel().catch(() => undefined);
       return false;
     }
     if (readiness.expectJson === undefined) {
+      await response.body?.cancel().catch(() => undefined);
       return true;
     }
     const aborted = new Promise<null>((resolve) => {
@@ -150,7 +290,12 @@ export async function checkServingReadiness(
           { once: true },
         );
     });
-    const body: unknown = await Promise.race([response.json(), aborted]);
+    const body: unknown = await Promise.race([
+      readProbeBodyText(response, ENGINE_PROBE_MAX_BODY_BYTES, signal).then((text): unknown =>
+        JSON.parse(text),
+      ),
+      aborted,
+    ]);
     if (typeof body !== "object" || body === null || Array.isArray(body)) {
       return false;
     }

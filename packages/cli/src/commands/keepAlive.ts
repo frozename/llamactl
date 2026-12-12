@@ -1,4 +1,13 @@
-import { catalog, env as envMod, keepAlive, server, target as targetMod } from "@llamactl/core";
+import type { schemas } from "@llamactl/core";
+
+import {
+  catalog,
+  env as envMod,
+  keepAlive,
+  server,
+  target as targetMod,
+  workloadRuntime,
+} from "@llamactl/core";
 import {
   defaultResidencyStorePath,
   type DirectLifecycleOpts,
@@ -17,6 +26,7 @@ import {
   resolveEffectiveNodeName,
 } from "../dispatcher.js";
 import { required } from "../required.js";
+import { realpathSync } from "../safe-fs.js";
 import { resolveWorkloadName } from "./_workload-resolve.js";
 
 const USAGE = `Usage: llamactl keep-alive <subcommand>
@@ -43,6 +53,10 @@ Subcommands:
   status [--json]
       Report whether the supervisor is running and print its last
       state snapshot (target / model / state / restarts / backoff).
+      When the model rel's routing stage (catalog stage with
+      qualification pin/applied overrides, #518) is experimental or
+      degraded, a \`qualification=<stage>\` line follows \`model=\` and
+      --json carries \`qualificationStage\`. This is a signal only.
 
   worker <target> [--interval=<s>] [--max-backoff=<s>]
       Internal entry point run by \`start\` inside a detached bun
@@ -153,15 +167,15 @@ function duplicateStartRefusal(): { msg: string; pid: number | null } | null {
 }
 
 /**
- * Canonicalize a target spelling under `LLAMA_CPP_MODELS` before it reaches the
- * catalog lookup (#517). The root is `resolveEnv`'s on purpose: it is the root core
- * `startServer` launches under (`server.ts` joins the rel against `resolveEnv`'s
- * `LLAMA_CPP_MODELS`), so a `./`, doubled-slash, interior-`..` or models-root-parent
- * spelling that resolves back inside it names the same file the engine would open.
- * This is deliberately not the same rule as `evalSandboxLaunchRel` in
- * `packages/cli/src/commands/eval.ts`, which reads the raw env value. A spelling that
- * escapes the root (or normalizes to nothing) is returned unchanged, and no realpath
- * is consulted.
+ * Canonicalize a target spelling under `LLAMA_CPP_MODELS` lexically (#517). The root is
+ * `resolveEnv`'s on purpose: it is the root core `startServer` launches under
+ * (`server.ts` joins the rel against `resolveEnv`'s `LLAMA_CPP_MODELS`), so a `./`,
+ * doubled-slash, interior-`..` or models-root-parent spelling that resolves back inside
+ * it names the same file the engine would open. This is deliberately not the same rule
+ * as `evalSandboxLaunchRel` in `packages/cli/src/commands/eval.ts`, which reads the raw
+ * env value. A spelling that escapes the root (or normalizes to nothing) is returned
+ * unchanged. No realpath is consulted here; `keepAliveRealRel` below is the symlink
+ * fallback for when both lexical spellings miss the catalog.
  */
 function keepAliveGateRel(rel: string): string {
   const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
@@ -173,31 +187,107 @@ function keepAliveGateRel(rel: string): string {
   return canon;
 }
 
-/**
- * Read-only exclusive-group gate for a resolved catalog rel (#517). The rel is canonicalized
- * under `LLAMA_CPP_MODELS` first, so a raw-spelling catalog row still matches through the
- * fallback lookup on the given spelling, while a spelling escaping the root stays unmapped.
- * Delegates to `exclusiveGroupLaunchRefusal` with the local store, using the matched spelling
- * as the refusal id. Returns null when the launch may proceed. `runStart` calls it before the
- * detached spawn with the target resolved by `resolveTarget`; the worker passes it as `beforeStart`,
- * which receives the rel the loop already resolved. `ignoreModel` names the caller's own workload
- * (the keep-alive target, raw) so its recorded row never refuses its own restart. A node with no
- * store file launches as before.
- */
-function keepAliveLaunchRefusal(rel: string, ignoreModel?: string): string | null {
+// #517: the launch path with symlinks resolved on both sides, relative to the real
+// models root, or null when either side fails to resolve or the real path escapes the
+// root. Same rule as evalSandboxLaunchRealRel in
+// `packages/cli/src/commands/eval.ts`. Root is `resolveEnv`'s LLAMA_CPP_MODELS, the
+// root core startServer launches under.
+function keepAliveRealRel(rel: string): string | null {
+  const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
+  if (!root) return null;
+  try {
+    const realRoot = realpathSync(resolve(root));
+    // The same path core startServer opens.
+    const real = realpathSync(resolve(join(root, rel)));
+    const r = relative(realRoot, real);
+    return r !== "" && r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r) ? r : null;
+  } catch {
+    return null;
+  }
+}
+
+// #517: the catalog row a keep-alive rel gates on, in the order router.ts
+// directStartGroupRels/benchLaunchRefusal and evalSandboxLaunchCatalogRel use:
+// the canonical rel first so the builtin row wins, the raw spelling second so a
+// custom row keyed on it still matches, and the first spelling with a row decides
+// even when its residencyGroup is undefined. Only when both lexical spellings miss
+// is the real path under the real models root consulted; a real path that escapes
+// the root is ignored, so a symlink that leaves the root keeps the pre-fix lookup.
+function keepAliveCatalogRow(
+  rel: string,
+): { candidate: string; entry: schemas.CuratedModel } | null {
   const gateRel = keepAliveGateRel(rel);
   const candidates = gateRel === rel ? [rel] : [gateRel, rel];
   for (const candidate of candidates) {
     const entry = catalog.findByRel(candidate);
-    if (!entry) continue;
-    return exclusiveGroupLaunchRefusal({
-      id: candidate,
-      group: entry.residencyGroup,
-      storePath: defaultResidencyStorePath(),
-      ...(ignoreModel !== undefined ? { ignoreModel } : {}),
-    });
+    if (entry) return { candidate, entry };
+  }
+  const real = keepAliveRealRel(rel);
+  if (real !== null) {
+    const entry = catalog.findByRel(real);
+    if (entry) return { candidate: real, entry };
   }
   return null;
+}
+
+/**
+ * Read-only exclusive-group gate for a resolved catalog rel (#517). The rel is matched
+ * through `keepAliveCatalogRow`: the canonical lexical spelling first, then the raw
+ * spelling, then — only when both miss — the real path under the realpath of
+ * `LLAMA_CPP_MODELS`, so a directory- or file-symlink alias still matches the row it
+ * names while a spelling escaping the root stays unmapped. Delegates to
+ * `exclusiveGroupLaunchRefusal` with the local store, using the matched spelling as the
+ * refusal id. Returns null when the launch may proceed. `runStart` calls it before the
+ * detached spawn with the target resolved by `resolveTarget`; the worker passes it as
+ * `beforeStart`, which receives the rel the loop already resolved. `ignoreModel` names
+ * the caller's own workload (the keep-alive target, raw) so its recorded row never
+ * refuses its own restart. A node with no store file launches as before.
+ */
+function keepAliveLaunchRefusal(rel: string, ignoreModel?: string): string | null {
+  const row = keepAliveCatalogRow(rel);
+  if (!row) return null;
+  return exclusiveGroupLaunchRefusal({
+    id: row.candidate,
+    group: row.entry.residencyGroup,
+    storePath: defaultResidencyStorePath(),
+    ...(ignoreModel !== undefined ? { ignoreModel } : {}),
+  });
+}
+
+// #517 — llama.cpp applies a model option's env var when argv lacks that
+// option; -mu/-hf/-dr env values replace or redownload the -m path core
+// startServer passes; the keep-alive worker's llama-server inherits
+// process.env, so an inherited value would boot an artifact the exclusive
+// residency-group gate never resolved; LLAMA_ARG_MODEL is overridden by -m,
+// LLAMA_ARG_HF_FILE matters only with a repo, and empty values are ignored.
+const KEEP_ALIVE_MODEL_SOURCE_ENV: readonly string[] = [
+  "LLAMA_ARG_MODEL_URL",
+  "LLAMA_ARG_HF_REPO",
+  "LLAMA_ARG_DOCKER_REPO",
+];
+
+function keepAliveModelSourceEnvRefusal(env: NodeJS.ProcessEnv): string | null {
+  for (const name of KEEP_ALIVE_MODEL_SOURCE_ENV) {
+    const value = env[name];
+    if (value !== undefined && value !== "") {
+      return `${name} is set in the environment; llama-server would take its model from it instead of the target rel the #517 exclusive residency-group gate checks`;
+    }
+  }
+  return null;
+}
+
+// #517: refuses before spawning the worker when an inherited llama.cpp
+// model-source env var would boot a different artifact than the resolved rel.
+function keepAliveModelSourceEnvGate(json: boolean): number | null {
+  const envRefusal = keepAliveModelSourceEnvRefusal(process.env);
+  if (envRefusal === null) return null;
+  const error = `keep-alive start: ${envRefusal}`;
+  if (json) {
+    process.stdout.write(`${JSON.stringify({ ok: false, pid: null, error }, null, 2)}\n`);
+  } else {
+    process.stderr.write(`${error}\n`);
+  }
+  return 1;
 }
 
 // The lifecycle opts the worker's recorded start/stop run under (#517): the
@@ -218,20 +308,19 @@ function keepAliveLifecycleOpts(group: string | undefined): DirectLifecycleOpts 
 /**
  * The worker's engine start with its `residency_states` row recorded (#517). The
  * row is keyed by the workload name — the `<target>` as given — and grouped by
- * the catalog row of the rel being started. The canonical spelling is looked up
- * first and the first spelling with a catalog row decides the group, even when
- * that row has no residencyGroup, matching keepAliveLaunchRefusal, router.ts
- * directStartGroupRels and coordinator.ts catalogResidencyGroupOf (#517). A
- * failed start leaves it `failed` with that group. A walk that refuses before
- * the dep returns its detail as the start error, so the worker takes its
- * unchanged start-failed path.
+ * the catalog row of the rel being started, matched through `keepAliveCatalogRow`:
+ * the canonical spelling first, then the raw spelling, then — only when both miss —
+ * the real path under the realpath of `LLAMA_CPP_MODELS`. The first spelling with a
+ * catalog row decides the group, even when that row has no residencyGroup, matching
+ * keepAliveLaunchRefusal, router.ts directStartGroupRels and coordinator.ts
+ * catalogResidencyGroupOf (#517). A failed start leaves it `failed` with that group.
+ * A walk that refuses before the dep returns its detail as the start error, so the
+ * worker takes its unchanged start-failed path.
  */
 async function keepAliveRecordedStart(
   o: server.StartServerOptions,
 ): Promise<server.StartServerResult> {
-  const gateRel = keepAliveGateRel(o.target);
-  const gateRow = gateRel !== o.target ? catalog.findByRel(gateRel) : undefined;
-  const group = gateRow ? gateRow.residencyGroup : catalog.findByRel(o.target)?.residencyGroup;
+  const group = keepAliveCatalogRow(o.target)?.entry.residencyGroup;
   const outcome = await runDirectResidencyStart(
     o.key.name,
     () => server.startServer(o),
@@ -274,6 +363,18 @@ async function keepAliveRecordedStop(
   return outcome.ran ? outcome.result.stop : { stopped: false, pid: null, killed: false };
 }
 
+// #517: lifted out of runStart to keep it under the cognitive-complexity
+// budget; the duplicate-supervisor guard keeps its precedence over every
+// launch-path refusal.
+function keepAliveDuplicateStartGate(json: boolean): number | null {
+  const refusal = duplicateStartRefusal();
+  if (refusal === null) return null;
+  if (json)
+    process.stdout.write(`${JSON.stringify({ error: refusal.msg, pid: refusal.pid }, null, 2)}\n`);
+  else process.stderr.write(`${refusal.msg}\n`);
+  return 1;
+}
+
 async function runStart(args: string[]): Promise<number> {
   const parsed = parseJsonPositionalArgs(args);
   if ("exit" in parsed) return parsed.exit;
@@ -284,24 +385,29 @@ async function runStart(args: string[]): Promise<number> {
     return await runStartRemote(target, json);
   }
 
-  const refusal = duplicateStartRefusal();
-  if (refusal !== null) {
-    if (json)
-      process.stdout.write(
-        `${JSON.stringify({ error: refusal.msg, pid: refusal.pid }, null, 2)}\n`,
-      );
-    else process.stderr.write(`${refusal.msg}\n`);
-    return 1;
-  }
+  const duplicateGate = keepAliveDuplicateStartGate(json);
+  if (duplicateGate !== null) return duplicateGate;
 
   // Gate on the resolved rel, as the worker does. An unresolvable target
   // skips the gate and spawns as before; the worker records resolve-failed.
   const resolvedRel = targetMod.resolveTarget(target);
   const groupRefusal = resolvedRel === null ? null : keepAliveLaunchRefusal(resolvedRel, target);
   if (groupRefusal !== null) {
-    process.stderr.write(`keep-alive start: ${groupRefusal}\n`);
+    const error = `keep-alive start: ${groupRefusal}`;
+    // #517: with --json the refusal mirrors the agent's keepAliveStart
+    // `{ ok, pid, error }` reply, so local and remote dispatch print one payload.
+    if (json) {
+      process.stdout.write(`${JSON.stringify({ ok: false, pid: null, error }, null, 2)}\n`);
+    } else {
+      // Spelled out rather than reusing `error`: the #522 enforcement summary
+      // doc test pins this exact stderr write.
+      process.stderr.write(`keep-alive start: ${groupRefusal}\n`);
+    }
     return 1;
   }
+
+  const envGate = keepAliveModelSourceEnvGate(json);
+  if (envGate !== null) return envGate;
 
   // Spawn this same CLI as a detached worker. Use `process.execPath`
   // (bun) + argv[1] (bin.ts) so whether the user launched via shim or
@@ -490,13 +596,28 @@ async function fetchKeepAliveStatus(): Promise<ReturnType<
   }
 }
 
-function printStatusHuman(status: ReturnType<typeof keepAlive.keepAliveStatus>): number {
+function statusStageFlag(status: ReturnType<typeof keepAlive.keepAliveStatus>): {
+  qualificationStage?: "experimental" | "degraded";
+} {
+  const model = status.state?.model;
+  if (typeof model !== "string" || model.length === 0) return {};
+  const stage = workloadRuntime.catalogQualificationStages(envMod.resolveEnv()).get(model);
+  return stage === "experimental" || stage === "degraded" ? { qualificationStage: stage } : {};
+}
+
+function printStatusHuman(
+  status: ReturnType<typeof keepAlive.keepAliveStatus>,
+  flag: { qualificationStage?: "experimental" | "degraded" },
+): number {
   process.stdout.write(
     `keep-alive: ${status.running ? `running (pid=${String(status.pid)})` : "stopped"}\n`,
   );
   if (status.state) {
     for (const [k, v] of Object.entries(status.state)) {
       process.stdout.write(`  ${k}=${String(v)}\n`);
+      if (k === "model" && flag.qualificationStage !== undefined) {
+        process.stdout.write(`  qualification=${flag.qualificationStage}\n`);
+      }
     }
   }
   return status.running ? 0 : 1;
@@ -509,11 +630,12 @@ async function runStatus(args: string[]): Promise<number> {
   const status = await fetchKeepAliveStatus();
   if (status === null) return 1;
 
+  const flag = statusStageFlag(status);
   if (parsed.json) {
-    process.stdout.write(`${JSON.stringify(status, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ ...status, ...flag }, null, 2)}\n`);
     return status.running ? 0 : 1;
   }
-  return printStatusHuman(status);
+  return printStatusHuman(status, flag);
 }
 
 function parsePositiveInt(raw: string): number | undefined {
@@ -569,7 +691,8 @@ async function runWorker(args: string[]): Promise<number> {
       ...(intervalSeconds !== undefined ? { intervalSeconds } : {}),
       ...(maxBackoff !== undefined ? { maxBackoff } : {}),
       signal: controller.signal,
-      beforeStart: (rel) => keepAliveLaunchRefusal(rel, target),
+      beforeStart: (rel) =>
+        keepAliveLaunchRefusal(rel, target) ?? keepAliveModelSourceEnvRefusal(process.env),
       start: keepAliveRecordedStart,
       stop: keepAliveRecordedStop,
     });

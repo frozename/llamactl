@@ -12,7 +12,8 @@
  * every unary call with a timeout, and read a stream ahead of its consumer
  * into a queue capped in bytes: a frame or backlog past a cap ends the
  * stream typed `stream-overflow` and tears the transport down, which
- * cancels the attempt upstream.
+ * cancels the attempt upstream. A direct unary reply is read under a byte
+ * cap too, and an over-cap reply is refused and released.
  *
  * Remote clients present the caller's service credential, never the
  * operator bearer: as the bearer on a direct dial, pinned to the owner's
@@ -64,6 +65,7 @@ import {
   frameBytes,
   INFERENCE_RPC_STREAM_LIMITS,
   type StreamLimits,
+  TUNNEL_MAX_FRAME_BYTES,
   TUNNEL_STREAM_OVERFLOW,
 } from "../tunnel/messages.js";
 import { inferenceRpcRouter } from "./procedures.js";
@@ -168,6 +170,15 @@ export class InferenceRpcCredentialRefusedError extends Error {}
  */
 export class InferenceRpcRouteMissingError extends Error {}
 
+/**
+ * #367: hard cap on a direct worker-RPC unary reply this client decodes. It
+ * matches the tunnel relay client's 16 MiB cap from #1289, and central can
+ * relay no larger reply.
+ */
+export const INFERENCE_RPC_MAX_REPLY_BYTES = TUNNEL_MAX_FRAME_BYTES;
+/** #367: cap on the body read of a non-ok reply, which only names the failure. */
+export const INFERENCE_RPC_MAX_ERROR_BODY_BYTES = 64 * 1024;
+
 const DEFAULT_CALL_TIMEOUT_MS = 10_000;
 const RPC = "inferenceRpc";
 
@@ -223,9 +234,91 @@ function isMissingProcedure(status: number, error: unknown): boolean {
   return status === 404 && isRecord(data) && data["code"] === "NOT_FOUND";
 }
 
+/** A reply read under a byte cap: its text, or over-cap. */
+type CappedReply = { kind: "body"; text: string } | { kind: "too-large" };
+
+/**
+ * #367: read a reply under a byte cap, as the tunnel relay client's
+ * readBoundedBody does (#1289). That helper is not exported from core and
+ * core's public surface must not widen for it, so this mirrors it here. A
+ * declared content-length past the cap is refused unread; a streamed body is
+ * refused as soon as the read reaches the cap, rather than one chunk past it:
+ * telling a body that ends exactly at the cap from one that overflows it means
+ * draining another chunk first, the buffering this cap exists to prevent.
+ * Either way the rest is cancelled, so the peer stops sending and the
+ * connection is released.
+ */
+async function readCappedReply(res: Response, maxBytes: number): Promise<CappedReply> {
+  const declared = Number(res.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await res.body?.cancel().catch(() => undefined);
+    return { kind: "too-large" };
+  }
+  if (res.body === null) return { kind: "body", text: "" };
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let done = false;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        done = true;
+        break;
+      }
+      total += chunk.value.byteLength;
+      if (total >= maxBytes) return { kind: "too-large" };
+      chunks.push(chunk.value);
+    }
+  } finally {
+    // A stream that ran to completion must not be cancelled; anything else
+    // (over cap, error, abort) must release the connection.
+    if (!done) await reader.cancel().catch(() => undefined);
+  }
+  // One non-fatal decoder over the concatenated bytes, as the res.json() this
+  // replaces was, so a multi-byte character split across chunks still decodes.
+  return { kind: "body", text: new TextDecoder().decode(Buffer.concat(chunks)) };
+}
+
+/** A body that is not JSON is no body at all, as the old res.json() fallback did. */
+function parseReply(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+/** An error body only names the failure: over the cap, unreadable or absent, it is no body. */
+async function readErrorBody(res: Response): Promise<unknown> {
+  try {
+    const read = await readCappedReply(res, INFERENCE_RPC_MAX_ERROR_BODY_BYTES);
+    return read.kind === "body" ? parseReply(read.text) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * #367: a reply's parsed body, read under the cap that fits its status. A
+ * read that throws (an abort, a dropped connection) propagates from the ok
+ * path, so timed() still maps an abort to its timeout message.
+ */
+async function readReplyBody(res: Response, procedure: string): Promise<unknown> {
+  if (!res.ok) return await readErrorBody(res);
+  const read = await readCappedReply(res, INFERENCE_RPC_MAX_REPLY_BYTES);
+  if (read.kind === "too-large") {
+    throw new Error(
+      `worker RPC ${procedure} reply exceeds the ${String(INFERENCE_RPC_MAX_REPLY_BYTES)}-byte cap`,
+    );
+  }
+  return parseReply(read.text);
+}
+
 /** The data of a tRPC fetch-adapter response, or the error it carries. */
 async function trpcData(res: Response, procedure: string): Promise<unknown> {
-  const body: unknown = await res.json().catch(() => null);
+  const body = await readReplyBody(res, procedure);
   const result = isRecord(body) ? body["result"] : undefined;
   if (res.ok && isRecord(result)) return result["data"];
   const error = isRecord(body) ? body["error"] : undefined;

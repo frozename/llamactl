@@ -152,6 +152,60 @@ export async function probeInference(
   }
 }
 
+// The model-source subset of eval perf's LAUNCH_OWNED_FLAGS.
+const MATRIX_MODEL_SOURCE_FLAGS: readonly string[] = [
+  "-m",
+  "--model",
+  "-mu",
+  "--model-url",
+  "-hf",
+  "-hfr",
+  "--hf-repo",
+  "-dr",
+  "--docker-repo",
+];
+
+// #517: llama.cpp applies a model option's env var whenever that option is
+// not on argv. -mu, -hf and -dr are separate options from -m, and their env
+// values replace or redownload model.path (common_params_handle_model resolves
+// docker_repo, then hf_repo, then url). So an inherited value would boot an
+// artifact the exclusive residency-group gate never resolved.
+// LLAMA_ARG_MODEL is overridden by the boot's own -m, LLAMA_ARG_HF_FILE matters
+// only with a repo, and an empty value is ignored.
+const MATRIX_MODEL_SOURCE_ENV: readonly string[] = [
+  "LLAMA_ARG_MODEL_URL",
+  "LLAMA_ARG_HF_REPO",
+  "LLAMA_ARG_DOCKER_REPO",
+];
+
+const MATRIX_MODEL_SOURCE_FLAG_LOOKUP: ReadonlySet<string> = new Set(MATRIX_MODEL_SOURCE_FLAGS);
+
+function modelSourceFlagName(token: string): string {
+  if (!token.startsWith("--")) return token;
+  const eq = token.indexOf("=");
+  const flag = eq === -1 ? token : token.slice(0, eq);
+  return flag.replaceAll("_", "-");
+}
+
+// #517: llama.cpp keeps the last -m, so a model-source flag in start_args or
+// extra_args would boot an artifact the exclusive residency-group gate never
+// resolved.
+function llamaCppModelSourceFlag(model: ModelSpec): string | null {
+  for (const token of [...(model.start_args ?? []), ...(model.extra_args ?? [])]) {
+    const name = modelSourceFlagName(token);
+    if (MATRIX_MODEL_SOURCE_FLAG_LOOKUP.has(name)) return name;
+  }
+  return null;
+}
+
+function llamaCppModelSourceEnv(env: NodeJS.ProcessEnv): string | null {
+  for (const name of MATRIX_MODEL_SOURCE_ENV) {
+    const value = env[name];
+    if (typeof value === "string" && value !== "") return name;
+  }
+  return null;
+}
+
 function buildLlamaCppBootCommand(model: ModelSpec): { binary: string; args: string[] } {
   if (!model.binary) {
     throw new Error(`model ${model.name} managed=true but binary not found: ${model.binary ?? ""}`);
@@ -230,6 +284,20 @@ export async function ensureModelServing(
   }
   if (!model.binary || !existsSync(model.binary)) {
     throw new Error(`model ${model.name} managed=true but binary not found: ${model.binary ?? ""}`);
+  }
+  if ((model.engine ?? "llamacpp") === "llamacpp") {
+    const sourceFlag = llamaCppModelSourceFlag(model);
+    if (sourceFlag !== null) {
+      throw new Error(
+        `eval matrix: model ${model.name} start_args/extra_args cannot carry ${sourceFlag}; the managed llama-server takes its model from gguf_path, the artifact the #517 exclusive residency-group gate checks`,
+      );
+    }
+    const sourceEnv = llamaCppModelSourceEnv(process.env);
+    if (sourceEnv !== null) {
+      throw new Error(
+        `eval matrix: model ${model.name} cannot boot with ${sourceEnv} set in the environment; the managed llama-server takes its model from gguf_path, the artifact the #517 exclusive residency-group gate checks`,
+      );
+    }
   }
   // #517: the gate runs after the /health probe (a serving engine is adopted
   // unasked) and before anything is spawned.

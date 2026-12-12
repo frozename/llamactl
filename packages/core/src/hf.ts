@@ -8,6 +8,12 @@ import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "./
 
 const DEFAULT_TTL_SECONDS = 43_200; // 12h
 
+// #367: a recursive HF tree listing for a big repo is unbounded; decode the
+// response only under this cap so a fat reply cannot balloon the CLI's memory.
+const HF_API_MAX_BODY_BYTES = 16 * 1024 * 1024;
+// #367: a hung HF request used to pin the command indefinitely.
+export const HF_FETCH_TIMEOUT_MS = 30_000;
+
 /**
  * Whether HF network access is allowed. Mirrors the historical shell
  * toggle: any of `off / none / local / false / FALSE / 0` disables
@@ -108,38 +114,116 @@ function writeJsonFile(file: string, body: string): void {
   renameSync(tmp, file);
 }
 
-interface FetchWithCacheOpts {
+export interface FetchWithCacheOpts {
   url: string;
   cacheFile: string;
   ttlSeconds: number;
+  /** Overall request + body-read deadline; defaults to HF_FETCH_TIMEOUT_MS. Tests shorten it. */
+  timeoutMs?: number;
+}
+
+/** The error an aborted body read throws: the signal's own reason when it is an Error. */
+function abortError(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  return reason instanceof Error ? reason : new Error("HF response read aborted");
+}
+
+function throwIfAborted(signal: AbortSignal): void {
+  if (signal.aborted) throw abortError(signal);
+}
+
+function concatChunks(chunks: Uint8Array[], total: number): Uint8Array {
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
 }
 
 /**
- * Fetch a JSON document, backed by an on-disk cache. Behaviour mirrors
- * the shell helpers byte-for-byte:
- *   1. If the cache file exists and is within the TTL, return it.
- *   2. Otherwise try the live fetch; on success, cache atomically and
- *      return the new payload.
- *   3. On network failure, fall back to the stale cache if present —
- *      offline use of llamactl should not degrade silently beyond "the
- *      numbers are a bit old".
- * Returns null when HF is disabled, the network failed, AND no cache
- * entry exists at all.
+ * Read a response body under `maxBytes`, refusing an over-cap reply before
+ * buffering it: a declared content-length past the cap is cancelled unread,
+ * and a streamed body that grows past the cap cancels mid-read and throws.
+ * The throw is what makes `fetchWithCache` keep its stale cache instead of
+ * caching a truncated document. Decoding happens once over the concatenated
+ * bytes so multi-byte characters split across chunks survive.
+ *
+ * Deliberately a copy of `readProbeBodyText` (engines/lifecycle.ts) rather
+ * than a call into it: these errors surface inside `llamactl: HF fetch
+ * failed for ...` lines, so they must name HF, not an engine probe.
  */
+async function readBodyCapped(
+  response: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<string> {
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error(`HF response declares ${String(declared)} bytes, cap is ${String(maxBytes)}`);
+  }
+  const body = response.body;
+  if (body === null) return "";
+  if (signal.aborted) {
+    await body.cancel().catch(() => undefined);
+    throw abortError(signal);
+  }
+
+  const reader = body.getReader();
+  const cancelRead = (): void => {
+    void reader.cancel().catch(() => undefined);
+  };
+  signal.addEventListener("abort", cancelRead, { once: true });
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let done = false;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        // An abort cancels the reader, which ends a pending read as `done`:
+        // that is a truncated body, not EOF, and must never be cached.
+        throwIfAborted(signal);
+        done = true;
+        break;
+      }
+      total += chunk.value.byteLength;
+      if (total > maxBytes) {
+        throw new Error(`HF response exceeded ${String(maxBytes)} bytes`);
+      }
+      chunks.push(chunk.value);
+    }
+  } finally {
+    signal.removeEventListener("abort", cancelRead);
+    if (!done) await reader.cancel().catch(() => undefined);
+  }
+
+  return new TextDecoder().decode(concatChunks(chunks, total));
+}
+
 /**
  * Live-fetch a JSON document and cache it. Returns the body on success
  * and null on a non-2xx status (after logging it); network/read errors
  * propagate to the caller so it can fall back to a stale cache entry.
  */
-async function fetchAndCache(url: string, cacheFile: string): Promise<string | null> {
+async function fetchAndCache(
+  url: string,
+  cacheFile: string,
+  timeoutMs: number,
+): Promise<string | null> {
+  const signal = AbortSignal.timeout(timeoutMs);
   const res = await fetch(url, {
     headers: { Accept: "application/json", "User-Agent": "llamactl" },
+    signal,
   });
   if (!res.ok) {
     process.stderr.write(`llamactl: HF returned status ${String(res.status)} for ${url}\n`);
+    await res.body?.cancel().catch(() => undefined);
     return null;
   }
-  const body = await res.text();
+  const body = await readBodyCapped(res, HF_API_MAX_BODY_BYTES, signal);
   try {
     writeJsonFile(cacheFile, body);
   } catch (err) {
@@ -154,8 +238,20 @@ async function fetchAndCache(url: string, cacheFile: string): Promise<string | n
   return body;
 }
 
-async function fetchWithCache(opts: FetchWithCacheOpts): Promise<string | null> {
-  const { url, cacheFile, ttlSeconds } = opts;
+/**
+ * Fetch a JSON document, backed by an on-disk cache. Behaviour mirrors
+ * the shell helpers byte-for-byte:
+ *   1. If the cache file exists and is within the TTL, return it.
+ *   2. Otherwise try the live fetch; on success, cache atomically and
+ *      return the new payload.
+ *   3. On network failure (including an over-cap body), fall back to the
+ *      stale cache if present — offline use of llamactl should not
+ *      degrade silently beyond "the numbers are a bit old".
+ * Returns null when HF is disabled, the network failed, AND no cache
+ * entry exists at all.
+ */
+export async function fetchWithCache(opts: FetchWithCacheOpts): Promise<string | null> {
+  const { url, cacheFile, ttlSeconds, timeoutMs = HF_FETCH_TIMEOUT_MS } = opts;
 
   if (isCacheFresh(cacheFile, ttlSeconds)) {
     const cached = readJsonFile(cacheFile);
@@ -163,7 +259,7 @@ async function fetchWithCache(opts: FetchWithCacheOpts): Promise<string | null> 
   }
 
   try {
-    const fetched = await fetchAndCache(url, cacheFile);
+    const fetched = await fetchAndCache(url, cacheFile, timeoutMs);
     if (fetched !== null) return fetched;
   } catch (err) {
     process.stderr.write(

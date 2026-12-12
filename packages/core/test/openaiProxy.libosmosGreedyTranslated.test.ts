@@ -1,10 +1,12 @@
 // #557 S6: the libosmos greedy sanitiser runs on the translated body, so the
 // /v1/messages and /v1/responses surfaces reach osmos-api in chat-completions
-// shape (stop_sequences becomes stop) and /v1/completions reaches it as the
-// legacy text body it already is. The rewrite therefore lands after request
-// translation and before the upstream fetch on every arm: the log names the
-// translated fields, the client still gets its native response shape back, and
-// already-greedy translated bodies plus every other engine stay byte-identical.
+// shape (stop_sequences becomes stop). /v1/completions never reaches osmos-api:
+// osmos-api serves only /v1/chat/completions, so the proxy refuses it with
+// `unsupported-endpoint` before the sanitiser runs. The rewrite therefore lands
+// after request translation and before the upstream fetch on every arm: the log
+// names the translated fields, the client still gets its native response shape
+// back, and already-greedy translated bodies plus every other engine stay
+// byte-identical.
 
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { tmpdir } from "node:os";
@@ -331,7 +333,7 @@ test("T2: a /v1/responses request on a libosmos route forwards the translated bo
   }
 });
 
-test("T3: a /v1/completions request on a libosmos route rewrites all four greedy fields including n", async () => {
+test("T3: a /v1/completions request on a libosmos route is refused before the greedy rewrite", async () => {
   const t = tempEnv();
   const calls: ForwardedCall[] = [];
   const warnSpy = spyOn(console, "warn").mockImplementation(() => undefined);
@@ -345,21 +347,12 @@ test("T3: a /v1/completions request on a libosmos route rewrites all four greedy
     });
     const res = await openaiProxy.proxyOpenAI(requestFor("/v1/completions", bodyText), t.env);
 
-    expect(res.status).toBe(200);
-    expect(forwardedPathname(calls, LIBOSMOS_PORT)).toBe("/v1/completions");
-    // The legacy body is not translated, so `stop` is dropped as sent and the
-    // untouched request bytes are replaced by the rewritten record.
-    expect(forwardedBodyText(calls, LIBOSMOS_PORT)).not.toBe(bodyText);
-    expect(forwardedRecord(calls, LIBOSMOS_PORT)).toEqual({
-      model: LIBOSMOS_ALIAS,
-      prompt: MODEL_TEXT,
-      temperature: 0,
-      top_p: 1,
-      n: 1,
-    });
-    const events = greedyRewriteEvents(warnSpy.mock.calls);
-    expect(events).toHaveLength(1);
-    expect(events[0]?.["fields"]).toEqual(["temperature", "top_p", "stop", "n"]);
+    expect(res.status).toBe(400);
+    const out = await responseRecord(res);
+    const error = out["error"] as Record<string, unknown> | undefined;
+    expect(error?.["code"]).toBe("unsupported-endpoint");
+    expect(forwardedTo(calls, LIBOSMOS_PORT)).toBeUndefined();
+    expect(greedyRewriteEvents(warnSpy.mock.calls)).toEqual([]);
   } finally {
     warnSpy.mockRestore();
     t.cleanup();
@@ -415,16 +408,6 @@ test("T4: greedy translated bodies and every other engine forward byte-identical
         stop: [],
       }),
     );
-
-    // /v1/completions has no translation step, so the greedy request bytes are
-    // forwarded verbatim.
-    const libosmosCompletions = completionsBody(LIBOSMOS_ALIAS, GREEDY_SAMPLING);
-    const completionsRes = await openaiProxy.proxyOpenAI(
-      requestFor("/v1/completions", libosmosCompletions),
-      t.env,
-    );
-    expect(completionsRes.status).toBe(200);
-    expect(forwardedBodyText(calls, LIBOSMOS_PORT)).toBe(libosmosCompletions);
 
     // Every other engine keeps the non-greedy sampling fields it was given:
     // the sanitiser is engine-gated, not route-gated.

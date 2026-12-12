@@ -1,5 +1,5 @@
 // Part of #519
-import { describe, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 
 import {
@@ -35,5 +35,20 @@ describe("#519 residency plan knob-scope warnings", () => {
 
     const mcp = readOrEmpty(join(REPO, "packages/mcp/src/tools/residency.ts"));
     expectPins(enclosingBody(mcp, "function registerResidencyPlan("), "mcp", ["knobScopeWarnings"]);
+  });
+
+  test("D3: docs and MCP describe knob-scope warnings on pre-sizing refusals", () => {
+    const section = flat(sectionBody(SECTIONS.statusPlanApply) ?? "");
+    expect(section).toContain(
+      "`knobScopeWarnings` also travels on a refusal that stops before sizing",
+    );
+    expect(section).toContain("directly after its `Mode:` line when the plan carries no `budget`");
+
+    const mcp = readOrEmpty(join(REPO, "packages/mcp/src/tools/residency.ts"));
+    const body = enclosingBody(mcp, "function registerResidencyPlan(");
+    expect(body).toContain(
+      "`knobScopeWarnings` also travels on a refusal that stops before sizing",
+    );
+    expect(body).not.toContain("Both fields travel only with `budget`");
   });
 });

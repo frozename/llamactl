@@ -19,6 +19,7 @@ import {
   openNodeManagedAdmission,
 } from "../residency/target-admission-policy.js";
 import { existsSync } from "../safe-fs.js";
+import { sandboxPoolCarveOutGiB } from "../sandbox/pool-carve-out.js";
 import { liveLockHolder } from "../workload/lock.js";
 import { listModelHosts } from "../workload/modelhost-store.js";
 import { defaultWorkloadsDir } from "../workload/store.js";
@@ -211,9 +212,11 @@ export async function startManagedAgentServer(
     };
     checkOtherWorkloads();
     const nativeOwner = stageNativeOmlxOwner(opts, deps, resolved);
+    const sandboxPoolGiB = sandboxPoolCarveOutGiB(opts.sandbox);
     const runtime = await openNodeManagedAdmission({
       nodeName,
       aliases: ["local"],
+      ...(sandboxPoolGiB === undefined ? {} : { sandboxPoolGiB }),
       readCapacity:
         deps.readCapacity ??
         ((includeSwapIo): ManagedCapacitySample => readLocalManagedCapacity({ includeSwapIo })),

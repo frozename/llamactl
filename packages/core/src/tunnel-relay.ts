@@ -135,6 +135,84 @@ export function buildRelayFetchInit(
 
 const RELAY_POST_TIMEOUT_MS = 30_000;
 
+/**
+ * #367: hard cap on the success body this client decodes. It mirrors remote's
+ * TUNNEL_MAX_FRAME_BYTES, which core cannot import. Central relays one node
+ * frame re-serialised, so no reply a node can actually send is refused.
+ */
+export const TUNNEL_RELAY_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+/** #367: prefix of a non-ok body kept in the error message. */
+export const TUNNEL_RELAY_MAX_ERROR_BODY_BYTES = 4 * 1024;
+
+type BoundedBodyRead = { kind: "body"; text: string } | { kind: "too-large" };
+
+function declaresOverCap(res: Response, maxBytes: number): boolean {
+  const declared = Number(res.headers.get("content-length"));
+  return Number.isFinite(declared) && declared > maxBytes;
+}
+
+/**
+ * #367: read a relay reply under a byte cap. "refuse" gives up on an oversized
+ * body (declared or streamed) and returns too-large; "truncate" keeps at most
+ * maxBytes. Either way the rest of the stream is cancelled so the peer stops
+ * sending and the connection is released for the next tick.
+ */
+async function readBoundedBody(
+  res: Response,
+  maxBytes: number,
+  mode: "refuse" | "truncate",
+): Promise<BoundedBodyRead> {
+  if (mode === "refuse" && declaresOverCap(res, maxBytes)) {
+    await res.body?.cancel().catch(() => undefined);
+    return { kind: "too-large" };
+  }
+  if (res.body === null) return { kind: "body", text: "" };
+  return await readCappedStream(res.body, maxBytes, mode);
+}
+
+async function readCappedStream(
+  body: ReadableStream<Uint8Array>,
+  maxBytes: number,
+  mode: "refuse" | "truncate",
+): Promise<BoundedBodyRead> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let done = false;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        done = true;
+        break;
+      }
+      total += chunk.value.byteLength;
+      if (total > maxBytes) {
+        if (mode === "refuse") return { kind: "too-large" };
+        chunks.push(chunk.value.subarray(0, maxBytes - (total - chunk.value.byteLength)));
+        break;
+      }
+      chunks.push(chunk.value);
+    }
+  } finally {
+    // A stream that ran to completion must not be cancelled; anything else (over
+    // cap, truncated prefix, error, abort) must release the connection.
+    if (!done) await reader.cancel().catch(() => undefined);
+  }
+  // One decoder over the concatenated bytes, non-fatal like the res.json()/
+  // res.text() this replaces, so a multi-byte char split across chunks decodes.
+  return { kind: "body", text: new TextDecoder().decode(Buffer.concat(chunks)) };
+}
+
+async function readRelayErrorBody(res: Response): Promise<string> {
+  try {
+    const read = await readBoundedBody(res, TUNNEL_RELAY_MAX_ERROR_BODY_BYTES, "truncate");
+    return read.kind === "body" ? read.text : "";
+  } catch {
+    return "";
+  }
+}
+
 export async function callViaTunnelRelay(opts: TunnelRelayCallOptions): Promise<unknown> {
   const fetchImpl: FetchLike = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? RELAY_POST_TIMEOUT_MS;
@@ -161,10 +239,19 @@ export async function callViaTunnelRelay(opts: TunnelRelayCallOptions): Promise<
     throw err;
   }
   if (!res.ok) {
-    const text = await res.text().catch(() => "");
+    const text = await readRelayErrorBody(res);
     throw new Error(`tunnel-relay ${String(res.status)}: ${text || res.statusText}`);
   }
-  const envelope = (await res.json()) as TunnelResEnvelope;
+  const read = await readBoundedBody(res, TUNNEL_RELAY_MAX_RESPONSE_BYTES, "refuse");
+  if (read.kind === "too-large") {
+    throw Object.assign(
+      new Error(
+        `tunnel-relay response exceeds the ${String(TUNNEL_RELAY_MAX_RESPONSE_BYTES)}-byte cap`,
+      ),
+      { code: "tunnel-response-too-large" },
+    );
+  }
+  const envelope = JSON.parse(read.text) as TunnelResEnvelope;
   if (envelope.error) {
     const err = new Error(envelope.error.message) as Error & { code?: string };
     err.code = envelope.error.code;

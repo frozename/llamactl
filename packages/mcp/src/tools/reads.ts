@@ -104,12 +104,23 @@ export function registerReadTools(server: McpServer): void {
     {
       title: "Local llama-server status",
       description:
-        'Return the control plane\'s local llama-server state: up/down, running rel, PID, endpoint, and extraArgs. Operators use this alongside workload.list to reconcile "what the manifest wants" against "what is actually serving".',
+        'Return the control plane\'s local llama-server state: up/down, running rel, PID, endpoint, and extraArgs. Operators use this alongside workload.list to reconcile "what the manifest wants" against "what is actually serving". When the running rel\'s routing stage (catalog stage with qualification pin/applied overrides, #518) is experimental or degraded, the result also carries `qualificationStage`: an experimental rel is served only on an exact model pin, and a degraded one is served but ranked behind healthy routes. Other results are unchanged.',
       inputSchema: {
         workload: z.string().min(1).describe("Name of the ModelRun workload to inspect."),
       },
     },
-    async ({ workload }) => toTextContent(await serverMod.serverStatus({ name: workload })),
+    async ({ workload }) => {
+      const status = await serverMod.serverStatus({ name: workload });
+      const stage =
+        status.rel === null
+          ? undefined
+          : workloadRuntime.catalogQualificationStages(envMod.resolveEnv()).get(status.rel);
+      return toTextContent(
+        stage === "experimental" || stage === "degraded"
+          ? { ...status, qualificationStage: stage }
+          : status,
+      );
+    },
   );
 
   server.registerTool(
@@ -163,7 +174,7 @@ export function registerReadTools(server: McpServer): void {
     {
       title: "Node workload budget rollup",
       description:
-        "Return the current budget, reserved GiB, and declared workloads for a node. Mirrors the node budget rollup used by `llamactl describe node` and the remote nodeBudget procedure. Read-only. It also reports budgetSource (noderun when NodeRun spec.budget.memoryGiB is set, otherwise computed) and safetyMarginRatio ({ value, defaulted }) as resolved by effectiveResidencyPolicy. A computed budget is the total memory of the process that answers this query x that ratio, which equals the node's own memory only when that node's agent answers. The optional inertKnobWarnings field lists the nodeRunInertKnobWarnings text when the NodeRun selected by metadata.name sets spec.budget.memoryGiB next to spec.residency.safetyMarginRatio (the explicit budget makes the ratio inert); it is omitted when there is none; nothing is refused. The optional knobScopeWarnings field lists the nodeRunKnobScopeMismatch text for each mis-scoped NodeRun named node or with spec.node node, sorted by metadata.name; it is omitted when there is none; nothing is refused.",
+        "Return the current budget, reserved GiB, and declared workloads for a node. Mirrors the node budget rollup used by `llamactl describe node` and the remote nodeBudget procedure. Read-only. It also reports budgetSource (noderun when NodeRun spec.budget.memoryGiB is set, otherwise computed) and safetyMarginRatio ({ value, defaulted }) as resolved by effectiveResidencyPolicy. A computed budget is the total memory of the process that answers this query x that ratio, which equals the node's own memory only when that node's agent answers. The optional inertKnobWarnings field lists the nodeRunInertKnobWarnings text when the NodeRun selected by metadata.name sets spec.budget.memoryGiB next to spec.residency.safetyMarginRatio (the explicit budget makes the ratio inert); it is omitted when there is none; nothing is refused. The optional knobScopeWarnings field lists the nodeRunKnobScopeMismatch text for each mis-scoped NodeRun named node or with spec.node node, sorted by metadata.name; it is omitted when there is none; nothing is refused. The optional invalidNodeRunWarnings field lists the invalidNodeRunWarning text for each NodeRun file that fails validation and whose metadata.name, spec.node or file name matches node, sorted by file; it is omitted when there is none; nothing is refused.",
       inputSchema: {
         node: z.string().min(1).describe("Name of the node to inspect."),
       },

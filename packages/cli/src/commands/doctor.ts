@@ -16,7 +16,14 @@
  *                 llamactl launchd plists / systemd units that inline a
  *                 tunnel bearer or other secret-looking env (#289)
  *   [units]       Linux: installed llamactl-controller/agent user units
- *                 (and .d drop-ins) keep OOMScoreAdjust ≤ 100 (#196)
+ *                 (and .d drop-ins) keep OOMScoreAdjust ≤ 100 (#196); the controller unit keeps KillMode=process (#806);
+ *                 the agent unit warns when a KillMode that kills its
+ *                 cgroup (mixed or the control-group default) meets
+ *                 LLAMACTL_ENGINE_SCOPE=off, including the systemd user
+ *                 manager environment (#806); the agent unit also warns
+ *                 when its live KillMode (systemctl --user show) kills
+ *                 its cgroup and cgroup.procs lists any process besides
+ *                 its main one (#806)
  */
 import type { KubernetesClient } from "@llamactl/remote";
 
@@ -28,7 +35,13 @@ import type { UnitOomProbeOptions } from "./doctor-units.js";
 
 import { existsSync, readdirSync, readFileSync } from "../safe-fs.js";
 import { checkUnitSecrets, defaultUnitSecretOptions } from "./doctor-unit-secrets.js";
-import { checkUnitOomScores, defaultUnitDir } from "./doctor-units.js";
+import {
+  checkAgentKillModeEngineScope,
+  checkAgentUnitCgroup,
+  checkControllerKillMode,
+  checkUnitOomScores,
+  defaultUnitProbeOptions,
+} from "./doctor-units.js";
 
 export type Status = "ok" | "warn" | "fail" | "info";
 
@@ -58,6 +71,8 @@ export interface DoctorDeps {
   units?: UnitOomProbeOptions;
   /** Test seam: platform + launchd/systemd dirs for the [secrets] unit-file scan (#289). */
   unitSecrets?: UnitSecretProbeOptions;
+  /** Test seam: host platform behind the default [secrets] and [units] probe options; defaults to os.platform. */
+  platform?: () => NodeJS.Platform;
 }
 
 export async function runDoctor(argv: string[], deps: DoctorDeps = {}): Promise<number> {
@@ -72,6 +87,7 @@ export async function runDoctor(argv: string[], deps: DoctorDeps = {}): Promise<
   const dockerProbe = deps.checkDocker ?? checkDocker;
   const k8sProbe = deps.checkKubernetes ?? checkKubernetes;
   const secretsProbe = deps.checkSecrets ?? checkSecrets;
+  const hostPlatform = deps.platform ?? platform;
 
   // ---- agent ----
   if (!opts.skip.has("agent")) {
@@ -128,7 +144,9 @@ export async function runDoctor(argv: string[], deps: DoctorDeps = {}): Promise<
       // eslint-disable-next-line @typescript-eslint/require-await -- Async signature mirrors the command or client interface.
       async () => {
         results.push(...secretsProbe());
-        results.push(...checkUnitSecrets(deps.unitSecrets ?? defaultUnitSecretOptions(platform())));
+        results.push(
+          ...checkUnitSecrets(deps.unitSecrets ?? defaultUnitSecretOptions(hostPlatform())),
+        );
       },
       (err) =>
         results.push({
@@ -145,8 +163,12 @@ export async function runDoctor(argv: string[], deps: DoctorDeps = {}): Promise<
       opts.timeoutMs,
       // eslint-disable-next-line @typescript-eslint/require-await -- Async signature mirrors the command or client interface.
       async () => {
+        const units = deps.units ?? defaultUnitProbeOptions(hostPlatform());
         results.push(
-          ...checkUnitOomScores(deps.units ?? { platform: platform(), unitDir: defaultUnitDir() }),
+          ...checkUnitOomScores(units),
+          ...checkControllerKillMode(units),
+          ...checkAgentKillModeEngineScope(units),
+          ...checkAgentUnitCgroup(units),
         );
       },
       (err) =>
@@ -571,7 +593,15 @@ Checks:
                 the tunnel bearer or other secret-looking env (#289).
                 Key names only — values are never printed.
   [units]       Linux: installed llamactl-controller/agent user units
-                (and .d drop-ins) keep OOMScoreAdjust ≤ 100 (#196)
+                (and .d drop-ins) keep OOMScoreAdjust ≤ 100 (#196); the controller unit keeps KillMode=process (#806);
+                the agent unit warns when a KillMode that kills its
+                cgroup (mixed or the control-group default) meets
+                LLAMACTL_ENGINE_SCOPE=off (#806); when the unit
+                leaves that key unset, the systemd user manager
+                environment (systemctl --user show-environment) is
+                read; the agent unit also warns when its live KillMode
+                (systemctl --user show) kills its cgroup and cgroup.procs
+                lists any process besides its main one (#806)
 
 Exit 0 when every probe is ✓ or ℹ; exit 1 on ⚠ / ✗.
 `;

@@ -156,12 +156,32 @@ describe("candidateTest exclusive-group refusal", () => {
     writeMtmdBin();
     writeModelFile();
     writeMmprojFile();
-    const spy = refusalSpy([null, REFUSAL]);
+    // Pre-sweep check plus one per preset profile clear; the fifth call gates vision.
+    const spy = refusalSpy([null, null, null, null, REFUSAL]);
     const result = await runCandidate(spy);
     if ("error" in result) throw new Error(`unexpected error result: ${result.error}`);
     expect(result.preset.ran).toBe(true);
     expect(result.vision).toEqual({ ran: false, reason: REFUSAL });
     expect(bins.filter((bin) => bin.endsWith("llama-mtmd-cli"))).toEqual([]);
-    expect(spy.calls).toEqual([REL, REL]);
+    expect(spy.calls).toEqual([REL, REL, REL, REL, REL]);
+  });
+
+  // Kills: runPresetStep checking the gate once but not forwarding
+  // launchRefusal into benchPreset — the group becomes occupied after the
+  // first llama-bench profile and profiles 2 and 3 must never spawn.
+  test("C3: a group occupied after the first preset profile stops profiles 2 and 3", async () => {
+    writeBenchBin();
+    writeModelFile();
+    const calls: string[] = [];
+    const spy = {
+      calls,
+      fn: (target: string): string | null => {
+        calls.push(target);
+        return bins.length >= 1 ? REFUSAL : null;
+      },
+    };
+    const result = await runCandidate(spy);
+    expect(result).toEqual({ error: REFUSAL });
+    expect(bins.filter((bin) => bin.endsWith("llama-bench"))).toHaveLength(1);
   });
 });

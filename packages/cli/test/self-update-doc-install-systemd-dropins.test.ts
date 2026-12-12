@@ -56,13 +56,15 @@ describe("docs/self-update.md install-systemd drop-in refusals", () => {
       "utf8",
     );
     const dropInGate = src.indexOf('parsed.killMode === "mixed" && !parsed.dryRun');
-    const dryRunReturn = src.indexOf(
-      "if (parsed.dryRun) return { exitCode: null, unitLoaded: false };",
+    // Dry-run warns about the engine scope and returns before the cgroup guard runs.
+    const dryRunReturn = src.search(
+      /if \(parsed\.dryRun\) \{\s*warnEngineScopeNotRequired\(deps, parsed, envResult\.scope\);\s*return \{ exitCode: null, unitLoaded: false \};\s*\}/,
     );
     const cgroupGuard = src.indexOf("const guard = checkKillModeCgroup(deps, parsed, targets);");
     expect(dropInGate).toBeGreaterThanOrEqual(0);
     expect(dryRunReturn).toBeGreaterThanOrEqual(0);
     expect(cgroupGuard).toBeGreaterThanOrEqual(0);
     expect(dropInGate < cgroupGuard).toBe(true);
+    expect(dryRunReturn < cgroupGuard).toBe(true);
   });
 });

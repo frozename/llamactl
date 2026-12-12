@@ -1076,14 +1076,75 @@ describe("llamactl.residency.forceUnload", () => {
         arguments: { workload: "gemma4-run-a", reason: "drill", dryRun: true },
       });
       expect(textOf(result).startsWith("{")).toBe(true);
-      expect(textOf(result)).toContain("wouldForceUnload");
-      const parsed = JSON.parse(textOf(result)) as { wouldForceUnload?: unknown };
-      expect(parsed.wouldForceUnload).toBeDefined();
+      const parsed = JSON.parse(textOf(result)) as {
+        ok?: boolean;
+        dryRun?: boolean;
+        kind?: string;
+        source?: string;
+        reason?: string;
+        currentEpoch?: number;
+        wouldRevoke?: string[];
+        wouldReleaseSessions?: string[];
+        wouldForceUnload?: unknown;
+      };
+      expect(parsed.ok).toBe(true);
+      expect(parsed.dryRun).toBe(true);
+      expect(parsed.kind).toBe("modelrun");
+      expect(parsed.source).toBe("operator");
+      expect(parsed.reason).toBe("drill");
+      expect(parsed.currentEpoch).toBe(reg.snapshot("gemma4-run-a").epoch);
+      expect(parsed.wouldRevoke).toEqual(reg.snapshot("gemma4-run-a").active);
+      expect(parsed.wouldRevoke).toHaveLength(1);
+      expect(parsed.wouldReleaseSessions).toEqual([]);
+      expect(parsed.wouldForceUnload).toBeUndefined();
       expect(lease.signal.aborted).toBe(false);
       expect(reg.snapshot("gemma4-run-a").phase).toBe("open");
+
+      // The dry run audits the preview with dryRun: true.
+      const audits = auditLines("llamactl");
+      expect(audits).toHaveLength(1);
+      expect(audits[0]!["tool"]).toBe("llamactl.residency.forceUnload");
+      expect(audits[0]!["dryRun"]).toBe(true);
+      expect(audits[0]!["input"]).toEqual({
+        dryRun: true,
+        workload: "gemma4-run-a",
+        reason: "drill",
+      });
+      expect(audits[0]!["result"]).toEqual(JSON.parse(textOf(result)));
     } finally {
       setResidencyLeaseRegistry(null);
     }
+  });
+
+  test("dryRun refusal is audited with dryRun: true and the preview result", async () => {
+    expect(await listMcpToolNames()).toContain("llamactl.residency.forceUnload");
+    seedModelRunFixture();
+    expect(getResidencyLeaseRegistry()).toBeNull();
+    const { client } = await connected();
+    const result = await client.callTool({
+      name: "llamactl.residency.forceUnload",
+      arguments: { workload: "gemma4-run-a", reason: "drill", dryRun: true },
+    });
+    expect(result.isError).toBe(true);
+    const parsed = JSON.parse(textOf(result)) as {
+      ok?: boolean;
+      reason?: string;
+      dryRun?: boolean;
+    };
+    expect(parsed.ok).toBe(false);
+    expect(parsed.reason).toBe("Unavailable");
+    expect(parsed.dryRun).toBe(true);
+
+    const audits = auditLines("llamactl");
+    expect(audits).toHaveLength(1);
+    expect(audits[0]!["tool"]).toBe("llamactl.residency.forceUnload");
+    expect(audits[0]!["dryRun"]).toBe(true);
+    expect(audits[0]!["input"]).toEqual({
+      dryRun: true,
+      workload: "gemma4-run-a",
+      reason: "drill",
+    });
+    expect(audits[0]!["result"]).toEqual(parsed);
   });
 
   test("confirm:false refuses and a blank reason fails schema validation", async () => {
