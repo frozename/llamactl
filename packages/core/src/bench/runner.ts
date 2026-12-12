@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 
 import type { BenchMode, ResolvedEnv } from "../types.js";
@@ -56,6 +56,31 @@ export type RunCli = (
 
 export type BenchLease = { release?: () => void };
 export type BenchLaunchGate = (rel: string, lease?: BenchLease) => string | null;
+
+// Health probes and teardown can finish before the child. Occupancy ends on
+// observed exit, even when the launch failed before reaching readiness.
+export function spawnWithBenchLease<T extends ChildProcess>(lease: BenchLease, start: () => T): T {
+  let child: T;
+  try {
+    child = start();
+  } catch (err) {
+    lease.release?.();
+    throw err;
+  }
+  const release = lease.release;
+  if (release) {
+    const settle = (): void => {
+      try {
+        release();
+      } catch (err) {
+        console.warn("Could not release the exclusive benchmark group", err);
+      }
+    };
+    if (child.pid === undefined) child.once("error", settle);
+    else child.once("exit", settle);
+  }
+  return child;
+}
 
 async function runBenchProcess(
   rel: string,

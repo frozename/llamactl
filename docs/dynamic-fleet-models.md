@@ -491,12 +491,12 @@ budget-gated. The enforcement in place today is the following:
    calls) neither records nor refuses, and a node with no residency store
    file starts unrecorded. Details:
    [dynamic-residency.md](dynamic-residency.md#direct-modelhost-start-and-stop).
-4. The read-only pre-launch gate (`exclusiveGroupLaunchRefusal`,
+4. The pre-launch gate (`exclusiveGroupLaunchRefusal`,
    `packages/remote/src/residency/direct-lifecycle.ts`, #517). Launches read
    the local residency store before they spawn and refuse when any
    `loading`, `warming` or `ready` row holds the declared-exclusive residency
-   group of what they launch. Sandbox launches record no `residency_states`
-   row and count a row for the same id:
+   group of what they launch. Sandbox launches count a row for the same id
+   and hold a `loading` row in an existing journal until process exit:
    `llamactl eval run <model>` without `--url`,
    `llamactl eval perf --launch` and `llamactl admit measure` exit 1; the
    eval matrix runner spawns no refused engine, and writes an error cell for
@@ -3878,7 +3878,7 @@ the gate's refusal text verbatim, whichever refusal it is:
 The gate canonicalizes the rel under `LLAMA_CPP_MODELS` before the catalog
 lookup (`benchLaunchGateRel`, `packages/cli/src/commands/bench.ts`), so `<rel>`
 can be spelled differently from the argument that was typed. This is the
-read-only pre-launch gate described in
+pre-launch gate described in
 [Residency states and exclusion](#residency-states-and-exclusion), and the
 vision step consults that same gate after its own checks, so after a
 successful preset `Auto vision bench skipped:` can carry the same refusal.

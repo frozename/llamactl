@@ -47,9 +47,10 @@ import {
  *   still adopted and keeps its old group: fail closed, it over-reserves the
  *   group until the row is next stopped.
  *
- * `exclusiveGroupLaunchRefusal` is the read-only, unfenced sandbox-launch
+ * `exclusiveGroupLaunchRefusal` is the sandbox-launch
  * refusal (#517) that `llamactl eval run` and `llamactl admit measure` consult
- * before spawning. Unlike `isCorroboratedOccupant`/`runDirectResidencyStart`,
+ * before spawning. Preflight is read-only. Passing a lease also claims
+ * the group until the process exits. Unlike `isCorroboratedOccupant`/`runDirectResidencyStart`,
  * which exclude the starting workload's own row, it counts self-occupancy (a
  * row for the same id) unless the caller names its own workload with
  * `ignoreModel`: a sandbox copy runs beside any existing engine and so doubles

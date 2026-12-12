@@ -1,3 +1,4 @@
+import type { bench } from "@llamactl/core";
 import type { Database } from "bun:sqlite";
 
 import { randomUUID } from "node:crypto";
@@ -30,10 +31,10 @@ export interface RunMatrixOpts {
   corpusOverrides?: Map<string, string>;
   concurrency?: number;
   provenanceReaders?: ProvenanceReaders;
-  // #517: read-only pre-spawn gate for the managed boots this runner makes;
+  // #517: pre-spawn gate for the managed boots this runner makes;
   // returns the refusal text for a model whose exclusive residency group is
   // occupied, or null to let the boot proceed.
-  launchRefusal?: ((model: ModelSpec) => string | null) | undefined;
+  launchRefusal?: ((model: ModelSpec, lease?: bench.BenchLease) => string | null) | undefined;
   // #517: returns a model's declared-exclusive residency group, or null when it
   // has none; used to keep a judge boot out of the group this run's own model
   // engine holds.
@@ -502,13 +503,13 @@ async function runWorkloadCell(
 ): Promise<void> {
   let judgeBoot: Awaited<ReturnType<typeof ensureModelServing>> | undefined;
   const judge = workload.judge_model;
-  // #517: when this run spawned the model under test, its engine is invisible to
-  // the residency store, so a judge that declares the same exclusive group is
+  // #517: when this run spawned the model under test, the journal can be absent,
+  // so a judge that declares the same exclusive group is
   // refused here; every other judge falls through to the store gate.
-  const judgeLaunchRefusal = (candidate: ModelSpec): string | null =>
+  const judgeLaunchRefusal = (candidate: ModelSpec, lease?: bench.BenchLease): string | null =>
     heldGroup !== null && opts.exclusiveGroupOf?.(candidate) === heldGroup
       ? `residency lifecycle refused ${candidate.name} downloaded -> loading: ExclusiveGroupOccupied: exclusive group ${heldGroup} is held by ${model.name} (booted by this eval matrix run)`
-      : (opts.launchRefusal?.(candidate) ?? null);
+      : (opts.launchRefusal?.(candidate, lease) ?? null);
   if (judge) {
     try {
       judgeBoot = await ensureModelServing(judge, {

@@ -304,7 +304,7 @@ describe("matrix judge boot held by the run-owned model (#517)", () => {
           `[matrix] failed to boot judge for h2-wl: eval matrix: ${heldJudgeRefusal(judge.model, model)}`,
         );
         // The first model's judge cell reached the store gate and spawned.
-        expect(launchRefusal).toHaveBeenCalledWith(judge.model);
+        expect(launchRefusal).toHaveBeenCalledWith(judge.model, expect.any(Object));
         expect(existsSync(judge.marker)).toBe(true);
         expect(resolverCalls).toContain(otherModel.name);
         expect(resolverCalls).toContain(model.name);
@@ -379,7 +379,7 @@ describe("matrix judge boot held by the run-owned model (#517)", () => {
 
         expect(existsSync(judge.marker)).toBe(true);
         expect(warnings.join("\n")).not.toContain("held by");
-        expect(launchRefusal).toHaveBeenCalledWith(judge.model);
+        expect(launchRefusal).toHaveBeenCalledWith(judge.model, expect.any(Object));
       });
     } finally {
       db.close();

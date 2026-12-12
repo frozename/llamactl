@@ -49,6 +49,7 @@ const server = spawnServer(
   `${LLAMA_CPP_BIN}/llama-server`,
   {
     modelPath,
+    catalogName: modelRel,
     port: 18181,
     ub,
   },
