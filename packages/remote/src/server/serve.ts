@@ -5,6 +5,8 @@ import type {
   ExecutionAdmissionConfig,
   ManagedColdModelRuns,
 } from "@llamactl/core/config/agent-config";
+import type { SandboxSettings } from "@llamactl/core/config/agent-sandbox-config";
+import type { AnyRouter } from "@trpc/server";
 
 import { inferenceRpc, nodeFacts, openaiProxy } from "@llamactl/core";
 import {
@@ -115,6 +117,7 @@ import {
   type TunnelReq,
   type TunnelServer,
   type TunnelState,
+  type TunnelSubscription,
 } from "../tunnel/index.js";
 import { isInferenceRpcProcedure } from "../tunnel/messages.js";
 import { LOCAL_NODE_ID } from "../workload/modelhost-schema.js";
@@ -161,6 +164,18 @@ import { type PeerSnapshotPoller, startPeerSnapshotPoller } from "./peer-snapsho
 import { defaultProcessMemoryReader, type ProcessMemoryReader } from "./process-memory.js";
 import { handleRagChatCompletions } from "./rag-chat-endpoint.js";
 import { handleRegister, type RegisterHandlerOptions } from "./register.js";
+import {
+  liveSandboxClients,
+  operatorMethodRefused,
+  operatorSandboxRefused,
+  SANDBOX_TOKEN_PREFIX,
+  type SandboxClientClaims,
+  sandboxClientFor,
+  sandboxLiveHashes,
+  sandboxPathElements,
+  type SandboxRequestContext,
+  trpcPathElements,
+} from "./sandbox-auth.js";
 import { loadCert } from "./tls.js";
 import { handleTunnelRelay } from "./tunnel-relay.js";
 import { prepareUnmanagedPeerInventory } from "./unmanaged-peer-inventory.js";
@@ -178,6 +193,7 @@ export interface StartAgentOptions {
    * audited under the primary's name 'default'.
    */
   bearerTokens?: () => readonly NamedBearerToken[] | undefined;
+  sandbox?: () => SandboxSettings;
   /**
    * Per-request audit hook (#218), called once for each request the
    * bearer gate admits, with the matched token's name ('default' for
@@ -1009,14 +1025,9 @@ function handleMetricsRoute(
  * along to another procedure, nor reaches one by another spelling.
  */
 function inferenceRpcOnly(pathname: string, endpoint: string): boolean {
-  if (!pathname.startsWith(`${endpoint}/`)) return false;
-  let paths: string[];
-  try {
-    paths = decodeURIComponent(pathname.slice(endpoint.length + 1)).split(",");
-  } catch {
-    return false;
-  }
-  return paths.every((path) => isInferenceRpcProcedure(path));
+  return (
+    trpcPathElements(pathname, endpoint)?.every((path) => isInferenceRpcProcedure(path)) ?? false
+  );
 }
 
 /**
@@ -1036,9 +1047,10 @@ function requestContext(
   opts: StartAgentOptions,
   claims: InferenceClaims | null,
   applyReservedProfile?: ApplyReservedProfile,
-): AgentRouterContext & InferenceRpcContext {
+  sandboxClaims?: SandboxClientClaims,
+): AgentRouterContext & InferenceRpcContext & SandboxRequestContext {
   // Assigned field by field so a renamed context field fails to compile.
-  const context: AgentRouterContext & InferenceRpcContext = {};
+  const context: AgentRouterContext & InferenceRpcContext & SandboxRequestContext = {};
   if (opts.fleetJournalPath !== undefined) context.fleetJournalPath = opts.fleetJournalPath;
   // #281 DF-08: the shared chat admission reaches the router's local chat
   // branches through both /trpc and the tunnel client's contextFor, since
@@ -1050,6 +1062,7 @@ function requestContext(
     context.managedLaunchAdmission = opts.managedLaunchAdmission;
   }
   if (claims !== null) context.inferenceClaims = claims;
+  if (sandboxClaims !== undefined) context.sandboxClaims = sandboxClaims;
   if (applyReservedProfile !== undefined) context.applyReservedProfile = applyReservedProfile;
   return context;
 }
@@ -1094,22 +1107,112 @@ function directReservedProfileApply(
     return apply;
 }
 
-function createAgentFetchHandler(args: {
+function sandboxRequestClaims(opts: StartAgentOptions, token: string): SandboxClientClaims | null {
+  try {
+    const hashes = sandboxLiveHashes(opts);
+    const settings = opts.sandbox?.() ?? { enabled: false };
+    return sandboxClientFor(token, liveSandboxClients(settings, hashes));
+  } catch {
+    return null;
+  }
+}
+
+function sandboxUnauthorizedResponse(url: URL, procedures: readonly string[]): Response {
+  const refusal = {
+    error: {
+      message: "Unauthorized",
+      code: -32001,
+      data: { code: "UNAUTHORIZED", httpStatus: 401 },
+    },
+  };
+  const body = url.searchParams.get("batch") === "1" ? procedures.map(() => refusal) : refusal;
+  return Response.json(body, {
+    status: 401,
+    headers: { "www-authenticate": 'Bearer realm="llamactl-agent"' },
+  });
+}
+
+/** The router argument lets tests exercise the sandbox context before sandbox procedures ship. */
+export function handleSandboxRequest(
+  req: Request,
+  url: URL,
+  endpoint: string,
+  token: string,
+  opts: StartAgentOptions,
+  router: AnyRouter = appRouter,
+): Promise<Response> | Response {
+  const procedures = sandboxPathElements(url.pathname, endpoint);
+  if (procedures === null) return unauthorizedResponse();
+  const claims = sandboxRequestClaims(opts, token);
+  if (claims === null) return sandboxUnauthorizedResponse(url, procedures);
+  return fetchRequestHandler({
+    req,
+    endpoint,
+    router,
+    createContext: () => requestContext(opts, null, undefined, claims),
+  });
+}
+
+const SANDBOX_PROCEDURE_REFUSED = "sandbox procedure requires sandbox client credentials";
+
+interface AgentFetchOptions {
   opts: ServingAgentOptions;
   endpoint: string;
   tunnelServer: TunnelServer | null;
   gate: NoAuthGate;
   workerRpc: WorkerRpcServing | null;
   applyReservedProfile?: ApplyReservedProfile | undefined;
-}): AgentFetchHandler {
-  const { opts, endpoint, tunnelServer, gate, workerRpc } = args;
+}
+
+function handleAgentTrpc(
+  req: Request,
+  url: URL,
+  server: AgentFetchServer,
+  clientAddress: ClientAddress | null,
+  bearer: string | null,
+  args: AgentFetchOptions,
+): Promise<Response> | Response {
+  const { opts, endpoint, gate, workerRpc } = args;
+  // A worker-RPC credential can stand in for an operator only on worker-RPC procedures.
+  const claims =
+    workerRpc !== null && inferenceRpcOnly(url.pathname, endpoint)
+      ? workerRpc.claimsFor(bearer)
+      : null;
+  if (claims === null && !negotiateOnly(url.pathname, endpoint)) {
+    const denied = authGateReject(req, url.pathname, clientAddress, opts, gate);
+    if (denied) return denied;
+  }
+  if (operatorSandboxRefused(url.pathname, endpoint))
+    return Response.json({ error: SANDBOX_PROCEDURE_REFUSED }, { status: 403 });
+  setManagedProfileApplyTimeout(req, url.pathname, endpoint, server);
+  const reservedProfile = directReservedProfileApply(req, url, endpoint, args.applyReservedProfile);
+  if (reservedProfile !== undefined)
+    server.timeout?.(req, MANAGED_PROFILE_RESERVATION_MAX_MS / 1000 + 10);
+  return fetchRequestHandler({
+    req,
+    endpoint,
+    router: appRouter,
+    createContext: () => requestContext(opts, claims, reservedProfile),
+  });
+}
+
+function createAgentFetchHandler(args: AgentFetchOptions): AgentFetchHandler {
+  const { opts, endpoint, tunnelServer, gate } = args;
   scheduleCaptureExpiry();
   return (req, server) => {
     const url = new URL(req.url);
     const clientAddress = typeof server.requestIP === "function" ? server.requestIP(req) : null;
     opts.onRequest?.(url);
-    const peerCold = handlePeerColdRequest(req, url.pathname, opts.peerCold, server);
+    const bearer = extractBearer(req);
+    const sandboxBearer = bearer?.startsWith(SANDBOX_TOKEN_PREFIX) === true ? bearer : null;
+    // A mistakenly reused sandbox credential must not authenticate as a cold peer.
+    const peerCold =
+      sandboxBearer === null
+        ? handlePeerColdRequest(req, url.pathname, opts.peerCold, server)
+        : undefined;
     if (peerCold !== undefined) return peerCold;
+    if (sandboxBearer !== null)
+      return handleSandboxRequest(req, url, endpoint, sandboxBearer, opts);
     const infra = handleInfraRoutes(req, url, server, opts, tunnelServer);
     if (infra) return infra;
     const api = handleAuthedApiRoutes(req, url, clientAddress, opts, gate, server);
@@ -1117,32 +1220,7 @@ function createAgentFetchHandler(args: {
     if (!url.pathname.startsWith(endpoint)) {
       return new Response("not found", { status: 404 });
     }
-    // A worker-RPC service credential stands in for the operator bearer
-    // on the worker-RPC procedures alone, and carries its verified claims; the
-    // operator bearer keeps its scope and carries none.
-    const claims =
-      workerRpc !== null && inferenceRpcOnly(url.pathname, endpoint)
-        ? workerRpc.claimsFor(extractBearer(req))
-        : null;
-    if (claims === null && !negotiateOnly(url.pathname, endpoint)) {
-      const denied = authGateReject(req, url.pathname, clientAddress, opts, gate);
-      if (denied) return denied;
-    }
-    setManagedProfileApplyTimeout(req, url.pathname, endpoint, server);
-    const reservedProfile = directReservedProfileApply(
-      req,
-      url,
-      endpoint,
-      args.applyReservedProfile,
-    );
-    if (reservedProfile !== undefined)
-      server.timeout?.(req, MANAGED_PROFILE_RESERVATION_MAX_MS / 1000 + 10);
-    return fetchRequestHandler({
-      req,
-      endpoint,
-      router: appRouter,
-      createContext: () => requestContext(opts, claims, reservedProfile),
-    });
+    return handleAgentTrpc(req, url, server, clientAddress, bearer, args);
   };
 }
 
@@ -1329,15 +1407,24 @@ function maybeStartTunnelClient(
         : null;
     return requestContext(opts, claims);
   };
-  const handleRequest = (req: TunnelReq): Promise<unknown> =>
-    createTunnelRouterHandler(appRouter.createCaller(contextFor(req)))(req);
-  const handleSubscription = createTunnelSubscriptionHandler(appRouter, contextFor);
+  const subscribeToRouter = createTunnelSubscriptionHandler(appRouter, contextFor);
   const tunnelClient = createTunnelClient({
     url: opts.tunnelDial.url,
     bearer: opts.tunnelDial.bearer,
     nodeName: opts.tunnelDial.nodeName,
-    handleRequest,
-    handleSubscription,
+    handleRequest(req) {
+      if (operatorMethodRefused(req.method)) throw new Error(SANDBOX_PROCEDURE_REFUSED);
+      return createTunnelRouterHandler(appRouter.createCaller(contextFor(req)))(req);
+    },
+    handleSubscription(req): TunnelSubscription {
+      if (!operatorMethodRefused(req.method)) return subscribeToRouter(req);
+      return {
+        subscribe({ onError }): { cancel: () => void } {
+          onError(new Error(SANDBOX_PROCEDURE_REFUSED));
+          return { cancel: () => undefined };
+        },
+      };
+    },
     ...(opts.tunnelDial.onStateChange !== undefined
       ? { onStateChange: opts.tunnelDial.onStateChange }
       : {}),
