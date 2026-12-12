@@ -735,6 +735,8 @@ describe("I1: clean install", () => {
       "rpc-doctor",
       // D32: local sandbox client credential management.
       "sandbox-credential",
+      // D33: sandbox data-plane forced command.
+      "sandbox-exec",
       "serve",
       // `llamactl agent set-token` (#222), not the worker RPC.
       "set-token",
