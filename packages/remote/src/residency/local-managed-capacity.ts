@@ -1,4 +1,6 @@
 import type {
+  DarwinAvailabilityBreakdown,
+  DarwinAvailabilityMode,
   ManagedCapacitySample,
   ManagedCapacityScope,
   ManagedMemoryPressure,
@@ -16,6 +18,7 @@ export interface LocalManagedCapacityDeps {
   readFile?: (path: string) => string;
   exec?: (file: string, args: string[]) => string;
   execBytes?: (file: string, args: string[]) => Uint8Array;
+  darwinAvailability?: DarwinAvailabilityMode;
 }
 
 type ReadFile = NonNullable<LocalManagedCapacityDeps["readFile"]>;
@@ -241,11 +244,15 @@ function darwinRawSwapUsed(exec: ExecBytes): number | null {
     : null;
 }
 
-function darwinSwapPages(raw: string, label: "Swapins:" | "Swapouts:"): number | null {
+function darwinVmStatPages(raw: string, label: string): number | null {
   const [line, duplicate] = raw.split("\n").filter((line) => line.startsWith(label));
   return line === undefined || duplicate !== undefined
     ? null
     : unsigned(/^[ \t]*(\d+)\.[ \t]*$/.exec(line.slice(label.length))?.[1]);
+}
+
+function darwinSwapPages(raw: string, label: "Swapins:" | "Swapouts:"): number | null {
+  return darwinVmStatPages(raw, label);
 }
 
 function darwinSwapIo(
@@ -261,10 +268,99 @@ function darwinSwapIo(
     : { monotonicAtMs: monotonicMs(), inPages, outPages, bootSessionId };
 }
 
-function darwinAvailable(raw: string): number | null {
-  const pageSize = unsigned(/\bpage size of (\d+) bytes\b/.exec(raw)?.[1]);
-  const freePages = unsigned(/^Pages free:[ \t]+(\d+)\.[ \t]*$/m.exec(raw)?.[1]);
-  return pageSize === 0 ? null : scaled(freePages, pageSize);
+function darwinPageSize(raw: string): number | null {
+  const matches = [
+    ...raw.matchAll(/^Mach Virtual Memory Statistics: \(page size of (\d+) bytes\)[ \t]*$/gm),
+  ];
+  if (matches.length !== 1) return null;
+  const pageSize = unsigned(matches[0]?.[1]);
+  return pageSize !== null && pageSize > 0 ? pageSize : null;
+}
+
+type DarwinObservedPages = DarwinAvailabilityBreakdown["observedPages"];
+type DarwinCountedPages = DarwinAvailabilityBreakdown["countedPages"];
+
+function reclaimableFieldsComplete(observed: DarwinObservedPages): boolean {
+  return (
+    observed.speculative !== null &&
+    observed.purgeable !== null &&
+    observed.inactive !== null &&
+    observed.fileBacked !== null
+  );
+}
+
+function fileBackedInactivePages(observed: DarwinObservedPages): number | null {
+  return observed.inactive === null || observed.fileBacked === null
+    ? null
+    : Math.min(observed.inactive, observed.fileBacked);
+}
+
+function addSafely(total: number, pages: number): number | null {
+  const sum = total + pages;
+  return Number.isSafeInteger(sum) ? sum : null;
+}
+
+function countedAvailabilityPages(
+  observed: DarwinObservedPages,
+  countable: boolean,
+  countReclaimable: boolean,
+): DarwinCountedPages {
+  return {
+    free: countable ? observed.free : null,
+    speculative: countReclaimable ? observed.speculative : null,
+    purgeable: countReclaimable ? observed.purgeable : null,
+    fileBackedInactive: countReclaimable ? fileBackedInactivePages(observed) : null,
+  };
+}
+
+function totalCountedPages(free: number | null, counted: DarwinCountedPages): number | null {
+  if (free === null) return null;
+  let total = free;
+  for (const pages of [counted.speculative, counted.purgeable, counted.fileBackedInactive]) {
+    if (pages === null) continue;
+    const sum = addSafely(total, pages);
+    if (sum === null) return null;
+    total = sum;
+  }
+  return total;
+}
+
+function measureDarwinAvailability(
+  raw: string,
+  mode: DarwinAvailabilityMode,
+): { availableBytes: number | null; breakdown: DarwinAvailabilityBreakdown } {
+  const pageSizeBytes = darwinPageSize(raw);
+  const observedPages = {
+    free: darwinVmStatPages(raw, "Pages free:"),
+    speculative: darwinVmStatPages(raw, "Pages speculative:"),
+    purgeable: darwinVmStatPages(raw, "Pages purgeable:"),
+    inactive: darwinVmStatPages(raw, "Pages inactive:"),
+    fileBacked: darwinVmStatPages(raw, "File-backed pages:"),
+  };
+  const reclaimableComplete = reclaimableFieldsComplete(observedPages);
+  const useReclaimable = mode === "reclaimable" && reclaimableComplete;
+  const countable = pageSizeBytes !== null && observedPages.free !== null;
+  const countedPages = countedAvailabilityPages(
+    observedPages,
+    countable,
+    countable && useReclaimable,
+  );
+  const totalPages = totalCountedPages(observedPages.free, countedPages);
+  const complete =
+    pageSizeBytes !== null &&
+    observedPages.free !== null &&
+    totalPages !== null &&
+    (mode === "free" || reclaimableComplete);
+  return {
+    availableBytes: totalPages === null ? null : scaled(totalPages, pageSizeBytes),
+    breakdown: {
+      mode,
+      complete,
+      pageSizeBytes,
+      observedPages,
+      countedPages,
+    },
+  };
 }
 
 function darwinMeasurements(deps: LocalManagedCapacityDeps): Measurements {
@@ -283,15 +379,16 @@ function darwinMeasurements(deps: LocalManagedCapacityDeps): Measurements {
     bootSessionId,
     deps.monotonicMs ?? ((): number => performance.now()),
   );
+  const availability = measureDarwinAvailability(vmStat, deps.darwinAvailability ?? "free");
   return {
     source: "darwin-vm",
     physicalBytes,
-    // The free-page floor avoids assuming that cached or compressed pages are reclaimable.
-    availableBytes: darwinAvailable(vmStat),
+    availableBytes: availability.availableBytes,
     pressure,
     swapUsedBytes,
     ...(swapIo === undefined ? {} : { swapIo }),
     scope: hostScope,
+    darwinAvailability: availability.breakdown,
   };
 }
 

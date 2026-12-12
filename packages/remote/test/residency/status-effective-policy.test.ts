@@ -187,7 +187,31 @@ describe("residencyStatus effectivePolicy (#519)", () => {
     expect(effectivePolicyOf(built)).toEqual({ knobs: entries(DEFAULTS, ALL) });
   });
 
-  test("EP6: the router resolves effectivePolicy from the queried node's NodeRun", async () => {
+  test("EP6: darwinAvailability reports the default and the explicit per-node mode", () => {
+    const build = (residency?: NodeRunResidency): unknown =>
+      buildResidencyStatus({
+        node: "n",
+        nodeRun: residency === undefined ? undefined : nodeRunManifest(residency),
+        budgetGiB: 10,
+        budgetSource: "computed",
+        store: { path: "/p", present: false },
+        nowMs: 1_000_000,
+      });
+    expect((build() as { darwinAvailability?: unknown }).darwinAvailability).toEqual({
+      mode: "free",
+      defaulted: true,
+    });
+    expect(
+      (build({ darwinAvailability: "free" }) as { darwinAvailability?: unknown })
+        .darwinAvailability,
+    ).toEqual({ mode: "free", defaulted: false });
+    expect(
+      (build({ darwinAvailability: "reclaimable" }) as { darwinAvailability?: unknown })
+        .darwinAvailability,
+    ).toEqual({ mode: "reclaimable", defaulted: false });
+  });
+
+  test("EP7: the router resolves effectivePolicy from the queried node's NodeRun", async () => {
     saveNodeRun(nodeRunManifest({ idleEvictSeconds: 300 }), tmp);
     const res = await router.createCaller({}).residencyStatus({ node: NODE });
     const section = effectivePolicyOf(res);

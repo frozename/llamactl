@@ -1,4 +1,7 @@
-import type { ManagedCapacitySample } from "@llamactl/core/resources/managed-capacity";
+import type {
+  DarwinAvailabilityMode,
+  ManagedCapacitySample,
+} from "@llamactl/core/resources/managed-capacity";
 
 import { type routingCatalog, rpcServer } from "@llamactl/core";
 import { readModelHostState } from "@llamactl/core/engines/state";
@@ -30,7 +33,10 @@ import { type RunningAgent, type StartAgentOptions, startAgentServer } from "./s
 const activeRuntimeRoots = new Set<string>();
 
 export interface ManagedAgentDependencies {
-  readCapacity?: (includeSwapIo: boolean) => ManagedCapacitySample | undefined;
+  readCapacity?: (
+    includeSwapIo: boolean,
+    darwinAvailability?: DarwinAvailabilityMode,
+  ) => ManagedCapacitySample | undefined;
   nowMs?: () => number;
   onCapacityAudit?: (entry: ManagedCapacityAudit) => void;
   ownerActivity?: StartAgentOptions["managedOwnerActivity"];
@@ -216,7 +222,11 @@ export async function startManagedAgentServer(
       aliases: ["local"],
       readCapacity:
         deps.readCapacity ??
-        ((includeSwapIo): ManagedCapacitySample => readLocalManagedCapacity({ includeSwapIo })),
+        ((includeSwapIo, darwinAvailability): ManagedCapacitySample =>
+          readLocalManagedCapacity({
+            includeSwapIo,
+            ...(darwinAvailability === undefined ? {} : { darwinAvailability }),
+          })),
       onCapacityAudit: deps.onCapacityAudit ?? logCapacity,
       ...(deps.nowMs === undefined ? {} : { nowMs: deps.nowMs }),
       requireExistingStore: journals.prior,
