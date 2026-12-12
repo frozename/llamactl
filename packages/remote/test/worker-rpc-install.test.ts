@@ -733,6 +733,8 @@ describe("I1: clean install", () => {
       "rotate-cert",
       "rotate-token",
       "rpc-doctor",
+      // D32: local sandbox client credential management.
+      "sandbox-credential",
       "serve",
       // `llamactl agent set-token` (#222), not the worker RPC.
       "set-token",

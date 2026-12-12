@@ -167,6 +167,9 @@ Subcommands:
       as the primary bearer does, and can be revoked on its own; the
       agent re-reads them per request, so add and revoke apply without
       a restart. See 'llamactl agent token --help'.
+  sandbox-credential <subcommand>
+      Manage sandbox client credentials: issue, revoke, list, init-exec-key,
+      authorized-keys-line. See 'llamactl agent sandbox-credential --help'.
   rpc-doctor [--node=<name>] [--json]
       Verify $LLAMA_CPP_BIN/rpc-server is available for tensor-parallel
       workloads. Checks the local node by default; pass --node=<name>
@@ -515,6 +518,10 @@ export async function runAgent(args: string[], deps: AgentCommandDeps = {}): Pro
     case "token": {
       const { runAgentToken } = await import("./agent-token.js");
       return await runAgentToken(rest);
+    }
+    case "sandbox-credential": {
+      const { runAgentSandboxCredential } = await import("./agent-sandbox-credential.js");
+      return await runAgentSandboxCredential(rest);
     }
     case "cli": {
       const { runAgentCli } = await import("./cli-doctor.js");
