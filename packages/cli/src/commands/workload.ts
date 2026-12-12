@@ -1017,6 +1017,16 @@ function nodeAnsweredDespite(err: unknown): boolean {
   return typeof (data as { code?: unknown }).code === "string";
 }
 
+function serverStatusInput(manifest: workloadSchema.ModelRun): {
+  workload: string;
+  endpoint?: workloadSchema.ModelRun["spec"]["endpoint"];
+} {
+  return {
+    workload: manifest.metadata.name,
+    ...(manifest.spec.endpoint !== undefined ? { endpoint: manifest.spec.endpoint } : {}),
+  };
+}
+
 async function inspect(manifest: workloadSchema.ModelRun): Promise<WorkloadRow> {
   // Gateway manifests never run a local server on a reachable agent
   // — their phase lives in the persisted status the handler wrote.
@@ -1040,7 +1050,7 @@ async function inspect(manifest: workloadSchema.ModelRun): Promise<WorkloadRow> 
   try {
     const client = getWorkloadNodeClient(manifest.spec.node);
     const status = await withNodeQueryDeadline(manifest.spec.node, () =>
-      client.serverStatus.query({ workload: manifest.metadata.name }),
+      client.serverStatus.query(serverStatusInput(manifest)),
     );
     const desired = manifest.spec.target.value;
     const running = status.state === "up";
@@ -1647,7 +1657,7 @@ async function runDescribeWorkload(name: string, json: boolean): Promise<number>
   try {
     const client = getWorkloadNodeClient(manifest.spec.node);
     liveStatus = await withNodeQueryDeadline(manifest.spec.node, () =>
-      client.serverStatus.query({ workload: manifest.metadata.name }),
+      client.serverStatus.query(serverStatusInput(manifest)),
     );
   } catch (err) {
     liveStatus = { error: (err as Error).message };
@@ -1811,7 +1821,7 @@ async function stopModelRunServer(
   try {
     const client = getWorkloadNodeClient(manifest.spec.node);
     const status = await withNodeQueryDeadline(manifest.spec.node, () =>
-      client.serverStatus.query({ workload: manifest.metadata.name }),
+      client.serverStatus.query(serverStatusInput(manifest)),
     );
     // Only stop the server if the running rel matches this workload's
     // target. If something else is running there (perhaps another
