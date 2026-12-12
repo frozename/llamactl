@@ -91,7 +91,6 @@ import {
   mkdirSync,
   openSync,
   realpathSync,
-  writeFileSync,
   writeSync,
 } from "../safe-fs.js";
 import {
