@@ -1575,9 +1575,9 @@ async function loadSandboxFactory(): Promise<SandboxServiceFactory> {
   // Bun bundles the literal after erasing the type expression. TypeScript uses the local factory
   // interface so importing the remote package does not pull Cell into browser projects.
   const implementation = (await import("../sandbox/node.js" satisfies string)) as {
-    createSandboxService: SandboxServiceFactory;
+    createMeasuredSandboxService: SandboxServiceFactory;
   };
-  return implementation.createSandboxService;
+  return implementation.createMeasuredSandboxService;
 }
 
 function maybeStartSandbox(opts: StartAgentOptions, nodeName: string): SandboxServing | null {
