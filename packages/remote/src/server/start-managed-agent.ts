@@ -179,6 +179,17 @@ async function stageNativeOmlxReattachments(
   };
 }
 
+function ownerOverrides(
+  deps: ManagedAgentDependencies,
+): Pick<StartAgentOptions, "managedOwnerActivity" | "managedOwnerProfileCutoff"> {
+  return {
+    ...(deps.ownerActivity === undefined ? {} : { managedOwnerActivity: deps.ownerActivity }),
+    ...(deps.ownerProfileCutoff === undefined
+      ? {}
+      : { managedOwnerProfileCutoff: deps.ownerProfileCutoff }),
+  };
+}
+
 export async function startManagedAgentServer(
   opts: StartAgentOptions,
   nodeName: string | undefined,
@@ -275,10 +286,7 @@ export async function startManagedAgentServer(
       managedInferenceHolds: inferenceHolds,
       selectManagedEngineTransport: deps.selectEngineTransport ?? nativeOwner?.select,
       selectManagedEngineReadiness: nativeOwner?.readiness,
-      ...(deps.ownerActivity === undefined ? {} : { managedOwnerActivity: deps.ownerActivity }),
-      ...(deps.ownerProfileCutoff === undefined
-        ? {}
-        : { managedOwnerProfileCutoff: deps.ownerProfileCutoff }),
+      ...ownerOverrides(deps),
     });
     attach();
     const swapMonitor = setInterval(runtime.refreshQuietSwapProof, QUIET_SWAP_WINDOW_MS).unref();
