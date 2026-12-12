@@ -346,6 +346,12 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
         "function printPerfTable(",
       ],
       [
+        "existingRunRefusal",
+        "packages/cli/src/commands/eval-perf.ts",
+        evalPerfSrc,
+        "function existingRunRefusal(",
+      ],
+      [
         "resolveRunInput",
         "packages/cli/src/commands/eval-perf.ts",
         evalPerfSrc,
@@ -488,6 +494,18 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
       },
       {
         phrase:
+          "before any suite step runs and without opening the perf store (`runEvalPerf`, `packages/cli/src/commands/eval-perf.ts`).",
+        cited: [
+          {
+            symbol: "runEvalPerf",
+            path: "packages/cli/src/commands/eval-perf.ts",
+            declaration: "export async function runEvalPerf(",
+            credits: ["could not list the models served at "],
+          },
+        ],
+      },
+      {
+        phrase:
           "`$DEV_STORAGE` or `~/.llamactl` (`defaultPerfDbPath`, `packages/cli/src/commands/bench-schedule.ts`), or to `--db`.",
         cited: [
           {
@@ -513,6 +531,18 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
             path: "packages/cli/src/commands/eval-perf.ts",
             declaration: "function printPerfTable(",
             credits: ["| metric | status | value | reason |"],
+          },
+        ],
+      },
+      {
+        phrase:
+          "Reusing that id for the same model is refused with `eval perf: run '<id>' already has perf rows for model '<model>' in <db>; pass a new --run-id` before provenance is collected or the suite runs (`existingRunRefusal`, `packages/cli/src/commands/eval-perf.ts`); rows other models hold under the same run id are kept, and the printed table lists only the `--model` rows.",
+        cited: [
+          {
+            symbol: "existingRunRefusal",
+            path: "packages/cli/src/commands/eval-perf.ts",
+            declaration: "function existingRunRefusal(",
+            credits: ["already has perf rows for model"],
           },
         ],
       },
@@ -648,6 +678,22 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
             path: "packages/eval/src/perf/runner.ts",
             declaration: "async function runDecodePhase(",
             credits: ["decode_tps needs at least 2 completion tokens; the decode stream produced "],
+          },
+        ],
+      },
+      {
+        phrase:
+          "`decode_tps` is read by `normaliseDecodeTps` (`packages/eval/src/perf/normalise.ts`) from",
+        cited: [
+          {
+            symbol: "normaliseDecodeTps",
+            path: "packages/eval/src/perf/normalise.ts",
+            declaration: "export function normaliseDecodeTps(",
+            credits: [
+              "a decode rate must be a positive number",
+              "deriving a decode rate needs both to be positive numbers",
+              "engine reports no decode rate",
+            ],
           },
         ],
       },

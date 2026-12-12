@@ -1,4 +1,4 @@
-import { discovery } from "@llamactl/core";
+import { discovery, env as envMod, workloadRuntime } from "@llamactl/core";
 import { omitUndefined } from "@llamactl/core/object";
 
 import { getNodeClient, isLocalDispatch } from "../dispatcher.js";
@@ -25,9 +25,54 @@ Filters:
 
 Profile: current | all | mac-mini-16g | balanced | macbook-pro-48g | large-128g.
 Limit: number of HF repos to scan. Defaults to LOCAL_AI_DISCOVERY_LIMIT.
+
+When a row's rel has the routing stage (catalog stage with qualification
+pin/applied overrides, #518) experimental or degraded, its rel= line ends
+with qualification=<stage>. This is a signal only: an experimental rel is
+served only on an exact model pin and a degraded one is ranked behind
+healthy routes. Rows from --node are not annotated because stages are
+node-local.
 `;
 
-export async function runDiscover(args: string[]): Promise<number> {
+interface DiscoverDeps {
+  discover?: typeof discovery.discover;
+}
+
+/**
+ * Same rule as bench.ts qualificationFlag (#518), duplicated to avoid a
+ * cross-command import: only the two routing-relevant stages produce a
+ * suffix and every other stage stays silent.
+ */
+function qualificationFlag(stage: string | undefined): string | null {
+  return stage === "experimental" || stage === "degraded" ? stage : null;
+}
+
+function printDiscoveryRow(
+  row: discovery.DiscoveryRow,
+  stages: ReadonlyMap<string, string> | undefined,
+): void {
+  const cls = padRight(row.class, 11);
+  const fit = padRight(row.fit, 10);
+  const status = padRight(row.catalogStatus, 11);
+  const quant = padRight(row.quant, 6);
+  const size = padRight(row.estimatedSize, 10);
+  const vision = padRight(row.visionStatus, 11);
+  const stage = stages === undefined ? null : qualificationFlag(stages.get(row.rel));
+  const qualification = stage === null ? "" : ` qualification=${stage}`;
+  process.stdout.write(
+    `  ${cls} ${fit} status=${status} quant=${quant} size=${size} vision=${vision} repo=${row.repo}\n`,
+  );
+  process.stdout.write(
+    `             file=${row.file} downloads=${String(row.downloads)} likes=${String(row.likes)} updated=${row.updated} task=${row.pipeline} rel=${row.rel}${qualification}\n`,
+  );
+  if (row.catalogStatus === "new") {
+    // Keep the shell-compatible hint until `llamactl candidate test`
+    // lands; today the user still has `llama-candidate-test` in zsh.
+    process.stdout.write(`             try: llama-candidate-test ${row.repo}\n`);
+  }
+}
+
+export async function runDiscover(args: string[], deps: DiscoverDeps = {}): Promise<number> {
   if (args.includes("-h") || args.includes("--help")) {
     process.stdout.write(USAGE);
     return 0;
@@ -48,7 +93,7 @@ export async function runDiscover(args: string[]): Promise<number> {
         ...omitUndefined({ profile: requestedProfile }),
         ...omitUndefined({ limit }),
       })
-    : await discovery.discover({
+    : await (deps.discover ?? discovery.discover)({
         filter,
         ...omitUndefined({ requestedProfile }),
         ...omitUndefined({ limit }),
@@ -68,24 +113,15 @@ export async function runDiscover(args: string[]): Promise<number> {
     return 0;
   }
 
+  // The stage map is node-local, so remote `--node` rows are never
+  // annotated with this node's stages. Part of #518; same rule as
+  // runPromotions in catalog.ts.
+  const stages = isLocalDispatch()
+    ? workloadRuntime.catalogQualificationStages(envMod.resolveEnv())
+    : undefined;
+
   for (const row of result.rows) {
-    const cls = padRight(row.class, 11);
-    const fit = padRight(row.fit, 10);
-    const status = padRight(row.catalogStatus, 11);
-    const quant = padRight(row.quant, 6);
-    const size = padRight(row.estimatedSize, 10);
-    const vision = padRight(row.visionStatus, 11);
-    process.stdout.write(
-      `  ${cls} ${fit} status=${status} quant=${quant} size=${size} vision=${vision} repo=${row.repo}\n`,
-    );
-    process.stdout.write(
-      `             file=${row.file} downloads=${String(row.downloads)} likes=${String(row.likes)} updated=${row.updated} task=${row.pipeline} rel=${row.rel}\n`,
-    );
-    if (row.catalogStatus === "new") {
-      // Keep the shell-compatible hint until `llamactl candidate test`
-      // lands; today the user still has `llama-candidate-test` in zsh.
-      process.stdout.write(`             try: llama-candidate-test ${row.repo}\n`);
-    }
+    printDiscoveryRow(row, stages);
   }
 
   return 0;

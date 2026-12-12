@@ -70,6 +70,15 @@ import {
   workloadPath,
 } from "./store.js";
 
+/** #519: the typed reasons the apply's residency gates (minResidencySeconds /
+ *  switchCooldownSeconds) refuse an evict, including their fail-closed
+ *  Unknown arms. */
+export type ResidencyPolicyEvictReason =
+  | "EvictMinResidency"
+  | "EvictMinResidencyUnknown"
+  | "EvictCooldown"
+  | "EvictCooldownUnknown";
+
 export interface ReconcileNodeReport {
   /** Absent only on the reconcile loop's synthetic "(loop)" error row. */
   kind?: "ModelRun" | "ModelHost";
@@ -95,6 +104,10 @@ export interface ReconcileNodeReport {
    *  reason (BudgetExceeded / BudgetUnknown / ReservationInvalid) the apply
    *  surfaced on its result. */
   admissionReason?: AdmissionRefusalReason;
+  /** #519: set when this report's error is a NodeRun spec.residency evict
+   *  refusal (minResidencySeconds / switchCooldownSeconds gates); the error
+   *  message is unchanged. */
+  residencyPolicyReason?: ResidencyPolicyEvictReason;
   /** #283: set with action "unchanged" when the node reports the host sleeping
    *  or sleep-pending; the pass did not restart, apply or wake it. */
   observed?: "sleeping";
@@ -555,6 +568,30 @@ function evictionGuard(manifest: ModelRun, opts: ReconcileOptions, dir: string):
   return { kind: "apply", manifest };
 }
 
+const RESIDENCY_POLICY_EVICT_REASONS: ReadonlySet<string> = new Set<ResidencyPolicyEvictReason>([
+  "EvictMinResidency",
+  "EvictMinResidencyUnknown",
+  "EvictCooldown",
+  "EvictCooldownUnknown",
+]);
+
+/**
+ * #519: the typed residency-policy evict refusal on an apply result, read
+ * off the first statusSection condition stamped status "False". Covers both
+ * evictRefusalResult shapes: Applied/"False" when the server does not match
+ * and EvictRefused/"False" when it does.
+ */
+function residencyPolicyEvictReason(result: ApplyResult): ResidencyPolicyEvictReason | undefined {
+  for (const condition of result.statusSection.conditions) {
+    if (condition.status !== "False") continue;
+    const reason = condition.reason;
+    if (reason !== undefined && RESIDENCY_POLICY_EVICT_REASONS.has(reason)) {
+      return reason as ResidencyPolicyEvictReason;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Reconcile one ModelRun manifest. Pushes its report(s) onto
  * `reports` and returns the number of errors observed.
@@ -614,6 +651,7 @@ async function reconcileModelRun(
     );
     if (result.error) errors++;
     const admissionReason = admissionRefusalReason(result);
+    const policyReason = residencyPolicyEvictReason(result);
     reports.push({
       kind: "ModelRun",
       name,
@@ -621,6 +659,7 @@ async function reconcileModelRun(
       action: result.action,
       ...(result.error ? { error: result.error } : {}),
       ...(admissionReason !== undefined ? { admissionReason } : {}),
+      ...(policyReason !== undefined ? { residencyPolicyReason: policyReason } : {}),
     });
     if (!existsSync(manifestPath)) {
       reports[reports.length - 1] = {
@@ -821,6 +860,7 @@ interface HostReportExtra {
   foundDead?: boolean;
   reason?: "NodeUnreachable";
   admissionReason?: AdmissionRefusalReason;
+  residencyPolicyReason?: ResidencyPolicyEvictReason;
   observed?: "sleeping";
 }
 
@@ -837,10 +877,49 @@ function caughtHostError(err: unknown): HostReportExtra {
     : { error: { reason: "ReconcileFailed", message } };
 }
 
+// #519: anchored to the refusing-to-evict prefix and its "; no eviction,"
+// suffix, with a greedy why group — coupled to evictRefusalMessage,
+// checkEvictMinResidency and checkEvictSwitchCooldown in apply.ts.
+const HOST_EVICT_REFUSAL_RE =
+  /^refusing to evict '[^']*': ([\s\S]*); no eviction, stop, or start was attempted$/;
+
+// The single definition of the why texts; packages/mcp maps thrown apply
+// errors through residencyPolicyReasonFromEvictRefusal instead of a copy.
+const HOST_EVICT_WHY_PATTERNS: readonly [RegExp, ResidencyPolicyEvictReason][] = [
+  [
+    /^it has been ready for \d+s, under the node's minResidencySeconds of \d+; retry in \d+s$/,
+    "EvictMinResidency",
+  ],
+  [/^its residency readiness could not be verified \([\s\S]*\)$/, "EvictMinResidencyUnknown"],
+  [
+    /^the node's last profile switch was \d+s ago, under the node's switchCooldownSeconds of \d+; retry in \d+s$/,
+    "EvictCooldown",
+  ],
+  [/^its node's last profile switch could not be verified \([\s\S]*\)$/, "EvictCooldownUnknown"],
+];
+
+/** #519: the typed residency-policy reason inside a refusing-to-evict
+ *  message, or undefined when the refusal is outside the residency gates.
+ *  Shared with the MCP workloadApply thrown-refusal mapping. */
+export function residencyPolicyReasonFromEvictRefusal(
+  error: string,
+): ResidencyPolicyEvictReason | undefined {
+  const match = HOST_EVICT_REFUSAL_RE.exec(error);
+  const why = match?.[1];
+  if (why === undefined) return undefined;
+  for (const [pattern, reason] of HOST_EVICT_WHY_PATTERNS) {
+    if (pattern.test(why)) return reason;
+  }
+  return undefined;
+}
+
 /**
  * #274: the pushHostReport extra for a failed ModelHost apply outcome. An
  * admission refusal records its typed reason both on the report and as the
- * ReconcileError reason; anything else stays ApplyFailed.
+ * ReconcileError reason. #519: when no admission reason is set, a
+ * refusing-to-evict message from the residency gates records its typed
+ * residencyPolicyReason on the report and as the ReconcileError reason;
+ * anything else stays ApplyFailed.
  */
 function hostApplyFailureExtra(result: ApplyManifestOutcome, foundDead: boolean): HostReportExtra {
   if (result.ok) {
@@ -849,10 +928,13 @@ function hostApplyFailureExtra(result: ApplyManifestOutcome, foundDead: boolean)
       foundDead,
     };
   }
+  const policyReason =
+    result.reason === undefined ? residencyPolicyReasonFromEvictRefusal(result.error) : undefined;
   return {
-    error: { reason: result.reason ?? "ApplyFailed", message: result.error },
+    error: { reason: result.reason ?? policyReason ?? "ApplyFailed", message: result.error },
     foundDead,
     ...(result.reason !== undefined ? { admissionReason: result.reason } : {}),
+    ...(policyReason !== undefined ? { residencyPolicyReason: policyReason } : {}),
   };
 }
 
@@ -873,6 +955,9 @@ function pushHostReport(
     ...(extra.foundDead === true ? { foundDead: true } : {}),
     ...(extra.reason !== undefined ? { reason: extra.reason } : {}),
     ...(extra.admissionReason !== undefined ? { admissionReason: extra.admissionReason } : {}),
+    ...(extra.residencyPolicyReason !== undefined
+      ? { residencyPolicyReason: extra.residencyPolicyReason }
+      : {}),
     ...(extra.observed !== undefined ? { observed: extra.observed } : {}),
   });
   if (extra.error === undefined) return 0;

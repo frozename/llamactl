@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 import type { RunningAgent } from "../../src/server/serve.js";
 
+import { guardJs } from "../../../core/test/fake-lifetime-guard.js";
 import { reapFakeProcesses } from "../../../core/test/fake-process-reaper.js";
 import { makeTempRuntime } from "../../../core/test/helpers.js";
 import { enterManagedOperatorAction } from "../../src/residency/managed-operator-control.js";
@@ -130,7 +131,9 @@ async function fixtureEngine(
   const port = probe.port;
   if (port === undefined) throw new Error("fixture port unavailable");
   await probe.stop();
+  // #335: guardJs exits the fake once this runner is gone or after a bound.
   const program = `
+    ${guardJs()}
     await Bun.write(${JSON.stringify(marker)}, "started");
     const server = Bun.serve({hostname:"127.0.0.1",port:${String(port)},fetch:()=>new Response("ok")});
     process.on("SIGTERM", () => { server.stop(true); process.exit(0); });

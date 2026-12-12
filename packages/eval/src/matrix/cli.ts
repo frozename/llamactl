@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 
 import { defaultProvenanceReaders, HF_COMMIT_RE } from "../perf/provenance.js";
-import { matrixLaunchRefusal } from "./launch-gate.js";
+import { matrixExclusiveGroup, matrixLaunchRefusal } from "./launch-gate.js";
 import { renderCsvReport, renderMarkdownReport } from "./report.js";
 import { runMatrix } from "./runner.js";
 import { listCellRows, listMatrixProvenance } from "./store.js";
@@ -73,7 +73,65 @@ function parseReportFormat(raw: string | undefined): MatrixCliArgs["report"] {
   throw new Error(`unknown report format: ${raw}`);
 }
 
+const MATRIX_RUN_VALUED_FLAGS = new Set([
+  "--models",
+  "--workloads",
+  "--out-db",
+  "--concurrency",
+  "--report",
+  "--report-out",
+  "--run-id",
+  "--corpus-override",
+]);
+const MATRIX_RUN_BOOLEAN_FLAGS = new Set(["--report-all-runs"]);
+
+// #521: a blank --out-db opens a temporary sqlite db that keeps nothing after
+// the run, a blank --run-id stores cells under "" so the report filter matches
+// every run, and a blank --report-out is otherwise refused only after the
+// cells are written.
+const MATRIX_RUN_NON_BLANK_FLAGS = new Set(["--out-db", "--run-id", "--report-out"]);
+
+// #521: strict argument walk. Only the separate `--flag value` form is read,
+// so `--flag=value` spellings are refused as unknown flags.
+function readMatrixRunFlag(argv: string[], index: number): number {
+  const tok = argv[index] ?? "";
+  if (!tok.startsWith("--")) {
+    throw new Error(`unexpected argument '${tok}'`);
+  }
+  const valued = MATRIX_RUN_VALUED_FLAGS.has(tok);
+  if (!valued && !MATRIX_RUN_BOOLEAN_FLAGS.has(tok)) {
+    throw new Error(`unknown flag '${tok}'`);
+  }
+  if (!valued) {
+    return index + 1;
+  }
+  const next = argv[index + 1];
+  if (next === undefined || next.startsWith("--")) {
+    throw new Error(`missing value for ${tok}`);
+  }
+  if (MATRIX_RUN_NON_BLANK_FLAGS.has(tok) && next.trim() === "") {
+    throw new Error(`missing value for ${tok}`);
+  }
+  // The other valued flags still accept an empty value as given.
+  return index + 2;
+}
+
+function assertMatrixRunFlags(argv: string[]): void {
+  const seen = new Set<string>();
+  let i = 0;
+  while (i < argv.length) {
+    const tok = argv[i] ?? "";
+    const next = readMatrixRunFlag(argv, i);
+    if (seen.has(tok)) {
+      throw new Error(`${tok} given more than once`);
+    }
+    seen.add(tok);
+    i = next;
+  }
+}
+
 export function parseArgs(argv: string[]): MatrixCliArgs {
+  assertMatrixRunFlags(argv);
   const readArg = (flag: string): string | undefined => {
     const index = argv.indexOf(flag);
     return index >= 0 ? argv[index + 1] : undefined;
@@ -237,6 +295,23 @@ export function assertNoQuarantinedModels(models: readonly ModelSpec[], sourcePa
   );
 }
 
+/** #521: matrix_runs, matrix_cell_row_details and matrix_provenance are keyed by
+ *  (run_id, model_name), so two entries with one name would silently overwrite each
+ *  other's cells and provenance (e.g. one GGUF named once per engine). */
+export function assertUniqueModelNames(models: readonly ModelSpec[], sourcePath: string): void {
+  const seen = new Set<string>();
+  const dups: string[] = [];
+  for (const m of models) {
+    if (seen.has(m.name) && !dups.includes(m.name)) dups.push(m.name);
+    seen.add(m.name);
+  }
+  if (dups.length === 0) return;
+  throw new Error(
+    `refusing to run models spec ${sourcePath}: duplicate model names ${dups.join(", ")}; ` +
+      "matrix cells and provenance are keyed by run id and model name, so a later entry would overwrite an earlier one",
+  );
+}
+
 function getKnownWorkloads(): Record<string, WorkloadEval> {
   return {
     "code-humaneval": codeHumanevalWorkload,
@@ -261,6 +336,7 @@ export async function loadModels(modelsPath: string): Promise<ModelSpec[]> {
     throw new Error(`--models points to an empty list (${modelsPath}); nothing to bench`);
   }
   assertNoQuarantinedModels(models, modelsPath);
+  assertUniqueModelNames(models, modelsPath);
   return models;
 }
 
@@ -360,6 +436,7 @@ async function main(): Promise<void> {
     concurrency,
     provenanceReaders: defaultProvenanceReaders(),
     launchRefusal: matrixLaunchRefusal,
+    exclusiveGroupOf: matrixExclusiveGroup,
     ...(runId !== undefined ? { runId } : {}),
     ...(corpusOverrides !== undefined ? { corpusOverrides } : {}),
   });

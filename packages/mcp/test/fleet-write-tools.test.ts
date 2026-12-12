@@ -7,13 +7,13 @@ import type { ChildProcess, spawn, SpawnOptions } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 
-import { mkdtempSync, readFileSync, rmSync } from "../src/safe-fs.js";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "../src/safe-fs.js";
 import { registerFleetTools } from "../src/tools/fleet.js";
 
 type SpawnFn = typeof spawn;
@@ -72,6 +72,39 @@ function call(
   args: Record<string, unknown>,
 ): Promise<CallToolResult | CompatibilityCallToolResult> {
   return client.callTool({ name, arguments: args });
+}
+
+let savedFleetDir: string | undefined;
+let fleetAuditDir: string | undefined;
+
+beforeEach(() => {
+  savedFleetDir = process.env["LLAMACTL_FLEET_DIR"];
+  fleetAuditDir = mkdtempSync(join(tmpdir(), "llamactl-fleet-audit-"));
+  process.env["LLAMACTL_FLEET_DIR"] = fleetAuditDir;
+});
+
+afterEach(() => {
+  if (savedFleetDir === undefined) {
+    delete process.env["LLAMACTL_FLEET_DIR"];
+  } else {
+    process.env["LLAMACTL_FLEET_DIR"] = savedFleetDir;
+  }
+  if (fleetAuditDir !== undefined) {
+    rmSync(fleetAuditDir, { recursive: true, force: true });
+  }
+  savedFleetDir = undefined;
+  fleetAuditDir = undefined;
+});
+
+function auditLines(): Record<string, unknown>[] {
+  const fleetDir = process.env["LLAMACTL_FLEET_DIR"];
+  if (fleetDir === undefined) return [];
+  const auditPath = join(fleetDir, "audit.jsonl");
+  if (!existsSync(auditPath)) return [];
+  return readFileSync(auditPath, "utf8")
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
 // ── llamactl_admit_measure ────────────────────────────────────────────────────
@@ -146,9 +179,8 @@ describe("llamactl_admit_measure", () => {
   });
 
   test("writes mcp-audit entry on success with LLAMACTL_FLEET_DIR", async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), "llamactl-fleet-audit-"));
-    const original = process.env["LLAMACTL_FLEET_DIR"];
-    process.env["LLAMACTL_FLEET_DIR"] = tmpDir;
+    const fleetDir = process.env["LLAMACTL_FLEET_DIR"];
+    if (fleetDir === undefined) throw new Error("LLAMACTL_FLEET_DIR missing");
 
     const calls: { cmd: string; args: string[] }[] = [];
     const spawnFn = mockSpawn({ code: 0, stdout: '{"peakMb":1024}' }, calls);
@@ -160,7 +192,7 @@ describe("llamactl_admit_measure", () => {
     const parsed = JSON.parse(textOf(result)) as { ok: boolean };
     expect(parsed.ok).toBe(true);
 
-    const raw = readFileSync(`${tmpDir}/audit.jsonl`, "utf8").trim();
+    const raw = readFileSync(join(fleetDir, "audit.jsonl"), "utf8").trim();
     const auditLine = JSON.parse(raw.split("\n").at(-1) ?? "{}") as {
       kind: string;
       tool: string;
@@ -169,12 +201,58 @@ describe("llamactl_admit_measure", () => {
     expect(auditLine.kind).toBe("mcp-audit");
     expect(auditLine.tool).toBe("llamactl_admit_measure");
     expect(auditLine.outcome).toBe("success");
-    if (original === undefined) {
-      delete process.env["LLAMACTL_FLEET_DIR"];
-    } else {
-      process.env["LLAMACTL_FLEET_DIR"] = original;
-    }
-    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test("audits a confirm-gate denial without spawning", async () => {
+    const calls: { cmd: string; args: string[] }[] = [];
+    const spawnFn = mockSpawn({ code: 0 }, calls);
+    const { client } = await connected({ spawn: spawnFn });
+
+    await call(client, "llamactl_admit_measure", { workload: "gemma4" });
+
+    const lines = auditLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!).toMatchObject({
+      kind: "mcp-audit",
+      tool: "llamactl_admit_measure",
+      outcome: "denied",
+      input: { workload: "gemma4" },
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  test("audits a path-traversal denial without spawning", async () => {
+    const calls: { cmd: string; args: string[] }[] = [];
+    const spawnFn = mockSpawn({ code: 0 }, calls);
+    const { client } = await connected({ spawn: spawnFn });
+
+    await call(client, "llamactl_admit_measure", { workload: "../etc", confirm: true });
+
+    const lines = auditLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!).toMatchObject({
+      kind: "mcp-audit",
+      tool: "llamactl_admit_measure",
+      outcome: "denied",
+      input: { workload: "../etc" },
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  test("audits a non-zero admit-measure exit as an error", async () => {
+    const spawnFn = mockSpawn({ code: 1, stderr: "workload not found" });
+    const { client } = await connected({ spawn: spawnFn });
+
+    await call(client, "llamactl_admit_measure", { workload: "missing-wl", confirm: true });
+
+    const lines = auditLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!).toMatchObject({
+      kind: "mcp-audit",
+      tool: "llamactl_admit_measure",
+      outcome: "error",
+      input: { workload: "missing-wl" },
+    });
   });
 
   // ── security: path traversal (defect 1) ──────────────────────────────────
@@ -281,6 +359,67 @@ describe("llamactl_supervisor_execute", () => {
     expect(calls[0]!.args).toContain("tick");
     expect(calls[0]!.args).toContain("--execute=prop-42");
     expect(calls[0]!.args).not.toContain("--auto");
+  });
+
+  test("audits successful proposal execution", async () => {
+    const calls: { cmd: string; args: string[] }[] = [];
+    const spawnFn = mockSpawn({ code: 0, stdout: "executed" }, calls);
+    const { client } = await connected({ spawn: spawnFn });
+
+    await call(client, "llamactl_supervisor_execute", {
+      proposalId: "prop-42",
+      confirm: true,
+    });
+
+    const lines = auditLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!).toMatchObject({
+      kind: "mcp-audit",
+      tool: "llamactl_supervisor_execute",
+      outcome: "success",
+    });
+    expect(lines[0]!["input"]).toEqual({ proposalId: "prop-42" });
+  });
+
+  test("audits a running-supervisor denial without spawning", async () => {
+    const calls: { cmd: string; args: string[] }[] = [];
+    const spawnFn = mockSpawn({ code: 0 }, calls);
+    const { client } = await connected({
+      spawn: spawnFn,
+      detectExistingSupervisor: () => Promise.resolve({ running: true, pid: 99 }),
+    });
+
+    await call(client, "llamactl_supervisor_execute", {
+      proposalId: "prop-running-supervisor",
+      confirm: true,
+    });
+
+    const lines = auditLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!).toMatchObject({
+      kind: "mcp-audit",
+      tool: "llamactl_supervisor_execute",
+      outcome: "denied",
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  test("audits a non-zero supervisor execution exit as an error", async () => {
+    const spawnFn = mockSpawn({ code: 1, stderr: "execution failed" });
+    const { client } = await connected({ spawn: spawnFn });
+
+    await call(client, "llamactl_supervisor_execute", {
+      proposalId: "prop-exit-error",
+      confirm: true,
+    });
+
+    const lines = auditLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!).toMatchObject({
+      kind: "mcp-audit",
+      tool: "llamactl_supervisor_execute",
+      outcome: "error",
+    });
   });
 
   test("proposalId mode requires confirm", async () => {

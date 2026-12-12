@@ -16,13 +16,15 @@
  *   - UI can render orphan entries distinctly (warning badge +
  *     "clear" action rather than a pulsing in-progress badge).
  *
- * Journal-scan is cheap: we only read the last 200 lines per
- * pipeline and only when `ragPipelineRunning` is called (Pipelines
- * tab polls at 2s). For a 100-pipeline fleet that's ~200 KiB of
- * read per tick — well within budget.
+ * Journal-scan is cheap: we read a bounded byte window from the
+ * end of the file (RAG_PIPELINE_JOURNAL_TAIL_MAX_BYTES) and then
+ * scan at most the last 200 lines of that window per pipeline,
+ * only when `ragPipelineRunning` is called (Pipelines tab polls at
+ * 2s). For a 100-pipeline fleet that's well within budget even
+ * with huge journals.
  */
 
-import { existsSync, readFileSync } from "../../safe-fs.js";
+import { closeSync, existsSync, fstatSync, openSync, readSync } from "../../safe-fs.js";
 import { journalPathFor, listPipelines, type PipelineRecord } from "./store.js";
 
 export interface OrphanedRun {
@@ -42,6 +44,11 @@ export interface OrphanedRun {
  * runs don't flash as "stale" between 2s polls.
  */
 export const DEFAULT_STALE_THRESHOLD_MS = 10 * 60 * 1000;
+
+// #367: pipeline journals are append-only and never rotated; the orphan scan runs on
+// every ragPipelineRunning poll, so it reads a bounded byte window from the end of the
+// file, never the whole journal.
+export const RAG_PIPELINE_JOURNAL_TAIL_MAX_BYTES = 1024 * 1024;
 
 /**
  * How many trailing lines to read from each journal when scanning.
@@ -64,6 +71,35 @@ export interface DetectOrphansOptions {
   env?: NodeJS.ProcessEnv;
 }
 
+/** Read at most the trailing `RAG_PIPELINE_JOURNAL_TAIL_MAX_BYTES`
+ *  window of the file, dropping the partial first line. Null when
+ *  the window contains no complete line. */
+function readJournalTailBytes(path: string): string | null {
+  const fd = openSync(path, "r");
+  try {
+    const size = fstatSync(fd).size;
+    const start = Math.max(0, size - RAG_PIPELINE_JOURNAL_TAIL_MAX_BYTES);
+    // One extra leading byte shows whether the window begins on a line boundary.
+    const readFrom = start > 0 ? start - 1 : 0;
+    const length = size - readFrom;
+    const buf = new Uint8Array(length);
+    let offset = 0;
+    while (offset < length) {
+      const bytesRead = readSync(fd, buf, offset, length - offset, readFrom + offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (start === 0) {
+      return new TextDecoder().decode(buf.subarray(0, offset));
+    }
+    const newlineIndex = buf.indexOf(0x0a);
+    if (newlineIndex === -1) return null;
+    return new TextDecoder().decode(buf.subarray(newlineIndex + 1, offset));
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function detectOrphanedRuns(opts: DetectOrphansOptions = {}): OrphanedRun[] {
   const threshold = opts.staleThresholdMs ?? DEFAULT_STALE_THRESHOLD_MS;
   const now = opts.now ?? Date.now;
@@ -73,7 +109,7 @@ export function detectOrphanedRuns(opts: DetectOrphansOptions = {}): OrphanedRun
     ((name: string): string | null => {
       const path = journalPathFor(name, opts.env);
       if (!existsSync(path)) return null;
-      return readFileSync(path, "utf8");
+      return readJournalTailBytes(path);
     });
 
   const out: OrphanedRun[] = [];

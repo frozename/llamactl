@@ -159,7 +159,11 @@ export interface AdmissionAuthority {
    * snapshot; the authority stays degraded, never legacy.
    */
   snapshot(): readonly AuthorityClaimRow[];
-  readCurrentGenerations(): readonly CurrentManagedGeneration[];
+  readCurrentGenerations(filters?: {
+    workload?: string;
+    birthId?: string;
+    includeNativeTransitions?: boolean;
+  }): readonly CurrentManagedGeneration[];
   isOperational(): boolean;
   transitionNative(
     runtime: NativeRuntimeGeneration,
@@ -404,16 +408,26 @@ function currentManagedGeneration(
   row: ClaimRow,
   readPidFile: AdmissionAuthorityOptions["readPidFile"],
   observe: ObserveGeneration,
+  includeNativeTransitions: boolean,
+  birthId: string | undefined,
 ): CurrentManagedGeneration | undefined {
   if (
-    row.state !== "resident" ||
-    row.native !== undefined ||
+    (row.native === undefined ? row.state !== "resident" : !includeNativeTransitions) ||
     row.kind === undefined ||
     !/^[a-f0-9]{64}$/.test(row.specDigest)
   ) {
     return undefined;
   }
-  const generation = store.generationsOf(row.claimId).at(-1);
+  const captured = store.generationsOf(row.claimId);
+  const generation = captured.at(-1);
+  if (
+    birthId !== undefined &&
+    (captured.length !== 1 ||
+      birthId !== generation?.birthId ||
+      generation.processGroupId !== generation.pid ||
+      generation.processGroupScope === undefined)
+  )
+    return undefined;
   if (!generation?.birthId || readPidFile(row.runtimeKey) !== generation.pid) return undefined;
   const observation = observe(generation.pid, generation);
   if (
@@ -438,6 +452,11 @@ function currentManagedGeneration(
 function currentOwnerGenerations(
   ledger: () => AdmissionStore | null,
   opts: AdmissionAuthorityOptions,
+  {
+    workload,
+    birthId,
+    includeNativeTransitions = false,
+  }: NonNullable<Parameters<AdmissionAuthority["readCurrentGenerations"]>[0]> = {},
 ): readonly CurrentManagedGeneration[] {
   const active = ledger();
   if (active === null) return [];
@@ -446,11 +465,23 @@ function currentOwnerGenerations(
     return [];
   }
   const generations = ledgerRows(active).flatMap((row) => {
-    const current = currentManagedGeneration(active, row, opts.readPidFile, opts.observe);
+    if (workload !== undefined && row.runtimeKey !== workload) return [];
+    const current = currentManagedGeneration(
+      active,
+      row,
+      opts.readPidFile,
+      opts.observe,
+      includeNativeTransitions,
+      birthId,
+    );
     return current === undefined ? [] : [current];
   });
   const after = active.inspectOwnership();
-  return after?.epoch === before.epoch ? generations : [];
+  return after?.epoch === before.epoch &&
+    after.owner !== undefined &&
+    ownerIdentityMatches(after.owner, opts.owner)
+    ? generations
+    : [];
 }
 
 function isReadableStore(store: AdmissionStore | null): boolean {

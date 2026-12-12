@@ -102,7 +102,9 @@ test("reason-cell implementation and print ordering are pinned", () => {
 
   const runBody = enclosingBody(EVAL_PERF, "export async function runEvalPerf(");
   const runnerIdx = runBody.indexOf("await runner(");
-  const printIdx = runBody.indexOf("printPerfTable(listPerfRuns(db, { run_id: runId }))");
+  const printIdx = runBody.indexOf(
+    "printPerfTable(listPerfRuns(db, { run_id: runId, model_name: resolved.model }))",
+  );
   expect(runnerIdx).toBeGreaterThanOrEqual(0);
   expect(printIdx).toBeGreaterThanOrEqual(0);
   expect(runnerIdx).toBeLessThan(printIdx);

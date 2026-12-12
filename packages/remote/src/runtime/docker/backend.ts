@@ -111,9 +111,9 @@ export class DockerBackend implements RuntimeBackend {
     if (!res.ok) {
       throw await failWith("backend-unreachable", res, "docker ping");
     }
-    // Body is the literal string "OK" — drain so the connection is
-    // released.
-    await res.text().catch(() => "");
+    // Body is the literal string "OK" — release it unread so the
+    // connection is not held open by an undrained response.
+    await res.body?.cancel().catch(() => undefined);
   }
 
   async ensureService(spec: ServiceDeployment): Promise<ServiceInstance> {
@@ -231,7 +231,9 @@ export class DockerBackend implements RuntimeBackend {
       method: "POST",
       query: { fromImage: ref.repository, tag: ref.tag },
     });
-    await drainNdjson(res, "image-pull-failed", `pull ${ref.repository}:${ref.tag}`);
+    await drainNdjson(res, "image-pull-failed", `pull ${ref.repository}:${ref.tag}`, {
+      keepLines: false,
+    });
   }
 
   // -----

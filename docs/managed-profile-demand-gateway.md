@@ -74,6 +74,14 @@ Do not use discovery to build the Pi list of cold aliases.
   profiles, excess joiners and owner drain or contention refusal get HTTP 429
   with a bounded `Retry-After`. Only the native owner can fence or stop a
   workload. The gateway does not force drain or cancel inference leases.
+- Set `activationMode: "resident-only"` on a binding when an operator must
+  select and load the profile. The gateway uses bounded read-only readiness
+  checks and returns HTTP 503 `managed_profile_not_resident` without
+  `Retry-After` when the profile is unselected or the workload is explicitly
+  unloaded. Requests bypass activation flights, automatic repair, and the
+  parked retry queue. A resident binding still requires the same exact
+  serving alias, verified owner state, and open lease. The default mode is
+  `"on-demand"`.
 - A successful switch is not a serving receipt. The gateway checks the
   authenticated selected profile, its resident workload claim and open owner
   lease, requires the exact model in the owner's live serving list, then

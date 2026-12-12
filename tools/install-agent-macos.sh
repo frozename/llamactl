@@ -101,6 +101,8 @@ echo "[install-agent] output: $OUT"
 echo "[install-agent] stamp: ${COMMIT:0:12} dirty=$DIRTY built_at=$BUILT_AT"
 
 bun build --compile --target=bun-darwin-arm64 \
+  --no-compile-autoload-dotenv \
+  --no-compile-autoload-bunfig \
   --define "__BUILD_STAMP_COMMIT__=\"${COMMIT}\"" \
   --define "__BUILD_STAMP_DIRTY__=${DIRTY}" \
   --define "__BUILD_STAMP_BUILT_AT__=\"${BUILT_AT}\"" \

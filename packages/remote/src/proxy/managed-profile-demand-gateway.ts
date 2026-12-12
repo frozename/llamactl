@@ -4,11 +4,14 @@ import type { ResidencyApplyProfileResult } from "../residency/apply-profile.js"
 
 import { countedChatKind } from "../residency/counted-chat-shape.js";
 
+const activationMode = z.enum(["on-demand", "resident-only"]).optional();
+
 export interface ManagedProfileDemandBinding {
   alias: string;
   ownerNodeId: string;
   profile: string;
   workload: string;
+  activationMode?: z.infer<typeof activationMode>;
   activationWaitMs?: number;
 }
 export interface ManagedProfileDemandState {
@@ -144,6 +147,7 @@ type Activation = ({ state: ManagedProfileDemandState } | Failure) & {
 const warming = { status: 503, code: "managed_profile_warming", retrySeconds: 1 };
 const unverified = { status: 503, code: "managed_profile_unverified" };
 const unavailable = { status: 503, code: "managed_profile_owner_unavailable" };
+const notResident = { status: 503, code: "managed_profile_not_resident" };
 const cancelled = { status: 499, code: "request_cancelled" };
 
 function busy(retryAfterMs = 1_000): Failure {
@@ -209,7 +213,9 @@ function checkServingState(
     return unverified;
   }
   if (state.profile.kind === "switching") return busy();
-  if (selectedProfile(state) !== binding.profile) return unverified;
+  const residentOnly = binding.activationMode === "resident-only";
+  if (selectedProfile(state) !== binding.profile) return residentOnly ? notResident : unverified;
+  if (residentOnly && hasClearUnload(state, binding.workload)) return notResident;
   const claims = state.claims.filter((claim) => claim.workload === binding.workload);
   if (claims.length > 1 || claims[0]?.state === "uncertain") return unverified;
   const lease = state.leases?.find((row) => row.workload === binding.workload);
@@ -529,6 +535,9 @@ function mappedBindings(
         "managed profile demand bindings must have unique exact aliases and named owners",
       );
     }
+    if (!activationMode.safeParse(binding.activationMode).success) {
+      throw new Error("invalid managed profile demand activation mode");
+    }
     if (binding.activationWaitMs !== undefined) {
       bound(binding.activationWaitMs, 90_000, MAX_BINDING_ACTIVATION_WAIT_MS);
     }
@@ -644,6 +653,19 @@ function startParkingObservation(
   };
 }
 
+async function observeResident(
+  owner: ManagedProfileDemandOwner,
+  lane: OwnerLane,
+  signal: AbortSignal,
+): Promise<Activation> {
+  const state = await readOwner(owner, signal);
+  if (state === undefined) return unavailable;
+  if (lane.uncertain !== undefined && checkServingState(state, lane.uncertain) !== undefined) {
+    return unverified;
+  }
+  return { state };
+}
+
 async function activateForRequest(
   owner: ManagedProfileDemandOwner,
   lane: OwnerLane,
@@ -654,6 +676,13 @@ async function activateForRequest(
 ): Promise<{ activation: Activation; signal: AbortSignal }> {
   const client = request.signal;
   const waitMs = binding.activationWaitMs ?? limits.waitMs;
+  if (binding.activationMode === "resident-only") {
+    const signal = AbortSignal.any([
+      client,
+      AbortSignal.timeout(Math.min(waitMs, MAX_OWNER_PROBE_MS)),
+    ]);
+    return { activation: await observeResident(owner, lane, signal), signal };
+  }
   const maxWaiting = limits.maxWaitingPerOwner;
   const busyRetryWaitMs = limits.busyRetryWaitMs;
   let signal = AbortSignal.any([client, AbortSignal.timeout(waitMs)]);

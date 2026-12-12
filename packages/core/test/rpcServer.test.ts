@@ -7,6 +7,7 @@ import { resolveEnv } from "../src/env.js";
 import { processStartMs } from "../src/pidIdentity.js";
 import { rpcServerStatus, startRpcServer, stopRpcServer } from "../src/rpcServer.js";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "../src/safe-fs.js";
+import { guardJs } from "./fake-lifetime-guard.js";
 import { reapFakeProcesses } from "./fake-process-reaper.js";
 
 let tmp = "";
@@ -30,7 +31,7 @@ while [ "$#" -gt 0 ]; do
 done
 export FAKE_HOST="$HOST"
 export FAKE_PORT="$PORT"
-exec -a rpc-server bun -e "const s=Bun.listen({hostname:process.env.FAKE_HOST,port:Number(process.env.FAKE_PORT),socket:{data(){},open(){},close(){},error(){}}});process.on('SIGTERM',()=>{s.stop();process.exit(0);});process.on('SIGINT',()=>{s.stop();process.exit(0);});await new Promise(()=>{});"
+exec -a rpc-server bun -e "${guardJs()}const s=Bun.listen({hostname:process.env.FAKE_HOST,port:Number(process.env.FAKE_PORT),socket:{data(){},open(){},close(){},error(){}}});process.on('SIGTERM',()=>{s.stop();process.exit(0);});process.on('SIGINT',()=>{s.stop();process.exit(0);});await new Promise(()=>{});"
 `;
 
 // Every pid startRpcServer hands back. The fake's argv carries no tmp

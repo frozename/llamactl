@@ -2,6 +2,7 @@ import {
   hasManagedRuntimeMarker,
   managedRuntimeMarker,
 } from "@llamactl/core/residency/managed-runtime";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 
 import { readFileSync, statSync, writeFileSync } from "../safe-fs.js";
@@ -37,6 +38,7 @@ export function manageJournalPair(
 ): {
   prior: boolean;
   verify: () => string | undefined;
+  identity: () => string | undefined;
   install(): void;
 } {
   const path = managedRuntimeMarker(runtimeDir);
@@ -55,6 +57,13 @@ export function manageJournalPair(
   return {
     prior: marker !== undefined,
     verify,
+    identity(): string | undefined {
+      if (marker === undefined || markerIdentity === undefined || verify() !== undefined)
+        return undefined;
+      return createHash("sha256")
+        .update(JSON.stringify([marker.node, markerIdentity, marker.admission, marker.operations]))
+        .digest("hex");
+    },
     install(): void {
       if (marker === undefined) {
         const admission = fileIdentity(admissionPath);

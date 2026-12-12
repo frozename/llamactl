@@ -4,6 +4,7 @@ import type { ResidencyApplyProfileResult } from "../src/residency/apply-profile
 
 import {
   createManagedProfileDemandGateway,
+  type ManagedProfileDemandBinding,
   type ManagedProfileDemandGatewayOptions,
   type ManagedProfileDemandOwner,
   type ManagedProfileDemandState,
@@ -116,6 +117,135 @@ function overSizedRequest(): Request {
 async function code(response: Response): Promise<string> {
   return ((await response.json()) as { error: { code: string } }).error.code;
 }
+
+describe("resident-only managed aliases", () => {
+  const residentOnly = { ...alpha, activationMode: "resident-only" } as const;
+
+  function gateway(
+    f: Fixture,
+    events: ManagedProfileParkingEvent[] = [],
+  ): ReturnType<Fixture["gateway"]> {
+    return createManagedProfileDemandGateway({
+      bindings: [residentOnly],
+      ownerFor: () => f.owner,
+      fallback: () => new Response(null, { status: 202 }),
+      observeParking: (event) => {
+        events.push(event);
+        return undefined;
+      },
+      limits: { busyRetryWaitMs: 50 },
+    });
+  }
+
+  test("refuses a cold alias immediately without checking admission or parking", async () => {
+    const fields: ManagedProfileParkingEvent[] = [];
+    const f = fixture({
+      apply: () => {
+        f.calls.push("apply");
+        return Promise.resolve(
+          result({
+            ok: false,
+            outcome: "busy",
+            refusal: { reason: "NodeBusy", detail: "incumbent handoff is active" },
+          }),
+        );
+      },
+    });
+    const response = await gateway(f, fields)(request());
+    expect(response.status).toBe(503);
+    expect(response.headers.has("retry-after")).toBe(false);
+    expect(await code(response)).toBe("managed_profile_not_resident");
+    expect(f.calls).toEqual([]);
+    expect(fields).toEqual([]);
+  });
+
+  test("leaves an explicitly unloaded selected workload for the operator to repair", async () => {
+    const f = fixture();
+    f.setState({
+      ...selected(alpha.profile, alpha.workload),
+      claims: [],
+      leases: [{ workload: alpha.workload, phase: "unloaded" }],
+    });
+    const response = await gateway(f)(request());
+    expect(response.status).toBe(503);
+    expect(await code(response)).toBe("managed_profile_not_resident");
+    expect(f.calls).toEqual([]);
+  });
+
+  test("streams the exact alias after the operator selects and loads the profile", async () => {
+    const f = fixture();
+    const route = gateway(f);
+    f.setState(selected(alpha.profile, alpha.workload));
+    const response = await route(request());
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("text/event-stream");
+    expect(((await response.json()) as { model: string }).model).toBe(alpha.alias);
+    expect(f.calls).toEqual(["listed:alpha-id", "chat"]);
+  });
+
+  test("rechecks the workload lease if the owner begins draining during warm verification", async () => {
+    const f = fixture({
+      hasServingModel: () => {
+        f.setState({
+          ...selected(alpha.profile, alpha.workload),
+          leases: [{ workload: alpha.workload, phase: "draining" }],
+        });
+        return Promise.resolve(true);
+      },
+    });
+    f.setState(selected(alpha.profile, alpha.workload));
+    const response = await gateway(f)(request());
+    expect(response.status).toBe(503);
+    expect(await code(response)).toBe("managed_profile_warming");
+    expect(f.calls).toEqual([]);
+  });
+
+  test("does not join an in-flight cold switch on a sibling alias of the same profile", async () => {
+    const attempted = Promise.withResolvers<boolean>();
+    const settle = Promise.withResolvers<ResidencyApplyProfileResult>();
+    const f = fixture({
+      apply: () => {
+        f.calls.push("apply");
+        attempted.resolve(true);
+        return settle.promise;
+      },
+    });
+    const onDemandAlias = "alpha-on-demand";
+    const route = createManagedProfileDemandGateway({
+      bindings: [residentOnly, { ...alpha, alias: onDemandAlias, activationMode: "on-demand" }],
+      ownerFor: () => f.owner,
+      fallback: () => new Response(null, { status: 202 }),
+      limits: { waitMs: 100 },
+    });
+    const switching = route(request(onDemandAlias));
+    try {
+      await attempted.promise;
+      const response = await route(request(alpha.alias));
+      expect(response.status).toBe(503);
+      expect(await code(response)).toBe("managed_profile_not_resident");
+      expect(f.calls).toEqual(["apply"]);
+    } finally {
+      f.setState(selected(alpha.profile, alpha.workload));
+      settle.resolve(result());
+      await switching;
+    }
+  });
+
+  test("rejects unknown activation mode at the configuration boundary", () => {
+    const f = fixture();
+    const binding = {
+      ...alpha,
+      activationMode: "resident",
+    } as unknown as ManagedProfileDemandBinding;
+    expect(() =>
+      createManagedProfileDemandGateway({
+        bindings: [binding],
+        ownerFor: () => f.owner,
+        fallback: () => new Response(null, { status: 202 }),
+      }),
+    ).toThrow("invalid managed profile demand activation mode");
+  });
+});
 
 describe("managed profile demand routing", () => {
   test("activates only the named profile then checks its serving alias and streams unchanged body", async () => {

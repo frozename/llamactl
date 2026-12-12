@@ -5,9 +5,20 @@
 
 import type { SlotProgress, SlotProgressReading } from "./types.js";
 
+import { readBoundedText } from "./peer-fetch.js";
 import { InvalidEndpointError, validateProbeEndpoint } from "./workload-probe.js";
 
 const DEFAULT_TIMEOUT_MS = 5_000;
+
+// #367: llama.cpp /slots can carry per-slot params, so this cap is deliberately
+// generous — but a runaway body still must not buffer without limit.
+export const SLOT_PROGRESS_MAX_BODY_BYTES = 4 * 1024 * 1024;
+
+const SLOTS_BODY_LABEL = "/slots body";
+// readBoundedText prefixes both of its cap errors with the label; a network/abort
+// error never does, which is how an oversized body is told apart from one that
+// simply failed to arrive.
+const OVERSIZED_SLOTS_PREFIX = `${SLOTS_BODY_LABEL} `;
 
 // The /slots schema varies across llama.cpp builds; read whichever counter key
 // is present rather than assuming one.
@@ -106,11 +117,21 @@ export async function readSlotProgress(
   try {
     const res = await fetchFn(`${endpoint}/slots`, { method: "GET", signal: controller.signal });
     if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
       return { available: false, reason: `HTTP ${String(res.status)}`, slots: [] };
+    }
+    let text: string;
+    try {
+      text = await readBoundedText(res, SLOT_PROGRESS_MAX_BODY_BYTES, SLOTS_BODY_LABEL);
+    } catch (err) {
+      if ((err as Error).message.startsWith(OVERSIZED_SLOTS_PREFIX)) {
+        return { available: false, reason: "oversized /slots body", slots: [] };
+      }
+      throw err;
     }
     let body: unknown;
     try {
-      body = await res.json();
+      body = JSON.parse(text);
     } catch {
       return { available: false, reason: "invalid JSON", slots: [] };
     }
