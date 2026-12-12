@@ -97,6 +97,8 @@ jobs:
           OUT="dist/llamactl-agent-${PLATFORM_SLUG}"
 
           bun build --compile \
+            --no-compile-autoload-dotenv \
+            --no-compile-autoload-bunfig \
             --target="${PLATFORM}" \
             --define "__BUILD_STAMP_COMMIT__=\"${COMMIT}\"" \
             --define "__BUILD_STAMP_DIRTY__=false" \

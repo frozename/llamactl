@@ -5,17 +5,20 @@ import type { AdmissionPriority, ControlPlane, NodeServiceDependencies } from "@
 
 import { randomUUID } from "node:crypto";
 
+import type { HelperEntryRuntime } from "./helper-entry.js";
 import type { HostFacts } from "./host-facts.js";
 import type { RunningSandboxService, SandboxServiceOptions } from "./service.js";
 
 import { createBridgeCredential } from "./bridge-credential.js";
 import { sandboxClasses, sandboxFlavours } from "./catalogue.js";
 import { readExecTokenKey } from "./exec-token-key.js";
+import { resolveHelperEntry } from "./helper-entry.js";
 import { unmeasuredHostFacts } from "./host-facts.js";
 import { liveLeaseIds } from "./inventory.js";
 
 interface SandboxServiceInput extends SandboxServiceOptions {
   platform?: string;
+  runtime?: HelperEntryRuntime;
   backends?: readonly IsolationBackend[];
   listContainerNames?: () => readonly string[] | Promise<readonly string[]>;
   hostFacts?: HostFacts;
@@ -37,8 +40,12 @@ const verbs: readonly DataPlaneVerb[] = [
 ];
 const databases = new Set<string>();
 
-function backendOptions(settings: SandboxServiceOptions["settings"]): LinuxBackendConfiguration {
-  const { podman, registry, helperEntry, cgroupParent, dependencyFetchControlRoot } = settings;
+function backendOptions(
+  settings: SandboxServiceOptions["settings"],
+  runtime: HelperEntryRuntime | undefined,
+): LinuxBackendConfiguration {
+  const { podman, registry, cgroupParent, dependencyFetchControlRoot } = settings;
+  const helperEntry = resolveHelperEntry(settings.helperEntry, runtime);
   return {
     root: settings.cellRoot,
     workspaceRoot: settings.workspaceRoot,
@@ -149,7 +156,8 @@ export async function createSandboxService(
     const { createNodeService } = await import("@cell/node");
     const { backendsForPlatform } = await import("@cell/backends");
     const platform = input.platform ?? process.platform;
-    const backends = input.backends ?? backendsForPlatform(platform, backendOptions(settings));
+    const backends =
+      input.backends ?? backendsForPlatform(platform, backendOptions(settings, input.runtime));
     const facts = input.hostFacts ?? unmeasuredHostFacts;
     const epochSeconds = input.epochSeconds ?? ((): number => Math.floor(Date.now() / 1000));
     const node = settings.nodeId ?? input.nodeName;
