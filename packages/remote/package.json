@@ -16,6 +16,10 @@
     "test": "bun test"
   },
   "dependencies": {
+    "@cell/backends": "workspace:*",
+    "@cell/contract": "workspace:*",
+    "@cell/executor": "workspace:*",
+    "@cell/node": "workspace:*",
     "@kubernetes/client-node": "^1.4.0",
     "@llamactl/core": "workspace:*",
     "@llamactl/fleet-supervisor": "workspace:*",
