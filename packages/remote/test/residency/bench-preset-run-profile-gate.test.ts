@@ -154,3 +154,40 @@ describe("#517 benchPresetRun per-profile exclusive-group gate", () => {
     expect(existsSync(tuned) ? readFileSync(tuned, "utf8") : "").not.toContain(REL);
   }, 20_000);
 });
+
+test("#517 holds the exclusive group until each process exits, even across a second caller", async () => {
+  const store = openResidencyOperationStore({ path: storePath });
+  const catalogPath = join(root, "custom-catalog.tsv");
+  writeFileSync(
+    catalogPath,
+    `mid\tmid\tcustom\tcustom\tcustom\t${REL}\tlocal/mid\tgguf\t{"residencyGroup":"${GROUP}"}\n`,
+  );
+  let runs = 0;
+  let concurrent: Error | null = null;
+  const states: string[][] = [];
+  const invoke = async (): Promise<Error | null> =>
+    await drain(await router.createCaller({}).benchPresetRun({ target: REL, mode: "text" }));
+  __setBenchRunCliForTests(async () => {
+    runs++;
+    states.push(
+      store
+        .listResidencyStates()
+        .filter((row) => row.group === GROUP)
+        .map((row) => row.state),
+    );
+    if (runs === 1) concurrent = await invoke();
+    return { code: 0, stdout: '{"n_gen":64,"n_prompt":0,"avg_ts":25.0}\n', stderr: "" };
+  });
+  try {
+    expect(await invoke()).toBeNull();
+    expect(runs).toBe(3);
+    expect(String(concurrent)).toContain("ExclusiveGroupOccupied");
+    expect(states).toEqual([["loading"], ["loading"], ["loading"]]);
+    expect(store.listResidencyStates().map((row) => row.state)).toEqual(["downloaded"]);
+    __setBenchRunCliForTests(() => Promise.reject(new Error("spawn failed")));
+    expect(String(await invoke())).toContain("spawn failed");
+    expect(store.listResidencyStates().map((row) => row.state)).toEqual(["downloaded"]);
+  } finally {
+    store.close();
+  }
+});

@@ -69,6 +69,7 @@ import { withResidencyLifecycle } from "./lifecycle-steps.js";
 import {
   openResidencyOperationStore,
   readResidencyStoreSnapshot,
+  reserveBenchGroup,
   type ResidencyLifecycleStore,
   type ResidencyOperationStore,
   type ResidencyStateRecord,
@@ -683,15 +684,18 @@ export type ExclusiveGroupLaunchRefusalOpts = {
   readSnapshot?: (path: string) => ResidencyStoreSnapshot;
 };
 
-// The read-only, unfenced pre-spawn gate for a sandbox launch (#517). It never
-// claims the fence and never opens the store for write: it resolves the
+// Preflight is read-only. Bench callers also pass a lease at spawn time to
+// hold the group through process exit. The common preflight resolves the
 // declared-exclusive group, reads a snapshot, and returns the refusal string
 // the caller prints or null when the launch may proceed. Unlike a fenced start
 // it counts self-occupancy, because a sandbox copy runs beside any engine the
 // row records and doubles GPU memory — unless the caller names its own workload
 // with `ignoreModel`, as the keep-alive gates do, because the fenced start that
 // follows adopts or walks that row.
-export function exclusiveGroupLaunchRefusal(opts: ExclusiveGroupLaunchRefusalOpts): string | null {
+export function exclusiveGroupLaunchRefusal(
+  opts: ExclusiveGroupLaunchRefusalOpts,
+  lease?: { release?: () => void },
+): string | null {
   const group = opts.group;
   if (group === undefined) {
     return null;
@@ -730,6 +734,16 @@ export function exclusiveGroupLaunchRefusal(opts: ExclusiveGroupLaunchRefusalOpt
     });
   const holder = occupants[0];
   if (holder === undefined) {
+    if (lease) {
+      try {
+        lease.release = reserveBenchGroup(opts.storePath, group, {
+          ownerId: RESIDENCY_APPLY_PROFILE_FENCE_OWNER,
+          incarnation: randomUUID(),
+        });
+      } catch (error) {
+        return `residency lifecycle refused ${opts.id}: ${messageOf(error)}`;
+      }
+    }
     return null;
   }
   return `residency lifecycle refused ${opts.id} downloaded -> loading: ExclusiveGroupOccupied: exclusive group ${group} is held by ${holder.model} in state ${holder.state}`;

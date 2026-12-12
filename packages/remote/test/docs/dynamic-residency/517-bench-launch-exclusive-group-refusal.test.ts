@@ -15,7 +15,7 @@ describe("#517 bench launch exclusive-group refusal", () => {
   test("doc and source pin the pre-spawn exclusive-group refusal for bench preset and vision", () => {
     const section = flat(sectionBody(sectionRe("direct modelhost start and stop")) ?? "");
     expect(section).toContain(
-      "`llamactl bench preset <target>` and `llamactl bench vision <target>` spawn `llama-bench` and `llama-mtmd-cli` and record no `residency_states` row, but before spawning they resolve `<target>` to a catalog rel and read the local residency store read-only through `benchLaunchRefusal` (`packages/cli/src/commands/bench.ts`), exiting 1 without spawning when the rel's declared-exclusive residency group is occupied (#517).",
+      "`llamactl bench preset <target>` and `llamactl bench vision <target>` spawn `llama-bench` and `llama-mtmd-cli` and before spawning they resolve `<target>` to a catalog rel and read the local residency store read-only through `benchLaunchRefusal` (`packages/cli/src/commands/bench.ts`), exiting 1 without spawning when the rel's declared-exclusive residency group is occupied (#517).",
     );
     expect(section).toContain(
       "The rel comes from `resolveTarget` (`packages/core/src/target.ts`), so the default target `current` and aliases are checked under the rel they resolve to and the refusal names that rel; a target that does not resolve keeps core's `Unknown bench target: <target>` error, and a resolved rel with no catalog row launches as before.",
@@ -24,7 +24,7 @@ describe("#517 bench launch exclusive-group refusal", () => {
       "`benchLaunchRefusal` takes the group from the catalog row whose `rel` is the resolved target and delegates to `exclusiveGroupLaunchRefusal` (`packages/remote/src/residency/direct-lifecycle.ts`); the refusal prints as `bench preset: residency lifecycle refused <rel> downloaded -> loading: ExclusiveGroupOccupied: exclusive group <group> is held by <member> in state <state>` — `bench vision: ` for the vision bench — with the same profile-switch and store-unavailable forms as the sandbox launches, and a node with no store file launches as before.",
     );
     expect(section).toContain(
-      "The agent's `benchPresetRun` and `benchVisionRun` subscription procedures (`packages/remote/src/router.ts`), which serve `bench preset`/`bench vision` on remote dispatch and every scheduled bench, run the same gate before `bench.benchPreset`/`bench.benchVision`, so the refusal reaches remote callers as a stream error; like the other launch gates it is read-only, unfenced and never reconciles a proven-down peer.",
+      "The agent's `benchPresetRun` and `benchVisionRun` subscription procedures (`packages/remote/src/router.ts`), which serve `bench preset`/`bench vision` on remote dispatch and every scheduled bench, run the same gate before `bench.benchPreset`/`bench.benchVision`, so the refusal reaches remote callers as a stream error; this preflight is read-only and never reconciles a proven-down peer.",
     );
 
     const cliSrc = readOrEmpty(join(REPO, "packages/cli/src/commands/bench.ts"));
