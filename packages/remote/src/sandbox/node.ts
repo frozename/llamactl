@@ -3,6 +3,7 @@ import type { DataPlaneVerb } from "@cell/contract";
 import type { IsolationBackend } from "@cell/executor";
 import type { AdmissionPriority, ControlPlane, NodeServiceDependencies } from "@cell/node";
 
+import { resolveEnv } from "@llamactl/core/env";
 import { randomUUID } from "node:crypto";
 
 import type { HelperEntryRuntime } from "./helper-entry.js";
@@ -13,7 +14,7 @@ import { createBridgeCredential } from "./bridge-credential.js";
 import { sandboxClasses, sandboxFlavours } from "./catalogue.js";
 import { readExecTokenKey } from "./exec-token-key.js";
 import { resolveHelperEntry } from "./helper-entry.js";
-import { unmeasuredHostFacts } from "./host-facts.js";
+import { createMeasuredHostFacts, unmeasuredHostFacts } from "./host-facts.js";
 import { liveLeaseIds } from "./inventory.js";
 
 interface SandboxServiceInput extends SandboxServiceOptions {
@@ -39,6 +40,10 @@ const verbs: readonly DataPlaneVerb[] = [
   "gc",
 ];
 const databases = new Set<string>();
+
+// Operator-confirmed floors for the monitored mounts when config omits them.
+export const DEFAULT_MIN_DISK_GIB = 20;
+export const DEFAULT_MIN_INODES_PCT = 5;
 
 function backendOptions(
   settings: SandboxServiceOptions["settings"],
@@ -97,8 +102,8 @@ function admission(
     selectSlot: () => randomUUID(),
     thresholds: {
       ...required,
-      ...(minDiskGiB === undefined ? {} : { minDiskGiB }),
-      ...(minInodesPct === undefined ? {} : { minInodesPct }),
+      minDiskGiB: minDiskGiB ?? DEFAULT_MIN_DISK_GIB,
+      minInodesPct: minInodesPct ?? DEFAULT_MIN_INODES_PCT,
       ...(requireAc === undefined ? {} : { requireAc }),
       ...(maxThermal === undefined ? {} : { maxThermal }),
     },
@@ -112,7 +117,8 @@ function admission(
       flavours: sandboxFlavours,
     }),
     gateInputs: () => facts.gateInputs(),
-    hostFacts: () => facts.hostReport().host,
+    // Cell's strict host schema pick rejects report-only keys.
+    hostFacts: () => facts.hostGateFacts(),
   };
 }
 
@@ -143,6 +149,30 @@ export function startSandboxSweep(
     await close();
   }
   return (): Promise<void> => (closing ??= stop());
+}
+
+export function createMeasuredSandboxService(
+  input: SandboxServiceInput,
+): Promise<RunningSandboxService> {
+  const { cellRoot, workspaceRoot, dependencyRoot, dependencyCacheRoot } = input.settings;
+  return createSandboxService({
+    ...input,
+    hostFacts:
+      input.hostFacts ??
+      createMeasuredHostFacts({
+        platform: process.platform,
+        diskPaths: [
+          ...new Set([
+            "/",
+            cellRoot,
+            workspaceRoot,
+            dependencyRoot,
+            dependencyCacheRoot,
+            resolveEnv().LLAMA_CPP_MODELS,
+          ]),
+        ],
+      }),
+  });
 }
 
 export async function createSandboxService(
