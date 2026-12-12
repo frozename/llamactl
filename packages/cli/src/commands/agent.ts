@@ -170,6 +170,7 @@ Subcommands:
   sandbox-credential <subcommand>
       Manage sandbox client credentials: issue, revoke, list, init-exec-key,
       authorized-keys-line. See 'llamactl agent sandbox-credential --help'.
+  sandbox-exec --client <id>   SSH forced command (data plane); reads SSH_ORIGINAL_COMMAND
   rpc-doctor [--node=<name>] [--json]
       Verify $LLAMA_CPP_BIN/rpc-server is available for tensor-parallel
       workloads. Checks the local node by default; pass --node=<name>
@@ -522,6 +523,10 @@ export async function runAgent(args: string[], deps: AgentCommandDeps = {}): Pro
     case "sandbox-credential": {
       const { runAgentSandboxCredential } = await import("./agent-sandbox-credential.js");
       return await runAgentSandboxCredential(rest);
+    }
+    case "sandbox-exec": {
+      const { runSandboxExec } = await import("./agent-sandbox-exec.js");
+      return await runSandboxExec(rest);
     }
     case "cli": {
       const { runAgentCli } = await import("./cli-doctor.js");
