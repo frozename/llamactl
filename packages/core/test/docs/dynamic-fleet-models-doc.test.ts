@@ -174,7 +174,7 @@ describe("docs/dynamic-fleet-models.md (#522)", () => {
     for (const metric of PROMOTION_METRICS) {
       const col = headerCells.indexOf(`\`${metric}\``);
       expect(col, `metric column ${metric} missing from eval-record header`).toBeGreaterThan(0);
-      if (col > 0) metricColumns.set(metric, col);
+      metricColumns.set(metric, col);
     }
     for (const arm of glmArmIds) {
       const row = evalLines.find((line) => line.startsWith(`| \`${arm}\``));
