@@ -1233,6 +1233,34 @@ describe("applyManifest — kind dispatch", () => {
     }
   });
 
+  test("applyOneModelHost keeps served-model ids in the state sidecar", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "llamactl-modelhost-servedids-"));
+    try {
+      const manifest = makeGufoApplyManifest(["llama-server-fork-pristine"]);
+      manifest.spec.extraArgs = ["--served-model-name", "gufo-served", "--alias=gufo-alias"];
+      const result = await applyManifest({
+        manifest,
+        // #274: pinned so admission does not depend on host RAM (failed under LLAMACTL_TEST_TOTALMEM_GIB=<4|1>)
+        getNodeBudgetGiB: () => 64,
+        workloadsDir: tmp,
+        getClient: () => makeGufoApplyClient(),
+        spawn: spawnStub,
+        env: { ...process.env, LOCAL_AI_RUNTIME_DIR: tmp },
+      });
+
+      if (!result.ok) console.error("ERROR:", result);
+      expect(result.ok).toBe(true);
+      expect(
+        readModelHostState(
+          { name: "gufo-apply" },
+          resolveEnv({ ...process.env, LOCAL_AI_RUNTIME_DIR: tmp }),
+        )?.modelAliases,
+      ).toEqual(["gufo/model.gguf", "model.gguf", "gufo-served", "gufo-alias"]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   test("applyOneModelHost persists spec.readiness into the state sidecar (#220)", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "llamactl-modelhost-readiness-"));
     try {

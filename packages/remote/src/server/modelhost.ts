@@ -10,7 +10,13 @@ import type {
 
 import { catalog } from "@llamactl/core";
 import { resolveSecret } from "@llamactl/core/config/secret";
-import { type EngineName, ENGINES, formatHostForUrl } from "@llamactl/core/engines";
+import {
+  type EngineName,
+  ENGINES,
+  formatHostForUrl,
+  modelHostServedModelIds,
+  servedModelFlagValuesFromExtraArgs,
+} from "@llamactl/core/engines";
 import {
   type ModelHostRuntimeStatus,
   readModelHostRuntimeStatus,
@@ -348,22 +354,8 @@ function reapBinaryNames(
   return undefined;
 }
 
-// Separate-token `--alias`/`-a` values — mirrors aliasesFromArgs in
-// core/server.ts (remote/residency/catalog.ts keeps the same copy): core's
-// exports map does not expose that module, so the adoption ownership checks
-// keep their own copy (#806). llama.cpp advertises the alias, not the model
-// rel, on /v1/models.
 function aliasesFromExtraArgs(extraArgs: readonly string[]): string[] {
-  const out: string[] = [];
-  let index = 0;
-  for (const arg of extraArgs) {
-    const next = extraArgs[index + 1];
-    index += 1;
-    if ((arg === "--alias" || arg === "-a") && next !== undefined) {
-      out.push(next);
-    }
-  }
-  return out;
+  return servedModelFlagValuesFromExtraArgs(extraArgs);
 }
 
 // #806 phase 3: a scoped launch additionally hands the engine the two systemd
@@ -684,7 +676,7 @@ async function tryAdoptLiveHost(
       pid: livePid,
       host: endpoint.host,
       port: endpoint.port,
-      modelAliases: Array.from(aliases),
+      modelAliases: resolveModelAliases(manifest),
       startedAt: new Date().toISOString(),
       slotSavePath: typeof cmdline === "string" ? parseSlotSavePathFromCommand(cmdline) : null,
       specHash: computeModelHostSpecHash(specForHash(manifest.spec)),
@@ -975,7 +967,7 @@ async function adoptUnchangedHost(
     pid: priorState.pid,
     host: priorState.host,
     port: priorState.port,
-    modelAliases: priorState.modelAliases,
+    modelAliases: resolveModelAliases(manifest),
     startedAt: priorState.startedAt,
     slotSavePath: priorState.slotSavePath ?? null,
     specHash: priorState.specHash,
@@ -1121,11 +1113,10 @@ function ensureSpawnedChildStillRunning(
 }
 
 function resolveModelAliases(manifest: ModelHostManifest): string[] {
-  const firstHostedModel = manifest.spec.hostedModels[0];
-  if (!firstHostedModel) {
+  if (manifest.spec.hostedModels[0] === undefined) {
     throw new Error(`ModelHost ${manifest.metadata.name} has no hosted models`);
   }
-  return Array.from(new Set([firstHostedModel.rel, basename(firstHostedModel.rel)]));
+  return modelHostServedModelIds(manifest.spec);
 }
 
 /**
