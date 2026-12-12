@@ -13,6 +13,8 @@ import type { RunningSandboxService, SandboxServiceOptions } from "./service.js"
 
 import { createBridgeCredential } from "./bridge-credential.js";
 import { sandboxClasses, sandboxFlavours } from "./catalogue.js";
+import { dataPlaneSocketPath } from "./data-plane-relay-frames.js";
+import { startDataPlaneRelay } from "./data-plane-relay-server.js";
 import { createDecodeGuard, GUARD_SLICE } from "./decode-guard.js";
 import { readExecTokenKey } from "./exec-token-key.js";
 import { createGuardLeases } from "./guard-leases.js";
@@ -249,6 +251,13 @@ export async function createSandboxService(
         return { host, port, user, hostKeyFingerprint };
       },
     });
+    const relay = await startDataPlaneRelay({
+      socketPath: dataPlaneSocketPath(settings.cellRoot),
+      handle: (request) => service.handle(request),
+    }).catch(async (error: unknown) => {
+      await service.close();
+      throw error;
+    });
     input.guard?.start({
       wake: () => {
         service.control.wake();
@@ -273,6 +282,7 @@ export async function createSandboxService(
       } catch (error) {
         console.warn("[sandbox] guard stop failed:", error);
       }
+      await relay.close();
       await closeSweep();
     }
     return {
