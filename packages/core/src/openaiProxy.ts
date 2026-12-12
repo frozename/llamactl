@@ -1,4 +1,5 @@
 import type { ModelInfo, ModelListResponse } from "@novaproto/contracts";
+import type { ReadableStreamDefaultReader } from "node:stream/web";
 
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -20,6 +21,8 @@ import { listCatalog } from "./catalog.js";
 import { listPeers, type PeerNode } from "./config/peers.js";
 import { LOCAL_NODE_NAME } from "./config/schema.js";
 import { ctxForModel } from "./ctx.js";
+import { carryLibosmosAnthropicThinkingDisabled } from "./engines/libosmos-thinking.js";
+import { clampLibosmosTokenCaps } from "./engines/libosmos-token-cap.js";
 import { sanitizeLibosmosGreedyBody } from "./engines/libosmos.js";
 import { checkServingReadiness } from "./engines/lifecycle.js";
 import { readModelHostState } from "./engines/state.js";
@@ -80,9 +83,14 @@ import {
 } from "./responses/index.js";
 import {
   type CapabilityRejection,
+  checkRouteCapabilities,
+  deriveRequestFeatures,
+  type InferenceOperation,
+  type IngressProtocol,
   isDegradedRoute,
   isExperimentalRoute,
   legacyQualificationTier,
+  proxyCapabilitiesForEngine,
   type QualificationStage,
 } from "./routing/capabilities.js";
 import {
@@ -2284,6 +2292,9 @@ async function maybeSynthesizeOmlxSseResponse(
   ) {
     context.responseCacheCanonicalBody = new TextEncoder().encode(JSON.stringify(json));
   }
+  // #367: the reply is read once via the clone, so cancel the original copy
+  // instead of keeping an unread body alive until GC.
+  await discardUpstreamBody(upstream);
   const sseBody = jsonCompletionToSse(json);
   const respHeaders = sanitizedResponseHeaders(upstream);
   respHeaders.set("content-type", "text/event-stream");
@@ -2631,6 +2642,123 @@ async function shouldCacheSseResponse(
   return isCompleteSseBody(bodyBytes, responseCache);
 }
 
+/** A body read under the entry cap, or the chunks so far plus the live reader. */
+type BoundedBodyRead =
+  | { kind: "complete"; bytes: Uint8Array<ArrayBuffer> }
+  | { kind: "over"; reader: ReadableStreamDefaultReader<Uint8Array>; prefix: Uint8Array[] };
+
+// The backing buffer is narrowed to ArrayBuffer so the bytes stay a valid BodyInit.
+function concatChunks(chunks: readonly Uint8Array[], total: number): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+/**
+ * #367: read a body up to `maxBytes` without buffering past the cap. Over the
+ * cap the caller gets the chunks read so far plus the still-locked reader, so
+ * the rest can keep flowing to the client. A reader error propagates unchanged,
+ * the way an `arrayBuffer()` rejection did, so caller-side lease cleanup runs.
+ */
+async function readResponseBodyWithin(
+  body: ReadableStream<Uint8Array>,
+  maxBytes: number,
+): Promise<BoundedBodyRead> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) return { kind: "complete", bytes: concatChunks(chunks, total) };
+    chunks.push(next.value);
+    total += next.value.byteLength;
+    if (total > maxBytes) return { kind: "over", reader, prefix: chunks };
+  }
+}
+
+/**
+ * #367: hand the client the prefix that was already read, then the rest of the
+ * upstream. `cancel` reaches abortUpstreamOnBodyCancel's cancel, which aborts
+ * the fetch, so a client cancel still tears down the upstream.
+ */
+function streamBodyRemainder(
+  prefix: readonly Uint8Array[],
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller): void {
+      for (const chunk of prefix) controller.enqueue(chunk);
+    },
+    async pull(controller): Promise<void> {
+      try {
+        const next = await reader.read();
+        if (next.done) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(next.value);
+      } catch (error) {
+        controller.error(error);
+      }
+    },
+    cancel(reason: unknown): void {
+      void reader.cancel(reason).catch(() => undefined);
+    },
+  });
+}
+
+/**
+ * #367: the replay body of a cache miss, or a passthrough Response when the
+ * body must not be buffered at all. A miss whose decision depends only on the
+ * upstream status and headers (non-200, non-deterministic, non-cacheable type,
+ * or an entry cap already smaller than the request) is returned unread, and a
+ * body that grows past the cap stops being read at the cap: neither is buffered
+ * to EOF any more, and neither is cached. The oMLX synthesized-SSE path already
+ * holds the canonical body in memory, so it keeps the full read.
+ */
+async function readResponseCacheMissBody(
+  upstream: Response,
+  responseCache: ResponseCacheRequestState,
+  canonicalBody: Uint8Array | undefined,
+): Promise<Uint8Array<ArrayBuffer> | Response> {
+  if (canonicalBody !== undefined) return new Uint8Array(await upstream.arrayBuffer());
+
+  const contentType = upstream.headers.get("content-type") ?? "";
+  const cacheableType =
+    isJsonContentType(contentType) || contentType.toLowerCase().startsWith("text/event-stream");
+  if (
+    upstream.status !== 200 ||
+    !responseCache.deterministic ||
+    !cacheableType ||
+    upstream.body === null
+  ) {
+    return upstream;
+  }
+
+  const maxBody = responseCacheMaxEntryBytes() - responseCache.requestBodyBytes;
+  if (maxBody < 0) return upstream;
+
+  const read = await readResponseBodyWithin(upstream.body, maxBody);
+  if (read.kind === "complete") return read.bytes;
+
+  console.warn(
+    JSON.stringify({
+      event: "response_cache_skip_oversized",
+      sha: responseCache.sha,
+      model: responseCache.model,
+    }),
+  );
+  return new Response(streamBodyRemainder(read.prefix, read.reader), {
+    status: upstream.status,
+    statusText: upstream.statusText,
+    headers: upstream.headers,
+  });
+}
+
 async function maybePersistResponseCache(
   context: ProxyContext,
   upstream: Response,
@@ -2640,7 +2768,13 @@ async function maybePersistResponseCache(
   if (context.responseCacheHit) return upstream;
 
   const contentType = upstream.headers.get("content-type") ?? "";
-  const replayBody = new Uint8Array(await upstream.arrayBuffer());
+  const replayBodyOrPassthrough = await readResponseCacheMissBody(
+    upstream,
+    responseCache,
+    context.responseCacheCanonicalBody,
+  );
+  if (replayBodyOrPassthrough instanceof Response) return replayBodyOrPassthrough;
+  const replayBody = replayBodyOrPassthrough;
   const persistedBody = context.responseCacheCanonicalBody ?? replayBody;
   const persistedContentType = context.responseCacheCanonicalBody
     ? "application/json"
@@ -3859,7 +3993,8 @@ function translateAnthropicSseResponse(context: ProxyContext, upstream: Response
 
 async function translateAnthropicJsonResponse(upstream: Response): Promise<Response> {
   try {
-    const translated = translateOpenAIResponse((await upstream.clone().json()) as never);
+    // #367: read the reply once; no unread clone copy is kept.
+    const translated = translateOpenAIResponse((await upstream.json()) as never);
     const respHeaders = sanitizedResponseHeaders(upstream);
     return Response.json(translated, { status: upstream.status, headers: respHeaders });
   } catch (error) {
@@ -3877,7 +4012,8 @@ async function translateAnthropicJsonResponse(upstream: Response): Promise<Respo
 
 async function translateResponsesJsonResponse(upstream: Response): Promise<Response> {
   try {
-    const translated = translateChatCompletionToResponses((await upstream.clone().json()) as never);
+    // #367: read the reply once; no unread clone copy is kept.
+    const translated = translateChatCompletionToResponses((await upstream.json()) as never);
     const respHeaders = sanitizedResponseHeaders(upstream);
     return Response.json(translated, { status: upstream.status, headers: respHeaders });
   } catch (error) {
@@ -4003,7 +4139,12 @@ function stripVendorFieldsFromBody(routed: ProxyContext): void {
  * dropped before the body feeds the response-cache key and the upstream
  * fetch. Runs after stripVendorFieldsFromBody so both rewrites land on the
  * same parsed record; already-greedy bodies and every other engine stay
- * byte-identical.
+ * byte-identical. An integer max_completion_tokens or max_tokens above
+ * LIBOSMOS_MAX_TOKEN_CAP is clamped to it, since osmos-api only accepts a
+ * cap of at most nine digits. An Anthropic Messages request with
+ * `thinking.type` "disabled" gets `thinking: {type: "disabled"}` added to the
+ * translated body, because osmos-api reads it natively and the translator
+ * drops it.
  */
 function sanitizeLibosmosGreedyFromBody(routed: ProxyContext): void {
   if (routed.route?.engine !== "libosmos") return;
@@ -4015,7 +4156,15 @@ function sanitizeLibosmosGreedyFromBody(routed: ProxyContext): void {
     return;
   }
   if (!isRecord(parsedBody)) return;
-  const fields = sanitizeLibosmosGreedyBody(parsedBody);
+  // Hoisted so the carry call stays on one line: the doc pin T4 matches the
+  // `carryLibosmosAnthropicThinkingDisabled(parsedBody,` substring.
+  const routedAnthropic: unknown =
+    routed.isAnthropic === true ? routed.anthropicRequest : undefined;
+  const fields = [
+    ...sanitizeLibosmosGreedyBody(parsedBody),
+    ...clampLibosmosTokenCaps(parsedBody),
+    ...carryLibosmosAnthropicThinkingDisabled(parsedBody, routedAnthropic),
+  ];
   if (fields.length === 0) return;
   const bodyText = JSON.stringify(parsedBody);
   routed.bodyText = bodyText;
@@ -4026,6 +4175,163 @@ function sanitizeLibosmosGreedyFromBody(routed: ProxyContext): void {
       workload: routed.route.workload,
       fields,
     }),
+  );
+}
+
+/**
+ * #557: the ingress protocol a request arrived on, mirroring the unified
+ * path's classification (translation happens later, so the native body and
+ * the protocol stay the client's own).
+ */
+function proxyIngressProtocol(context: ProxyContext): IngressProtocol {
+  if (context.isAnthropic === true) return "anthropic-messages";
+  if (context.isResponsesApi === true) return "openai-responses";
+  return "openai-chat";
+}
+
+/**
+ * #557: the inference operation the request asked for, read off the client's
+ * original pathname (the anthropic/responses contexts rewrite `pathname` to
+ * /v1/chat/completions, so it cannot be used here).
+ */
+function proxyInferenceOperation(reqUrl: string): InferenceOperation {
+  const pathname = new URL(reqUrl).pathname;
+  if (pathname.includes("/embeddings")) return "embed";
+  if (pathname.endsWith("/tokenize")) return "count-tokens";
+  return "generate";
+}
+
+function parseJsonRecordOrNull(bodyText: string | undefined): unknown {
+  if (bodyText === undefined) return null;
+  try {
+    return JSON.parse(bodyText) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+/** The client's untranslated body, the only shape the feature derivation reads. */
+function nativeRequestBody(context: ProxyContext): Record<string, unknown> {
+  const native: unknown =
+    context.isAnthropic === true
+      ? context.anthropicRequest
+      : context.isResponsesApi === true
+        ? context.responsesRequest
+        : parseJsonRecordOrNull(context.bodyText);
+  return isRecord(native) ? native : {};
+}
+
+const LIBOSMOS_CHAT_PATH = "/v1/chat/completions";
+
+/**
+ * #557: osmos-api decodes `tool_choice: auto` only (tools/api/request.c:77
+ * 'tool_choice: auto only'), so a body that carries any other `tool_choice`
+ * yields a refusal message. Reads the translated chat body that is about to be
+ * forwarded, which is also what the greedy rewrite rewrites; an absent or null
+ * `tool_choice` yields undefined.
+ */
+function nonAutoToolChoiceMessage(
+  workload: string,
+  bodyText: string | undefined,
+): string | undefined {
+  const body: unknown = parseJsonRecordOrNull(bodyText);
+  if (!isRecord(body) || !Object.prototype.hasOwnProperty.call(body, "tool_choice")) {
+    return undefined;
+  }
+  const value = body["tool_choice"];
+  if (value === null || value === "auto") return undefined;
+  return `libosmos route ${workload} does not support tool_choice ${JSON.stringify(value)}: osmos-api accepts only tool_choice auto`;
+}
+
+/**
+ * #557: osmos-api 934b51b9 tools/api/request.c request_tools reads only
+ * `tools`, and request_read reads only `tool_choice`. So the deprecated OpenAI
+ * `functions` list and `function_call` are silently ignored: the model runs with
+ * no tools and a forced call is not forced. Yields a refusal message when the
+ * body carries a non-empty `functions` or a non-inert `function_call`.
+ */
+function legacyFunctionsMessage(
+  workload: string,
+  bodyText: string | undefined,
+): string | undefined {
+  const body: unknown = parseJsonRecordOrNull(bodyText);
+  if (!isRecord(body)) return undefined;
+  const functions = Object.prototype.hasOwnProperty.call(body, "functions")
+    ? body["functions"]
+    : undefined;
+  const hasFunctions = Array.isArray(functions) && functions.length > 0;
+  const functionCall = Object.prototype.hasOwnProperty.call(body, "function_call")
+    ? body["function_call"]
+    : undefined;
+  const hasForcedCall =
+    functionCall !== undefined &&
+    functionCall !== null &&
+    functionCall !== "none" &&
+    functionCall !== "auto";
+  if (!hasFunctions && !hasForcedCall) return undefined;
+  return `libosmos route ${workload} does not support the deprecated functions/function_call fields: osmos-api reads only tools (with tool_choice auto) and would silently drop them`;
+}
+
+function libosmosInvalidRequest(context: ProxyContext, code: string, message: string): Response {
+  return Response.json(
+    context.isAnthropic === true
+      ? { type: "error", error: { type: "invalid_request_error", message } }
+      : { error: { type: "invalid_request_error", code, message } },
+    { status: 400 },
+  );
+}
+
+/**
+ * #557: the legacy (non-unified) path enforces the same
+ * LIBOSMOS_PROXY_CAPABILITIES surface the unified gate filters on, because a
+ * residency-exclusive libosmos arm has no other arm to fall through to: an
+ * unsupported request would reach osmos-api, which would silently ignore
+ * structured-output constraints (osmos-api never reads response_format, grammar
+ * or json_schema) instead of reporting what the route cannot do. The refusal
+ * also rejects any forwarded endpoint other than /v1/chat/completions, the only
+ * POST endpoint osmos-api serves. Because the unified executor
+ * (legacy-local-executor) delegates local arms to proxyOpenAI, the endpoint
+ * refusal also applies to an admitted libosmos arm on the unified path; route
+ * capabilities do not model endpoints, so it is a refusal rather than a
+ * fall-through. It also refuses a non-auto `tool_choice`, which osmos-api would
+ * answer with a 400. It additionally refuses the deprecated `functions` /
+ * forced `function_call` fields, which osmos-api would silently drop.
+ */
+function libosmosCapabilityRefusal(context: ProxyContext): Response | undefined {
+  const { route } = context;
+  if (route?.engine !== "libosmos") return undefined;
+  const nativeBody = nativeRequestBody(context);
+  const rejection = checkRouteCapabilities(
+    deriveRequestFeatures({
+      operation: proxyInferenceOperation(context.req.url),
+      ingressProtocol: proxyIngressProtocol(context),
+      stream: nativeBody["stream"] === true,
+      hasSession: false,
+      nativeBody,
+    }),
+    proxyCapabilitiesForEngine("libosmos"),
+  );
+  if (rejection === null) {
+    if (context.pathname !== LIBOSMOS_CHAT_PATH) {
+      const message = `libosmos route ${route.workload} does not serve ${context.pathname}: osmos-api serves only POST /v1/chat/completions`;
+      return libosmosInvalidRequest(context, "unsupported-endpoint", message);
+    }
+    const toolChoice = nonAutoToolChoiceMessage(route.workload, context.bodyText);
+    if (toolChoice !== undefined) {
+      return libosmosInvalidRequest(context, "unsupported-tool-choice", toolChoice);
+    }
+    const legacyFunctions = legacyFunctionsMessage(route.workload, context.bodyText);
+    if (legacyFunctions !== undefined) {
+      return libosmosInvalidRequest(context, "unsupported-functions", legacyFunctions);
+    }
+    return undefined;
+  }
+  const message = `libosmos route ${route.workload} does not support the request: ${rejection.reason}`;
+  return Response.json(
+    context.isAnthropic === true
+      ? { type: "error", error: { type: "invalid_request_error", message } }
+      : { error: { type: "invalid_request_error", code: rejection.reason, message } },
+    { status: 400 },
   );
 }
 
@@ -4423,6 +4729,8 @@ function prepareProxyForward(context: ProxyContext): Promise<Response> | undefin
       Response.json({ error: "cross-node slot ops not supported" }, { status: 400 }),
     );
   }
+  const refused = libosmosCapabilityRefusal(context);
+  if (refused !== undefined) return Promise.resolve(refused);
   sanitizeForwardBody(context);
   const { trustedColdOwner, coldRoute, route } = context;
   if (trustedColdOwner === undefined) return undefined;

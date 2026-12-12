@@ -1,7 +1,7 @@
-// #284 (DF-11): `llamactl.residency.cancelOperation` Ops Chat dispatch — RED
-// tests pinning the operator cancel as a mutation-destructive tool. At the
-// pinned base the dispatch returns unknown_tool, so every case fails BY
-// ASSERTION — never by import or type error.
+// `llamactl.residency.cancelOperation` Ops Chat dispatch tests. The dry-run
+// cases pin the preview route (Part of #284): dispatch must use the read-only
+// residencyCancelOperationPreview query, never a synthesized wouldCancel
+// payload or the wet cancel.
 import { setResidencyLeaseRegistry } from "@llamactl/core/residency/leases";
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { tmpdir } from "node:os";
@@ -312,10 +312,13 @@ describe("llamactl.residency.cancelOperation Ops Chat dispatch", () => {
 
     expect(dispatched.ok).toBe(true);
     expect(dispatched.tier).toBe("mutation-destructive");
-    expect(dispatched.result).toEqual({
-      dryRun: true,
-      wouldCancel: { operationId: started.operationId },
-    });
+    const payload = dispatched.result as Record<string, unknown> | undefined;
+    expect(payload?.["outcome"]).toBe("would-request-cancel");
+    expect(payload?.["dryRun"]).toBe(true);
+    expect(payload?.["ok"]).toBe(true);
+    expect(payload?.["operationId"]).toBe(started.operationId);
+    expect(String(payload?.["detail"])).toContain("nothing was aborted");
+    expect(payload !== undefined && "wouldCancel" in payload).toBe(false);
     expect(idsAfterDispatch).toContain(started.operationId);
     const applied = fulfilledApply(settled);
     expect(applied.outcome).toBe("stops-and-starts-ran");
@@ -409,5 +412,57 @@ describe("llamactl.residency.cancelOperation Ops Chat dispatch", () => {
       }
     }
     expect(existsSync(storePath)).toBe(false);
+  });
+
+  test("C7 dry run of an unknown id is a cancel_refused preview without creating the store", async () => {
+    const caller = router.createCaller({});
+    const dispatched = await dispatchCancel(caller, {
+      arguments: { operationId: "op-missing" },
+      dryRun: true,
+    });
+
+    expect(dispatched.ok).toBe(false);
+    expect(dispatched.tier).toBe("mutation-destructive");
+    expect(dispatched.error).toEqual({
+      code: "cancel_refused",
+      message:
+        "residencyCancelOperation not-found: no residency operation op-missing in the node-local store",
+    });
+    const payload = dispatched.result as Record<string, unknown> | undefined;
+    expect(payload?.["outcome"]).toBe("not-found");
+    expect(payload?.["dryRun"]).toBe(true);
+    expect(payload?.["operationId"]).toBe("op-missing");
+    expect(existsSync(storePath)).toBe(false);
+  });
+
+  test("C8 dry run of a finished switch reports already-terminal", async () => {
+    seedRouterFixture();
+    const caller = router.createCaller({});
+    installSteps(immediateSteps());
+    const applied = await caller.residencyApplyProfile({
+      node: "local",
+      to: "code",
+      dryRun: false,
+      confirm: true,
+    });
+    expect(applied.outcome).toBe("stops-and-starts-ran");
+    const operationId = applied.operationId ?? "";
+    expect(operationId).not.toBe("");
+
+    const dispatched = await dispatchCancel(caller, {
+      arguments: { operationId },
+      dryRun: true,
+    });
+
+    expect(dispatched.ok).toBe(false);
+    expect(dispatched.error?.code).toBe("cancel_refused");
+    expect(dispatched.error?.message.startsWith("residencyCancelOperation already-terminal:")).toBe(
+      true,
+    );
+    const payload = dispatched.result as Record<string, unknown> | undefined;
+    expect(payload?.["outcome"]).toBe("already-terminal");
+    expect(payload?.["dryRun"]).toBe(true);
+    expect(payload?.["recordedOutcome"]).toBe("succeeded");
+    expect(readOperationOutcome(operationId)).toBe("succeeded");
   });
 });

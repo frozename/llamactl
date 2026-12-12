@@ -6,13 +6,25 @@ import { z } from "zod";
 
 import { SERVER_SLUG } from "./shared.js";
 
+// Part of #518: a degraded fusion node is demoted to DEGRADED_NODE_PRIORITY,
+// not excluded, so sync only signals which generated nodes fell back to a
+// degraded rel; the key is consumer-facing and changes nothing else.
+function degradedFusionNodes(
+  nodes: readonly embersynth.EmbersynthNode[],
+): { id: string; modelId: string }[] {
+  const stages = embersynth.embersynthQualificationStages(process.env);
+  return nodes
+    .filter((n) => stages.get(n.modelId) === "degraded")
+    .map((n) => ({ id: n.id, modelId: n.modelId }));
+}
+
 export function registerEmbersynthTools(server: McpServer): void {
   server.registerTool(
     "llamactl.embersynth.sync",
     {
       title: "Regenerate embersynth.yaml",
       description:
-        "Project the current kubeconfig + sirius-providers + bench history into `embersynth.yaml`. Preserves hand-edited profiles/syntheticModels when a prior file exists. `dryRun: true` returns the would-be YAML without writing.",
+        "Project the current kubeconfig + sirius-providers + bench history into `embersynth.yaml`. Preserves hand-edited profiles/syntheticModels when a prior file exists. `dryRun: true` returns the would-be YAML without writing. The result carries `degradedNodes` ([{id, modelId}]) when a generated agent node's modelId fell back to a degraded rel (#518; such a node is advertised at priority 9); the key is absent otherwise and it never changes the generated YAML.",
       inputSchema: {
         path: z.string().optional().describe("Override the default embersynth.yaml path."),
         dryRun: z.boolean().default(false),
@@ -23,6 +35,7 @@ export function registerEmbersynthTools(server: McpServer): void {
       const path = input.path ?? embersynth.defaultEmbersynthConfigPath();
       const existing = embersynth.loadEmbersynthConfig(path);
       const next = embersynth.generateEmbersynthConfig({ existing });
+      const degradedNodes = degradedFusionNodes(next.nodes);
       if (dryRun) {
         appendAudit({ server: SERVER_SLUG, tool: "llamactl.embersynth.sync", input, dryRun: true });
         return toTextContent({
@@ -32,6 +45,7 @@ export function registerEmbersynthTools(server: McpServer): void {
           nodes: next.nodes.length,
           profiles: next.profiles.map((p) => p.id),
           syntheticModels: Object.keys(next.syntheticModels),
+          ...(degradedNodes.length > 0 ? { degradedNodes } : {}),
         });
       }
       embersynth.saveEmbersynthConfig(next, path);
@@ -48,6 +62,7 @@ export function registerEmbersynthTools(server: McpServer): void {
         nodes: next.nodes.length,
         profiles: next.profiles.length,
         syntheticModels: Object.keys(next.syntheticModels),
+        ...(degradedNodes.length > 0 ? { degradedNodes } : {}),
       });
     },
   );

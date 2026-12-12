@@ -9,9 +9,13 @@
 // osmos-api binds IPv4 via inet_pton, and llamactl's state validator and
 // bind gate accept no other IPv4 loopback. Asset flags (--picks, --dspark)
 // must name existing paths inside the models dir (or absolute paths), and a
-// flag token is never taken as a flag value. --budget takes a plain positive
-// decimal GiB value or "auto", with no hex, exponent, sign, leading zero or
-// surrounding whitespace, the same strictness as the integer flags. A declared
+// flag token is never taken as a flag value. --picks must be a regular file
+// and --dspark a directory, both checked before a prior host is reaped and
+// again at launch, with symlinks followed. A --dspark directory must hold
+// regular dspark.json and dspark.bin files, checked at the same two points.
+// --budget takes a plain positive decimal GiB value or "auto", with no hex,
+// exponent, sign, leading zero or surrounding whitespace, the same
+// strictness as the integer flags. A declared
 // readiness may only add conditions to the built-in GET /health 200
 // {"status":"ok"} gate, never replace it with an earlier or weaker signal.
 // A split model's rel must name its -00001-of-N first shard. The hosted
@@ -20,10 +24,17 @@
 // manifest is saved or a prior host is reaped; existence is still checked
 // at launch. osmos.json is replaced atomically through a same-dir 0600 temp
 // file and a rename, so it is never written through a symlink or hard link
-// and a concurrent capacity reader never sees a torn config. osmos-api serves
-// the model through an `osmos-serve` it execs from the directory of its own
-// resolved binary, so that sibling must be an executable regular file beside
-// the real `osmos-api` before a host is accepted.
+// and a concurrent capacity reader never sees a torn config. A `.osmos` that
+// is already a symlink or non-directory at launch is refused before anything
+// is chmodded or written, and this check also runs read-only in the launch
+// preflight, before the manifest is saved or a prior host is reaped.
+// A concurrent swap after that check is out of scope.
+// osmos-api serves the model through an `osmos-serve` it execs from the
+// directory of its own resolved binary, so that sibling must be an executable
+// regular file beside the real `osmos-api` before a host is accepted. osmos-api
+// itself must be an executable regular file too, with symlinks followed, and it
+// is checked before its osmos-serve sibling so that a start is refused before
+// the prior host is reaped.
 
 import { randomBytes } from "node:crypto";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
@@ -41,6 +52,7 @@ import {
   chmodSync,
   constants,
   existsSync,
+  lstatSync,
   mkdirSync,
   realpathSync,
   renameSync,
@@ -48,8 +60,9 @@ import {
   unlinkSync,
   writeFileSync,
 } from "../safe-fs.js";
-import { ensureWorkloadRuntimeDir } from "../workloadRuntime.js";
-import { gracefulShutdown, pollUntilModelIds } from "./lifecycle.js";
+import { ensureWorkloadRuntimeDir, workloadRuntimeDir } from "../workloadRuntime.js";
+import { readGgufArchitecture } from "./gguf-architecture.js";
+import { gracefulShutdownGroup, pollUntilModelIds } from "./lifecycle.js";
 
 const OWNED_FLAGS = new Set(["--config", "--host", "--port", "--engine"]);
 const OS_FLAGS = new Set([
@@ -66,8 +79,15 @@ const OS_ID_PREFIX = "osmos-";
 const INT_FLAG_RE = /^[1-9]\d*$/;
 const BUDGET_GIB_RE = /^(?:0|[1-9]\d*)(?:\.\d+)?$/;
 const INT_MAX = 10_000_000;
+// #557: osmos-api 934b51b9 include/osmos/run/drafter.h drafter_create reads
+// the drafter from dir (dspark.json, dspark.bin), and include/osmos/model/
+// dspark.h dspark_index reads dir/dspark.json and the tensors in dir/dspark.bin.
+// A drafter dir missing either file makes osmos-serve fail at startup, after
+// the prior host was reaped.
+const DSPARK_FILES = ["dspark.json", "dspark.bin"] as const;
 const PACK_MAX_BYTES = 63;
 const SPLIT_SHARD_RE = /-(\d{5})-of-(\d{5})\.gguf$/;
+const OSMOS_DIALECT_ARCHITECTURES: readonly string[] = ["deepseek41", "qwen4exp"];
 const OS_READINESS: ModelHostReadiness = {
   path: "/health",
   expectStatus: 200,
@@ -87,14 +107,23 @@ interface ParsedOsArgs {
 type ParseStep = { ok: true; consumed: boolean } | { ok: false; message: string };
 type ParseOutcome = { ok: true; args: ParsedOsArgs } | { ok: false; message: string };
 
-function runtimeHome(env: EngineBootEnv): string {
+/** Non-creating path function: computes the .osmos home without any side effects. */
+function runtimeHomePath(env: EngineBootEnv): string {
   if (env.workloadName) {
     const runtime = env.LLAMACTL_RUNTIME_DIR
       ? join(env.LLAMACTL_RUNTIME_DIR, "workloads", env.workloadName)
-      : ensureWorkloadRuntimeDir(resolveEnv(), { name: env.workloadName });
+      : workloadRuntimeDir(resolveEnv(), { name: env.workloadName });
     return join(runtime, ".osmos");
   }
   return join(env.LLAMACTL_RUNTIME_DIR ?? resolveEnv().LOCAL_AI_RUNTIME_DIR, ".osmos");
+}
+
+/** Creating version: ensures the workload runtime dir exists when needed, then returns the path. */
+function runtimeHome(env: EngineBootEnv): string {
+  if (env.workloadName && !env.LLAMACTL_RUNTIME_DIR) {
+    ensureWorkloadRuntimeDir(resolveEnv(), { name: env.workloadName });
+  }
+  return runtimeHomePath(env);
 }
 
 function splitToken(raw: string): { token: string; hasInline: boolean; inline: string } {
@@ -223,11 +252,18 @@ function budgetError(value: string | undefined): string | null {
     : '--budget value must be a positive decimal number of GiB (e.g. 80 or 80.5) or "auto"';
 }
 
+// normalize keeps a trailing separator, so "sub/../" is "./": the models dir
+// itself, which the launch preflight refuses via resolveAssetPath before a
+// prior host is reaped.
 function assetFlagError(flag: string, value: string | undefined): string | null {
   if (value === undefined) return null;
   if (value.trim() === "") return `${flag} must not be empty`;
   if (isAbsolute(value)) return null;
-  const lexical = normalize(value);
+  const normalized = normalize(value);
+  const lexical =
+    normalized.length > 1 && normalized.endsWith(sep)
+      ? normalized.slice(0, -sep.length)
+      : normalized;
   if (lexical === "." || lexical === ".." || lexical.startsWith(`..${sep}`)) {
     return `${flag} path escapes models dir: ${value}`;
   }
@@ -315,6 +351,33 @@ function osmosServeRefusal(serve: string): string {
   return `libosmos requires an executable osmos-serve beside the resolved osmos-api binary (osmos-api execs it; --engine is adapter-owned): ${serve}`;
 }
 
+// #557: an osmos-api that is a directory or a non-executable file would fail at
+// spawn, after the prior host was reaped, so the adapter refuses it on the same
+// resolved (symlink-followed) path that osmos-serve is looked up beside.
+function osmosApiRefusal(real: string): string {
+  return `libosmos requires osmos-api to be an executable regular file (spawned as the host binary): ${real}`;
+}
+
+function osmosApiError(binary: string): string | null {
+  let real: string;
+  try {
+    real = realpathSync(binary);
+  } catch {
+    // validateSpec already refused a binary that is not there at all, and a
+    // dangling link fails existsSync, so nothing left to report here.
+    return null;
+  }
+  try {
+    // statSync follows a symlinked osmos-api, so an executable regular file
+    // behind a link passes; a directory or a non-executable file is refused.
+    if (!statSync(real).isFile()) return osmosApiRefusal(real);
+    accessSync(real, constants.X_OK);
+  } catch {
+    return osmosApiRefusal(real);
+  }
+  return null;
+}
+
 function osmosServeError(binary: string): string | null {
   let real: string;
   try {
@@ -335,6 +398,14 @@ function osmosServeError(binary: string): string | null {
   return null;
 }
 
+// Both host-binary checks in order: osmos-api itself first, then the osmos-serve
+// sibling it execs, so a bad binary is refused before the prior host is reaped.
+function hostBinaryError(binary: string): string | null {
+  const apiErr = osmosApiError(binary);
+  if (apiErr !== null) return apiErr;
+  return osmosServeError(binary);
+}
+
 function validateArgsAndReadiness(
   spec: ModelHostSpecForEngine,
 ): { ok: true } | { ok: false; error: string } {
@@ -345,6 +416,32 @@ function validateArgsAndReadiness(
   return { ok: true };
 }
 
+function assetKindError(flag: string, resolved: string, value: string): string | null {
+  const stats = statSync(resolved);
+  if (flag === "--picks" && !stats.isFile()) {
+    return `libosmos requires --picks to be a regular file (osmos-serve reads it as a ranking file): ${value}`;
+  }
+  if (flag === "--dspark" && !stats.isDirectory()) {
+    return `libosmos requires --dspark to be a directory (osmos-serve loads the drafter from a directory): ${value}`;
+  }
+  return null;
+}
+
+function dsparkFilesError(resolved: string, value: string): string | null {
+  for (const name of DSPARK_FILES) {
+    let stats: ReturnType<typeof statSync>;
+    try {
+      stats = statSync(join(resolved, name));
+    } catch {
+      return `libosmos requires --dspark to contain a regular ${name} file (osmos-serve loads the DSpark drafter from dspark.json and dspark.bin): ${value}`;
+    }
+    if (!stats.isFile()) {
+      return `libosmos requires --dspark to contain a regular ${name} file (osmos-serve loads the DSpark drafter from dspark.json and dspark.bin): ${value}`;
+    }
+  }
+  return null;
+}
+
 function resolveAssetPath(modelsDir: string, value: string, flag: string): string {
   const root = resolve(modelsDir);
   const absolute = isAbsolute(value);
@@ -352,13 +449,30 @@ function resolveAssetPath(modelsDir: string, value: string, flag: string): strin
   if (!absolute && !resolved.startsWith(`${root}${sep}`)) {
     throw new Error(`${flag} path escapes models dir: ${value}`);
   }
-  // A picks map or a DSpark drafter directory that is not there yet would
-  // otherwise boot osmos-api into a startup failure; a directory is legal
-  // because the shipped drafter assets are directories.
+  // osmos-api 934b51b9 include/osmos/run/engine.h OsmosOptions and
+  // tools/serve/main.c use --picks as a ranking file and --dspark as the
+  // drafter directory; either asset missing or of the wrong kind would
+  // otherwise boot osmos-api into a startup failure.
   if (!existsSync(resolved)) {
     throw new Error(`libosmos requires an existing ${flag} path: ${value}`);
   }
+  const kindError = assetKindError(flag, resolved, value);
+  if (kindError !== null) throw new Error(kindError);
+  if (flag === "--dspark") {
+    const filesError = dsparkFilesError(resolved, value);
+    if (filesError !== null) throw new Error(filesError);
+  }
   return resolved;
+}
+
+// #557: osmos-api 934b51b9 tools/api/dialect.c kDialects serves only exact
+// architecture matches, and tools/api/main.c exits with "no chat dialect for
+// its architecture" on anything else. A header that cannot be read is unknown
+// and left to osmos-api.
+function modelArchitectureError(fullPath: string, rel: string): string | null {
+  const arch = readGgufArchitecture(fullPath);
+  if (arch === null || OSMOS_DIALECT_ARCHITECTURES.includes(arch)) return null;
+  return `libosmos requires a model whose GGUF general.architecture osmos-api has a chat dialect for (${OSMOS_DIALECT_ARCHITECTURES.join(", ")}): ${rel} declares ${JSON.stringify(arch)}`;
 }
 
 function resolveModelFile(modelsDir: string, rel: string): string {
@@ -370,6 +484,8 @@ function resolveModelFile(modelsDir: string, rel: string): string {
   if (!existsSync(fullPath) || !statSync(fullPath).isFile()) {
     throw new Error(`libosmos requires an existing model file: ${rel}`);
   }
+  const archError = modelArchitectureError(fullPath, rel);
+  if (archError !== null) throw new Error(archError);
   return fullPath;
 }
 
@@ -409,6 +525,47 @@ function buildOsmosConfig(
   return cfg;
 }
 
+/** Shared refusal message for symlinked or non-directory runtime dirs. */
+function osmosDirRefusalMessage(home: string): string {
+  return `libosmos refuses a symlinked or non-directory runtime dir: ${home}`;
+}
+
+/** Read-only check for a bad .osmos runtime dir. Returns null if OK, or an error message if invalid.
+ *  Never creates, modifies or writes anything. */
+function osmosHomeError(home: string): string | null {
+  let st;
+  try {
+    st = lstatSync(home);
+  } catch (error) {
+    // ENOENT means prepareLaunch will create it, so that's OK.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
+    }
+    // Any other error (e.g., ENOTDIR) should be reported.
+    return error instanceof Error ? error.message : String(error);
+  }
+  // Refuse symlinks and non-directories.
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    return osmosDirRefusalMessage(home);
+  }
+  return null;
+}
+
+function ensureOsmosHome(home: string): void {
+  let st;
+  try {
+    st = lstatSync(home);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    st = lstatSync(home);
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(osmosDirRefusalMessage(home));
+  }
+  chmodSync(home, 0o700);
+}
+
 function writeOsmosJson(spec: ModelHostSpecForEngine, bootEnv: EngineBootEnv): void {
   const modelsDir = bootEnv.LLAMACTL_MODELS_DIR ?? bootEnv.LLAMA_CPP_MODELS;
   if (!modelsDir) {
@@ -424,8 +581,7 @@ function writeOsmosJson(spec: ModelHostSpecForEngine, bootEnv: EngineBootEnv): v
   const fullPath = resolveModelFile(modelsDir, model.rel);
 
   const home = runtimeHome(bootEnv);
-  mkdirSync(home, { recursive: true, mode: 0o700 });
-  chmodSync(home, 0o700);
+  ensureOsmosHome(home);
 
   const cfg = buildOsmosConfig(parsed.args, modelsDir, model.rel, fullPath);
   const configPath = join(home, "osmos.json");
@@ -509,6 +665,36 @@ export function sanitizeLibosmosGreedyBody(body: Record<string, unknown>): strin
   return rewritten;
 }
 
+// #557: the model file and the --picks/--dspark assets are resolved under the
+// boot-env models root before startModelHost saves the manifest or reaps a
+// prior host; prepareLaunch re-checks all of them. The .osmos runtime dir is
+// also checked read-only here, matching the order in writeOsmosJson.
+function launchPreflightError(spec: ModelHostSpecForEngine, env: EngineBootEnv): string | null {
+  const modelsDir = env.LLAMACTL_MODELS_DIR ?? env.LLAMA_CPP_MODELS;
+  if (!modelsDir) return "libosmos requires LLAMACTL_MODELS_DIR or LLAMA_CPP_MODELS";
+  const parsed = parseAndValidate(spec.extraArgs);
+  if (!parsed.ok) return `libosmos: ${parsed.message}`;
+  const model = spec.hostedModels[0];
+  if (model === undefined) return "hostedModels must have exactly one entry";
+  try {
+    resolveModelFile(modelsDir, model.rel);
+    // Check .osmos runtime dir after resolving the model but before checking assets,
+    // matching the order in writeOsmosJson: model, ensureOsmosHome, then assets.
+    const home = runtimeHomePath(env);
+    const homeErr = osmosHomeError(home);
+    if (homeErr !== null) return homeErr;
+    if (parsed.args.picks !== undefined) {
+      resolveAssetPath(modelsDir, parsed.args.picks, "--picks");
+    }
+    if (parsed.args.dspark !== undefined) {
+      resolveAssetPath(modelsDir, parsed.args.dspark, "--dspark");
+    }
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+  return null;
+}
+
 export const libosmosEngine: EngineAdapter = {
   name: "libosmos",
 
@@ -556,9 +742,14 @@ export const libosmosEngine: EngineAdapter = {
     if (shardError !== null) return { ok: false, error: shardError };
     const args = validateArgsAndReadiness(spec);
     if (!args.ok) return args;
-    const serveErr = osmosServeError(spec.binary);
-    if (serveErr !== null) return { ok: false, error: serveErr };
+    const binaryError = hostBinaryError(spec.binary);
+    if (binaryError !== null) return { ok: false, error: binaryError };
     return { ok: true };
+  },
+
+  preflightLaunch(spec, env) {
+    const error = launchPreflightError(spec, env);
+    return error === null ? { ok: true } : { ok: false, error };
   },
 
   prepareLaunch(spec, env) {
@@ -568,16 +759,26 @@ export const libosmosEngine: EngineAdapter = {
   },
 
   buildBootCommand(spec, env) {
+    // #557: osmos 934b51b9 — tools/api/engine.c execv runs osmos-serve with
+    // osmos-api's env; tools/serve/main.c:117 only keeps conversation slots
+    // when OSMOS_SLOT_KEEP != 0; main.c:59-64 defaults OSMOS_SLOT_DIR to
+    // <dirname(--model)>/slots, inside the shared models root next to the
+    // shards; include/osmos/serve/slots.h slots_create deletes another
+    // identity's slots at start, so arms of one rel would delete each other's
+    // kept conversations. The remote sanitizeChildEnv merge lets a spec.env
+    // OSMOS_SLOT_DIR still win.
+    const home = runtimeHome(env);
     return {
       binary: spec.binary,
       args: [
         "--config",
-        join(runtimeHome(env), "osmos.json"),
+        join(home, "osmos.json"),
         "--host",
         spec.endpoint.host,
         "--port",
         String(spec.endpoint.port),
       ],
+      envOverrides: { OSMOS_SLOT_DIR: join(home, "slots") },
     };
   },
 
@@ -591,7 +792,14 @@ export const libosmosEngine: EngineAdapter = {
     };
   },
 
+  // #557: osmos 934b51b9 — tools/api/engine.c:156 fork()s osmos-serve and
+  // :161 runs prctl(PR_SET_PDEATHSIG, SIGTERM) before :163 execv. There is no
+  // setsid/setpgid, so osmos-serve stays in osmos-api's group. tools/api/main.c
+  // installs no SIGTERM handler, so osmos-api exits at once while osmos-serve,
+  // which holds the GPU weights, may still be exiting or ignoring TERM. A stop
+  // must therefore wait for the whole group. If osmos-serve ever calls setsid,
+  // this needs a pid-tracked teardown instead.
   async teardown(pid, identity) {
-    await gracefulShutdown(pid, undefined, identity);
+    await gracefulShutdownGroup(pid, undefined, identity);
   },
 };

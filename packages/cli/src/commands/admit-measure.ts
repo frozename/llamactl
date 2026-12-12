@@ -16,7 +16,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import yaml from "yaml";
 
 import { required } from "../required.js";
-import { readFileSync } from "../safe-fs.js";
+import { readFileSync, realpathSync } from "../safe-fs.js";
 
 const MEASURE_USAGE = `llamactl admit measure — probe real RSS of a workload under load
 
@@ -101,6 +101,74 @@ function sampleRssMb(pid: number): number | null {
   return Number.isFinite(kb) && kb > 0 ? kb / 1024 : null;
 }
 
+const ADMIT_MEASURE_MODEL_SOURCE_FLAGS: readonly string[] = [
+  "-m",
+  "--model",
+  "-mu",
+  "--model-url",
+  "-hf",
+  "-hfr",
+  "--hf-repo",
+  "-dr",
+  "--docker-repo",
+];
+const ADMIT_MEASURE_MODEL_SOURCE_FLAG_SET = new Set(ADMIT_MEASURE_MODEL_SOURCE_FLAGS);
+
+// #517: llama.cpp applies a model option's env var when that option is
+// missing from argv. -mu, -hf and -dr are separate options from --model, and
+// their values replace or redownload model.path. LLAMA_ARG_MODEL is
+// overridden by the sandbox's own --model, and LLAMA_ARG_HF_FILE matters only
+// together with a repo. Empty values are ignored.
+const ADMIT_MEASURE_MODEL_SOURCE_ENV: readonly string[] = [
+  "LLAMA_ARG_MODEL_URL",
+  "LLAMA_ARG_HF_REPO",
+  "LLAMA_ARG_DOCKER_REPO",
+];
+
+function modelSourceEnv(env: NodeJS.ProcessEnv): string | null {
+  for (const name of ADMIT_MEASURE_MODEL_SOURCE_ENV) {
+    const value = env[name];
+    if (typeof value === "string" && value.length > 0) return name;
+  }
+  return null;
+}
+
+function modelSourceFlagName(token: string): string {
+  if (!token.startsWith("--")) return token;
+  const equalsIndex = token.indexOf("=");
+  const name = equalsIndex === -1 ? token : token.slice(0, equalsIndex);
+  return name.replaceAll("_", "-");
+}
+
+function modelSourceFlag(args: string[]): string | null {
+  for (const token of args) {
+    const name = modelSourceFlagName(token);
+    if (ADMIT_MEASURE_MODEL_SOURCE_FLAG_SET.has(name)) return name;
+  }
+  return null;
+}
+
+// #517: llama.cpp keeps the last model-source flag, so a ModelRun extraArgs
+// override would launch an artifact the exclusive-group gate never resolved
+// and file its RSS under the wrong model key.
+function modelRunModelSourceRefusal(
+  kind: string | undefined,
+  spec: Record<string, unknown>,
+): string | null {
+  if (kind !== "ModelRun") return null;
+  const override = modelSourceFlag(
+    stripPortHost((spec["extraArgs"] as string[] | undefined) ?? []),
+  );
+  if (override !== null) {
+    return `admit measure: ModelRun spec.extraArgs cannot carry ${override}; the sandbox llama-server takes its model from spec.target, the artifact the #517 exclusive residency-group gate checks and the measured-memory key names`;
+  }
+  const inherited = modelSourceEnv(process.env);
+  if (inherited !== null) {
+    return `admit measure: ModelRun sandbox launch cannot inherit ${inherited} from the environment; the sandbox llama-server takes its model from spec.target, the artifact the #517 exclusive residency-group gate checks and the measured-memory key names`;
+  }
+  return null;
+}
+
 /** Remove --port / -p / --host and their values from an extraArgs list. */
 function stripPortHost(args: string[]): string[] {
   const PAIR_FLAGS = new Set(["--port", "-p", "--host"]);
@@ -161,18 +229,44 @@ function admitMeasureResidencyRels(modelRel: string, modelsDir: string): readonl
   return gateRel === modelRel ? [modelRel] : [gateRel, modelRel];
 }
 
+// #517: the launch path with symlinks resolved on both sides, relative to the real
+// models root, or null when either side fails to resolve or the real path escapes the
+// root. Same rule as evalSandboxLaunchRealRel in eval.ts and keepAliveRealRel in
+// keepAlive.ts.
+function admitMeasureRealRel(modelRel: string, modelsDir: string): string | null {
+  if (!modelsDir) return null;
+  try {
+    const realRoot = realpathSync(resolve(modelsDir));
+    // Resolves the rel under the models root for both the ModelRun target and
+    // the ModelHost first hosted rel, the same rule as profileRealRel in
+    // packages/remote/src/residency/coordinator.ts (#1466).
+    const real = realpathSync(resolve(join(modelsDir, modelRel)));
+    const r = relative(realRoot, real);
+    return r !== "" && r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r) ? r : null;
+  } catch {
+    return null;
+  }
+}
+
 // Membership comes from the shared residency normalizer (remote
 // residencyGroupLabelOf, #517) so `llamactl admit measure` sees the same group
 // as the planner and the lifecycle decorator: a trimmed non-empty label wins
 // even when it names an undeclared group, and a missing, blank or
 // whitespace-only label hands membership to the catalog fallback. The ModelRun
-// catalog fallback canonicalizes the rel under LLAMA_CPP_MODELS first (#517)
-// and keeps the raw spelling as a fallback. yaml.parse can yield non-string
-// label values, and the normalizer trims what it reads, so the record is
-// filtered to strings first.
+// and oMLX ModelHost catalog fallbacks both canonicalize the rel under
+// LLAMA_CPP_MODELS first (#517) and keep the raw spelling as a fallback, which
+// matches the agent's modelhost.ts modelHostResidencyGroup and router.ts
+// directStartGroupRels for ModelHost first hosted rels. Only when every lexical
+// candidate misses do the ModelRun and the oMLX ModelHost branches fall back to
+// the realpath of the launched file under the real models root (#517,
+// admitMeasureRealRel, passed in as realRel), so a lexical row wins even when
+// its residencyGroup is undefined. yaml.parse can yield non-string label
+// values, and the normalizer trims what it reads, so the record is filtered to
+// strings first.
 function resolveResidencyGroup(
   meta: Record<string, unknown>,
   rels: readonly string[],
+  realRel?: string,
 ): string | undefined {
   const labels: Record<string, string> = {};
   for (const [key, value] of Object.entries((meta["labels"] ?? {}) as Record<string, unknown>)) {
@@ -184,6 +278,10 @@ function resolveResidencyGroup(
   if (labelGroup !== undefined) return labelGroup;
   for (const candidate of rels) {
     const entry = catalog.findByRel(candidate);
+    if (entry) return entry.residencyGroup;
+  }
+  if (realRel !== undefined) {
+    const entry = catalog.findByRel(realRel);
     if (entry) return entry.residencyGroup;
   }
   return undefined;
@@ -210,20 +308,31 @@ function readLaunchConfig(target: string, manifestPath: string): LaunchConfig | 
   let healthPath: string;
   let timeoutSecs: number;
   let residencyGroup: string | undefined;
+  const modelsDir = process.env["LLAMA_CPP_MODELS"] ?? "";
+
+  const modelSourceRefusal = modelRunModelSourceRefusal(kind, spec);
+  if (modelSourceRefusal !== null) return { error: modelSourceRefusal };
 
   if (kind === "ModelRun") {
     engineKind = "llama.cpp";
     binary = (spec["binary"] as string | undefined) ?? "llama-server";
     const targetSpec = (spec["target"] ?? {}) as Record<string, unknown>;
     const modelRel = (targetSpec["value"] as string | undefined) ?? "";
-    const modelsDir = process.env["LLAMA_CPP_MODELS"] ?? "";
     const resolvedModel = modelsDir ? `${modelsDir}/${modelRel}` : modelRel;
     modelKey = `${modelRel}::`;
     const extraArgs = stripPortHost((spec["extraArgs"] as string[] | undefined) ?? []);
     launchArgs = ["--model", resolvedModel, ...extraArgs];
     healthPath = "/health";
     timeoutSecs = (spec["timeoutSeconds"] as number | undefined) ?? 60;
-    residencyGroup = resolveResidencyGroup(meta, admitMeasureResidencyRels(modelRel, modelsDir));
+    // #517: the ModelRun branch launches `${modelsDir}/${modelRel}`, so when
+    // no lexical candidate has a catalog row the group comes from the row for
+    // the symlink-resolved rel of that same file; a lexical row decides even
+    // when its residencyGroup is undefined.
+    residencyGroup = resolveResidencyGroup(
+      meta,
+      admitMeasureResidencyRels(modelRel, modelsDir),
+      admitMeasureRealRel(modelRel, modelsDir) ?? undefined,
+    );
   } else if (kind === "ModelHost") {
     const engine = spec["engine"] as string | undefined;
     if (engine !== "omlx") {
@@ -241,7 +350,12 @@ function readLaunchConfig(target: string, manifestPath: string): LaunchConfig | 
     launchArgs = ["serve", modelRel, ...extraArgs];
     healthPath = "/v1/models";
     timeoutSecs = (spec["timeoutSeconds"] as number | undefined) ?? 60;
-    residencyGroup = resolveResidencyGroup(meta, [modelRel]);
+    // #517: same realpath fallback as the ModelRun branch, for the first hosted rel.
+    residencyGroup = resolveResidencyGroup(
+      meta,
+      admitMeasureResidencyRels(modelRel, modelsDir),
+      admitMeasureRealRel(modelRel, modelsDir) ?? undefined,
+    );
   } else {
     return { error: `admit measure: unsupported manifest kind '${kind ?? "none"}'` };
   }
@@ -469,21 +583,22 @@ export async function runAdmitMeasure(args: string[]): Promise<number> {
     return 2;
   }
 
-  const refusal = exclusiveGroupLaunchRefusal({
-    id: config.workloadName,
-    group: config.residencyGroup,
-    storePath: defaultResidencyStorePath(),
-  });
-  if (refusal !== null) {
-    console.error(`admit measure: ${refusal}`);
-    return 1;
-  }
-
   const maxAttempts = overridePort === undefined ? MAX_ADMIT_MEASURE_ATTEMPTS : 1;
   let attempt = 0;
 
   while (attempt < maxAttempts) {
     attempt += 1;
+    // #517: every retry spawns a fresh sandbox engine and a peer may take the
+    // exclusive group between attempts, so re-check the gate before each spawn.
+    const refusal = exclusiveGroupLaunchRefusal({
+      id: config.workloadName,
+      group: config.residencyGroup,
+      storePath: defaultResidencyStorePath(),
+    });
+    if (refusal !== null) {
+      console.error(`admit measure: ${refusal}`);
+      return 1;
+    }
     const scanStart = overridePort ?? randomStartPort(18000);
     let port: number;
     try {

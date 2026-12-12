@@ -13,6 +13,7 @@
  * Without --models, lists every model present in the DB. Without
  * --workloads, lists every workload. Without --all-runs, picks the
  * latest run per (model, workload).
+ * Flags take `--flag value` or `--flag=value`.
  */
 
 import { Database, type SQLQueryBindings } from "bun:sqlite";
@@ -20,6 +21,7 @@ import { Database, type SQLQueryBindings } from "bun:sqlite";
 import type { MetricValue } from "./types.js";
 
 import { existsSync } from "../safe-fs.js";
+import { unscoredCellReason } from "./cell-unavailable-reason.js";
 import { mdCell } from "./md-cell.js";
 
 export interface DiffArgs {
@@ -41,17 +43,74 @@ export interface Cell {
   latency_p50_ms: number;
   errors: number;
   started_at: string;
+  // #521: set by loadCells only for an unscored cell (n_rows <= 0)
+  unavailable_reason?: string;
+}
+
+const MATRIX_DIFF_VALUED_FLAGS = new Set(["--db", "--models", "--workloads", "--format"]);
+const MATRIX_DIFF_BOOLEAN_FLAGS = new Set(["--all-runs"]);
+
+function readMatrixDiffFlag(
+  argv: string[],
+  index: number,
+): { name: string; value: string | true; next: number } {
+  const tok = argv[index] ?? "";
+  if (!tok.startsWith("--")) {
+    throw new Error(`unexpected argument '${tok}'`);
+  }
+  const eq = tok.indexOf("=");
+  const name = eq === -1 ? tok : tok.slice(0, eq);
+  const valued = MATRIX_DIFF_VALUED_FLAGS.has(name);
+  if (!valued && !MATRIX_DIFF_BOOLEAN_FLAGS.has(name)) {
+    throw new Error(`unknown flag '${tok}'`);
+  }
+  if (!valued) {
+    if (eq !== -1) {
+      throw new Error(`${name} takes no value`);
+    }
+    return { name, value: true, next: index + 1 };
+  }
+  // An inline value may legitimately start with "--"; only the separate-token
+  // form reads a leading "--" as "the value was never given".
+  if (eq === -1) {
+    const value = argv[index + 1];
+    if (value === undefined || value === "" || value.startsWith("--")) {
+      throw new Error(`missing value for ${name}`);
+    }
+    return { name, value, next: index + 2 };
+  }
+  const inline = tok.slice(eq + 1);
+  if (inline === "") {
+    throw new Error(`missing value for ${name}`);
+  }
+  return { name, value: inline, next: index + 1 };
+}
+
+function parseMatrixDiffFlags(argv: string[]): Map<string, string | true> {
+  const flags = new Map<string, string | true>();
+  let i = 0;
+  while (i < argv.length) {
+    const { name, value, next } = readMatrixDiffFlag(argv, i);
+    if (flags.has(name)) {
+      throw new Error(`${name} given more than once`);
+    }
+    flags.set(name, value);
+    i = next;
+  }
+  return flags;
+}
+
+function matrixDiffStringFlag(flags: Map<string, string | true>, name: string): string | undefined {
+  const value = flags.get(name);
+  return typeof value === "string" ? value : undefined;
 }
 
 export function parseArgs(argv: string[]): DiffArgs {
-  const readArg = (flag: string): string | undefined => {
-    const index = argv.indexOf(flag);
-    return index >= 0 ? argv[index + 1] : undefined;
-  };
-  const db = readArg("--db") ?? "packages/eval/results/matrix.db";
-  const modelsRaw = readArg("--models");
-  const workloadsRaw = readArg("--workloads");
-  const formatRaw = readArg("--format") ?? "md";
+  const flags = parseMatrixDiffFlags(argv);
+  const db = matrixDiffStringFlag(flags, "--db") ?? "packages/eval/results/matrix.db";
+  const modelsRaw = matrixDiffStringFlag(flags, "--models");
+  const workloadsRaw = matrixDiffStringFlag(flags, "--workloads");
+  const formatRaw = matrixDiffStringFlag(flags, "--format") ?? "md";
   if (formatRaw !== "md" && formatRaw !== "csv" && formatRaw !== "json") {
     throw new Error(`--format must be md|csv|json, got: ${formatRaw}`);
   }
@@ -72,8 +131,19 @@ export function parseArgs(argv: string[]): DiffArgs {
     ...(models !== undefined ? { models } : {}),
     ...(workloads !== undefined ? { workloads } : {}),
     format: formatRaw,
-    allRuns: argv.includes("--all-runs"),
+    allRuns: flags.has("--all-runs"),
   };
+}
+
+// #521: per_class_metrics_json is read to explain an unscored cell; it stays a
+// query column and never reaches Cell.
+function toDiffCell(row: Cell & { per_class_metrics_json: string }): Cell {
+  const { per_class_metrics_json, ...cell } = row;
+  const reason = unscoredCellReason({
+    n_rows: row.n_rows,
+    per_class_metrics_json,
+  });
+  return { ...cell, ...(reason !== null ? { unavailable_reason: reason } : {}) };
 }
 
 export function loadCells(
@@ -81,7 +151,8 @@ export function loadCells(
   args: Pick<DiffArgs, "models" | "workloads" | "allRuns">,
 ): Cell[] {
   let sql = `SELECT run_id, model_name, workload_name, n_rows, primary_metric_name,
-                    primary_metric_value, throughput_tps, latency_p50_ms, errors, started_at
+                    primary_metric_value, throughput_tps, latency_p50_ms, errors, started_at,
+                    per_class_metrics_json
              FROM matrix_runs`;
   const conditions: string[] = [];
   const params: SQLQueryBindings[] = [];
@@ -95,7 +166,9 @@ export function loadCells(
   }
   if (conditions.length > 0) sql += " WHERE " + conditions.join(" AND ");
   sql += " ORDER BY started_at DESC";
-  const all = db.query(sql).all(...params) as Cell[];
+  const all = (db.query(sql).all(...params) as (Cell & { per_class_metrics_json: string })[]).map(
+    toDiffCell,
+  );
 
   if (args.allRuns) return all;
 
@@ -153,7 +226,8 @@ export function formatMetric(metric: MetricValue, digits: number): string {
   return fmt(metric.value, digits);
 }
 
-// #521: cells with n_rows <= 0 render "unavailable" after the scored row.
+// #521: unscored cells render "unavailable" after the scored rows of their
+// workload and are listed with their reason after the table.
 export function renderMd(cells: Cell[]): string {
   const sorted = [...cells].sort((a, b) => {
     const wl = a.workload_name.localeCompare(b.workload_name);
@@ -188,6 +262,15 @@ export function renderMd(cells: Cell[]): string {
         String(c.errors),
       ].join(" | ")} |`,
     );
+  }
+  const unscored = sorted.filter((c) => c.n_rows <= 0);
+  if (unscored.length > 0) {
+    lines.push("", "Unavailable cells:");
+    for (const c of unscored) {
+      lines.push(
+        `- ${mdCell(c.model_name)} / ${mdCell(c.workload_name)}: ${mdCell(c.unavailable_reason ?? "no rows scored")}`,
+      );
+    }
   }
   return lines.join("\n") + "\n";
 }

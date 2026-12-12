@@ -25,9 +25,10 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    # The macOS leg takes 13-15 min as of 2026-11-17 and was hitting a 15 min
-    # limit (cancelled runs on main and on PRs), so it has headroom here.
-    timeout-minutes: 25
+    # Successful runs now take about 25-30 minutes on macOS and 18-24 minutes
+    # on Linux, so a 30-minute deadline cancelled healthy macOS runs and left
+    # Linux little margin. Both legs get 45 minutes.
+    timeout-minutes: 45
     steps:
       - name: Checkout llamactl
         uses: actions/checkout@v4
@@ -42,6 +43,10 @@ jobs:
       - name: Install llamactl
         working-directory: llamactl
         run: bun install --frozen-lockfile
+
+      - name: Vendored cell drift check
+        working-directory: llamactl
+        run: bun vendor/cell/verify-snapshot.ts vendor/cell --commit "$(jq -r .commit vendor/cell.pin.json)" --tree-digest "$(jq -r .treeDigest vendor/cell.pin.json)"
 
       - name: Secret scan
         working-directory: llamactl
@@ -90,6 +95,10 @@ jobs:
       - name: Test exec-primitives test consumer
         working-directory: llamactl/test/consumers/exec-primitives
         run: bun install --frozen-lockfile && bun run typecheck && bun run test
+
+      - name: Vendored cell consumer
+        working-directory: llamactl/test/consumers/cell
+        run: bun run typecheck && bun run test
 
       - name: Test train syntax
         working-directory: llamactl/packages/train

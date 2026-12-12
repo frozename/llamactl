@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -6,6 +6,7 @@ import { CONSOLE_ALLOWLIST } from "../../src/console/allowlist.js";
 import { mkdirSync, mkdtempSync, rmSync } from "../../src/safe-fs.js";
 import { parseInferenceRuns } from "../../src/workload/inference-observations.js";
 import {
+  KAPITSA_STATUS_MAX_BODY_BYTES,
   parseKapitsaCompletion,
   parseKapitsaStatus,
   readKapitsaObservation,
@@ -184,3 +185,154 @@ test("reads completion frames across chunks and stops replay at the observed run
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+function kapitsaStatusJson(): string {
+  const runId = "a496bb2cb631c8d4";
+  return JSON.stringify({
+    protocol: 1,
+    config: { port: 18200 },
+    model: { id: "kapitsa-production", slots: 2, context_length: 131072 },
+    requests: [],
+    run_id: runId,
+    last_event_id: `${runId}.1`,
+  });
+}
+
+function paddedKapitsaStatus(size: number): string {
+  const json = kapitsaStatusJson();
+  const body = `${json}${" ".repeat(size - Buffer.byteLength(json))}`;
+  expect(Buffer.byteLength(body)).toBe(size);
+  return body;
+}
+
+test("refuses a Kapitsa /status body over 256 KiB", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "k-"));
+  const run = join(directory, ".kapitsa", "run");
+  mkdirSync(run, { recursive: true });
+  const body = paddedKapitsaStatus(256 * 1024 + 1);
+  const server = Bun.serve({
+    unix: join(run, "default.sock"),
+    fetch(request) {
+      expect(request.method).toBe("GET");
+      expect(new URL(request.url).pathname).toBe("/status");
+      return new Response(body, { headers: { "content-type": "application/json" } });
+    },
+  });
+  try {
+    expect(await readKapitsaObservation(directory, 18200, "kapitsa-production")).toBeNull();
+  } finally {
+    await server.stop(true);
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("accepts a Kapitsa /status body of exactly 256 KiB", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "k-"));
+  const run = join(directory, ".kapitsa", "run");
+  mkdirSync(run, { recursive: true });
+  const body = paddedKapitsaStatus(256 * 1024);
+  const server = Bun.serve({
+    unix: join(run, "default.sock"),
+    fetch(request) {
+      expect(request.method).toBe("GET");
+      expect(new URL(request.url).pathname).toBe("/status");
+      return new Response(body, { headers: { "content-type": "application/json" } });
+    },
+  });
+  try {
+    const activity = await readKapitsaObservation(directory, 18200, "kapitsa-production");
+    expect(activity).toMatchObject({
+      capacity: { slots: 2, context: 131072 },
+      runs: [],
+    });
+  } finally {
+    await server.stop(true);
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("stops reading a streamed Kapitsa /status body once it passes the cap", async () => {
+  // A unix-socket server drains its whole stream into the socket regardless of
+  // the client, so the cap is pinned on the client side: the response stream
+  // handed to readKapitsaObservation counts every chunk the reader pulls. The
+  // body is a valid status padded with whitespace, so it only fails as over-cap.
+  const encoder = new TextEncoder();
+  const json = kapitsaStatusJson();
+  const padding = new Uint8Array(16 * 1024).fill(32);
+  const total = 4 * 1024 * 1024;
+  let prefixSent = false;
+  let pulled = 0;
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller): void {
+      if (!prefixSent) {
+        prefixSent = true;
+        const bytes = encoder.encode(json);
+        pulled += bytes.byteLength;
+        controller.enqueue(bytes);
+        return;
+      }
+      const remaining = total - pulled;
+      if (remaining <= 0) {
+        controller.close();
+        return;
+      }
+      const chunk = remaining < padding.byteLength ? padding.subarray(0, remaining) : padding;
+      pulled += chunk.byteLength;
+      controller.enqueue(chunk);
+    },
+    cancel(): void {
+      cancelled = true;
+    },
+  });
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(((
+    input: string | URL | Request,
+  ) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    expect(url.pathname).toBe("/status");
+    return Promise.resolve(
+      new Response(stream, { headers: { "content-type": "application/json" } }),
+    );
+  }) as typeof fetch);
+  try {
+    expect(
+      await readKapitsaObservation("/nonexistent-kapitsa", 18200, "kapitsa-production"),
+    ).toBeNull();
+    expect(pulled).toBeLessThanOrEqual(
+      KAPITSA_STATUS_MAX_BODY_BYTES + 2 * padding.byteLength + json.length,
+    );
+    expect(cancelled).toBe(true);
+    expect(fetchSpy.mock.calls).toHaveLength(1);
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});
+
+test.each([404, 429, 503])(
+  "rejects a non-ok (%i) Kapitsa /status response with a valid status body",
+  async (status) => {
+    const directory = mkdtempSync(join(tmpdir(), "k-"));
+    const run = join(directory, ".kapitsa", "run");
+    mkdirSync(run, { recursive: true });
+    const paths: string[] = [];
+    const server = Bun.serve({
+      unix: join(run, "default.sock"),
+      fetch(request) {
+        const { pathname } = new URL(request.url);
+        paths.push(pathname);
+        if (pathname !== "/status") return new Response("", { status: 404 });
+        return new Response(kapitsaStatusJson(), {
+          status,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    try {
+      expect(await readKapitsaObservation(directory, 18200, "kapitsa-production")).toBeNull();
+      expect(paths).toEqual(["/status"]);
+    } finally {
+      await server.stop(true);
+      rmSync(directory, { recursive: true, force: true });
+    }
+  },
+);

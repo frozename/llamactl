@@ -28,6 +28,7 @@ import { decodeBootstrap } from "@llamactl/core/config/agent-config";
 import { nonEmpty } from "@llamactl/core/config/env";
 import * as kubecfg from "@llamactl/core/config/kubeconfig";
 import { ENGINES } from "@llamactl/core/engines";
+import { getEngineScopeLauncher, scopeRequiredRefusal } from "@llamactl/core/engines/scope";
 import {
   modelhostPidFile,
   modelhostStateFile,
@@ -168,7 +169,9 @@ import {
   type IdleEvictResult,
   type IdleEvictRow,
   type IdleEvictStopResult,
+  invalidNodeRunWarnings,
   mergeResidencyLeaseAudit,
+  nodeRunKnobScopeWarnings,
   type ResidencyPlan,
   runIdleEviction,
 } from "./residency/procedures.js";
@@ -188,7 +191,15 @@ import {
   readResidencyStoreSnapshot,
 } from "./residency/store.js";
 import { readFleetSnapshotOrLocalRoutes } from "./routes/fleet.js";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "./safe-fs.js";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "./safe-fs.js";
+import { sandboxRouter } from "./sandbox/procedures.js";
 import { searchLogs } from "./search/logs.js";
 import { resolveDefaultRagNode } from "./search/rag-node.js";
 import { searchSessions } from "./search/sessions.js";
@@ -210,6 +221,7 @@ import {
   estimateWorkloadMemoryGiB,
 } from "./workload/admission.js";
 import * as workloadApplyMod from "./workload/apply.js";
+import { readBoundedJson, readBoundedTextPrefix } from "./workload/bounded-json.js";
 import { CompositeOwnershipSchema } from "./workload/gateway-catalog/schema.js";
 import { inferenceObservations } from "./workload/inference-observations.js";
 import { liveLockHolder } from "./workload/lock.js";
@@ -233,6 +245,11 @@ import {
   type ModelRunStatus,
 } from "./workload/schema.js";
 import * as workloadStoreMod from "./workload/store.js";
+
+// #367: probe and models bodies are released and capped so the control
+// process never buffers an unbounded peer reply.
+const NODE_FACTS_MAX_BODY_BYTES = 1024 * 1024;
+const NODE_MODELS_MAX_BODY_BYTES = 8 * 1024 * 1024;
 
 // #216: when a local ModelHost is applied through the router and a live
 // controller holds the workloads dir, validate + persist the manifest and
@@ -1049,6 +1066,7 @@ function residencyPlanFor(
     store: readResidencyStoreSnapshot(defaultResidencyStorePath()),
     residency: node?.spec.residency ?? null,
     nodeRuns,
+    invalidNodeRuns: nodeRunStoreMod.listInvalidNodeRuns(workloadsDir),
   });
   return {
     plan,
@@ -1062,8 +1080,12 @@ function residencyPlanFor(
 // Only a start passes `start` (#517): an unlabelled start then falls back to
 // the catalog `residencyGroup` of its first hosted rel, the inline rel winning
 // over the stored rel, with the canonical rel looked up first and the raw
-// spelling as the fallback (#1151); no row under either spelling means no
-// group. Stops pass no `start` and keep the label-only group.
+// spelling as the fallback (#1151). When both lexical spellings miss, the real
+// path under the real models root (`agentLaunchRealRel`) is looked up, mirroring
+// the launch gates; a real path escaping the root or a dangling symlink stays
+// unmapped, and a lexical row still decides first even when it carries no
+// residencyGroup. No row under any spelling means no group. Stops pass no
+// `start` and keep the label-only group.
 export function directResidencyGroup(
   workload: string,
   labels: Readonly<Record<string, string>> | undefined,
@@ -1095,7 +1117,8 @@ export function directResidencyGroup(
         return entry.residencyGroup;
       }
     }
-    return undefined;
+    const real = agentLaunchRealRel(rel);
+    return real === null ? undefined : catalog.findByRel(real)?.residencyGroup;
   } catch {
     return undefined;
   }
@@ -1230,9 +1253,12 @@ function directModelRunOpts(workload: string): DirectLifecycleOpts {
 
 // The catalog residencyGroup of the rel resolveTarget returns for a ModelRun
 // start's target (#517), with the canonical rel looked up first and the raw
-// spelling as the fallback (#1151); an unresolvable target, a rel with no row
-// under either spelling or a throwing resolver means no group, so a start never
-// aborts on it.
+// spelling as the fallback (#1151). When both lexical spellings miss, the real
+// path under the real models root (`agentLaunchRealRel`) is looked up, mirroring
+// the launch gates; a real path escaping the root or a dangling symlink stays
+// unmapped, and a lexical row still decides first even when it carries no
+// residencyGroup. An unresolvable target, a rel with no row under any spelling
+// or a throwing resolver means no group, so a start never aborts on it.
 function catalogTargetGroup(target: string, pinnedRel?: string): string | undefined {
   try {
     const resolved = pinnedRel ?? targetMod.resolveTarget(target);
@@ -1240,7 +1266,9 @@ function catalogTargetGroup(target: string, pinnedRel?: string): string | undefi
     const rel = directStartGroupRels(resolved).find(
       (candidate) => catalog.findByRel(candidate) !== null,
     );
-    return rel === undefined ? undefined : catalog.findByRel(rel)?.residencyGroup;
+    if (rel !== undefined) return catalog.findByRel(rel)?.residencyGroup;
+    const real = agentLaunchRealRel(resolved);
+    return real === null ? undefined : catalog.findByRel(real)?.residencyGroup;
   } catch {
     return undefined;
   }
@@ -1276,7 +1304,11 @@ function directModelRunStartOpts(
  * collapse to the canonical rel; a spelling that escapes the root keeps its raw
  * form. Serves the agent keep-alive gate too, mirroring the CLI's
  * `keepAliveGateRel` (#1125), and the direct-start residency-group fallback
- * below (#517).
+ * below (#517). Both launch gates and the direct-start group fallback fall back
+ * to the real path under the real models root (`agentLaunchRealRel`) after the
+ * lexical candidates miss, and a real path escaping the root is ignored,
+ * mirroring the CLI's `keepAliveRealRel` (#1425) and
+ * `evalSandboxLaunchRealRel` (#1338).
  */
 function agentBenchGateRel(rel: string): string {
   const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
@@ -1287,11 +1319,34 @@ function agentBenchGateRel(rel: string): string {
     : rel;
 }
 
+// #517: the target spelling with symlinks resolved on both sides, relative to
+// the real models root, or null when either side fails to resolve or the real
+// path escapes the root. This is the path core bench and the keep-alive worker
+// actually open. Same rule as the CLI's `keepAliveRealRel` (#1425) and
+// `evalSandboxLaunchRealRel` (#1338); root is `resolveEnv`'s LLAMA_CPP_MODELS.
+// The direct-start group fallback uses the same realpath fallback.
+function agentLaunchRealRel(rel: string): string | null {
+  const root = envMod.resolveEnv().LLAMA_CPP_MODELS;
+  if (!root) return null;
+  try {
+    const realRoot = realpathSync(resolvePath(root));
+    const real = realpathSync(resolvePath(join(root, rel)));
+    const out = relative(realRoot, real);
+    return out !== "" && out !== ".." && !out.startsWith(`..${sep}`) && !isAbsolute(out)
+      ? out
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Catalog lookup order for a direct-start residency-group fallback (#517),
  * mirroring the gates above (#1151): the canonical spelling under
  * `LLAMA_CPP_MODELS` first, so the builtin row a raw spelling hides wins, then
- * the raw spelling, so a custom row keyed on that form still matches.
+ * the raw spelling, so a custom row keyed on that form still matches. After
+ * both miss, the group fallback consults the real path under the real models
+ * root (`agentLaunchRealRel`), the same realpath fallback the gates use.
  * residency/coordinator.ts profileGroupRels is a module-private copy of this
  * pair for the profile-switch planner; keep the two in sync.
  */
@@ -1306,19 +1361,34 @@ function directStartGroupRels(rel: string): string[] {
  * before the catalog lookup and delegates to `exclusiveGroupLaunchRefusal` with
  * the local store, so the refusal names the canonical rel. A canonical spelling
  * that misses still falls back to the raw spelling, so a custom catalog row keyed
- * on the raw form matches. An unresolvable target or a rel with no catalog row
- * returns null, so the bench launches as before; a node with no store file
- * launches as before.
+ * on the raw form matches. After both lexical spellings miss, the real path
+ * under the real models root (`agentLaunchRealRel`) is consulted, and a real
+ * path escaping the root is ignored, mirroring the CLI's `keepAliveRealRel`
+ * (#1425) and `evalSandboxLaunchRealRel` (#1338). An unresolvable target or a
+ * rel with no catalog row returns null, so the bench launches as before; a
+ * node with no store file launches as before.
  */
 function benchLaunchRefusal(target: string): string | null {
   const rel = targetMod.resolveTarget(target);
   if (rel === null) return null;
   const gateRel = agentBenchGateRel(rel);
-  for (const candidate of gateRel === rel ? [rel] : [gateRel, rel]) {
+  const candidates = gateRel === rel ? [rel] : [gateRel, rel];
+  for (const candidate of candidates) {
     const entry = catalog.findByRel(candidate);
     if (entry) {
       return exclusiveGroupLaunchRefusal({
         id: candidate,
+        group: entry.residencyGroup,
+        storePath: defaultResidencyStorePath(),
+      });
+    }
+  }
+  const real = agentLaunchRealRel(rel);
+  if (real !== null && !candidates.includes(real)) {
+    const entry = catalog.findByRel(real);
+    if (entry) {
+      return exclusiveGroupLaunchRefusal({
+        id: real,
         group: entry.residencyGroup,
         storePath: defaultResidencyStorePath(),
       });
@@ -1338,18 +1408,35 @@ function benchLaunchRefusal(target: string): string | null {
  * stays the raw `<target>`, because the worker records its row under that target
  * and the fenced start that follows adopts or walks it. Callers run this after
  * their duplicate-supervisor checks, so ignoring that row never hides a live
- * supervisor. An unresolvable target, an uncatalogued rel, or a missing store
- * file returns null, so the supervisor spawns as before.
+ * supervisor. After both lexical spellings miss, the real path under the real
+ * models root (`agentLaunchRealRel`) is consulted, and a real path escaping the
+ * root is ignored, mirroring the CLI's `keepAliveRealRel` (#1425) and
+ * `evalSandboxLaunchRealRel` (#1338). An unresolvable target, an uncatalogued
+ * rel, or a missing store file returns null, so the supervisor spawns as
+ * before.
  */
 function keepAliveStartRefusal(target: string): string | null {
   const rel = targetMod.resolveTarget(target);
   if (rel === null) return null;
   const gateRel = agentBenchGateRel(rel);
-  for (const candidate of gateRel === rel ? [rel] : [gateRel, rel]) {
+  const candidates = gateRel === rel ? [rel] : [gateRel, rel];
+  for (const candidate of candidates) {
     const entry = catalog.findByRel(candidate);
     if (entry) {
       return exclusiveGroupLaunchRefusal({
         id: candidate,
+        group: entry.residencyGroup,
+        storePath: defaultResidencyStorePath(),
+        ignoreModel: target,
+      });
+    }
+  }
+  const real = agentLaunchRealRel(rel);
+  if (real !== null && !candidates.includes(real)) {
+    const entry = catalog.findByRel(real);
+    if (entry) {
+      return exclusiveGroupLaunchRefusal({
+        id: real,
         group: entry.residencyGroup,
         storePath: defaultResidencyStorePath(),
         ignoreModel: target,
@@ -1781,6 +1868,19 @@ async function getCompositeRuntime(kind: RuntimeKind = "docker"): Promise<Runtim
 }
 
 /**
+ * #517 test seam for the agent-side `benchPresetRun` subscription: a
+ * router-level test of the per-profile exclusive-group gate needs a
+ * deterministic llama-bench, not a spawned child. `null` is the production
+ * default, so benchPreset falls back to `bench.defaultRunCli` unless a test
+ * installs a fake.
+ */
+let _benchRunCliForTests: bench.RunCli | null = null;
+
+export function __setBenchRunCliForTests(runCli: bench.RunCli | null): void {
+  _benchRunCliForTests = runCli;
+}
+
+/**
  * #519 review seam for the compositeApply wet run: a router-level test needs a
  * controlled composite runtime and node client (nodeFacts memory is what sizes
  * the residency budget) to assert NodeRun budget/residency admission without a
@@ -2005,11 +2105,17 @@ async function probeNodeFacts(opts: {
   );
   if (!res.ok) {
     throw new Error(
-      `probe HTTP ${String(res.status)}: ${(await res.text().catch(() => "")).slice(0, 200)}`,
+      `probe HTTP ${String(res.status)}: ${(await readBoundedTextPrefix(res, 4096)).slice(0, 200)}`,
     );
   }
   // tRPC v11 GET-procedure responses wrap the payload as { result: { data: ... } }.
-  const body = (await res.json()) as { result?: { data?: nodeFactsMod.NodeFacts } };
+  const read = await readBoundedJson(res, NODE_FACTS_MAX_BODY_BYTES);
+  if (!read.ok) {
+    throw new Error(
+      `probe response unreadable: over ${String(NODE_FACTS_MAX_BODY_BYTES)} bytes or not JSON`,
+    );
+  }
+  const body = read.value as { result?: { data?: nodeFactsMod.NodeFacts } };
   if (!body.result?.data) {
     throw new Error("probe response missing result.data");
   }
@@ -3347,12 +3453,20 @@ export const router = t.router({
         },
       );
       if (!r.ok) {
+        await r.body?.cancel().catch(() => undefined);
         throw new TRPCError({
           code: "INTERNAL_SERVER_ERROR",
           message: `remote /v1/models ${String(r.status)}`,
         });
       }
-      return { node: input.name, kind, ...projectModelsBody(await r.json(), includeDeclared) };
+      const read = await readBoundedJson(r, NODE_MODELS_MAX_BODY_BYTES);
+      if (!read.ok) {
+        throw new TRPCError({
+          code: "INTERNAL_SERVER_ERROR",
+          message: `remote /v1/models body unreadable: over ${String(NODE_MODELS_MAX_BODY_BYTES)} bytes or not JSON`,
+        });
+      }
+      return { node: input.name, kind, ...projectModelsBody(read.value, includeDeclared) };
     }),
 
   /**
@@ -3604,6 +3718,13 @@ export const router = t.router({
     const ratioKnob = effectiveResidencyPolicy(node?.spec.residency).knobs.find(
       (k) => k.name === "safetyMarginRatio",
     );
+    // Part of #519: advisory only.
+    const knobScopeWarnings = nodeRunKnobScopeWarnings(input.node, nodeRuns);
+    // Part of #519: advisory only.
+    const invalidWarnings = invalidNodeRunWarnings(
+      input.node,
+      nodeRunStoreMod.listInvalidNodeRuns(),
+    );
     // Part of #519: advisory only — an explicit spec.budget.memoryGiB makes
     // safetyMarginRatio inert; nothing is refused and the budget is unchanged.
     const inertKnobWarnings = node !== undefined ? nodeRunInertKnobWarnings(node) : [];
@@ -3617,6 +3738,8 @@ export const router = t.router({
         value: ratioKnob?.value ?? DEFAULT_RESIDENCY_POLICY.safetyMarginRatio,
         defaulted: ratioKnob?.defaulted ?? true,
       },
+      ...(knobScopeWarnings.length > 0 ? { knobScopeWarnings } : {}),
+      ...(invalidWarnings.length > 0 ? { invalidNodeRunWarnings: invalidWarnings } : {}),
       ...(inertKnobWarnings.length > 0 ? { inertKnobWarnings } : {}),
       reserved,
       workloads,
@@ -3707,6 +3830,7 @@ export const router = t.router({
         }),
         sessionRegistry: currentSessionRefcounts(),
         invalidNodeRuns: nodeRunStoreMod.listInvalidNodeRuns(),
+        shadowedNodeRuns: nodeRunStoreMod.listShadowedNodeRuns(),
         ownerNodeId: ownerNode,
       });
       const managed = owner?.readStatus?.();
@@ -3870,7 +3994,8 @@ export const router = t.router({
   // installed, a session-bound workload is skipped SessionsActive in both runs
   // and a throwing registry SessionsUnknown (#520). Disabled/off-node/unavailable
   // snapshots come back ok:false and stop nothing. The durable idle hold is
-  // stamped and released by the CLI around this call.
+  // stamped and released by the CLI around this call. The dry run resolves its
+  // node through the managed owner, as residencyStatus does. Part of #284.
   residencyEvictIdle: t.procedure
     .input(
       z.object({
@@ -3880,13 +4005,20 @@ export const router = t.router({
           .optional(),
       }),
     )
-    .mutation(async ({ input }): Promise<IdleEvictResult> => {
+    .mutation(async ({ ctx, input }): Promise<IdleEvictResult> => {
       if (input.targets !== undefined) {
         refuseLegacyManagedMutation("ManagedIdleEvictionRequiresOwner");
       }
+      const owner =
+        input.targets === undefined
+          ? profileOwner(input.node, ctx.managedLaunchAdmission)
+          : undefined;
       const rawNodeName = process.env["LLAMACTL_NODE_NAME"]?.trim() ?? "";
-      const servingNode = rawNodeName === "" ? null : rawNodeName;
-      const nodeRun = nodeRunStoreMod.listNodeRuns().find((n) => n.metadata.name === input.node);
+      const ownerNode = owner?.ownerNodeId ?? input.node;
+      const servingNode =
+        owner === undefined ? (rawNodeName === "" ? null : rawNodeName) : input.node;
+      const nodeRuns = nodeRunStoreMod.listNodeRuns();
+      const nodeRun = nodeRuns.find((n) => n.metadata.name === ownerNode);
       const leaseProbe = idleEvictLeaseProbe();
       const nowMs = Date.now();
       const idleEviction = buildIdleEvictionSnapshot({
@@ -3903,6 +4035,7 @@ export const router = t.router({
         sessions: currentSessionRefcounts(),
         nowMs,
         targets: input.targets ?? null,
+        knobScope: { node: input.node, nodeRuns },
         stop: (workload, kind) => evictIdleStop(workload, kind),
       });
       if (!result.ok || !result.dryRun) {
@@ -4821,7 +4954,10 @@ export const router = t.router({
 
   // #284: read-only twin of residencyForceUnload; never drains, revokes,
   // releases sessions or stops. It takes no confirm because it only reads
-  // snapshots and the current session bindings.
+  // snapshots and the current session bindings. On a managed runtime
+  // (managed-residency-v1 marker) the preview refuses with the same
+  // PRECONDITION_FAILED ManagedForceUnloadRequiresOwner as the real call, so
+  // a dry run never predicts a revoke the real call refuses.
   residencyForceUnloadPreview: t.procedure
     .input(
       z.object({
@@ -4829,15 +4965,15 @@ export const router = t.router({
         reason: z.string().trim().min(1).max(200),
       }),
     )
-    .query(
-      ({ input }): ForceUnloadPreview =>
-        previewForceUnload({
-          workload: input.workload,
-          reason: input.reason,
-          kind: forceUnloadKindOf(input.workload),
-          registry: getResidencyLeaseRegistry(),
-        }),
-    ),
+    .query(({ input }): ForceUnloadPreview => {
+      refuseLegacyManagedMutation("ManagedForceUnloadRequiresOwner");
+      return previewForceUnload({
+        workload: input.workload,
+        reason: input.reason,
+        kind: forceUnloadKindOf(input.workload),
+        registry: getResidencyLeaseRegistry(),
+      });
+    }),
 
   // #520: per-session explicit release. Unlike residencyForceUnload this
   // never drains, revokes leases or stops anything — it drops only the
@@ -5059,6 +5195,18 @@ export const router = t.router({
       if (groupRefusal !== null) {
         return { ok: false, pid: null, error: `keep-alive start: ${groupRefusal}` };
       }
+      // #806: the keep-alive worker is a separate process that installs no
+      // engine-scope launcher, so its llama-server launches are always direct
+      // spawns inside the agent cgroup. A node that requires engine scopes
+      // must refuse it rather than fall back silently (same rule as the
+      // private oMLX bootstrap refusal in server/modelhost.ts).
+      if (getEngineScopeLauncher()?.required === true) {
+        return {
+          ok: false,
+          pid: null,
+          error: `keep-alive start: ${scopeRequiredRefusal("keep-alive worker has no scoped launch")}`,
+        };
+      }
       const llamactlHome =
         process.env["LLAMACTL_HOME"] ?? join(resolved.DEV_STORAGE, "repos", "personal", "llamactl");
       const entry = join(llamactlHome, "packages", "cli", "src", "bin.ts");
@@ -5232,6 +5380,8 @@ export const router = t.router({
           ...(input.mode !== undefined ? { mode: input.mode } : {}),
           signal: sig,
           onEvent: emit,
+          launchRefusal: benchLaunchRefusal,
+          ...(_benchRunCliForTests !== null ? { runCli: _benchRunCliForTests } : {}),
         });
         if ("error" in result) throw new Error(result.error);
         emit({ type: "done-preset", result });
@@ -5593,7 +5743,16 @@ export const router = t.router({
       const residencyMutation =
         input.name === RESIDENCY_CONTROL_TOOL || input.name === RESIDENCY_APPLY_PROFILE_TOOL;
       const dryRun = input.dryRun ?? residencyMutation;
-      const ownerScoped = residencyMutation || input.name === RESIDENCY_CALIBRATION_KEY_TOOL;
+      // #284 (DF-11): Ops Chat status/plan read and the idle-eviction preview
+      // go through the managed owner's context so the previews match the
+      // owner-scoped results they mirror. All stay read-only; the preview is
+      // node-only and forwards nothing else; none mutate or wake a model.
+      const ownerScoped =
+        residencyMutation ||
+        input.name === RESIDENCY_CALIBRATION_KEY_TOOL ||
+        input.name === "llamactl.residency.status" ||
+        input.name === "llamactl.residency.plan" ||
+        input.name === "llamactl.residency.evictIdle";
       const caller = ownerScoped
         ? router.createCaller(omitUndefined(ctx), signal === undefined ? undefined : { signal })
         : router.createCaller({});
@@ -6644,6 +6803,7 @@ export const router = t.router({
 
   // P4.1 worker RPC (InferenceRpcV1); handlers live in inference/procedures.ts.
   inferenceRpc: inferenceRpcRouter,
+  sandbox: sandboxRouter,
 });
 
 export type AppRouter = typeof router;

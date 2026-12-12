@@ -291,13 +291,121 @@ describe("residencyPlan knobScopeWarnings (#519)", () => {
     expect("knobScopeWarnings" in plan).toBe(false);
   });
 
-  test("G3: an UnknownMemory assembly refusal carries neither budget nor knobScopeWarnings", () => {
+  test("K6: an UnknownMemory assembly refusal reports a mis-scoped NodeRun", () => {
     const infra = nodeRunManifest("gpu1-infra", "gpu1", {
       residency: { minResidencySeconds: 30 },
     });
 
     const plan = buildResidencyPlan(
       planInputWithNodeRuns([infra], {
+        memoryGiB: memoryWith(p1Memory(), "code-b", null),
+      }),
+    );
+
+    expect(plan.ok).toBe(false);
+    expect(plan.ok ? null : plan.reason).toBe("UnknownMemory");
+    expect("budget" in plan).toBe(false);
+    expect("inertKnobWarnings" in plan).toBe(false);
+    expect(knobScopeWarningsOf(plan)).toEqual([mismatch(infra)]);
+  });
+
+  test("K7: a NotOptedIn assembly refusal reports a mis-scoped NodeRun", () => {
+    const infra = nodeRunManifest("gpu1-infra", "gpu1", {
+      residency: { minResidencySeconds: 30 },
+    });
+    const modelRuns = [
+      runManifest("chat-a", { phase: "Running", expectedMemoryGiB: 10 }),
+      runManifest("code-b", { phase: "Stopped", expectedMemoryGiB: 12 }),
+      runManifest("embed", { phase: "Running", expectedMemoryGiB: 1 }),
+    ];
+
+    const plan = buildResidencyPlan(planInputWithNodeRuns([infra], { modelRuns }));
+
+    expect(plan.ok).toBe(false);
+    expect(plan.ok ? null : plan.reason).toBe("NotOptedIn");
+    expect("budget" in plan).toBe(false);
+    expect(knobScopeWarningsOf(plan)).toEqual([mismatch(infra)]);
+  });
+
+  test("K8: a StoreUnreadable refusal reports a mis-scoped NodeRun", () => {
+    const infra = nodeRunManifest("gpu1-infra", "gpu1", {
+      residency: { minResidencySeconds: 30 },
+    });
+
+    const plan = buildResidencyPlan(
+      planInputWithNodeRuns([infra], {
+        store: { path: storePath, present: true, error: "boom" },
+        servingNode: NODE,
+      }),
+    );
+
+    expect(plan.ok).toBe(false);
+    expect(plan.ok ? null : plan.reason).toBe("StoreUnreadable");
+    expect("budget" in plan).toBe(false);
+    expect(knobScopeWarningsOf(plan)).toEqual([mismatch(infra)]);
+  });
+
+  test("K9: a LifecycleUnreadable refusal reports a mis-scoped NodeRun", () => {
+    const infra = nodeRunManifest("gpu1-infra", "gpu1", {
+      residency: { minResidencySeconds: 30 },
+    });
+
+    const plan = buildResidencyPlan(
+      planInputWithNodeRuns([infra], {
+        residency: { minResidencySeconds: 300 },
+        store: { path: storePath, present: true, nonterminal: [], lifecycleError: "boom" },
+      }),
+    );
+
+    expect(plan.ok).toBe(false);
+    expect(plan.ok ? null : plan.reason).toBe("LifecycleUnreadable");
+    expect("budget" in plan).toBe(false);
+    expect(knobScopeWarningsOf(plan)).toEqual([mismatch(infra)]);
+  });
+
+  test("K10: a DuplicateId assembly refusal reports a mis-scoped NodeRun", () => {
+    const infra = nodeRunManifest("gpu1-infra", "gpu1", {
+      residency: { minResidencySeconds: 30 },
+    });
+    const modelRuns = [
+      ...p1Manifests(),
+      runManifest("chat-a", { profiles: "chat", phase: "Running", expectedMemoryGiB: 10 }),
+    ];
+
+    const plan = buildResidencyPlan(planInputWithNodeRuns([infra], { modelRuns }));
+
+    expect(plan.ok).toBe(false);
+    expect(plan.ok ? null : plan.reason).toBe("DuplicateId");
+    expect(knobScopeWarningsOf(plan)).toEqual([mismatch(infra)]);
+  });
+
+  test("K11: the router reports a mis-scoped NodeRun on a NotOptedIn refusal", async () => {
+    for (const manifest of [
+      runManifest("chat-a", { node: "local", phase: "Running", expectedMemoryGiB: 10 }),
+      runManifest("code-b", { node: "local", phase: "Stopped", expectedMemoryGiB: 12 }),
+    ]) {
+      saveWorkload(manifest, workloadsDir);
+    }
+    const manifest = nodeRunManifest("local", "other", {
+      residency: { minResidencySeconds: 0 },
+    });
+    saveNodeRun(manifest, workloadsDir);
+
+    const plan = await router.createCaller({}).residencyPlan({ node: "local", to: "code" });
+
+    expect(plan.ok).toBe(false);
+    expect(plan.ok ? null : plan.reason).toBe("NotOptedIn");
+    expect("budget" in plan).toBe(false);
+    expect(knobScopeWarningsOf(plan)).toEqual([mismatch(manifest)]);
+  });
+
+  test("G3b: an UnknownMemory refusal with a correctly scoped NodeRun adds no knobScopeWarnings key", () => {
+    const scoped = nodeRunManifest("gpu1", "gpu1", {
+      residency: { minResidencySeconds: 30 },
+    });
+
+    const plan = buildResidencyPlan(
+      planInputWithNodeRuns([scoped], {
         memoryGiB: memoryWith(p1Memory(), "code-b", null),
       }),
     );

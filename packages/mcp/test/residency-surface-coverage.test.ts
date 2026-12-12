@@ -22,11 +22,12 @@
 // `packages/remote/src/ops-chat/dispatch.ts`), so scanning that surface would
 // report an intentional withholding as a gap.
 //
-// Today `residencyForceUnloadPreview` has no direct MCP call: it is covered
-// through `llamactl.residency.forceUnload`'s `dryRun` input, which previews the
-// same target without revoking, releasing or stopping anything. The
+// `residencyForceUnloadPreview` is covered through
+// `llamactl.residency.forceUnload`'s `dryRun` input, which sends the read-only
+// preview query and never revokes, releases or stops anything. The
 // `*Preview`/`dryRun` rule above exists to keep that projection honest — the
-// base tool must keep advertising the field.
+// base tool must keep advertising the field and the MCP source must call the
+// preview procedure.
 //
 // Some procedures surface under a different shape, each pinned in a table
 // below rather than skipped: a different MCP tool name or a flag on another
@@ -97,12 +98,11 @@ const CLI_INVOCATIONS: readonly (readonly string[])[] = [
   ["release-session", "sess-1", "--dry-run", "--node", "gpu1"],
 ];
 
-// Residency verbs that dispatch but do not answer `--help` with exit 0: they
-// parse the workload positional first and reject `--help` as an argument.
-// This is a real gap to be filed (no per-verb help), not a waiver: the entry
-// test still requires `bin.ts` to route them (no "Unknown residency
-// subcommand"), and fails once the verb answers --help so the row is removed.
-const HELP_PENDING: ReadonlySet<string> = new Set(["load", "unload"]);
+// Every residency verb answers `--help` today. This set stays as the place to
+// record a verb that does not, as a gap rather than a waiver: the entry test
+// still requires `bin.ts` to route it (no "Unknown residency subcommand"),
+// and fails once the verb answers --help so the row is removed.
+const HELP_PENDING: ReadonlySet<string> = new Set<string>();
 
 // An MCP projection that is not `llamactl.residency.<rest>` of the procedure:
 // `tool` is the advertised tool and, when set, `input` is the input field that
@@ -455,11 +455,12 @@ describe("DF-11 residency surface coverage", () => {
     expect(gaps).toEqual([]);
   });
 
-  // The one residency *Preview procedure with no direct MCP call: its projection
-  // is the base tool's dryRun input, so that field is part of the DF-11 surface.
+  // The forceUnload dryRun projection is part of the DF-11 surface only when
+  // it delegates to the read-only preview procedure.
   test("residencyForceUnloadPreview stays covered by forceUnload dryRun", async () => {
     const tools = await advertisedTools();
     expect(tools.get("llamactl.residency.forceUnload")?.has("dryRun")).toBe(true);
+    expect(covers(sourceTree(MCP_SRC), callNeedles("residencyForceUnloadPreview"))).toBe(true);
   });
 
   test("every exemption names a live router procedure no surface reaches", async () => {

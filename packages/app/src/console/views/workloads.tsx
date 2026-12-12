@@ -14,6 +14,7 @@ import type { WorkerManifest } from "../../modules/workloads/workers-panel";
 import type { ConsoleRoute } from "../router";
 import type {
   ConsoleWorkloadRow,
+  ResidencyQueryOutcome,
   WorkloadLocationResult,
   WorkloadResidencyStatus,
 } from "../workloads-scope";
@@ -25,8 +26,14 @@ import {
   openWorkloadName,
   phaseTone,
   residencyForNode,
+  residencyOperationLine,
+  residencyStoreNotice,
+  residencyUnavailableNotice,
   workloadCardKey,
+  workloadEngineModeOf,
+  workloadLeaseActivityOf,
   workloadLocation,
+  workloadManagedClaimOf,
   workloadResidencyOf,
   workloadsForTab,
 } from "../workloads-scope";
@@ -92,6 +99,9 @@ function ConsoleWorkloadRowCard({
     (workload) => workload.workload === row.name,
   );
   const engineState = native?.servingState ?? native?.modelState;
+  const managedClaim = workloadManagedClaimOf(residency, row.name);
+  const engineMode = workloadEngineModeOf(residency, row.name);
+  const leaseActivity = workloadLeaseActivityOf(residency, row.name);
   return (
     <div data-testid={`console-workload-row-${row.name}`} style={{ display: "grid", gap: 4 }}>
       <div className="console-list-row">
@@ -124,8 +134,9 @@ function ConsoleWorkloadRowCard({
       </div>
       <div className="console-caption" data-testid="console-workload-residency">
         {`Residency: ${workloadResidencyOf(residency, row.name)}`}
-        {native?.mode === "native" ? " · Native mode" : null}
-        {native?.mode === "process-fallback" ? " · Whole-process mode" : null}
+        {leaseActivity === null ? null : ` · ${leaseActivity}`}
+        {managedClaim === null ? null : ` · ${managedClaim}`}
+        {engineMode === null ? null : ` · ${engineMode}`}
         {engineState === undefined ? null : ` · Engine inventory ${engineState}`}
       </div>
       {open ? <DescribeDrawer data={describe.data} /> : null}
@@ -170,6 +181,39 @@ function OtherNodesFooter({
   );
 }
 
+function residencyOutcomeOf(query: {
+  isError: boolean;
+  isSuccess: boolean;
+  data: WorkloadResidencyStatus | null | undefined;
+}): ResidencyQueryOutcome {
+  if (query.isError) return { kind: "error" };
+  if (query.isSuccess) return { kind: "success", data: query.data };
+  return { kind: "pending" };
+}
+
+function ResidencyNotices({
+  storeNotice,
+  unavailableNotice,
+}: {
+  storeNotice: string | null;
+  unavailableNotice: string | null;
+}): React.JSX.Element {
+  return (
+    <>
+      {storeNotice !== null ? (
+        <p className="console-caption" data-testid="console-residency-store-notice">
+          {storeNotice}
+        </p>
+      ) : null}
+      {unavailableNotice !== null ? (
+        <p className="console-caption" data-testid="console-residency-unavailable-notice">
+          {unavailableNotice}
+        </p>
+      ) : null}
+    </>
+  );
+}
+
 export function WorkloadsView({
   route,
   onSuccessToast,
@@ -194,6 +238,8 @@ export function WorkloadsView({
   );
   const store = residency?.store;
   const operations = store?.present === true && "nonterminal" in store ? store.nonterminal : [];
+  const storeNotice = residencyStoreNotice(store);
+  const unavailableNotice = residencyUnavailableNotice(residencyOutcomeOf(residencyQuery), tabNode);
   const rows = normaliseRows(listQuery.data);
   const scope = workloadsForTab(rows, tabNode);
   const workload = route.workload;
@@ -251,11 +297,13 @@ export function WorkloadsView({
         {residency?.managed === undefined ? null : (
           <ManagedResidencyOverview managed={residency.managed} />
         )}
+        <ResidencyNotices storeNotice={storeNotice} unavailableNotice={unavailableNotice} />
         {operations.length > 0 ? (
           <ul className="console-caption" aria-label="Active residency operations">
             {operations.map((operation) => (
               <li key={operation.operationId}>
-                {`${operation.phase === "committed" ? "In progress" : "Pending"} · ${operation.operationId}`}
+                {/* eslint-disable-next-line react-hooks/purity -- operation ages are wall-clock relative; the residency poll drives the refresh. */}
+                {residencyOperationLine(operation, Date.now())}
               </li>
             ))}
           </ul>

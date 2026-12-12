@@ -16,6 +16,7 @@ import {
 import {
   type BenchEvent,
   benchPreset,
+  type BenchPresetOptions,
   type BenchPresetResult,
   benchVision,
   type BenchVisionResult,
@@ -97,6 +98,22 @@ export interface MaybeVisionSkipReason {
 export interface MaybeTuneAfterPullResult {
   preset: { ran: true; result: BenchPresetResult } | { ran: false; reason: MaybeTuneSkipReason };
   vision: { ran: true; result: BenchVisionResult } | { ran: false; reason: MaybeVisionSkipReason };
+}
+
+/**
+ * The optional `benchPreset` seams forwarded from the auto-tune options. The
+ * launch gate goes through too, so `benchPreset` re-checks the exclusive group
+ * before each of its three profiles (#517).
+ */
+function presetSeams(
+  opts: MaybeTuneAfterPullOptions,
+): Pick<BenchPresetOptions, "onEvent" | "runCli" | "signal" | "launchRefusal"> {
+  return {
+    ...(opts.onEvent !== undefined ? { onEvent: opts.onEvent } : {}),
+    ...(opts.runCli !== undefined ? { runCli: opts.runCli } : {}),
+    ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+    ...(opts.launchRefusal !== undefined ? { launchRefusal: opts.launchRefusal } : {}),
+  };
 }
 
 /**
@@ -193,10 +210,8 @@ export async function maybeTuneAfterPull(
   const presetOut = await benchPreset({
     target: opts.rel,
     mode,
-    ...(opts.onEvent !== undefined ? { onEvent: opts.onEvent } : {}),
-    ...(opts.runCli !== undefined ? { runCli: opts.runCli } : {}),
     resolved,
-    ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+    ...presetSeams(opts),
   });
   if ("error" in presetOut) {
     return {

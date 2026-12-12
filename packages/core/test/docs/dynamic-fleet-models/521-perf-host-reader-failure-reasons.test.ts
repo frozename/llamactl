@@ -13,6 +13,8 @@ describe("#521 perf host reader failure reasons", () => {
 
   const readPeakGttBody = enclosingBody(runnerSrc, "async function readPeakGtt(");
   const gttReasonBody = enclosingBody(runnerSrc, "function gttObservationReason(");
+  const ioReasonBody = enclosingBody(runnerSrc, "function ioReaderReason(");
+  const peakRssReasonBody = enclosingBody(runnerSrc, "function peakRssReason(");
   const runIoPhaseBody = enclosingBody(runnerSrc, "async function runIoPhase(");
   const runMemoryPhaseBody = enclosingBody(runnerSrc, "async function runMemoryPhase(");
   const readerErrorBody = enclosingBody(runnerSrc, "function readerErrorMessage(");
@@ -25,12 +27,18 @@ describe("#521 perf host reader failure reasons", () => {
     expect(gttReasonBody).toContain("(status: ");
     expect(gttReasonBody).toContain(", source: ");
     expect(gttReasonBody).toContain("usedBytes: ");
-    expect(runIoPhaseBody).toContain("I/O reader failed: ");
-    expect(runMemoryPhaseBody).toContain("peak-RSS reader failed: ");
+    expect(ioReasonBody).toContain("I/O reader failed: ");
+    expect(ioReasonBody).toContain("I/O reader returned an invalid sample (");
+    expect(ioReasonBody).toContain("I/O reader returned no sample");
+    expect(peakRssReasonBody).toContain("peak-RSS reader failed: ");
+    expect(peakRssReasonBody).toContain("a peak RSS must be a positive safe integer byte count");
+    expect(peakRssReasonBody).toContain("peak-RSS reader returned no sample");
+    expect(runIoPhaseBody).toContain("ioReaderReason(");
+    expect(runMemoryPhaseBody).toContain("peakRssReason(");
     expect(readerErrorBody).toContain("instanceof Error");
   });
 
-  test("linux host readers let a failed /proc read reject; darwin still maps failures to null", () => {
+  test("linux host readers let a failed /proc read reject; darwin rejects a failed proc_pid_rusage call", () => {
     const linuxPart = hostReadersBody.slice(hostReadersBody.indexOf('if (platform !== "linux")'));
     expect(linuxPart).not.toContain("catch");
 
@@ -38,8 +46,10 @@ describe("#521 perf host reader failure reasons", () => {
       hostReadersBody.indexOf('if (platform === "darwin")'),
       hostReadersBody.indexOf('if (platform !== "linux")'),
     );
-    expect(darwinPart).toContain("catch {");
-    expect(darwinPart).toContain("return null;");
+    expect(darwinPart).toContain("RUSAGE_INFO_V2) returned ");
+    expect(darwinPart).toContain("RUSAGE_INFO_V4) returned ");
+    expect(darwinPart).not.toContain("catch {");
+    expect(darwinPart).not.toContain("if (rc !== 0) return null");
   });
 
   test("doc subsection sits after the load and prefill metrics subsection", () => {
@@ -57,8 +67,10 @@ describe("#521 perf host reader failure reasons", () => {
     for (const needle of [
       "`I/O reader failed: <message>`",
       "`I/O reader returned no sample`",
+      "`I/O reader returned an invalid sample (read_bytes <read>, write_bytes <write>); I/O byte counts must be non-negative safe integers`",
       "`peak-RSS reader failed: <message>`",
       "`peak-RSS reader returned no sample`",
+      "`peak-RSS reader returned <value>; a peak RSS must be a positive safe integer byte count`",
       "`GTT reader failed: <message>`",
       "`GTT reader returned no sample`",
       "`GTT reader returned no sample (status: <status>)`",
@@ -88,8 +100,30 @@ describe("#521 perf host reader failure reasons", () => {
       "`I/O reader failed: EACCES: permission denied, open '/proc/<pid>/io'`",
       "reports an empty source",
       "status-only form",
+      "An invalid sample wins over a null sample whatever its position, so a null start sample with an invalid end sample records the invalid-sample reason.",
     ]) {
       expect(sec, needle).toContain(needle);
     }
+  });
+
+  test("doc pins the darwin proc_pid_rusage failure contract", () => {
+    for (const needle of [
+      "a non-zero `proc_pid_rusage` return",
+      "`I/O reader failed: proc_pid_rusage(<pid>, RUSAGE_INFO_V2) returned <rc>`",
+      "`peak-RSS reader failed: proc_pid_rusage(<pid>, RUSAGE_INFO_V4) returned <rc>`",
+      "a throwing `proc_pid_rusage` call rejects with its own error",
+    ]) {
+      expect(sec, needle).toContain(needle);
+    }
+  });
+
+  test("doc pins zero VmHWM as an invalid sample and drops the old null wording", () => {
+    expect(sec).toContain("`VmHWM: 0 kB`");
+    expect(sec).not.toContain("returning null or a non-positive number records");
+    expect(sec).not.toContain("returns null or an invalid sample at");
+  });
+
+  test("doc no longer pins darwin rusage failures as null", () => {
+    expect(sec).not.toContain("into null the same way");
   });
 });
