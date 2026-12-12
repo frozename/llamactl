@@ -1,0 +1,103 @@
+{
+  "date": "2026-11-22",
+  "host": "Z13",
+  "role": "review.correctness",
+  "candidate": {
+    "arm": "G-H1-T03",
+    "runtime": "llama.cpp HIP b12206",
+    "runtimeCommit": "cf34d311332e362198f0a410c466d1e940287d02",
+    "binarySha256": "68b058f40c61cf25752b4b593b3912c8884cc72a9314e52a45fc85dd7cd1a7f9",
+    "model": "unsloth/GLM-5.3-Flash-GGUF",
+    "modelRevision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+    "shardSha256": [
+      "337870cefce5fb34b2aa3ade54a0fbf61676697f7f9a906670c20edde74561f4",
+      "d51a3d9ca05022d53e71753df75ee64ed5fd4e47655650ae023e9717b3ec158d",
+      "89180f13784dc1128586b98adf1ca876279881a20bc4f01747703ce352563372",
+      "9e0ef47daa1fdffce3cf2ac1594ce4634d176ad018be6e692729757f38d5fbf6"
+    ],
+    "quant": "UD-IQ2_XXS",
+    "context": 132096,
+    "slots": 1,
+    "mtp": true
+  },
+  "baseline": {
+    "runtime": "Gufo v0.26.0 78d74185",
+    "binarySha256": "2bafb501c786063cb653bfba32b100b050a5426c4aef5e936f7f9af2e136364f",
+    "model": "Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+    "quant": "UD-Q4_K_XL",
+    "context": 131072,
+    "slots": 3,
+    "modelSha256": null,
+    "modelSha256Unavailable": "No retained shard digest verified during this window"
+  },
+  "protocol": {
+    "armsInOrder": ["candidate", "baseline"],
+    "serial": true,
+    "effort": "low",
+    "temperature": 0,
+    "maxOutputTokens": 2048,
+    "timeoutMs": 95000,
+    "modelTools": false
+  },
+  "cohorts": {
+    "screening": {
+      "cases": 10,
+      "orderedPacketAndRequestSha256": "99c7608c1368d6b8b64a95535970f3b17efc07bd8a9d134f0b04f23397c6538a",
+      "candidate": {
+        "validReviewOutputs": 10,
+        "verifiedDefects": 8,
+        "knownDefects": 8,
+        "severityMatches": 2,
+        "falseFindingsOnCleanChanges": 0,
+        "cleanChanges": 2,
+        "serialWallSeconds": 118.66,
+        "p95Seconds": 20.82
+      },
+      "baseline": {
+        "validReviewOutputs": 10,
+        "verifiedDefects": 8,
+        "knownDefects": 8,
+        "severityMatches": 2,
+        "falseFindingsOnCleanChanges": 0,
+        "cleanChanges": 2,
+        "serialWallSeconds": 109.89,
+        "p95Seconds": 16.16
+      }
+    },
+    "archive": {
+      "cases": 4,
+      "orderedPacketAndRequestSha256": "4fed6b99232ab8cf50cddcbe3d367cf02b47afde354895ef2b5e3cf6ec78ae1a",
+      "candidate": {
+        "validReviewOutputs": 3,
+        "defectiveChangesWithVerifiedMechanism": 0,
+        "defectiveChanges": 2,
+        "serialWallSeconds": 161.05
+      },
+      "baseline": {
+        "validReviewOutputs": 1,
+        "defectiveChangesWithVerifiedMechanism": 0,
+        "defectiveChanges": 2,
+        "serialWallSeconds": 136.65
+      }
+    }
+  },
+  "candidateWindow": {
+    "samples": 107,
+    "peakGttBytes": 107996180480,
+    "minAvailableKiB": 20514784,
+    "minFreeSwapKiB": 8282556,
+    "secondsToExpectedAlias": 42
+  },
+  "sourceSha256": {
+    "protocol.md": "bb2ca5ddf380ec2a50007f5d765bd244fb9ab5c947d63f5aafc7d207c9569d43",
+    "glm-screening-score.json": "8886d35debe8329e02e686304cbc1cc620cf587201f9962d2830b803a7f8a144",
+    "qwen-screening-score.json": "41852b4d559ad649f54954e69e996a922630bf639a2218a373a653308b3a8d3c",
+    "glm-archive-adjudication.json": "142351c4b2534b855c5ee88bf288e1bbc7f56ef7973b7f45952ed06bc65b1f26",
+    "qwen-archive-adjudication.json": "586a132929e488c751e3fd10b4144b1c30509c25fe635141aaa8dcc74df467b1",
+    "glm-screening.jsonl": "15448ab110b243d6c64d738df9d26e540e9d6064cecbf2d84b4550c3b1e17366",
+    "qwen-screening.jsonl": "c27256570e8c57b0859aa8146d178931a50a8d0884fac56756edb45e7bb03e33",
+    "glm-archive.jsonl": "bab1ed3b961eb113f826e3fa27a65aef6414c28645b614f1b33e089ef5ef5758",
+    "qwen-archive.jsonl": "8da8225f446659c4b4757daf3822a28f681fb89a05f7fa4284a79dd51096eb96",
+    "resources.csv": "46003aa5e79cf50f0c78d24c21c034ab671aa682493a7fab83229ca20b510488"
+  }
+}

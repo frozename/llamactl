@@ -150,7 +150,7 @@ describe("docs/dynamic-fleet-models.md (#522)", () => {
     // Eval-record section: one row per GLM arm with `unavailable` cells.
     const evalSection = doc
       .split(/^##+/m)
-      .find((section) => /GLM-5\.3-Flash.*eval record/.test(section));
+      .find((section) => /^\s*GLM-5\.3-Flash z13 eval record\s*$/m.test(section));
     expect(evalSection).toBeDefined();
     if (evalSection === undefined) {
       throw new Error("GLM-5.3-Flash eval record section missing from doc");
@@ -165,8 +165,7 @@ describe("docs/dynamic-fleet-models.md (#522)", () => {
     // The eval-record table carries an arm row with an `unavailable` cell.
     expect(evalSection).toMatch(/^\| `[^`]+` \|[^|]+\| `unavailable`/im);
 
-    // Every GLM arm row has an `unavailable` cell in every
-    // PROMOTION_METRICS column, located via the header row.
+    // A matched reviewer cohort measures schema validity independently of defect recall.
     const evalLines = evalSection.split("\n");
     const header = evalLines.find((line) => /^\|\s*arm\s*\|/.test(line));
     expect(header, "eval-record table header row missing").toBeDefined();
@@ -183,7 +182,11 @@ describe("docs/dynamic-fleet-models.md (#522)", () => {
       if (row === undefined) continue;
       const cells = row.split("|").map((cell) => cell.trim());
       for (const [metric, col] of metricColumns) {
-        expect(cells[col], `eval arm ${arm} metric ${metric}`).toBe("`unavailable`");
+        const expected =
+          arm === "G-H1-T03" && metric === "structuredOutputValidity"
+            ? "10/10 screening, 3/4 archive"
+            : "`unavailable`";
+        expect(cells[col], `eval arm ${arm} metric ${metric}`).toBe(expected);
       }
     }
   });
