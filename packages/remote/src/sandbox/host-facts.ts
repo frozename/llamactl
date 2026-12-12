@@ -48,6 +48,7 @@ interface MeasuredHostDeps {
   loadavg?: () => number[];
   statfs?: Statfs;
   guardBand?: () => GuardBand;
+  guardProbes?: () => HostReport["guard"]["probes"];
   nowMs?: () => number;
 }
 
@@ -153,7 +154,7 @@ export function createMeasuredHostFacts(deps: MeasuredHostDeps): HostFacts {
           freeDiskGiB: disk?.freeDiskGiB ?? 0,
           freeInodesPct: disk?.freeInodesPct ?? 0,
         },
-        guard: { state: guardBand(), probes: [] },
+        guard: { state: guardBand(), probes: tryProbe(() => deps.guardProbes?.()) ?? [] },
       };
     },
   };
