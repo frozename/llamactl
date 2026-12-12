@@ -2858,7 +2858,7 @@ function readOwnedWorkloadToggle(
 }
 
 export const router = t.router({
-  env: t.procedure.query(() => envMod.resolveEnv()),
+  env: t.procedure.query(() => envMod.resolveMachineEnv()),
 
   nodeFacts: t.procedure.query(() => nodeFactsMod.collectNodeFacts()),
 

@@ -1,8 +1,9 @@
-// Part of #522: promote-fastest-vision-model runbook arguments and output
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 
 import { existsSync } from "../../../src/safe-fs.js";
+// Part of #522: promote-fastest-vision-model runbook arguments and output
+import { MACHINE_PROFILES } from "../../../src/types.js";
 import { doc, enclosingBody, flat, readOrEmpty, REPO, sectionBody } from "./helpers.js";
 
 const S = flat(sectionBody(/^### Running the promote-fastest-vision-model runbook$/) ?? "");
@@ -98,17 +99,15 @@ describe("#522 promote-fastest-vision-model runbook arguments and output", () =>
   });
 
   test("(4) params and profiles", () => {
-    expect(VISION).toContain(
-      'const BUILTIN_PROFILES = ["mac-mini-16g", "balanced", "macbook-pro-48g", "large-128g"] as const;',
-    );
+    for (const profile of MACHINE_PROFILES) expect(VISION).toContain(JSON.stringify(profile));
     expect(VISION).toContain("profile: ProfileSchema.optional()");
     expect(VISION).not.toContain(".strict(");
 
     expectDocNeedles([
-      "`mac-mini-16g`, `balanced`, `macbook-pro-48g` and `large-128g`",
+      "`mac-mini-16g`, `balanced`, `macbook-pro-48g`, `large-128g`, `small-16g`, `standard-48g`, `large-64g` and `large-96g`",
       '`--params \'{"profile":"<profile>"}\'`',
       "unknown keys in `--params` are dropped",
-      "misspelled `profile` key fans out to all four profiles",
+      "misspelled `profile` key fans out to all eight profiles",
     ]);
   });
 
