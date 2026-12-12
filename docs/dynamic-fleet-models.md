@@ -57,8 +57,8 @@ Open items:
   the switch's own `applyManifest` calls run in a switch scope and are walked
   only by the switch.
   Still pending: reconciliation outside a switch.
-- Real GLM-5.3-Flash z13 measurements are not yet committed (see the
-  eval record at the bottom).
+- The GLM-5.3-Flash Z13 eval record below covers the matched correctness-review
+  trial for G-H1-T03. The remaining arms have no results in that trial.
 
 ## Catalog fields
 
@@ -4185,12 +4185,12 @@ Covered by `packages/cli/test/catalog-promote-qualification.test.ts`,
 
 One row per GLM template arm; one column per promotion metric.
 
-| arm                        | template                      | `firstAttemptSuccess` | `repairSuccess` | `toolCallCorrectness` | `structuredOutputValidity` | `regression`  | `improvement` | `memoryStability` | `runtimeReliability` |
-| -------------------------- | ----------------------------- | --------------------- | --------------- | --------------------- | -------------------------- | ------------- | ------------- | ----------------- | -------------------- |
-| `G2c8-incoai-dc77ff1c99ee` | `gufo-glm53-exp`              | `unavailable`         | `unavailable`   | `unavailable`         | `unavailable`              | `unavailable` | `unavailable` | `unavailable`     | `unavailable`        |
-| `G-V1-e742170e08db`        | `llamacpp-glm53-vulkan-halo`  | `unavailable`         | `unavailable`   | `unavailable`         | `unavailable`              | `unavailable` | `unavailable` | `unavailable`     | `unavailable`        |
-| `G-H1-cf34d311332e`        | `llamacpp-glm53-hip-b12206`   | `unavailable`         | `unavailable`   | `unavailable`         | `unavailable`              | `unavailable` | `unavailable` | `unavailable`     | `unavailable`        |
-| `G-H1-T03`                 | `llamacpp-glm53-g-h1-t03-z13` | `unavailable`         | `unavailable`   | `unavailable`         | `unavailable`              | `unavailable` | `unavailable` | `unavailable`     | `unavailable`        |
+| arm                        | template                      | `firstAttemptSuccess` | `repairSuccess` | `toolCallCorrectness` | `structuredOutputValidity`   | `regression`  | `improvement` | `memoryStability` | `runtimeReliability` |
+| -------------------------- | ----------------------------- | --------------------- | --------------- | --------------------- | ---------------------------- | ------------- | ------------- | ----------------- | -------------------- |
+| `G2c8-incoai-dc77ff1c99ee` | `gufo-glm53-exp`              | `unavailable`         | `unavailable`   | `unavailable`         | `unavailable`                | `unavailable` | `unavailable` | `unavailable`     | `unavailable`        |
+| `G-V1-e742170e08db`        | `llamacpp-glm53-vulkan-halo`  | `unavailable`         | `unavailable`   | `unavailable`         | `unavailable`                | `unavailable` | `unavailable` | `unavailable`     | `unavailable`        |
+| `G-H1-cf34d311332e`        | `llamacpp-glm53-hip-b12206`   | `unavailable`         | `unavailable`   | `unavailable`         | `unavailable`                | `unavailable` | `unavailable` | `unavailable`     | `unavailable`        |
+| `G-H1-T03`                 | `llamacpp-glm53-g-h1-t03-z13` | `unavailable`         | `unavailable`   | `unavailable`         | 10/10 screening, 3/4 archive | `unavailable` | `unavailable` | `unavailable`     | `unavailable`        |
 
 Notes:
 
@@ -4198,11 +4198,44 @@ Notes:
   catalog `glm53-flash-aj-iq2xxs` row backs the Gufo arm.
 - Catalog row `glm53-flash-ud-iq2xxs` backs `llamacpp-glm53-hip-b12206` and
   `llamacpp-glm53-g-h1-t03-z13` by rel.
-- No z13 measurement is committed in this repo, mirroring the
-  `MetricValue` `{ value: null, status: "unavailable", reason }`
-  convention in `packages/eval/src/matrix/types.ts`. Template headers
-  carry self-reported figures; they are not committed evidence and are
-  not repeated here.
+- The other three templates were outside the November 22 review trial. Their
+  cells remain unavailable. Code review did not exercise model tool calls,
+  repairs, or downstream code changes.
+
+### Matched correctness review on November 22, 2026
+
+On the same Z13, G-H1-T03 (llama.cpp HIP b12206, four UD-IQ2_XXS shards,
+built-in MTP, one slot) ran first. After restoration, Qwen3.8-Flash-Next
+(Gufo v0.26.0, UD-Q4_K_XL, three slots) ran the same cases. Calls were
+serial and warm. The two arms used identical packets and request bodies
+apart from the model alias, with low reasoning effort, temperature 0,
+a 2,048-token output limit and a 95-second deadline. The GLM binary digest
+was verified at launch. The Qwen window retained its binary digest and
+used the previously recorded shard identities. [Trial results and provenance](../bench-results/z13-glm53-matched-review-2026-11-22.json)
+
+| Measure                                  | G-H1-T03 | Qwen baseline |
+| ---------------------------------------- | -------: | ------------: |
+| Valid review output, screening           |    10/10 |         10/10 |
+| Independently verified screening defects |      8/8 |           8/8 |
+| Severity agreement on verified defects   |      2/8 |           2/8 |
+| Screening p95                            |  20.82 s |       16.16 s |
+| Valid review output, archived changes    |      3/4 |           1/4 |
+| Defective archived changes diagnosed     |      0/2 |           0/2 |
+| Serial time for four archived changes    | 161.05 s |      136.65 s |
+
+The screening cases were part of harness development. Both arms returned
+zero false findings on the two clean screening changes. On the harder
+archive, GLM timed out on one defective change and produced an incorrect
+finding on the other. Neither arm identified any of the four verified
+defect mechanisms. The trial did not qualify GLM for the correctness-review
+role. The table reports structured-output validity separately for each cohort.
+
+GLM reached its expected alias in 42 seconds. Across 107 samples, GTT
+peaked at 100.58 GiB, available memory reached a minimum of 19.56 GiB and
+free swap reached a minimum of 7.90 GiB. The operator restored the previous
+Gufo workload and verified its original digest, alias and a working
+completion. These observations describe one maintenance window. The
+promotion table keeps its stability and reliability grades unavailable.
 
 ### Capturing evidence for an arm
 
