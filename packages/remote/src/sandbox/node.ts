@@ -6,13 +6,17 @@ import type { AdmissionPriority, ControlPlane, NodeServiceDependencies } from "@
 import { resolveEnv } from "@llamactl/core/env";
 import { randomUUID } from "node:crypto";
 
+import type { SandboxGuardHandle } from "./decode-guard.js";
 import type { HelperEntryRuntime } from "./helper-entry.js";
 import type { HostFacts } from "./host-facts.js";
 import type { RunningSandboxService, SandboxServiceOptions } from "./service.js";
 
 import { createBridgeCredential } from "./bridge-credential.js";
 import { sandboxClasses, sandboxFlavours } from "./catalogue.js";
+import { createDecodeGuard, GUARD_SLICE } from "./decode-guard.js";
 import { readExecTokenKey } from "./exec-token-key.js";
+import { createGuardLeases } from "./guard-leases.js";
+import { createDecodeProbe, createPassiveObserver, createSliceThrottle } from "./guard-signals.js";
 import { resolveHelperEntry } from "./helper-entry.js";
 import { createMeasuredHostFacts, unmeasuredHostFacts } from "./host-facts.js";
 import { liveLeaseIds } from "./inventory.js";
@@ -23,6 +27,7 @@ interface SandboxServiceInput extends SandboxServiceOptions {
   backends?: readonly IsolationBackend[];
   listContainerNames?: () => readonly string[] | Promise<readonly string[]>;
   hostFacts?: HostFacts;
+  guard?: SandboxGuardHandle;
   epochSeconds?: () => number;
   sweepIntervalMs?: number;
 }
@@ -155,12 +160,32 @@ export function createMeasuredSandboxService(
   input: SandboxServiceInput,
 ): Promise<RunningSandboxService> {
   const { cellRoot, workspaceRoot, dependencyRoot, dependencyCacheRoot } = input.settings;
+  const guard =
+    input.guard === undefined && input.hostFacts === undefined
+      ? createDecodeGuard({
+          thresholds: input.settings.guard,
+          cpuQuotaPct: input.settings.pool.cpuQuotaPct,
+          throttleEnabled:
+            input.settings.cgroupParent === GUARD_SLICE && input.settings.pool.cpuQuotaPct > 0,
+          observe: createPassiveObserver(),
+          probe: createDecodeProbe({
+            url: input.settings.guard.probe.url,
+            tokens: input.settings.guard.probe.tokens,
+          }),
+          setQuota: createSliceThrottle(),
+          nowMs: Date.now,
+        })
+      : undefined;
   return createSandboxService({
     ...input,
+    ...(guard === undefined ? {} : { guard }),
     hostFacts:
       input.hostFacts ??
       createMeasuredHostFacts({
         platform: process.platform,
+        ...(guard === undefined
+          ? {}
+          : { guardBand: () => guard.band(), guardProbes: () => guard.probes() }),
         diskPaths: [
           ...new Set([
             "/",
@@ -224,6 +249,32 @@ export async function createSandboxService(
         return { host, port, user, hostKeyFingerprint };
       },
     });
+    input.guard?.start({
+      wake: () => {
+        service.control.wake();
+      },
+      leases: createGuardLeases(service.control, bridge.clientBearer, clientIds),
+    });
+    const closeSweep = startSandboxSweep(
+      service.control,
+      input.sweepIntervalMs ?? 15000,
+      async () => {
+        try {
+          await service.close();
+        } finally {
+          databases.delete(databasePath);
+        }
+      },
+    );
+    let closing: Promise<void> | undefined;
+    async function close(): Promise<void> {
+      try {
+        await input.guard?.stop();
+      } catch (error) {
+        console.warn("[sandbox] guard stop failed:", error);
+      }
+      await closeSweep();
+    }
     return {
       service: {
         control: service.control,
@@ -231,13 +282,7 @@ export async function createSandboxService(
         operatorBearer: bridge.operatorBearer,
         clientIds,
       },
-      close: startSandboxSweep(service.control, input.sweepIntervalMs ?? 15000, async () => {
-        try {
-          await service.close();
-        } finally {
-          databases.delete(databasePath);
-        }
-      }),
+      close: () => (closing ??= close()),
     };
   } catch (error) {
     databases.delete(databasePath);
