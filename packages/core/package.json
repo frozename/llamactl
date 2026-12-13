@@ -49,6 +49,8 @@
     "./resources/derive-hf-config": "./src/resources/derive-hf-config.ts",
     "./resources/managed-capacity": "./src/resources/managed-capacity.ts",
     "./resources/memory": "./src/resources/memory.ts",
+    "./routing/managed-provider": "./src/routing/managed-provider.ts",
+    "./routing/credit-forecast": "./src/routing/credit-forecast.ts",
     "./routing/logical-models": "./src/routing/logical-models.ts",
     "./schemas": "./src/schemas.ts",
     "./telemetry/completion-telemetry": "./src/telemetry/completion-telemetry.ts",

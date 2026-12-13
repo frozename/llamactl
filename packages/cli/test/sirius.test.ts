@@ -38,6 +38,7 @@ let captured = "";
 const originalWrite = process.stdout.write.bind(process.stdout);
 
 beforeEach(() => {
+  delete process.env["LLAMACTL_PROVIDERS_FILE"];
   tmp = mkdtempSync(join(tmpdir(), "llamactl-sirius-"));
   captured = "";
   process.stdout.write = makeWriteStub((chunk) => {
@@ -184,4 +185,223 @@ describe("llamactl sirius export", () => {
     const parsed = JSON.parse(captured) as { name: string }[];
     expect(parsed.map((p) => p.name)).toEqual(["gpu1"]);
   });
+});
+
+test("managed resource lifecycle is disabled by default and redacted through local dispatch", async () => {
+  process.env["LLAMACTL_CONFIG"] = join(tmp, "config");
+  process.env["LLAMACTL_SIRIUS_PROVIDERS"] = join(tmp, "providers.yaml");
+  const add = ["providers", "add", "openai", "review", "review-a", "gpt-6-luna=fast"];
+  expect(await runSirius(add)).toBe(0);
+  expect(captured).toContain("DISABLED");
+  expect(captured).not.toContain("apiKeyRef");
+  captured = "";
+  expect(await runSirius(["providers", "list"])).toBe(0);
+  expect(captured).toContain("fast");
+  expect(captured).not.toContain("SIRIUS_INCLUDED_O");
+  captured = "";
+  expect(await runSirius(["providers", "disable", "review"])).toBe(0);
+  expect(captured).toContain("DISABLED");
+  captured = "";
+  expect(await runSirius(["list-providers"])).toBe(0);
+  expect(parseJsonArray(captured)).toEqual([]);
+});
+
+test("legacy CLI add and remove preserve managed state and reject attempted mode overrides", async () => {
+  process.env["LLAMACTL_CONFIG"] = join(tmp, "config");
+  process.env["LLAMACTL_SIRIUS_PROVIDERS"] = join(tmp, "providers.yaml");
+  const add = ["providers", "add", "anthropic", "review", "review-b", "claude-haiku-5-5=swift"];
+  expect(await runSirius([...add, "--mode", "STRICT_INCLUDED_ONLY"])).toBe(1);
+  expect(await runSirius(add)).toBe(0);
+  captured = "";
+  expect(await runSirius(["providers", "list"])).toBe(0);
+  const before = captured;
+  expect(before).toContain("DISABLED");
+  expect(await runSirius(["add-provider", "openai", "--api-key-ref", "$LEGACY"])).toBe(0);
+  expect(await runSirius(["remove-provider", "openai"])).toBe(0);
+  captured = "";
+  expect(await runSirius(["providers", "list"])).toBe(0);
+  expect(captured).toBe(before);
+});
+
+test("credit forecast is gated on a matching fresh status, hides financial data in capacity and never follows redirects", async () => {
+  process.env["LLAMACTL_CONFIG"] = join(tmp, "config");
+  const file = join(tmp, "providers.yaml");
+  process.env["LLAMACTL_SIRIUS_PROVIDERS"] = file;
+  const provider = {
+    schemaVersion: 1,
+    name: "review",
+    kind: "openai",
+    apiKeyRef: "$SIRIUS_INCLUDED_O",
+    poolId: "pool-a",
+    generation: 2,
+    mode: "STRICT_INCLUDED_ONLY",
+    models: [
+      {
+        upstreamModelId: "gpt-6-luna",
+        publicModelIds: ["fast"],
+        protocol: "responses",
+        priceVersion: "gpt-6-luna-global-standard-20261212",
+      },
+    ],
+  };
+  writeFileSync(file, stringifyYaml({ providers: [], managedProviders: [provider] }));
+  const pool = {
+    poolId: "pool-a",
+    kind: "openai",
+    modelIds: ["fast"],
+    availableModelIds: ["fast"],
+    generation: 2,
+    available: true,
+    expiresAt: Date.now() + 864000000,
+    evidenceUntil: Date.now() + 150000,
+    grantNanos: "100",
+    spentNanos: "10",
+    externalNanos: "5",
+    heldNanos: "0",
+    marginNanos: "10",
+    usableNanos: "75",
+  };
+  let redirect = false;
+  let received = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      received++;
+      if (redirect) return Response.redirect(new URL("/elsewhere", req.url).href);
+      if (
+        req.headers.get("authorization") !== "Bearer fixture" ||
+        req.method !== "GET" ||
+        new URL(req.url).pathname !== "/included/v1/status"
+      )
+        return new Response(null, { status: 401 });
+      return Response.json({ schemaVersion: 1, pools: [pool] });
+    },
+  });
+  try {
+    process.env["SIRIUS_INCLUDED_STATUS_TOKEN"] = "fixture";
+    process.env["SIRIUS_INCLUDED_STATUS_URL"] = new URL("/included/v1/status", server.url).href;
+    expect(await runSirius(["credits", "status"])).toBe(0);
+    expect(captured).toContain("heldNanos");
+    expect(captured).not.toContain("fixture");
+    captured = "";
+    expect(await runSirius(["capacity"])).toBe(0);
+    expect(captured).toContain("fast");
+    expect(captured).toContain('"available": true');
+    expect(parseJsonArray(captured).map(requireRecord)[0]?.["validUntil"]).toBe(
+      pool.evidenceUntil - 120000,
+    );
+    expect(captured).not.toContain("Nanos");
+    expect(captured).not.toContain("pool-a");
+    captured = "";
+    expect(await runSirius(["credits", "forecast"])).toBe(0);
+    expect(captured).toContain('"backgroundNanos": "0"');
+    for (const override of [
+      { evidenceUntil: 0 },
+      { availableModelIds: [] },
+      { expiresAt: 0 },
+      { generation: 3 },
+      { modelIds: ["other"] },
+      { usableNanos: "76" },
+      { heldNanos: "1", usableNanos: "74" },
+      { evidenceUntil: Date.now() + 120000 },
+      { expiresAt: Date.now() + 3600000 },
+      { available: false },
+    ]) {
+      const original = { ...pool };
+      Object.assign(pool, override);
+      captured = "";
+      expect(await runSirius(["capacity"])).toBe(0);
+      expect(captured).toContain('"available": false');
+      Object.assign(pool, original);
+    }
+    writeFileSync(
+      file,
+      stringifyYaml({ providers: [], managedProviders: [{ ...provider, mode: "DISABLED" }] }),
+    );
+    captured = "";
+    expect(await runSirius(["capacity"])).toBe(0);
+    expect(captured).toContain('"available": false');
+    const before = received;
+    redirect = true;
+    captured = "";
+    expect(await runSirius(["credits", "status"])).toBe(1);
+    process.env["SIRIUS_INCLUDED_STATUS_URL"] = new URL("/included/v1/capacity", server.url).href;
+    expect(await runSirius(["credits", "status"])).toBe(1);
+    process.env["SIRIUS_INCLUDED_STATUS_URL"] = new URL("/included/v1/status", server.url).href;
+    delete process.env["SIRIUS_INCLUDED_STATUS_TOKEN"];
+    process.env["SIRIUS_INCLUDED_O"] = "fixture";
+    expect(await runSirius(["credits", "status"])).toBe(1);
+    expect(received).toBe(before + 1);
+    expect(captured).toBe("");
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("credits audit reads only fresh supervision, without turning estimates into authority", async () => {
+  process.env["LLAMACTL_CONFIG"] = join(tmp, "config");
+  const file = join(tmp, "supervision.json");
+  process.env["LLAMACTL_SIRIUS_SUPERVISION"] = file;
+  const at = Date.now() - 1000;
+  const report = {
+    poolId: "pool-a",
+    revision: 2,
+    generation: 4,
+    state: "suspended",
+    spentNanos: "645100",
+    openAttempts: 0,
+    heldNanos: "0",
+    usableNanos: "0",
+    expectedRemainingNanos: "51999354900",
+    reportedPaidNanos: null,
+    reportedAt: null,
+    reconciled: false,
+    evidenceUntil: at - 1,
+    expiresAt: at + 999999,
+    alerts: ["unreconciled"],
+  };
+  const snapshot = { at, validUntil: at + 180000, local: true, cloud: true, reports: [report] };
+  const run = async (data: unknown): Promise<number> => {
+    captured = "";
+    writeFileSync(file, JSON.stringify(data), { mode: 0o600 });
+    return await runSirius(["credits", "audit"]);
+  };
+  expect(await run(snapshot)).toBe(0);
+  expect(captured).toContain('"reportedPaidNanos": null');
+  expect(captured).toContain('"evidenceExpired": true');
+  expect(captured).toContain('"expectedRemainingNanos": "51999354900"');
+  expect(captured).toContain('"advisoryOnly": true');
+  for (const bad of [
+    { ...snapshot, validUntil: at + 1 },
+    { ...snapshot, at: at + 90000 },
+    { ...snapshot, reports: [report, report] },
+    { ...snapshot, reports: [{ ...report, secret: "sensitive" }] },
+  ]) {
+    expect(await run(bad)).toBe(1);
+    expect(captured).toBe("");
+  }
+});
+
+test("credits costs projects read-only cost observations without granting authority", async () => {
+  process.env["LLAMACTL_CONFIG"] = join(tmp, "config");
+  const file = join(tmp, "costs.json");
+  process.env["LLAMACTL_SIRIUS_SUPERVISION"] = join(tmp, "supervision.json");
+  const run = async (data: unknown): Promise<number> => {
+    captured = "";
+    writeFileSync(file, JSON.stringify(data), { mode: 0o600 });
+    return await runSirius(["credits", "costs"]);
+  };
+  const at = Date.now() - 1000;
+  const snapshot = {
+    at,
+    advisoryOnly: true,
+    reports: [{ kind: "openai", poolId: "a", state: "credential_unavailable" }],
+  };
+  expect(await run(snapshot)).toBe(0);
+  expect(JSON.parse(captured)).toEqual(snapshot);
+  expect(await run({ ...snapshot, at: at - 3600000 })).toBe(1);
+  expect(await run({ ...snapshot, advisoryOnly: false })).toBe(1);
+  expect(await run({ ...snapshot, secret: "untrusted" })).toBe(1);
+  expect(captured).toBe("");
 });

@@ -1,0 +1,44 @@
+apiVersion: llamactl/v1
+kind: SiriusProviderList
+providers: []
+managedProviders:
+  - schemaVersion: 1
+    name: included-openai
+    kind: openai
+    apiKeyRef: $SIRIUS_INCLUDED_O
+    poolId: review-a
+    generation: 1
+    mode: DISABLED
+    models:
+      - upstreamModelId: gpt-6-luna
+        publicModelIds: [openai-fast]
+        protocol: responses
+        priceVersion: gpt-6-luna-global-standard-20261212
+      - upstreamModelId: gpt-6.1-terra
+        publicModelIds: [openai-standard]
+        protocol: responses
+        priceVersion: gpt-6.1-terra-global-standard-20261212
+      - upstreamModelId: gpt-6.2-sol
+        publicModelIds: [openai-review]
+        protocol: responses
+        priceVersion: gpt-6.2-sol-global-standard-20261212
+  - schemaVersion: 1
+    name: included-anthropic
+    kind: anthropic
+    apiKeyRef: $SIRIUS_INCLUDED_A
+    poolId: review-b
+    generation: 1
+    mode: DISABLED
+    models:
+      - upstreamModelId: claude-sonnet-5-5
+        publicModelIds: [anthropic-review]
+        protocol: messages
+        priceVersion: claude-sonnet-5-5-global-standard-20261212
+      - upstreamModelId: claude-opus-5-5
+        publicModelIds: [anthropic-frontier]
+        protocol: messages
+        priceVersion: claude-opus-5-5-global-standard-20261212
+      - upstreamModelId: claude-haiku-5-5
+        publicModelIds: [anthropic-fast]
+        protocol: messages
+        priceVersion: claude-haiku-5-5-global-standard-20261212

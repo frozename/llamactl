@@ -800,6 +800,9 @@ describe("I1: clean install", () => {
     BASELINE_ENV.add("LLAMACTL_PENUMBRA_TOKEN_FILE");
     // Opt-in capture store shared by the inference ingress and authenticated reader.
     BASELINE_ENV.add("LLAMACTL_REQUEST_CAPTURE_FILE");
+    // #1652 adds optional agent relay and operator reporting paths outside worker RPC.
+    BASELINE_ENV.add("LLAMACTL_INCLUDED_RELAY_FILE");
+    BASELINE_ENV.add("LLAMACTL_SIRIUS_SUPERVISION");
     // #806 phase 4: shell locals of the KillMode=mixed cgroup guard rendered into the
     // install script (renderSystemdKillModeGuard), not environment reads or the worker RPC.
     for (const name of "CG CGROUP_ROOT COUNT LOAD MAIN OTHERS PID PROCS SHOW UNIT".split(" ")) {
