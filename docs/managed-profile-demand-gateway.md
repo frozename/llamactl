@@ -210,6 +210,30 @@ workload timing estimates, and a shared owner-side reservation that all ingress
 paths honor. The gateway's trace and the replay grant no routing or admission
 authority.
 
+### Paired replay with continuous resident arrivals
+
+Both passes record the same cutoff rule when a comparable cold head
+switches. Only the proposed pass uses reservations to choose work. An
+absent cutoff on an unverified, pinned or unknown head is unmeasured.
+
+Run `bun test packages/core/test/residency-parked-queue-shadow.test.ts`
+and see the case “resident arrivals on other gateways”. Ten resident
+requests arrive one millisecond apart on two gateways while a third
+gateway waits to switch. The owner is occupied until 3 ms. The cold
+head is ready to retry at 10 ms, with a 17 ms first-response deadline,
+5 ms to load and 2 ms to prefill. Times below are simulated milliseconds.
+The p95 columns use nearest rank over dispatches only.
+
+| Policy         | Accepted / offered | Overload | Switches | Cold switch / cutoff | First response misses | Queue p95 | First token p95 | Completion p95 |
+| -------------- | -----------------: | -------: | -------: | -------------------: | --------------------: | --------: | --------------: | -------------: |
+| Baseline       |              11/11 |        0 |        2 |              11 / 10 |                     1 |        43 |              45 |             47 |
+| Resident first |               2/11 |        9 |        1 |              10 / 10 |                     0 |        10 |              17 |             19 |
+
+The proposed rule meets the cold deadline by refusing nine requests
+immediately. Its smaller latency sample excludes those refusals. Retain
+the baseline for this workload. The fixture measures queue behavior
+only and cannot establish accepted coding tasks per hour.
+
 ### Capture private gateway observations
 
 For an opt-in bounded collector, pass

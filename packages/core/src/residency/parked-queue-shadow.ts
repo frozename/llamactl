@@ -366,11 +366,11 @@ class OwnerReplay {
     const heads = this.heads();
     const baseline = heads.find((entry) => eligibleAt(entry) <= this.now);
     if (baseline === undefined) return undefined;
-    if (!this.proposed) return { entry: baseline };
     const window = this.reorderingWindow(heads);
     if (!window.includes(baseline)) return { entry: baseline };
     const resident = this.residentProfile();
     const reservations = this.reservations(window);
+    if (!this.proposed) return { entry: baseline, reservations };
     const protectedSwitch = reservations[0];
     if (resident === undefined || protectedSwitch === undefined) return { entry: baseline };
     const warm = window.find(
@@ -436,7 +436,9 @@ class OwnerReplay {
       queueWaitMs: this.now - request.parkedAtMs,
     };
     if (switching) this.recordSwitch(dispatch, entry, reservations);
-    else for (const { entry: waiting } of reservations) waiting.overtakes++;
+    else if (this.proposed) {
+      for (const { entry: waiting } of reservations) waiting.overtakes++;
+    }
     this.result.dispatches.push(dispatch);
     this.waiting.splice(this.waiting.indexOf(entry), 1);
     if (switching) this.residency = undefined;
