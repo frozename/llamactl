@@ -166,6 +166,15 @@ workload class requires paired accepted-task throughput and client outcomes
 through the trusted adapter, including the measured switch and first-response
 timings. Shadow receipt verification alone provides no independence authority.
 
+The paired fixture in `packages/remote/test/residency/owner-admission.test.ts`
+holds an HTTP stream and an accepted Worker RPC attempt while a second
+gateway submits four more attempts interleaved with four direct HTTP calls.
+With admission unchanged, all eight later requests finish. Under the cutoff,
+all four RPC attempts receive `overloaded` and all four HTTP calls receive 429. Both original requests finish in each run before the owner reaches the
+switch callback. That callback records eligibility only. The separate
+`serving-cold-owner.test.ts` fixture verifies the durable selection change.
+Neither fixture loads weights or qualifies throughput on hardware.
+
 ## Parked queue shadow replay
 
 `observeParking` is an optional synchronous callback on the programmatic

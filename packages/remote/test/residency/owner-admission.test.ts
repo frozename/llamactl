@@ -65,7 +65,7 @@ test("agent config preserves execution admission and rejects a port with competi
 type Deferred = ReturnType<typeof Promise.withResolvers<undefined>>;
 type FixtureEngine = { server: ReturnType<typeof Bun.serve>; entered: Deferred; bodyEnd: Deferred };
 
-function engine(calls: string[], lane: string): FixtureEngine {
+function engine(calls: string[], lane: string, holdModel?: string): FixtureEngine {
   const entered = Promise.withResolvers<undefined>();
   const bodyEnd = Promise.withResolvers<undefined>();
   const server = Bun.serve({
@@ -89,7 +89,7 @@ function engine(calls: string[], lane: string): FixtureEngine {
               })}\n\n`,
             ),
           );
-          await bodyEnd.promise;
+          if (holdModel === undefined || model === holdModel) await bodyEnd.promise;
           controller.enqueue(encoder.encode("data: [DONE]\n\n"));
           controller.close();
         },
@@ -929,13 +929,52 @@ test("an agent refuses a private selector without configured execution admission
   }
 });
 
-test("the same cutoff limits warm HTTP and Worker RPC before either can keep the owner busy", async () => {
+for (const policy of ["baseline", "cutoff"] as const) {
+  test(`paired ${policy} arrivals through warm HTTP and Worker RPC keep accepted work until settlement`, () =>
+    exerciseOwnerIngress(policy));
+}
+
+const gatewayB = { ...RPC_CLAIMS, serviceId: "gateway-b" };
+
+async function laterArrivals(port: number, policy: "baseline" | "cutoff"): Promise<string[]> {
+  const accepted: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    const id = `later-rpc-${String(i)}`;
+    const result = submitWorkerChat(id, gatewayB);
+    if (policy === "baseline") {
+      expect(result.outcome).toBe("accepted");
+      accepted.push(id);
+    } else {
+      expect(result).toMatchObject({ outcome: "rejected", rejection: { code: "overloaded" } });
+    }
+    const later = await chat(port, "later-http");
+    expect(later.status).toBe(policy === "baseline" ? 200 : 429);
+    const body = await later.text();
+    if (policy === "baseline") expect(body).toContain("[DONE]");
+  }
+  return accepted;
+}
+
+async function settleLaterArrivals(accepted: string[], signal: AbortSignal): Promise<void> {
+  for (const attemptId of accepted) {
+    let completed = false;
+    for await (const frame of currentWorkerRpcHost().stream(gatewayB, { attemptId }, signal)) {
+      if (frame.frame === "event" && frame.event.type === "terminal") {
+        expect(frame.event.terminal.outcome).toBe("completed");
+        completed = true;
+      }
+    }
+    expect(completed).toBe(true);
+  }
+}
+
+async function exerciseOwnerIngress(policy: "baseline" | "cutoff"): Promise<void> {
   const temp = makeTempRuntime();
   const env = envForTemp(temp);
   const saved = Object.keys(env).map((key) => [key, process.env[key]] as const);
   Object.assign(process.env, env);
   const calls: string[] = [];
-  const fg = engine(calls, "fg");
+  const fg = engine(calls, "fg", "old-http");
   const cutoff = new OwnerProfileCutoff({
     maxSwitchWaitMs: 2000,
     verifyExclusiveIngress: (): boolean => true,
@@ -956,7 +995,10 @@ test("the same cutoff limits warm HTTP and Worker RPC before either can keep the
       return granted;
     },
   });
-  const owner = createOwnerAdmission([group(fg.server.port!, 18210)], { profileCutoff: cutoff });
+  const owner = createOwnerAdmission(
+    [group(fg.server.port!, 18210)],
+    policy === "baseline" ? {} : { profileCutoff: cutoff },
+  );
   const uninstall = installLocalEngineForwarder(owner.forward);
   const host = createWorkerRpcHost({
     workerId: "worker",
@@ -1022,22 +1064,21 @@ test("the same cutoff limits warm HTTP and Worker RPC before either can keep the
     first = await chat(fg.server.port!, "old-http");
     expect(first.status).toBe(200);
     const beforeLaterIngress = httpLeaseAcquisitions;
-    const gatewayB = { ...RPC_CLAIMS, serviceId: "gateway-b" };
-    for (let i = 0; i < 4; i++) {
-      expect(submitWorkerChat(`later-rpc-${String(i)}`, gatewayB)).toMatchObject({
-        outcome: "rejected",
-        rejection: { code: "overloaded" },
-      });
-      expect((await chat(fg.server.port!, "later-http")).status).toBe(429);
-    }
-    expect(httpLeaseAcquisitions).toBe(beforeLaterIngress);
+    const accepted = await laterArrivals(fg.server.port!, policy);
+    if (policy === "baseline") expect(httpLeaseAcquisitions).toBeGreaterThan(beforeLaterIngress);
+    else expect(httpLeaseAcquisitions).toBe(beforeLaterIngress);
+    expect(switches).toBe(0);
+    await settleLaterArrivals(accepted, shutdown.signal);
     expect(switches).toBe(0);
     old = host
       .stream(RPC_CLAIMS, { attemptId: "old-rpc" }, shutdown.signal)
       [Symbol.asyncIterator]();
     expect((await old.next()).value).toMatchObject({ frame: "event", event: { type: "accepted" } });
     expect((await old.next()).value).toMatchObject({ frame: "event", event: { type: "content" } });
-    expect(calls).toEqual(["fg:old-http", "fg:later-http"]);
+    expect(calls[0]).toBe("fg:old-http");
+    expect(calls.slice(1)).toEqual(
+      Array<string>(policy === "baseline" ? 9 : 1).fill("fg:later-http"),
+    );
     fg.bodyEnd.resolve(undefined);
     await first.text();
     expect((await old.next()).value).toMatchObject({
@@ -1064,4 +1105,4 @@ test("the same cutoff limits warm HTTP and Worker RPC before either can keep the
     }
     temp.cleanup();
   }
-});
+}
