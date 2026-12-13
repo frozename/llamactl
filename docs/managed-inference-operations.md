@@ -28,6 +28,8 @@ llamactl --node local sirius credits forecast
 llamactl --node local sirius capacity
 ```
 
+For optional local reports, point `LLAMACTL_SIRIUS_SUPERVISION` on the management target at the absolute path of the private Sirius supervision snapshot. The `sirius credits audit` command reads this file. The `sirius credits costs` command reads the sibling `costs.json` and rejects future timestamps or reports older than 30 minutes. Both files must be regular files with no group or other permissions. Keep them outside the checkout. A cost match cannot establish grant balance or paid attribution and never increases the allowance.
+
 Status compares pool ID, generation, provider kind and public aliases with the desired file. A mismatch hides that pool's amounts. A disabled provider, expiry, stale evidence or inconsistent arithmetic makes the projection unavailable. Inspect both the match and availability flags. A successful command only means the read succeeded. All timestamps are Unix milliseconds. Monetary values are decimal strings in billionths of USD. The advisory capacity command omits pool IDs and financial values, expires within 60 seconds and grants no background permission. Consumers use only the scoped llamactl relay. Sirius rechecks every send.
 
 For a planning preview use a scenario with representative observations from up to seven days, the exact generation, an explicit completion guard, remaining upper priority demand, operational floor, other commitments, expected demand, eligible backlog and service limit. Illustrative values follow.
