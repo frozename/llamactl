@@ -3377,8 +3377,8 @@ force-unload <workload> --reason <text> --yes --node <name>`, after
    as `SessionInFlight` unless `--force` is given, and a forced release
    leaves its leases held, so the stop still refuses as
    `LeasesActive`; force-unload is the override then.
-4. Diff the template against the z13 state copy, as the
-   `gufo-glm53-exp` header and the GLM HIP `TODO(#557)` require.
+4. Diff the template against the z13 state copy. Recheck shard names,
+   digests and the pinned runtime before enabling a host.
 5. `llamactl apply -f templates/workloads/<file>`. The template is
    committed `enabled: false`, so this stores the manifest disabled
    and does not start the engine.
@@ -4180,6 +4180,63 @@ counterpart.
 Covered by `packages/cli/test/catalog-promote-qualification.test.ts`,
 `packages/mcp/test/catalog-promote-qualification-tool.test.ts` and
 `packages/remote/test/ops-chat-catalog-promote-qualification.test.ts`.
+
+## Z13 runtime arm benchmarks (November 8–10, 2026)
+
+The [round 1 results](../bench-results/z13-runtime-arms-2026-11.json)
+cover 30 runs, including failed starts and an aborted coding phase.
+Each row identifies the archived `df-round1/results/<arm>/summary.json`
+by SHA-256. Where coding ran, the row also identifies
+`raw/coding-summary.json`, the harness and the expected fixture.
+The sequential worker evaluation counts each task that passed both Bun
+tests and type checking in the sandbox. Verified tasks/h equals 3600
+times that count divided by the full coding phase wall time. Missing
+measurements are null. A measured zero means no task passed.
+
+Selected comparisons for #557 follow. Decode rates are median tokens/s
+for nominal 2K prompt / 512 answer and 32K prompt / 256 answer.
+D-O1.w3b and D-O2 lack server decode rates. Their 2K client samples
+had answer length mismatches and are excluded. Memory is minimum
+available system memory in GiB. Ready time starts at process spawn.
+Restarts show successes over attempts. A dash means no measurement.
+
+| Run           | Accepted | Tasks/h | Decode 2K / 32K | Free GiB | Ready s | Stability errors / requests | Restarts |
+| ------------- | -------: | ------: | --------------: | -------: | ------: | --------------------------: | -------: |
+| `G-V1`        |      0/3 |    0.00 |   29.01 / 27.13 |     7.90 |   47.30 |                        0/50 |      3/3 |
+| `G-H1`        |      3/9 |   12.26 |   22.02 / 17.84 |    22.40 |   39.17 |                        0/50 |      3/3 |
+| `G-V1.w2b`    |      3/9 |   13.33 |   30.52 / 28.94 |     7.40 |   44.10 |                        0/50 |      3/3 |
+| `G-H1.w2b`    |      3/9 |   13.59 |   23.90 / 19.31 |    21.00 |   39.08 |                        0/50 |      3/3 |
+| `G-H1-T03.w4` |      9/9 |   92.13 |   21.04 / 17.85 |    19.70 |   40.18 |                        0/10 |        — |
+| `D-O1`        |        — |       — |           — / — |     3.80 |       — |                           — |        — |
+| `D-O1.w3b`    |      0/9 |    0.00 |           — / — |     4.10 |  270.57 |                        0/50 |      3/3 |
+| `D-O2`        |      3/9 |  137.90 |           — / — |     4.60 |  222.62 |                        0/50 |      0/1 |
+| `D-O1-C00.w4` |      9/9 |  109.14 |   26.21 / 21.31 |     8.10 |   41.77 |                        0/50 |      3/3 |
+| `D-O2-T00.w4` |      9/9 |  132.70 |   26.33 / 25.29 |     9.20 |   42.29 |                        0/10 |        — |
+| `M-V1`        |      9/9 |  111.50 |   32.76 / 34.59 |    20.00 |   37.63 |                        0/50 |      3/3 |
+| `M-V2`        |      9/9 |  100.34 |   27.69 / 31.37 |    23.00 |   40.18 |                        0/50 |      3/3 |
+| `M-H1`        |      9/9 |  110.92 |   20.87 / 23.40 |    21.90 |   36.58 |                        0/50 |      3/3 |
+| `M-V1-T06.w4` |      9/9 |  113.92 |   31.42 / 36.41 |    18.60 |   38.69 |                        0/10 |        — |
+
+- GLM-5.3-Flash UD-IQ2_XXS loaded on stock HIP b12206 (G-H1).
+  Halo Vulkan with MTP (G-V1) aborted coding after three consecutive
+  errors. In W2b the primary `max` variant tied at 3/9 on both backends.
+  The tuned HIP run used `low4k`, changing the request budget.
+- DeepSeek V4.1 Flash 1017 ran on libosmos HIP with DSpark. The guard
+  stopped UD-IQ1_M (D-O1) during cold start at 3.8 GiB available. The
+  W3b retry passed zero tasks. UD-IQ1_S (D-O2) failed its restart.
+  In W4 both quants passed 9/9 with `plain4k`. D-O2-T00 finished faster
+  than D-O1-C00, with fewer stability requests and no restart sample.
+- MiMo V2.6 Flash BPW2.5 with DFlash passed 9/9 on halo Vulkan (M-V1),
+  stock Vulkan (M-V2) and HIP (M-H1). The small M-V1 lead over M-H1
+  does not establish a meaningful advantage. M-V1-T06 used variant `a`.
+
+Compare like request variants and harness revisions only. The primary
+column for W2b excludes secondary request variants. The archive marks
+W2b, W3b and W4 with `raw/oom-guard.disabled`. Each of the three tuned
+template runs (G-H1-T03, D-O2-T00 and M-V1-T06) had ten error-free
+stability requests and **no restart attempts**. These short screens
+leave production reliability and promotion unproven. Keep the templates
+disabled and use the separate promotion gates below.
 
 ## GLM-5.3-Flash z13 eval record
 
