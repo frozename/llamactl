@@ -37,7 +37,7 @@ export const GUARD_SYSTEMCTL_TIMEOUT_MS = 5000;
 // An idle host must be able to acquire its first lease.
 export const GUARD_INITIAL_BAND = "open";
 
-type GuardBand = HostReport["guard"]["state"];
+export type GuardBand = HostReport["guard"]["state"];
 export type GuardThresholds = Pick<
   Extract<SandboxSettings, { enabled: true }>["guard"],
   "windowS" | "openAtOrAbove" | "closedBelow" | "preemptAfterS"
@@ -54,6 +54,8 @@ export type DecodeGuard = SandboxGuardHandle & {
   band(): GuardBand;
   probes(): HostReport["guard"]["probes"];
   tick(): Promise<void>;
+  historyLoss(): number;
+  historyPending(): boolean;
 };
 
 export function nextBand(
@@ -70,8 +72,30 @@ export function nextBand(
 }
 
 type Sample = { at: number; source: string; decodeTps: number; baseline: boolean };
+export type GuardHistorySample = {
+  kind: "passive" | "probe";
+  source: string;
+  decodeTps: number;
+  measurementTimeMs: null;
+  intervalSlot: null;
+};
+export type GuardHistoryTick = {
+  observedAtMs: number;
+  samples: GuardHistorySample[];
+  preBand: GuardBand;
+  postBand: GuardBand;
+  configuredQuota: number;
+  desiredQuota: number | null;
+  lastAppliedQuota: number | null;
+  gap: boolean;
+  error: string | null;
+  lostBefore: number;
+};
+export type GuardHistoryRecorder = { record(tick: GuardHistoryTick): void | Promise<void> };
+
 type Dependencies = {
   thresholds: GuardThresholds;
+  history?: GuardHistoryRecorder;
   cpuQuotaPct: number;
   throttleEnabled: boolean;
   observe(): Promise<PassiveReading>;
@@ -146,6 +170,125 @@ function calculateRatio(
   return results.length ? Math.min(...results) : undefined;
 }
 
+function historyDelivery(recorder?: GuardHistoryRecorder): {
+  send(event: GuardHistoryTick): void;
+  loss(): number;
+  pending(): boolean;
+} {
+  let busy = false;
+  let loss = 0;
+  return {
+    loss: () => loss,
+    pending: () => busy,
+    send(event): void {
+      if (!recorder) return;
+      if (busy) {
+        loss++;
+        return;
+      }
+      busy = true;
+      event.lostBefore = loss;
+      loss = 0;
+      setTimeout(() => {
+        void Promise.resolve()
+          .then(() => recorder.record(event))
+          .catch(() => {
+            loss += event.lostBefore + 1;
+          })
+          .finally(() => {
+            busy = false;
+          });
+      }, 0);
+    },
+  };
+}
+
+function recordSample(
+  evidence: GuardHistoryTick | undefined,
+  kind: "passive" | "probe",
+  source: string,
+  decodeTps: number | undefined,
+): void {
+  if (!evidence) return;
+  if (
+    decodeTps === undefined ||
+    !Number.isFinite(decodeTps) ||
+    decodeTps <= 0 ||
+    source.length > 1024 ||
+    evidence.samples.length >= GUARD_MAX_SAMPLES
+  ) {
+    evidence.gap = true;
+    return;
+  }
+  evidence.samples.push({ kind, source, decodeTps, measurementTimeMs: null, intervalSlot: null });
+}
+
+function createCollector(
+  deps: Dependencies,
+  getPorts: () => GuardPorts | undefined,
+  add: (now: number, source: string, value: number) => void,
+): {
+  readLeases(evidence?: GuardHistoryTick): Promise<readonly GuardLease[] | undefined>;
+  collect(
+    now: number,
+    leases: readonly GuardLease[] | undefined,
+    evidence?: GuardHistoryTick,
+  ): Promise<void>;
+} {
+  let lastProbeAt = -Infinity;
+  async function readLeases(
+    evidence?: GuardHistoryTick,
+  ): Promise<readonly GuardLease[] | undefined> {
+    try {
+      return await getPorts()?.leases.active();
+    } catch {
+      if (evidence) {
+        evidence.gap = true;
+        evidence.error = "leases-failed";
+      }
+      return undefined;
+    }
+  }
+  async function collect(
+    now: number,
+    leases: readonly GuardLease[] | undefined,
+    evidence?: GuardHistoryTick,
+  ): Promise<void> {
+    const reading = await deps.observe();
+    for (const sample of reading.samples) {
+      add(now, sample.source, sample.decodeTps);
+      recordSample(evidence, "passive", sample.source, sample.decodeTps);
+    }
+    if (leases?.length && !reading.traffic && now - lastProbeAt >= GUARD_PROBE_INTERVAL_MS) {
+      lastProbeAt = now;
+      const value = await deps.probe();
+      recordSample(evidence, "probe", GUARD_PROBE_SOURCE, value);
+      if (value !== undefined) add(now, GUARD_PROBE_SOURCE, value);
+    }
+  }
+  return { readLeases, collect };
+}
+
+function newEvidence(
+  now: number,
+  band: GuardBand,
+  quota: number,
+  applied: number | undefined,
+): GuardHistoryTick {
+  return {
+    observedAtMs: now,
+    samples: [],
+    preBand: band,
+    postBand: band,
+    configuredQuota: quota,
+    desiredQuota: null,
+    lastAppliedQuota: applied ?? null,
+    gap: false,
+    error: null,
+    lostBefore: 0,
+  };
+}
+
 export function createDecodeGuard(deps: Dependencies): DecodeGuard {
   let band: GuardBand = GUARD_INITIAL_BAND;
   let ports: GuardPorts | undefined;
@@ -154,7 +297,7 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
   let stopping: Promise<void> | undefined;
   let closedSince: number | undefined;
   let appliedQuota: number | undefined;
-  let lastProbeAt = -Infinity;
+  const history = historyDelivery(deps.history);
   const state: { samples: Sample[]; probes: HostReport["guard"]["probes"] } = {
     samples: [],
     probes: [],
@@ -162,22 +305,7 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
   function add(now: number, source: string, decodeTps: number): void {
     addSample(state.samples, now, source, decodeTps, band === "open");
   }
-  async function readLeases(): Promise<readonly GuardLease[] | undefined> {
-    try {
-      return await ports?.leases.active();
-    } catch {
-      return undefined;
-    }
-  }
-  async function collect(now: number, leases: readonly GuardLease[] | undefined): Promise<void> {
-    const reading = await deps.observe();
-    for (const sample of reading.samples) add(now, sample.source, sample.decodeTps);
-    if (leases?.length && !reading.traffic && now - lastProbeAt >= GUARD_PROBE_INTERVAL_MS) {
-      lastProbeAt = now;
-      const value = await deps.probe();
-      if (value !== undefined) add(now, GUARD_PROBE_SOURCE, value);
-    }
-  }
+  const collector = createCollector(deps, () => ports, add);
   function decide(now: number, currentRatio: number | undefined): void {
     if (currentRatio === undefined) return;
     const next = nextBand(band, currentRatio, deps.thresholds);
@@ -210,18 +338,40 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
   }
   async function run(): Promise<void> {
     const now = deps.nowMs();
-    const leases = await readLeases();
-    await collect(now, leases);
-    const currentRatio = calculateRatio(state, band, now, deps.thresholds);
-    decide(now, currentRatio);
-    await reconcile();
-    if (
-      currentRatio !== undefined &&
-      band === "closed" &&
-      closedSince !== undefined &&
-      now - closedSince >= deps.thresholds.preemptAfterS * 1000
-    )
-      await preempt(leases ?? []);
+    const evidence = deps.history
+      ? newEvidence(now, band, deps.cpuQuotaPct, appliedQuota)
+      : undefined;
+    try {
+      const leases = await collector.readLeases(evidence);
+      await collector.collect(now, leases, evidence);
+      const currentRatio = calculateRatio(state, band, now, deps.thresholds);
+      decide(now, currentRatio);
+      await reconcile();
+      if (
+        currentRatio !== undefined &&
+        band === "closed" &&
+        closedSince !== undefined &&
+        now - closedSince >= deps.thresholds.preemptAfterS * 1000
+      )
+        await preempt(leases ?? []);
+    } catch (error) {
+      if (evidence) {
+        evidence.error = "tick-failed";
+        evidence.gap = true;
+      }
+      throw error;
+    } finally {
+      if (evidence) {
+        evidence.postBand = band;
+        evidence.desiredQuota =
+          band === "open"
+            ? deps.cpuQuotaPct
+            : Math.max(1, Math.floor(deps.cpuQuotaPct * GUARD_THROTTLE_FACTOR));
+        evidence.lastAppliedQuota = appliedQuota ?? null;
+        evidence.gap ||= evidence.samples.length === 0;
+        history.send(evidence);
+      }
+    }
   }
   function tick(): Promise<void> {
     return (inFlight ??= run().finally(() => {
@@ -232,6 +382,8 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
     band: () => band,
     probes: () => state.probes,
     tick,
+    historyLoss: () => history.loss(),
+    historyPending: () => history.pending(),
     start(value): void {
       if (cancel) return;
       ports = value;
