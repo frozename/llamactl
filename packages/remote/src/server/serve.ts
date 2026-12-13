@@ -146,6 +146,7 @@ import {
 } from "./auth.js";
 import { admitChatCompletions } from "./chat-admission.js";
 import { type ManagedColdOwnerFactory, prepareColdOwnerMount } from "./cold-owner-mount.js";
+import { relayIncluded } from "./included-relay.js";
 import { handleInstallScript, type InstallScriptHandlerOptions } from "./install-script.js";
 import { publishAgentMdns, type PublishedAgent } from "./mdns.js";
 import {
@@ -1294,6 +1295,11 @@ function createAgentFetchHandler(args: AgentFetchOptions): AgentFetchHandler {
       return handleSandboxRequest(req, url, endpoint, sandboxBearer, opts);
     const infra = handleInfraRoutes(req, url, server, opts, tunnelServer);
     if (infra) return infra;
+    if (url.pathname.startsWith("/included/")) {
+      if (!opts.tls && !isLoopbackAddress(clientAddress?.address))
+        return new Response(null, { status: 403 });
+      return relayIncluded(req, url);
+    }
     const api = handleAuthedApiRoutes(req, url, clientAddress, opts, gate, server);
     if (api) return api;
     if (!url.pathname.startsWith(endpoint)) {

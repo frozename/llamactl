@@ -48,6 +48,8 @@ import {
 } from "@llamactl/core/residency/leases";
 import { hasManagedRuntimeMarker } from "@llamactl/core/residency/managed-runtime";
 import { currentSessionRefcounts } from "@llamactl/core/residency/sessions";
+import { forecastInput } from "@llamactl/core/routing/credit-forecast";
+import { addManagedInput, managedId } from "@llamactl/core/routing/managed-provider";
 import {
   type CostJournalEntry,
   decideGuardianAction,
@@ -100,6 +102,14 @@ import * as benchScheduleMod from "./bench/schedule.js";
 import * as benchScheduleLoopMod from "./bench/scheduleLoop.js";
 import { type CallerSubscriptionHandlers, subscribeViaCaller } from "./client/caller-subscribe.js";
 import { buildPinnedLinks } from "./client/links.js";
+import {
+  includedAudit,
+  includedCapacity,
+  includedCosts,
+  includedCostStatus,
+  includedForecast,
+} from "./config/managed-sirius-client.js";
+import { changeManagedProviders, inspectManagedProviders } from "./config/sirius-providers.js";
 import { inferenceRpcRouter } from "./inference/procedures.js";
 import * as infraInstallMod from "./infra/install.js";
 import * as infraLayoutMod from "./infra/layout.js";
@@ -2866,6 +2876,20 @@ function readOwnedWorkloadToggle(
 
 export const router = t.router({
   env: t.procedure.query(() => envMod.resolveMachineEnv()),
+  siriusCreditAudit: t.procedure.query(includedAudit),
+  siriusCreditCosts: t.procedure.query(includedCosts),
+  siriusCostStatus: t.procedure.query(includedCostStatus),
+  siriusCapacity: t.procedure.query(includedCapacity),
+  siriusForecast: t.procedure
+    .input(forecastInput.optional())
+    .query(({ input }) => includedForecast(input)),
+  siriusProviders: t.procedure.query(() => inspectManagedProviders()),
+  siriusProviderAdd: t.procedure
+    .input(addManagedInput)
+    .mutation(({ input }) => changeManagedProviders({ add: input })),
+  siriusProviderDisable: t.procedure
+    .input(z.strictObject({ name: managedId }))
+    .mutation(({ input }) => changeManagedProviders({ disable: input.name })),
 
   nodeFacts: t.procedure.query(() => nodeFactsMod.collectNodeFacts()),
 

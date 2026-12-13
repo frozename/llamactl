@@ -1,10 +1,18 @@
+import { isSiriusReservedEnv } from "@llamactl/core/config/secret";
+import {
+  type addManagedInput,
+  disabledProvider,
+  type ManagedProvider,
+  ManagedProviderV1,
+  uniqueManagedBindings,
+} from "@llamactl/core/routing/managed-provider";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { z } from "zod";
 
 import { atomicWriteFileSync } from "../atomic-write.js";
-import { existsSync, mkdirSync, readFileSync } from "../safe-fs.js";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "../safe-fs.js";
 import { CompositeOwnershipSchema } from "../workload/gateway-catalog/schema.js";
 
 /**
@@ -47,7 +55,15 @@ export const SiriusProviderSchema = z.object({
   kind: SiriusProviderKindSchema,
   /** Env var (`$VAR`) or file path. Optional for
    *  `openai-compatible` when the upstream is anonymous. */
-  apiKeyRef: z.string().optional(),
+  apiKeyRef: z
+    .string()
+    .refine((ref) => !isSiriusReservedEnv(ref.trim().replace(/^(?:env:|\$)/, "")))
+    .optional(),
+  schemaVersion: z.never().optional(),
+  poolId: z.never().optional(),
+  mode: z.never().optional(),
+  generation: z.never().optional(),
+  models: z.never().optional(),
   /** Required for `openai-compatible`; defaulted from the kind for
    *  the named providers (openai, anthropic, …). */
   baseUrl: z.url().optional(),
@@ -56,11 +72,14 @@ export const SiriusProviderSchema = z.object({
 });
 export type SiriusProvider = z.infer<typeof SiriusProviderSchema>;
 
-const SiriusProviderFileSchema = z.object({
-  apiVersion: z.literal("llamactl/v1").default("llamactl/v1"),
-  kind: z.literal("SiriusProviderList").default("SiriusProviderList"),
-  providers: z.array(SiriusProviderSchema).default([]),
-});
+const SiriusProviderFileSchema = z
+  .strictObject({
+    apiVersion: z.literal("llamactl/v1").default("llamactl/v1"),
+    kind: z.literal("SiriusProviderList").default("SiriusProviderList"),
+    providers: z.array(SiriusProviderSchema).default([]),
+    managedProviders: z.array(ManagedProviderV1).optional(),
+  })
+  .refine(uniqueManagedBindings);
 type SiriusProviderFile = z.infer<typeof SiriusProviderFileSchema>;
 
 export function defaultSiriusProvidersPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -72,23 +91,84 @@ export function defaultSiriusProvidersPath(env: NodeJS.ProcessEnv = process.env)
 }
 
 export function loadSiriusProviders(path: string = defaultSiriusProvidersPath()): SiriusProvider[] {
-  if (!existsSync(path)) return [];
-  const raw = readFileSync(path, "utf8");
-  const parsed = SiriusProviderFileSchema.parse(parseYaml(raw) ?? {});
-  return parsed.providers;
+  return readProviderFile(path).providers;
+}
+
+function readProviderFile(path: string): SiriusProviderFile {
+  try {
+    const raw = existsSync(path) ? readFileSync(path, "utf8") : "";
+    return SiriusProviderFileSchema.parse(parseYaml(raw) ?? {});
+  } catch {
+    // YAML diagnostics may include source lines containing credentials.
+    throw new Error("Invalid or unreadable SiriusProviderList");
+  }
+}
+
+function updateProviderFile(
+  path: string,
+  change: (file: SiriusProviderFile) => SiriusProviderFile,
+): SiriusProviderFile {
+  mkdirSync(dirname(path), { recursive: true });
+  // Separate CLI and daemon processes can otherwise resurrect a disabled generation.
+  const lock = path + ".lock";
+  writeFileSync(lock, String(process.pid), { flag: "wx" });
+  try {
+    const file = SiriusProviderFileSchema.parse(change(readProviderFile(path)));
+    atomicWriteFileSync(path, stringifyYaml(file));
+    return file;
+  } finally {
+    unlinkSync(lock);
+  }
 }
 
 export function saveSiriusProviders(
   providers: readonly SiriusProvider[],
   path: string = defaultSiriusProvidersPath(),
 ): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const file: SiriusProviderFile = {
-    apiVersion: "llamactl/v1",
-    kind: "SiriusProviderList",
-    providers: providers.map((p) => SiriusProviderSchema.parse(p)),
-  };
-  atomicWriteFileSync(path, stringifyYaml(file));
+  updateProviderFile(path, (file) => ({ ...file, providers: [...providers] }));
+}
+
+function configuredPath(): string {
+  const path = process.env["LLAMACTL_SIRIUS_PROVIDERS"]?.trim();
+  const runtime = process.env["LLAMACTL_PROVIDERS_FILE"]?.trim();
+  if (!path || !isAbsolute(path) || (runtime && runtime !== path))
+    throw new Error("Set an absolute LLAMACTL_SIRIUS_PROVIDERS matching LLAMACTL_PROVIDERS_FILE");
+  return path;
+}
+
+export type ProviderProjection = Omit<ManagedProvider, "schemaVersion" | "apiKeyRef">;
+export function inspectManagedProviders(): ProviderProjection[] {
+  return (readProviderFile(configuredPath()).managedProviders ?? []).map(projectProvider);
+}
+
+function projectProvider({
+  name,
+  kind,
+  poolId,
+  models,
+  mode,
+  generation,
+}: ManagedProvider): ProviderProjection {
+  return { name, kind, poolId, models, mode, generation };
+}
+
+export function changeManagedProviders(
+  change: { add: z.infer<typeof addManagedInput> } | { disable: string },
+): ProviderProjection[] {
+  const next = updateProviderFile(configuredPath(), (file) => {
+    const current = file.managedProviders ?? [];
+    const generation = (current[0]?.generation ?? 0) + 1;
+    const entries = current.map((p) => ({ ...p, generation }));
+    if ("add" in change) entries.push(disabledProvider(change.add, generation));
+    else {
+      const entry = entries.find((p) => p.name === change.disable);
+      if (!entry) throw new Error("Unknown managed provider");
+      if (entry.mode === "DISABLED") return file;
+      entry.mode = "DISABLED";
+    }
+    return { ...file, managedProviders: entries };
+  });
+  return next.managedProviders?.map(projectProvider) ?? [];
 }
 
 export function upsertSiriusProvider(
@@ -115,3 +195,5 @@ export const SIRIUS_PROVIDER_DEFAULT_BASE_URLS: Record<SiriusProviderKind, strin
   mistral: "https://api.mistral.ai/v1",
   "openai-compatible": "",
 };
+
+export { forecastInput } from "@llamactl/core/routing/credit-forecast";
