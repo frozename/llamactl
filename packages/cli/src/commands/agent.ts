@@ -53,7 +53,7 @@ Subcommands:
       (configPath, nodeName, bindHost, port, fingerprint, blob) so the
       install-agent.sh flow can capture stdout and shell-extract the
       bootstrap blob without jq.
-  rotate-token [--dir=<path>] [--host=<host>] [--token-out=<path>] [--grace=<duration>] [--json]
+  rotate-token [--dir=<path>] [--name=<name>] [--host=<host>] [--token-out=<path>] [--grace=<duration>] [--json]
       Rotate the bearer token without touching the TLS cert/key. Reads
       agent.yaml, generates a fresh token, updates tokenHash, and emits
       a bootstrap blob containing the new token plus the unchanged cert
@@ -167,6 +167,10 @@ Subcommands:
       as the primary bearer does, and can be revoked on its own; the
       agent re-reads them per request, so add and revoke apply without
       a restart. See 'llamactl agent token --help'.
+  sandbox-credential <subcommand>
+      Manage sandbox client credentials: issue, revoke, list, init-exec-key,
+      authorized-keys-line. See 'llamactl agent sandbox-credential --help'.
+  sandbox-exec --client <id>   SSH forced command (data plane); reads SSH_ORIGINAL_COMMAND
   rpc-doctor [--node=<name>] [--json]
       Verify $LLAMA_CPP_BIN/rpc-server is available for tensor-parallel
       workloads. Checks the local node by default; pass --node=<name>
@@ -211,10 +215,11 @@ ${DIR_FLAG_HELP}
 const ROTATE_TOKEN_USAGE = `Usage: llamactl agent rotate-token [flags]
 
 Rotate the bearer token in agent.yaml, keeping the TLS cert/key.
-Restart the agent afterwards so it loads the new tokenHash.
+Restart the agent after rotating the primary token. Named tokens reload on the next request.
 
 Flags:
 ${DIR_FLAG_HELP}
+  --name=<name>    Rotate only this named bearer. Its expiry also bounds any grace period.
   --host=<host>    Host recorded in the emitted bootstrap URL (default: 127.0.0.1); when passed, recorded in agent.yaml for agent status
   --token-out=<path>  Also write the new bearer token to <path> (mode 0600)
   --grace=<duration>  Keep the previous token authenticating for this long
@@ -516,6 +521,14 @@ export async function runAgent(args: string[], deps: AgentCommandDeps = {}): Pro
       const { runAgentToken } = await import("./agent-token.js");
       return await runAgentToken(rest);
     }
+    case "sandbox-credential": {
+      const { runAgentSandboxCredential } = await import("./agent-sandbox-credential.js");
+      return await runAgentSandboxCredential(rest);
+    }
+    case "sandbox-exec": {
+      const { runSandboxExec } = await import("./agent-sandbox-exec.js");
+      return await runSandboxExec(rest);
+    }
     case "cli": {
       const { runAgentCli } = await import("./cli-doctor.js");
       return await runAgentCli(rest);
@@ -791,6 +804,7 @@ interface RotateTokenFlags {
   host: string;
   hostExplicit: boolean;
   tokenOut?: string;
+  name?: string;
   graceSeconds?: number;
   json: boolean;
 }
@@ -827,6 +841,11 @@ function assignRotateTokenValueFlag(flags: RotateTokenFlags, k: string, v: strin
   switch (k) {
     case "--dir":
       flags.dir = v;
+      return null;
+    case "--name":
+      if (!agentConfigMod.BEARER_TOKEN_NAME.test(v))
+        return "agent rotate-token: --name requires a named bearer; omit it to rotate the primary";
+      flags.name = v;
       return null;
     case "--host":
       if (v.trim() === "")
@@ -899,7 +918,7 @@ interface GraceRotation {
 }
 
 /**
- * Record the previous primary bearer under an expiring 'rotated-<epoch-ms>'
+ * Record the previous bearer under an expiring 'rotated-<epoch-ms>'
  * entry so it keeps authenticating for the grace window, and validate the
  * resulting block before anything is written. Refuses (exit 1 on stderr)
  * when the existing or the combined block is invalid, so a rotation that
@@ -909,6 +928,7 @@ function prepareGraceRotation(
   configPath: string,
   existing: agentConfigMod.AgentConfig,
   graceSeconds: number,
+  previous: { tokenHash: string; expiresAt?: string | undefined },
 ): GraceRotation | 1 {
   let entries: agentConfigMod.AgentBearerTokens = [];
   if (existing.bearerTokens !== undefined) {
@@ -920,10 +940,16 @@ function prepareGraceRotation(
   }
   const nowMs = Date.now();
   const name = `rotated-${String(nowMs)}`;
-  const expiresAt = new Date(nowMs + graceSeconds * 1000).toISOString();
+  const graceEnds = nowMs + graceSeconds * 1000;
+  const expiresAt = new Date(
+    Math.min(
+      graceEnds,
+      previous.expiresAt === undefined ? Infinity : Date.parse(previous.expiresAt),
+    ),
+  ).toISOString();
   const entry: agentConfigMod.AgentBearerToken = {
     name,
-    tokenHash: existing.tokenHash,
+    tokenHash: previous.tokenHash,
     createdAt: new Date(nowMs).toISOString(),
     expiresAt,
   };
@@ -934,8 +960,44 @@ function prepareGraceRotation(
   return { name, expiresAt, bearerTokens: combined.data };
 }
 
+function prepareRotation(
+  existing: agentConfigMod.AgentConfig,
+  name: string | undefined,
+  hash: string,
+  configPath: string,
+):
+  | {
+      config: agentConfigMod.AgentConfig;
+      previous: { tokenHash: string; expiresAt?: string | undefined };
+    }
+  | 1 {
+  if (name === undefined) return { config: { ...existing, tokenHash: hash }, previous: existing };
+  const parsed = agentConfigMod.AgentBearerTokensSchema.safeParse(existing.bearerTokens ?? []);
+  if (!parsed.success)
+    return refuseGraceRotation(configPath, parsed.error.issues[0]?.message ?? "invalid");
+  const previous = parsed.data.find((entry) => entry.name === name);
+  if (previous === undefined) {
+    process.stderr.write(`agent rotate-token: no token named ${name}\n`);
+    return 1;
+  }
+  if (
+    previous.tokenHash === existing.tokenHash ||
+    (previous.expiresAt !== undefined && Date.parse(previous.expiresAt) <= Date.now())
+  ) {
+    process.stderr.write(
+      `agent rotate-token: ${name} is expired or shares the primary credential\n`,
+    );
+    return 1;
+  }
+  const bearerTokens = parsed.data.map((entry) =>
+    entry === previous ? { ...entry, createdAt: new Date().toISOString(), tokenHash: hash } : entry,
+  );
+  return { config: { ...existing, bearerTokens }, previous };
+}
+
 interface RotateReport {
   configPath: string;
+  name: string | undefined;
   existing: agentConfigMod.AgentConfig;
   bootstrap: string;
   tokenOut: string | undefined;
@@ -950,7 +1012,7 @@ function rotateTokenNote(grace: GraceRotation | undefined): string {
 
 function rotateSummaryLines(report: RotateReport): string[] {
   return [
-    `rotated tokenHash in ${report.configPath}`,
+    `rotated ${report.name ?? "tokenHash"} in ${report.configPath}`,
     `cert   ${report.existing.certPath} (unchanged)`,
     `fp     ${report.existing.fingerprint} (unchanged)`,
     `bind   ${report.existing.bindHost}:${String(report.existing.port)}`,
@@ -980,9 +1042,13 @@ function reportRotateHuman(report: RotateReport): void {
   const lines = [
     ...rotateSummaryLines(report),
     ``,
-    `Restart the agent so it loads the new tokenHash, then update the kubeconfig:`,
-    ``,
-    `  pkill -f 'agent serve' && llamactl agent serve &`,
+    ...(report.name === undefined
+      ? [
+          "Restart the agent so it loads the new tokenHash, then update the kubeconfig:",
+          "",
+          "  pkill -f 'agent serve' && llamactl agent serve &",
+        ]
+      : ["The named token applies on the next request. To update a kubeconfig using it:"]),
     `  llamactl node add ${String(report.existing.nodeName)} --bootstrap ${report.bootstrap} --force`,
     ``,
   ];
@@ -1027,17 +1093,19 @@ export async function runRotateToken(args: string[]): Promise<number> {
 
   const token = auth.generateToken();
 
+  const rotation = prepareRotation(existing, f.name, token.hash, configPath);
+  if (rotation === 1) return 1;
+
   const grace =
     f.graceSeconds !== undefined
-      ? prepareGraceRotation(configPath, existing, f.graceSeconds)
+      ? prepareGraceRotation(configPath, rotation.config, f.graceSeconds, rotation.previous)
       : undefined;
   if (grace === 1) return 1;
 
   if (f.tokenOut !== undefined && !writeRotatedTokenOut(f.tokenOut, token.token)) return 1;
 
   const updated: agentConfigMod.AgentConfig = {
-    ...existing,
-    tokenHash: token.hash,
+    ...rotation.config,
     ...(grace !== undefined ? { bearerTokens: grace.bearerTokens } : {}),
     ...recordedHost(f),
   };
@@ -1053,6 +1121,7 @@ export async function runRotateToken(args: string[]): Promise<number> {
 
   const report: RotateReport = {
     configPath,
+    name: f.name,
     existing,
     bootstrap,
     tokenOut: f.tokenOut,

@@ -3,7 +3,7 @@ import type { ChildProcess } from "node:child_process";
 
 // Relative import so the worktree's measured-memory module is used directly,
 // bypassing the node_modules symlink that points at the main checkout.
-import { catalog } from "@llamactl/core";
+import { bench, catalog } from "@llamactl/core";
 import { writeMeasuredMemoryCache } from "@llamactl/fleet-supervisor/measured-memory";
 import {
   defaultResidencyStorePath,
@@ -448,10 +448,22 @@ async function runMeasureAttempt(
   process.stdout.write(`launching: ${config.binary} ... --port ${String(port)}\n`);
 
   let stderr = "";
-  const proc = spawn(config.binary, cmdArgs, {
-    stdio: ["ignore", "ignore", "pipe"],
-    detached: false,
-  });
+  const lease: bench.BenchLease = {};
+  const refusal = exclusiveGroupLaunchRefusal(
+    {
+      id: config.workloadName,
+      group: config.residencyGroup,
+      storePath: defaultResidencyStorePath(),
+    },
+    lease,
+  );
+  if (refusal) return { kind: "failure", error: `admit measure: ${refusal}`, stderrTail: "" };
+  const proc = bench.spawnWithBenchLease(lease, () =>
+    spawn(config.binary, cmdArgs, {
+      stdio: ["ignore", "ignore", "pipe"],
+      detached: false,
+    }),
+  );
   const pid = proc.pid;
   if (pid === undefined) {
     return {

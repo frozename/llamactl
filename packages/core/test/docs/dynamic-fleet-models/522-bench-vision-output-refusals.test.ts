@@ -524,9 +524,12 @@ describe("#522 bench vision output and refusals", () => {
     expect(vision).not.toContain("result.stdout");
 
     const runVisionBody = enclosingBody(BENCH, "async function runVision(");
-    expect(runVisionBody).toContain(
-      "result = await bench.benchVision({ target, onEvent: forwardBenchEvent });",
-    );
+    expectAscending(runVisionBody, [
+      "result = await bench.benchVision({",
+      "launchRefusal: benchLaunchRefusal,",
+      "target,",
+      "onEvent: forwardBenchEvent,",
+    ]);
     expect(runVisionBody).not.toContain("signal");
 
     const fixture = makeVisionFixture(temp);

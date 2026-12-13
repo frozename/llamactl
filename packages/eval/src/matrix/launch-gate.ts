@@ -1,3 +1,5 @@
+import type { bench } from "@llamactl/core";
+
 import { catalog, env } from "@llamactl/core";
 import { RESIDENCY_GROUPS } from "@llamactl/core/residency/lifecycle";
 import { defaultResidencyStorePath, exclusiveGroupLaunchRefusal } from "@llamactl/remote";
@@ -68,11 +70,15 @@ function nameGateRel(root: string, name: string): string {
  * its raw spelling (so a raw custom row, even a group-less one, still decides), and
  * finally its real path under the real models root, so a name that only resolves
  * through a symlink matches like the gguf realpath branch while a real path escaping
- * the root or a dangling symlink stays unmapped (#517). The local residency store is
- * read read-only.
+ * the root or a dangling symlink stays unmapped (#517). A managed boot passes a
+ * lease to hold the group until process exit.
  */
 // eslint-disable-next-line sonarjs/cognitive-complexity -- #517: the lookup order stays inline because the #521 eval perf launch-load doc test pins this body
-export function launchGateRefusal(name: string, ggufPath: string): string | null {
+export function launchGateRefusal(
+  name: string,
+  ggufPath: string,
+  lease?: bench.BenchLease,
+): string | null {
   const rel = relative(resolve(env.resolveEnv().LLAMA_CPP_MODELS), resolve(ggufPath));
   let matchedRel: string | null = null;
   let row: ReturnType<typeof catalog.findByRel> = null;
@@ -108,20 +114,23 @@ export function launchGateRefusal(name: string, ggufPath: string): string | null
     }
   }
 
-  return exclusiveGroupLaunchRefusal({
-    id: matchedRel ?? name,
-    group: row?.residencyGroup,
-    storePath: defaultResidencyStorePath(),
-  });
+  return exclusiveGroupLaunchRefusal(
+    {
+      id: matchedRel ?? name,
+      group: row?.residencyGroup,
+      storePath: defaultResidencyStorePath(),
+    },
+    lease,
+  );
 }
 
 /**
- * #517: the matrix runner records no `residency_states` row, so a managed boot
+ * #517: a managed boot
  * runs `launchGateRefusal` on its `gguf_path` with `ModelSpec.name` as the
  * catalog-rel fallback before it spawns.
  */
-export function matrixLaunchRefusal(model: ModelSpec): string | null {
-  return launchGateRefusal(model.name, model.gguf_path);
+export function matrixLaunchRefusal(model: ModelSpec, lease?: bench.BenchLease): string | null {
+  return launchGateRefusal(model.name, model.gguf_path, lease);
 }
 
 /**

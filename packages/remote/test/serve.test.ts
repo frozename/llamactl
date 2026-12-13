@@ -161,7 +161,8 @@ describe("startAgentServer (TLS, pinned cert)", () => {
       certificateFingerprint: fingerprint,
     });
     const env = await client.env.query();
-    expect(env).toBeDefined();
+    expect(env.LLAMA_CPP_MACHINE_MEMORY_TIER).toBeDefined();
+    expect(Number(env.LLAMA_CPP_MACHINE_MEMORY_BYTES)).toBeGreaterThan(0);
   });
 
   test("client with tampered stored fingerprint fails construction", () => {

@@ -110,12 +110,25 @@ describe("promote-fastest-vision-model runbook", () => {
       "llamactl.catalog.promote",
       "llamactl.catalog.promote",
       "llamactl.catalog.promote",
+      "llamactl.catalog.promote",
+      "llamactl.catalog.promote",
+      "llamactl.catalog.promote",
+      "llamactl.catalog.promote",
       "llamactl.embersynth.sync",
     ]);
     // Every promote call targets the top rel + vision preset + dryRun=true.
     const promoteCalls = calls.filter((c) => c.name === "llamactl.catalog.promote");
     const profilesUsed = promoteCalls.map((c) => c.arguments["profile"]).sort();
-    expect(profilesUsed).toEqual(["balanced", "large-128g", "mac-mini-16g", "macbook-pro-48g"]);
+    expect(profilesUsed).toEqual([
+      "balanced",
+      "large-128g",
+      "large-64g",
+      "large-96g",
+      "mac-mini-16g",
+      "macbook-pro-48g",
+      "small-16g",
+      "standard-48g",
+    ]);
     for (const c of promoteCalls) {
       expect(c.arguments["rel"]).toBe(VISION_REL);
       expect(c.arguments["preset"]).toBe("vision");

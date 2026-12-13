@@ -659,7 +659,44 @@ type ServingAgentOptions = StartAgentOptions & {
   peerCold?: ReturnType<typeof preparePeerColdHandler>;
   peerColdGateway?: UnifiedProxy | undefined;
   readUnmanagedPeerInventory?: ReturnType<typeof prepareUnmanagedPeerInventory>;
+  recoverPeerCatalog?: PeerSnapshotPoller["recover"] | undefined;
 };
+
+async function readServingCatalog(
+  includeDeclared: boolean,
+  recover?: PeerSnapshotPoller["recover"],
+): Promise<openaiProxy.OpenAIModelListResponse> {
+  const original = await openaiProxy.listServingOpenAIModels();
+  // The opt-in inventory must remain available even with no serving peers.
+  if (includeDeclared || original.data.length > 0 || recover === undefined) return original;
+  try {
+    openaiProxy.checkEmptyServingCatalog();
+    return original;
+  } catch (error) {
+    if (
+      !(error instanceof openaiProxy.RouteDiscoveryUnavailable) ||
+      error.reason !== "peer_snapshots_unavailable"
+    )
+      throw error;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const refreshed = await Promise.race([
+        recover(),
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => {
+            resolve(false);
+          }, 1_000);
+        }),
+      ]);
+      if (!refreshed) throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+    const updated = await openaiProxy.listServingOpenAIModels();
+    if (updated.data.length === 0) openaiProxy.checkEmptyServingCatalog();
+    return updated;
+  }
+}
 
 async function handleOpenAIRoute(
   req: Request,
@@ -681,10 +718,13 @@ async function handleOpenAIRoute(
         .getAll("include")
         .flatMap((v) => v.split(","))
         .some((v) => v.trim() === "declared");
-      const full = await openaiProxy.listServingOpenAIModels();
-      llamaServerUp.set(full.data.length > 0 ? 1 : 0);
+      const full = await readServingCatalog(includeDeclared, opts.recoverPeerCatalog);
+      const hasRoutes = full.data.length > 0;
+      llamaServerUp.set(hasRoutes ? 1 : 0);
       status = 200;
-      return Response.json(openaiProxy.projectModelsResponseBody(full, includeDeclared));
+      return Response.json(openaiProxy.projectModelsResponseBody(full, includeDeclared), {
+        headers: { "x-llamactl-route-readiness": hasRoutes ? "ready" : "no_routes" },
+      });
     }
     server.timeout?.(req, proxiedRouteIdleSeconds());
     const forward = (): Promise<Response> =>
@@ -695,6 +735,22 @@ async function handleOpenAIRoute(
     status = res.status;
     if (status === 502) openaiUpstreamErrorsTotal.inc();
     return res;
+  } catch (error) {
+    if (!(error instanceof openaiProxy.RouteDiscoveryUnavailable)) throw error;
+    status = 503;
+    return Response.json(
+      {
+        error: {
+          code: "route_discovery_unavailable",
+          type: "service_unavailable",
+          reason: error.reason,
+        },
+      },
+      {
+        status,
+        headers: { "cache-control": "no-store", "x-llamactl-route-readiness": "unavailable" },
+      },
+    );
   } finally {
     endTimer();
     openaiRequestsTotal.inc({ path: pathLabel, status_class: statusClass(status) });
@@ -2349,7 +2405,7 @@ function coldServingOptions(
   opts: StartAgentOptions,
   nodeName: string,
   cold: ReturnType<typeof prepareServingColdOwner>,
-  refreshPeerSnapshots: PeerSnapshotPoller["refresh"] | undefined,
+  peerSnapshots: PeerSnapshotPoller | null,
 ): ServingAgentOptions {
   const gateway = opts.managedPeerColdGateway;
   if (gateway !== undefined && (opts.noAuth === true || opts.tls === undefined)) {
@@ -2360,10 +2416,11 @@ function coldServingOptions(
     trustedColdOwner: cold?.forward,
     readUnmanagedPeerInventory: prepareUnmanagedPeerInventory(opts),
     peerCold: preparePeerColdHandler(opts, nodeName, cold),
+    recoverPeerCatalog: peerSnapshots?.recover,
     peerColdGateway:
       gateway === undefined
         ? undefined
-        : createPeerColdGateway(gateway, nodeName, refreshPeerSnapshots),
+        : createPeerColdGateway(gateway, nodeName, peerSnapshots?.refresh),
   };
 }
 
@@ -2419,7 +2476,7 @@ function startAgentServerAfterHandlers(
     applyAgentRuntimeIdentity(opts);
 
     const baseFetchHandler = createAgentFetchHandler({
-      opts: coldServingOptions(opts, nodeName, cold, stopPeerSnapshotPoller?.refresh),
+      opts: coldServingOptions(opts, nodeName, cold, stopPeerSnapshotPoller),
       endpoint,
       tunnelServer,
       gate,

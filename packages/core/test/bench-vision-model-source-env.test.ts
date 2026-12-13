@@ -129,6 +129,31 @@ describe("#517 bench vision model-source environment refusals", () => {
     },
   );
 
+  test("holds a vision launch until the runner settles and honors a last-minute refusal", async () => {
+    const { resolved } = makeVisionFixture(temp);
+    const events: string[] = [];
+    const runCli: RunCli = () => {
+      events.push("run");
+      return Promise.resolve({ code: 0, stdout: "", stderr: MTMD_STDERR });
+    };
+    const options = { target: TARGET_REL, resolved, runCli };
+    const refused = await benchVision({ ...options, launchRefusal: () => "busy" });
+    expect(refused).toEqual({ error: "busy" });
+    const result = await benchVision({
+      ...options,
+      launchRefusal: (rel, lease) => {
+        if (!lease) throw new Error("missing launch lease");
+        events.push(rel);
+        lease.release = (): void => {
+          events.push("released");
+        };
+        return null;
+      },
+    });
+    expect("error" in result).toBe(false);
+    expect(events).toEqual([TARGET_REL, "run", "released"]);
+  });
+
   test("names LLAMA_ARG_MODEL_URL before later model-source variables", async () => {
     const fixture = makeVisionFixture(temp);
     const { runCli, state } = makeCountingRunCli();

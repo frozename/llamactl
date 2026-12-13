@@ -17,6 +17,11 @@ export function generateToken(): { token: string; hash: string } {
   return { token, hash: hashToken(token) };
 }
 
+// A distinct prefix routes sandbox client tokens to sandbox authentication.
+export function generateSandboxToken(): string {
+  return `ll_sbx_${randomBytes(24).toString("base64url")}`;
+}
+
 export function hashToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }

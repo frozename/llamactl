@@ -18,7 +18,14 @@ export interface EvalPerfLaunchDeps {
 }
 
 export const defaultLaunchDeps = (): EvalPerfLaunchDeps => {
-  return { ensure: ensureModelServing, teardown: teardownIfOwned };
+  return {
+    ensure: async (spec) =>
+      await ensureModelServing(spec, {
+        launchRefusal: (candidate, lease) =>
+          launchGateRefusal(candidate.name, candidate.gguf_path, lease),
+      }),
+    teardown: teardownIfOwned,
+  };
 };
 
 export interface ValidateLaunchInput {
@@ -210,9 +217,7 @@ export function createLaunchLoadHooks(
 
   const ensure = async (): Promise<void> => {
     try {
-      // #517: the relaunch follows the cold teardown and a sandbox launch records no
-      // residency_states row, so a peer admitted during the cold measurement must
-      // refuse the relaunch.
+      // Another model can take the group between cold teardown and warm launch.
       const refusal = launchRefusal(spec.name, spec.gguf_path);
       if (refusal !== null) throw new Error(refusal);
 
