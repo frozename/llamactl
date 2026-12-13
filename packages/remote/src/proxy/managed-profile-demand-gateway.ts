@@ -179,6 +179,10 @@ function reject({ status, code, retrySeconds }: Failure): Response {
 function switchFailure(result: ResidencyApplyProfileResult): Failure | undefined {
   if (result.outcome === "cancelled") return { status: 503, code: "managed_profile_cancelled" };
   const refusal = result.refusal;
+  if (refusal?.reason === "ReservationDeadlineExceeded") {
+    // A retry cannot recover the original first-response budget.
+    return { status: 429, code: "managed_profile_busy" };
+  }
   if (
     result.outcome === "busy" ||
     refusal?.reason === "Busy" ||

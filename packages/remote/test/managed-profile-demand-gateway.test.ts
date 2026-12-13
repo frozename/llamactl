@@ -11,6 +11,7 @@ import {
   type ManagedProfileParkingEvent,
 } from "../src/proxy/managed-profile-demand-gateway.js";
 import { createManagedProfileParkingCapture } from "../src/proxy/managed-profile-parking-capture.js";
+import { type OwnerCutoffWork, OwnerProfileCutoff } from "../src/residency/owner-profile-cutoff.js";
 
 const alpha = { alias: "alpha-id", ownerNodeId: "mac", profile: "alpha", workload: "alpha-run" };
 const beta = { alias: "beta-id", ownerNodeId: "mac", profile: "beta", workload: "beta-host" };
@@ -294,6 +295,49 @@ describe("managed profile demand routing", () => {
     expect((await first).status).toBe(200);
     expect((await joined).status).toBe(200);
     expect(f.calls.filter((name) => name === "switch:alpha")).toHaveLength(1);
+  });
+
+  test("returns terminal overload without switching or parking an infeasible cutoff", async () => {
+    const cutoff = new OwnerProfileCutoff({
+      classify: (): OwnerCutoffWork => ({ ordering: { kind: "independent" } }),
+      verifyExclusiveIngress: (): boolean => true,
+      maxSwitchWaitMs: 1_000,
+    });
+    const calls: string[] = [];
+    const apply = cutoff.apply(
+      alpha.ownerNodeId,
+      () => {
+        calls.push("switch");
+        return Promise.resolve(result());
+      },
+      new AbortController().signal,
+    );
+    const f = fixture({
+      apply: (to) => {
+        calls.push("reserve");
+        const parkedAtMs = Date.now();
+        return apply({
+          requestId: "gateway-a:too-late",
+          independent: true,
+          from: beta.profile,
+          to,
+          expectedOperationId: "selected-beta",
+          parkedAtMs,
+          firstResponseDeadlineMs: parkedAtMs + 250,
+          switchMs: 100,
+          readinessMs: 100,
+          prefillMs: 100,
+        });
+      },
+    });
+    const response = await f.gateway({ busyRetryWaitMs: 2_000 })(request());
+    expect(response.status).toBe(429);
+    expect(await response.json()).toEqual({
+      error: { type: "overloaded_error", code: "managed_profile_busy" },
+    });
+    expect(response.headers.has("retry-after")).toBe(false);
+    expect(calls).toEqual(["reserve"]);
+    expect(f.calls).toEqual([]);
   });
 
   test("returns retry when the native owner is busy without forwarding or reapplying", async () => {

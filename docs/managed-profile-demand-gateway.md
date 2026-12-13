@@ -140,6 +140,41 @@ the idle request expire. Protecting a cold deadline under continuous arrivals
 requires trusted per-turn ordering evidence and a cutoff honored by every
 ingress sharing the owner.
 
+## Shared owner cutoff qualification
+
+A trusted in-process adapter can pass `ownerProfileCutoff` when starting a
+managed agent and invoke `tryApplyCutoffProfile` on that agent. It needs TLS,
+managed cold and warm admission, owner leases, and proof that all eligible
+inference reaches the owner admission gates. The adapter must select its
+oldest compatible undispatched head, establish explicit independence and
+supply the current selected-operation ID. This interface is disabled by
+default and the private demand gateway still uses the existing V1 protocol.
+
+One reservation protects the next safe switch. Its cutoff is the earlier of
+the original parked timestamp plus the maximum switch wait and the absolute
+first-response deadline minus switch, readiness and prefill allowances. An
+exact retry shares the result through the original first-response deadline. The
+durable owner claim checks the cutoff inside its transaction. New independently verified
+warm requests receive overload at the HTTP and Worker RPC admission gates
+before they acquire residency leases. Accepted work retains its permits until
+settlement. Unknown, pinned and sequenced requests invalidate an undispatched
+reservation and continue through ordinary admission. Once the switch takes
+its pause, new arrivals wait for a retry while the durable transition settles.
+
+This increment uses a single reservation with no backfill. Approval for a
+workload class requires paired accepted-task throughput and client outcomes
+through the trusted adapter, including the measured switch and first-response
+timings. Shadow receipt verification alone provides no independence authority.
+
+The paired fixture in `packages/remote/test/residency/owner-admission.test.ts`
+holds an HTTP stream and an accepted Worker RPC attempt while a second
+gateway submits four more attempts interleaved with four direct HTTP calls.
+With admission unchanged, all eight later requests finish. Under the cutoff,
+all four RPC attempts receive `overloaded` and all four HTTP calls receive 429. Both original requests finish in each run before the owner reaches the
+switch callback. That callback records eligibility only. The separate
+`serving-cold-owner.test.ts` fixture verifies the durable selection change.
+Neither fixture loads weights or qualifies throughput on hardware.
+
 ## Parked queue shadow replay
 
 `observeParking` is an optional synchronous callback on the programmatic
@@ -183,6 +218,30 @@ Activation requires a trusted adapter to provide principal-scoped sequencing,
 workload timing estimates, and a shared owner-side reservation that all ingress
 paths honor. The gateway's trace and the replay grant no routing or admission
 authority.
+
+### Paired replay with continuous resident arrivals
+
+Both passes record the same cutoff rule when a comparable cold head
+switches. Only the proposed pass uses reservations to choose work. An
+absent cutoff on an unverified, pinned or unknown head is unmeasured.
+
+Run `bun test packages/core/test/residency-parked-queue-shadow.test.ts`
+and see the case “resident arrivals on other gateways”. Ten resident
+requests arrive one millisecond apart on two gateways while a third
+gateway waits to switch. The owner is occupied until 3 ms. The cold
+head is ready to retry at 10 ms, with a 17 ms first-response deadline,
+5 ms to load and 2 ms to prefill. Times below are simulated milliseconds.
+The p95 columns use nearest rank over dispatches only.
+
+| Policy         | Accepted / offered | Overload | Switches | Cold switch / cutoff | First response misses | Queue p95 | First token p95 | Completion p95 |
+| -------------- | -----------------: | -------: | -------: | -------------------: | --------------------: | --------: | --------------: | -------------: |
+| Baseline       |              11/11 |        0 |        2 |              11 / 10 |                     1 |        43 |              45 |             47 |
+| Resident first |               2/11 |        9 |        1 |              10 / 10 |                     0 |        10 |              17 |             19 |
+
+The proposed rule meets the cold deadline by refusing nine requests
+immediately. Its smaller latency sample excludes those refusals. Retain
+the baseline for this workload. The fixture measures queue behavior
+only and cannot establish accepted coding tasks per hour.
 
 ### Capture private gateway observations
 
