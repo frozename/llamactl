@@ -114,7 +114,26 @@ test("resident arrivals on other gateways cannot move a cold deadline reservatio
     switchCutoffMs: 10,
     firstTokenAtMs: 17,
   });
-  expect(result.baseline.dispatches.find(({ id }) => id === "cold")?.switchAtMs).toBe(11);
+  expect(result.baseline.dispatches.find(({ id }) => id === "cold")).toMatchObject({
+    switchAtMs: 11,
+    switchCutoffMs: 10,
+    firstTokenAtMs: 18,
+  });
+  expect(result.baseline).toMatchObject({
+    accepted: 11,
+    switches: 2,
+    switchCutoffMisses: 1,
+    firstResponseMisses: 1,
+  });
+  expect(result.proposed).toMatchObject({
+    accepted: 2,
+    switches: 1,
+    switchCutoffMisses: 0,
+    firstResponseMisses: 0,
+  });
+  const refusals = result.proposed.outcomes.filter((row) => row.outcome === "overload");
+  expect(refusals).toHaveLength(9);
+  expect(refusals.every((row) => row.terminalErrorLatencyMs === 0)).toBe(true);
   expect(result.proposed.outcomes.find(({ id }) => id === "warm-3")).toMatchObject({
     outcome: "overload",
     atMs: 4,
@@ -142,6 +161,8 @@ test("a preexisting long stream keeps its occupation while infeasible work fails
     switchCutoffMs: 32,
   });
   expect(result.proposed.switchCutoffMisses).toBe(1);
+  expect(result.baseline.dispatches[0]).toMatchObject({ id: "feasible", switchCutoffMs: 32 });
+  expect(result.baseline.switchCutoffMisses).toBe(1);
 });
 
 test("legacy and pinned heads block overtaking and stale resident evidence disables it", () => {
@@ -151,6 +172,7 @@ test("legacy and pinned heads block overtaking and stale resident evidence disab
   ]) {
     const result = compareParkedQueueReplay(replay([first, request("incumbent")]));
     expect(result.proposed.dispatches.map(({ id }) => id)).toEqual(["barrier", "incumbent"]);
+    expect(result.baseline.dispatches[0]?.switchCutoffMs).toBeUndefined();
   }
   const stale = compareParkedQueueReplay(
     replay([request("cold", { profile: "cold" }), request("incumbent")], {
@@ -159,6 +181,7 @@ test("legacy and pinned heads block overtaking and stale resident evidence disab
   );
   expect(stale.proposed.dispatches.map(({ id }) => id)).toEqual(["cold", "incumbent"]);
   expect(stale.proposed.missingResidency).toBeGreaterThan(0);
+  expect(stale.baseline.dispatches[0]?.switchCutoffMs).toBeUndefined();
 });
 
 test("principal-scoped sequence successors wait through cancellation and settlement", () => {
