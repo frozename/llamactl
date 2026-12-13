@@ -58,12 +58,28 @@ const {
   setGlobals,
 } = await import("./cli-modules.js");
 
+const [rawCommand, ...rawArgs] = process.argv.slice(2);
+switch (rawCommand ?? "") {
+  case "sandbox": {
+    let code: number;
+    try {
+      const { runSandbox } = await import("./commands/sandbox.js");
+      code = await runSandbox(rawArgs);
+    } catch {
+      process.stderr.write("llamactl sandbox: DEFER client_error\n");
+      code = 75;
+    }
+    process.exit(code);
+  }
+}
+
 const USAGE = `llamactl — local-first toolkit for running llama.cpp
 
 Usage:
   llamactl env --eval                         Emit POSIX export lines for eval
   llamactl env --json                         Emit the resolved environment as JSON
   llamactl --version [--json]                 Print version (+ git sha/date for source installs)
+  llamactl sandbox --help                     Run remote checks and inspect sandbox leases
   llamactl catalog list [all|builtin|custom]  List curated + custom catalog rows
       [--json|--tsv]
   llamactl bench show <target>                Latest tuned bench record for target
@@ -408,6 +424,9 @@ async function main(argv: string[]): Promise<number> {
 let parsedArgv: string[];
 try {
   const { globals, rest } = extractGlobalFlags(process.argv.slice(2));
+  if (rest[0] === "sandbox") {
+    process.exit(64);
+  }
   setGlobals(globals);
   parsedArgv = rest;
 } catch (err) {

@@ -26,6 +26,8 @@ export const {
   createReadStream,
   createWriteStream,
   existsSync,
+  fchmodSync,
+  fstatSync,
   fsyncSync,
   linkSync,
   lstatSync,
