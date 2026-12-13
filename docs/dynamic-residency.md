@@ -491,6 +491,42 @@ The fleet supervisor skips completions and both slot-reading paths when an owner
 
 The supervisor keeps the measured health and model inventory, and throughput mode can still read metrics. These endpoints must be qualified as non-waking on the pinned build. Redirects are refused on protected observations. The fleet snapshot records the sleep state, marks slot data unavailable, and suppresses health-driven restart proposals for that tick.
 
+### Z13 sleep capability checks, 2026-12-12
+
+All three reviewed GLM templates require **process-fallback**. None has
+an entry in a guarded-sleep qualification list. The decision concerns
+these binaries only. It does not qualify native transitions on a fleet.
+
+| Arm                    | Source revision                            | Decision evidence                                           |
+| ---------------------- | ------------------------------------------ | ----------------------------------------------------------- |
+| Stock HIP b12206       | `cf34d311332e362198f0a410c466d1e940287d02` | Automatic reload on incoming work                           |
+| Halo Vulkan            | `e742170e08db5fcbc759c90b6be18772a29193aa` | Same automatic reload after the Halo patches                |
+| Gufo experimental shim | `2e499c39e4cd2d9250da2f44f529435f04995c84` | Separate Gufo server, no matching guarded transition routes |
+
+For the first two builds, the binary digests matched their build records.
+Both pinned `tools/server/README.md` files describe automatic reload in
+“Sleeping on Idle”. Their `tools/server/server.cpp` route tables expose
+health and properties. Gufo's wrapper runs `gufo serve` and its route
+table is in `src/cli/serve/http_server.cpp`. None of those tables
+provides the managed client's explicit `POST /sleep` and `POST /wake`
+pair. A properties response alone cannot prove guarded wake. A Strata
+host uses a different engine and cannot inherit these capabilities.
+
+To repeat the read-only identity check on an opted-in host, set
+`BENCH_ROOT` to its build tree and run from the repository root.
+
+```sh
+pins="$PWD/test/fixtures/z13-sleep-builds.sha256"
+(cd "$BENCH_ROOT" && sha256sum --check --strict "$pins")
+```
+
+This checks the executables, including both the Gufo shim and its target.
+It does not execute them, validate shared libraries or access weights.
+On any mismatch, re-evaluate the new build. Keep native sleep disabled.
+A verified process stop releases capacity. An uncertain stop retains the
+charge. Treat a new process as a cold start until independent evidence
+establishes cache reuse. Measure readiness and first response separately.
+
 ## NodeRun residency policy knobs
 
 These keys come from `ResidencyPolicySchema` (`packages/remote/src/workload/noderun-schema.ts`) and are consumed by the admission logic in `packages/core/src/residency/admission.ts` (#690). The status column says whether a value is enforced at runtime, fed only to the planner, applied only at candidate ranking, acted on only when the operator runs `residency evict-idle` (`operator-only`), reported in `residencyStatus` but not acted on (`status-only`), validated and persisted but ignored, or reserved for future use. `ranking-only` means `rankRouteCandidates` (`packages/core/src/routing/ranking.ts`) applies the knob when the unified proxy is given its `residencyPolicy` option (`createProxy` in `packages/remote/src/proxy/create-proxy.ts`) and resident ranking signals. `dispatchProxyRequest` builds `sharedProxy` with `createSharedUnifiedProxy()` (Part of #519): it supplies the serving node's NodeRun `residencyPolicy` (the NodeRun selected by `LLAMACTL_NODE_NAME`) and resident signals built from the node-local residency store's `ready` lifecycle rows, and both only apply when `LLAMACTL_UNIFIED_PROXY` is set to `1` and the selected NodeRun has a nonzero ranking knob. Only workloads with a `ready` `residency_states` row count as resident: a local workload with no lifecycle row ranks as non-resident, and peers have unknown residency (see below). The NodeRun and store reads are cached for 5 seconds.
