@@ -2,7 +2,7 @@ import type { MachineProfile } from "./types.js";
 
 import { resolveEnv } from "./env.js";
 import { atomicWriteFile } from "./fsAtomic.js";
-import { normalizeProfile } from "./profile.js";
+import { normalizeProfile, tuningProfile, type TuningProfile } from "./profile.js";
 import { readFileSync, unlinkSync } from "./safe-fs.js";
 import { PresetOverride, presetOverrideFields, splitTsvRow } from "./schemas.js";
 // Import cycle: presets → workloadRuntime → server → target → presets. It is
@@ -31,7 +31,7 @@ export const PRESET_NAMES = [
  * with llamactl — user overrides at the env-var or file layer take
  * precedence.
  */
-const BUILTIN_PRESETS: Record<MachineProfile, Record<PresetName, string>> = {
+const BUILTIN_PRESETS: Record<TuningProfile, Record<PresetName, string>> = {
   "mac-mini-16g": {
     best: "gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q8_0.gguf",
     vision: "gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q8_0.gguf",
@@ -166,7 +166,7 @@ export function resolvePreset(
 
   const normalized = normalizeProfile(profile) ?? "macbook-pro-48g";
   const result: PresetResolution = {
-    rel: BUILTIN_PRESETS[normalized][preset],
+    rel: BUILTIN_PRESETS[tuningProfile(normalized)][preset],
     source: null,
     ...(skipped.length > 0 && { skippedExperimental: skipped }),
   };

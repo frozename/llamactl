@@ -45,6 +45,10 @@ const MAX_MODEL_SIZE_BY_PROFILE_GB: Record<string, number> = {
   "macbook-pro-48g": 32,
   // large-128g — platform-neutral box; the shipped ladder stays well inside.
   "large-128g": 96,
+  "small-16g": 11.5,
+  "standard-48g": 32,
+  "large-64g": 48,
+  "large-96g": 72,
 };
 
 /**
@@ -92,7 +96,7 @@ function estimateRelSizeGb(rel: string): number {
 }
 
 describe("recommendationsForProfile — fit-envelope guarantees", () => {
-  for (const profile of ["mac-mini-16g", "balanced", "macbook-pro-48g", "large-128g"] as const) {
+  for (const profile of MACHINE_PROFILES) {
     test(`every rel for ${profile} fits the profile's max model size`, () => {
       const rows = recommendationsForProfile(profile, HERMETIC_ENV);
       const ceiling = MAX_MODEL_SIZE_BY_PROFILE_GB[profile]!;

@@ -253,7 +253,7 @@ describe("#522 eval run, report and leaderboard arguments and output", () => {
 
     const single = body(evalSrc, "async function runSingleUb(");
     expectNeedles(single, [
-      "{ modelPath, port: 18181, ub: currentUb, ctxSize: 20480 }",
+      "{ modelPath, catalogName: model, port: 18181, ub: currentUb, ctxSize: 20480 }",
       "join(runDir, `server-ub${String(currentUb)}.log`)",
       "join(runDir, `${basename(model)}-ub${String(currentUb)}.json`)",
       "JSON.stringify({ throughput, toolCalling, contextRetrieval, jsonOutput, row }, null, 2)",

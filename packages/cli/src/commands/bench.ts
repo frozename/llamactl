@@ -479,7 +479,7 @@ function benchLaunchRealRel(rel: string): string | null {
 }
 
 /**
- * Read-only exclusive-group gate for a bench launch (#517). Resolves `<target>`
+ * Exclusive-group gate for a bench launch (#517). Resolves `<target>`
  * with `resolveTarget`, canonicalizes that rel under `LLAMA_CPP_MODELS` before
  * the catalog lookup and delegates to `exclusiveGroupLaunchRefusal` with the
  * local store, so the refusal names the canonicalized rel. A canonical spelling
@@ -490,7 +490,7 @@ function benchLaunchRealRel(rel: string): string | null {
  * or a rel with no catalog row returns null, so the bench launches as before;
  * a node with no store file launches as before.
  */
-export function benchLaunchRefusal(target: string): string | null {
+export function benchLaunchRefusal(target: string, lease?: bench.BenchLease): string | null {
   const rel = targetMod.resolveTarget(target);
   if (rel === null) return null;
   const gateRel = benchLaunchGateRel(rel);
@@ -498,22 +498,28 @@ export function benchLaunchRefusal(target: string): string | null {
   for (const candidate of lexicalCandidates) {
     const entry = catalog.findByRel(candidate);
     if (entry) {
-      return exclusiveGroupLaunchRefusal({
-        id: candidate,
-        group: entry.residencyGroup,
-        storePath: defaultResidencyStorePath(),
-      });
+      return exclusiveGroupLaunchRefusal(
+        {
+          id: candidate,
+          group: entry.residencyGroup,
+          storePath: defaultResidencyStorePath(),
+        },
+        lease,
+      );
     }
   }
   const real = benchLaunchRealRel(rel);
   if (real !== null && !lexicalCandidates.includes(real)) {
     const entry = catalog.findByRel(real);
     if (entry) {
-      return exclusiveGroupLaunchRefusal({
-        id: real,
-        group: entry.residencyGroup,
-        storePath: defaultResidencyStorePath(),
-      });
+      return exclusiveGroupLaunchRefusal(
+        {
+          id: real,
+          group: entry.residencyGroup,
+          storePath: defaultResidencyStorePath(),
+        },
+        lease,
+      );
     }
   }
   return null;
@@ -653,7 +659,11 @@ async function runVision(args: string[]): Promise<number> {
       process.stderr.write(`bench vision: ${refusal}\n`);
       return 1;
     }
-    result = await bench.benchVision({ target, onEvent: forwardBenchEvent });
+    result = await bench.benchVision({
+      launchRefusal: benchLaunchRefusal,
+      target,
+      onEvent: forwardBenchEvent,
+    });
   } else {
     const remote = await runVisionRemote(target);
     if (remote === null) return 1;

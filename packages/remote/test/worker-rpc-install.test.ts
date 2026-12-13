@@ -703,6 +703,8 @@ describe("I1: clean install", () => {
       // None is the worker RPC.
       "residency",
       "runbook",
+      // D34: sandbox client CLI.
+      "sandbox",
       "server",
       "sirius",
       "supervisor",
@@ -733,6 +735,10 @@ describe("I1: clean install", () => {
       "rotate-cert",
       "rotate-token",
       "rpc-doctor",
+      // D32: local sandbox client credential management.
+      "sandbox-credential",
+      // D33: sandbox data-plane forced command.
+      "sandbox-exec",
       "serve",
       // `llamactl agent set-token` (#222), not the worker RPC.
       "set-token",

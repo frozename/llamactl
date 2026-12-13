@@ -1,5 +1,6 @@
 import type { EngineBootEnv, ModelHostSpecForEngine } from "@llamactl/core/engines";
 
+import { bench } from "@llamactl/core";
 import { ENGINES } from "@llamactl/core/engines";
 import { resolveProfile } from "@llamactl/core/profile";
 import { type ChildProcess, spawn } from "node:child_process";
@@ -23,11 +24,11 @@ export interface BootResult {
   proc: ChildProcess | null;
 }
 
-/** `launchRefusal` is the read-only pre-spawn launch gate (#517): it returns
+/** `launchRefusal` is the pre-spawn launch gate (#517): it returns
  *  the refusal text for a model whose launch would break an exclusive
  *  residency group, or null when the boot may proceed. */
 export interface EnsureModelServingOptions {
-  launchRefusal?: ((model: ModelSpec) => string | null) | undefined;
+  launchRefusal?: ((model: ModelSpec, lease?: bench.BenchLease) => string | null) | undefined;
 }
 
 /**
@@ -301,18 +302,27 @@ export async function ensureModelServing(
   }
   // #517: the gate runs after the /health probe (a serving engine is adopted
   // unasked) and before anything is spawned.
-  const refusal = opts.launchRefusal?.(model) ?? null;
+  const lease: bench.BenchLease = {};
+  const refusal = opts.launchRefusal?.(model, lease) ?? null;
   if (refusal !== null) {
     throw new Error(`eval matrix: ${refusal}`);
   }
-  if ((model.engine ?? "llamacpp") === "omlx") {
-    const { spec, env } = buildOmlxLaunch(model);
-    await ENGINES.omlx.prepareLaunch?.(spec, env);
+  let boot;
+  try {
+    if ((model.engine ?? "llamacpp") === "omlx") {
+      const { spec, env } = buildOmlxLaunch(model);
+      await ENGINES.omlx.prepareLaunch?.(spec, env);
+    }
+    boot = buildBootCommandForModelSpec(model);
+  } catch (error) {
+    lease.release?.();
+    throw error;
   }
-  const boot = buildBootCommandForModelSpec(model);
   // detached: true makes the server its own process-group leader so teardown
   // can signal the whole group (the server + any worker subprocesses it forks).
-  const proc = spawn(boot.binary, boot.args, { stdio: "pipe", detached: true });
+  const proc = bench.spawnWithBenchLease(lease, () =>
+    spawn(boot.binary, boot.args, { stdio: "pipe", detached: true }),
+  );
   const stderrTail: string[] = [];
   function pushStderr(chunk: Buffer | string): void {
     const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");

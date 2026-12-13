@@ -261,3 +261,22 @@ describe("#517 admit measure exclusive-group refusal", () => {
     expect(existsSync(cachePath)).toBe(false);
   }, 20_000);
 });
+
+test("#517 admission measurement holds a journal row until the failed server exits", async () => {
+  const store = openResidencyOperationStore({ path: storePath });
+  try {
+    const yamlPath = join(yamlDir, "lease.yaml");
+    writeFileSync(
+      yamlPath,
+      buildWorkloadYaml("    llamactl.io/residency-group: z13-large-gpu", "test/fake-model.gguf"),
+    );
+    const r = runMeasure(yamlPath, await freePort());
+    expect(r.status).toBe(1);
+    expect(existsSync(markerPath)).toBe(true);
+    expect(store.listResidencyStates()).toMatchObject([
+      { group: GROUP, state: "downloaded", version: 4 },
+    ]);
+  } finally {
+    store.close();
+  }
+}, 20_000);

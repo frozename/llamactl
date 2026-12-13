@@ -188,10 +188,15 @@ describe("#522 bench preset output and refusals", () => {
       "Model file not found: ${modelPath}",
       "llama-bench binary not found: ${bin}",
       'return { error: "Bench preset aborted" };',
-      "const refusal = opts.launchRefusal?.(rel) ?? null;",
+      "await runBenchProcess(rel, opts.launchRefusal,",
       "No successful benchmark profiles for ${rel}",
     ]);
 
+    expectAscending(enclosingBody(RUNNER, "async function runBenchProcess("), [
+      "gate?.(rel, lease)",
+      "return await run()",
+      "lease.release?.()",
+    ]);
     const fixture = makePresetFixture(temp);
     let runs = 0;
     const countingRun: RunCli = () => {
