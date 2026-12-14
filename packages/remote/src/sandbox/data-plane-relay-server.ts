@@ -123,8 +123,12 @@ class RelayConnection {
   private stdinEof = false;
   private started = false;
   private admittedClientId: string | undefined;
-  private flushedBaseline = 0;
-  private pushedBytes = 0;
+  private readonly outbox: Uint8Array[] = [];
+  private outboxBytes = 0;
+  private outboxBlocked = false;
+  private endRequested = false;
+  private acceptedBytes = 0;
+  private progressBaseline = 0;
   private readonly deadline: ReturnType<typeof setTimeout>;
   private firstInputDeadline: ReturnType<typeof setTimeout> | undefined;
   private drainWatchdog: ReturnType<typeof setTimeout> | undefined;
@@ -163,6 +167,9 @@ class RelayConnection {
         clearTimeout(this.drainWatchdog);
         this.drainWatchdog = undefined;
       }
+      this.outboxBlocked = false;
+      this.flushOutbox();
+      this.trackPendingOutput();
     });
     socket.once("finish", () => {
       this.endGrace = setTimeout(() => socket.destroy(), limits.endGraceMs);
@@ -247,46 +254,85 @@ class RelayConnection {
     }
   }
 
-  // Output the kernel has accepted so far. Bun's native handle counts the
-  // bytes send() returned for, so this measure does not depend on when the
-  // runtime happens to run write callbacks or emit 'drain'. Fall back to the
-  // stream-observable equivalent where the handle is absent.
-  private kernelAcceptedBytes(): number {
-    const handle = (this.socket as unknown as { _handle?: { bytesWritten?: number } })._handle;
-    return handle?.bytesWritten ?? this.socket.bytesWritten - this.socket.writableLength;
-  }
-
-  // Bytes the relay has handed to socket.write() that the kernel has not
-  // accepted yet. Kernel send-buffer size, autotuning and how far send()
-  // gets before reporting backpressure are OS-dependent, but once the
-  // kernel stops accepting, every further byte accumulates on the JS side
-  // identically on Linux and macOS — which is exactly what this counts.
-  private backlogBytes(): number {
-    return this.pushedBytes - this.kernelAcceptedBytes();
-  }
-
+  // Pending output the relay itself still holds: outbox frames it has not
+  // handed to socket.write() (or not fully, when Bun reports a short count).
+  // The cap counts only these bytes — kernel send-buffer size, autotuning
+  // and runtime-internal buffering decide when write() starts refusing,
+  // but once it does, every further byte lands here identically on every
+  // OS. A peer that keeps consuming drains the outbox on every 'drain', so
+  // the cap bounds stall size, not total throughput.
   private trackPendingOutput(): void {
-    if (this.socket.destroyed || this.backlogBytes() === 0 || this.drainWatchdog !== undefined) {
+    if (
+      this.socket.destroyed ||
+      this.drainWatchdog !== undefined ||
+      (this.outboxBytes === 0 && this.socket.writableLength === 0)
+    ) {
       return;
     }
     this.armDrainWatchdog();
   }
 
   private armDrainWatchdog(): void {
-    // Progress is measured in kernel-accepted bytes so writes queued while
-    // the watchdog is armed cannot mask bytes the peer consumed meanwhile.
-    this.flushedBaseline = this.kernelAcceptedBytes();
+    // Progress is measured in bytes socket.write() has accepted from the
+    // relay, so frames queued while the watchdog is armed cannot mask a
+    // dead peer.
+    this.progressBaseline = this.acceptedBytes;
     this.drainWatchdog = setTimeout(() => {
       this.drainWatchdog = undefined;
-      if (this.socket.destroyed || this.backlogBytes() === 0) {
+      if (this.socket.destroyed || (this.outboxBytes === 0 && this.socket.writableLength === 0)) {
         return;
       }
-      if (this.kernelAcceptedBytes() > this.flushedBaseline) {
+      if (this.acceptedBytes > this.progressBaseline) {
         this.armDrainWatchdog();
         return;
       }
       this.socket.destroy();
     }, this.limits.drainTimeoutMs);
+  }
+
+  private flushOutbox(): void {
+    while (!this.outboxBlocked && !this.socket.destroyed) {
+      const frame = this.outbox.shift();
+      if (frame === undefined) {
+        break;
+      }
+      this.outboxBytes -= frame.length;
+      try {
+        // `false` means the socket accepted the frame but wants no more
+        // until 'drain'; a short count means only that many bytes were
+        // taken and the tail still belongs to the relay.
+        const result = this.socket.write(frame) as unknown as boolean | number;
+        if (result === false) {
+          this.acceptedBytes += frame.length;
+          this.outboxBlocked = true;
+          break;
+        }
+        if (typeof result === "number" && result < frame.length) {
+          this.acceptedBytes += result;
+          const rest = frame.subarray(result);
+          this.outbox.unshift(rest);
+          this.outboxBytes += rest.length;
+          this.outboxBlocked = true;
+          break;
+        }
+        this.acceptedBytes += frame.length;
+      } catch {
+        this.socket.destroy();
+        return;
+      }
+    }
+    if (this.outboxBytes > this.limits.maxPendingOutputBytes) {
+      this.socket.destroy();
+      return;
+    }
+    if (
+      this.endRequested &&
+      this.outbox.length === 0 &&
+      !this.socket.destroyed &&
+      !this.socket.writableEnded
+    ) {
+      this.socket.end();
+    }
   }
 
   private write(type: typeof STDOUT | typeof STDERR, bytes: Uint8Array): void {
@@ -297,12 +343,9 @@ class RelayConnection {
         offset += MAX_FRAME_BYTES
       ) {
         const frame = encodeFrame(type, bytes.subarray(offset, offset + MAX_FRAME_BYTES));
-        this.pushedBytes += frame.length;
-        this.socket.write(frame);
-        if (this.backlogBytes() > this.limits.maxPendingOutputBytes) {
-          this.socket.destroy();
-          return;
-        }
+        this.outbox.push(frame);
+        this.outboxBytes += frame.length;
+        this.flushOutbox();
       }
       this.trackPendingOutput();
     } catch {
@@ -327,9 +370,13 @@ class RelayConnection {
         throw new Error("Invalid data-plane handler exit code");
       }
       if (!this.socket.destroyed) {
+        // The EXIT frame goes through the outbox so it cannot overtake
+        // stdout/stderr frames still queued behind backpressure.
         const frame = encodeFrame(EXIT, Uint8Array.of(code));
-        this.pushedBytes += frame.length;
-        this.socket.end(frame);
+        this.outbox.push(frame);
+        this.outboxBytes += frame.length;
+        this.endRequested = true;
+        this.flushOutbox();
         this.trackPendingOutput();
       }
     } catch {

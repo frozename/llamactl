@@ -449,13 +449,16 @@ test("a slow reader that keeps making progress survives the drain deadline", asy
 });
 
 test("the backpressure cap drops a connection whose backlog exceeds the limit", async () => {
-  // The cap counts bytes handed to socket.write() that the kernel has not
-  // accepted, so it trips once the payload exceeds the cap plus whatever
-  // the kernel absorbs before reporting backpressure. 32 MiB clears every
-  // plausible send buffer on Linux and macOS.
+  // The cap counts bytes the relay still holds in its own outbox, so it
+  // trips once the payload exceeds the cap plus whatever kernel and
+  // runtime buffers absorb before write() reports backpressure. cap +
+  // 64 MiB clears every plausible send buffer on Linux and macOS, and the
+  // wait for 'close' is bounded generously rather than assuming a fixed
+  // saturation speed.
+  const outBytes = 2 * MAX_FRAME_BYTES + 64 * 1024 * 1024;
   await listen(
     ({ stdout }) => {
-      stdout(new Uint8Array(32 * 1024 * 1024));
+      stdout(new Uint8Array(outBytes));
       return Promise.resolve(0);
     },
     { ...fastLimits, drainTimeoutMs: 60000, maxPendingOutputBytes: 2 * MAX_FRAME_BYTES },
@@ -472,16 +475,17 @@ test("the backpressure cap drops a connection whose backlog exceeds the limit", 
         resolve("closed");
       }),
     ),
-    Bun.sleep(2000).then(() => "timeout" as const),
+    Bun.sleep(15000).then(() => "timeout" as const),
   ]);
   expect(closed).toBe("closed");
 });
 
 test("a reader that keeps consuming survives output beyond the cap", async () => {
-  // The cap bounds backlog held for the peer, not cumulative output: a
-  // peer that keeps up survives arbitrarily much streamed output. The
-  // sleeps keep production near kernel+reader pace so the live backlog
-  // stays orders of magnitude below the 2 MiB cap while 8 MiB is sent.
+  // The cap bounds output the relay still owns, not cumulative output: a
+  // peer that keeps up drains the outbox on 'drain' and survives several
+  // times the cap in total output. The sleeps keep production near
+  // kernel+reader pace so the live outbox stays below the 2 MiB cap while
+  // 8 MiB is sent.
   const chunk = new Uint8Array(4 * 1024);
   const chunks = 2048;
   await listen(
@@ -499,6 +503,41 @@ test("a reader that keeps consuming survives output beyond the cap", async () =>
   const reply = await requestBytes("reader");
   expect(reply.exit).toBe(0);
   expect(reply.outBytes).toBe(chunks * chunk.length);
+});
+
+test("the exit frame lands after output queued behind backpressure", async () => {
+  // EXIT goes through the same outbox as STDOUT/STDERR, so a burst bigger
+  // than the socket's immediate capacity cannot let it overtake queued
+  // frames. The peer pauses to force an outbox backlog, then resumes and
+  // must see every payload byte before the exit byte.
+  const payload = new Uint8Array(4 * 1024 * 1024);
+  await listen(
+    ({ stdout }) => {
+      stdout(payload);
+      return Promise.resolve(7);
+    },
+    { ...fastLimits, drainTimeoutMs: 60000, maxPendingOutputBytes: 64 * MAX_FRAME_BYTES },
+  );
+  const socket = connect();
+  socket.on("error", () => undefined);
+  await once(socket, "connect");
+  socket.write(frameHeader());
+  socket.write(encodeFrame(STDIN_EOF, new Uint8Array()));
+  socket.pause();
+  await Bun.sleep(100);
+  const received: Buffer[] = [];
+  socket.on("data", (chunk: Buffer) => received.push(chunk));
+  socket.resume();
+  await once(socket, "close");
+  const frames = [...new FrameDecoder().read(Buffer.concat(received))];
+  const exit = frames.at(-1);
+  expect(exit?.type).toBe(EXIT);
+  expect(exit?.payload).toEqual(Uint8Array.of(7));
+  expect(
+    frames
+      .filter((frame) => frame.type === STDOUT)
+      .reduce((sum, frame) => sum + frame.payload.length, 0),
+  ).toBe(payload.length);
 });
 
 test("uses a 0700 directory and 0600 socket and unlinks on idempotent close", async () => {
