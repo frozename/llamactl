@@ -1,5 +1,7 @@
 import type { SandboxSettings } from "@llamactl/core/config/agent-sandbox-config";
 
+import type { GuardHistoryReader } from "./decode-history.js";
+
 export type SandboxClientProcedure =
   | "sandbox.offer"
   | "sandbox.acquire"
@@ -170,6 +172,7 @@ export interface SandboxServiceOptions {
 
 export interface RunningSandboxService {
   service: SandboxService;
+  guardHistory?: GuardHistoryReader;
   close(): Promise<void>;
 }
 

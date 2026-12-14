@@ -4,11 +4,12 @@ import type { IsolationBackend } from "@cell/executor";
 import type { AdmissionPriority, ControlPlane, NodeServiceDependencies } from "@cell/node";
 
 import { resolveEnv } from "@llamactl/core/env";
+import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 
-import type { SandboxGuardHandle } from "./decode-guard.js";
+import type { GuardBand, SandboxGuardHandle } from "./decode-guard.js";
 import type { HelperEntryRuntime } from "./helper-entry.js";
-import type { HostFacts } from "./host-facts.js";
+import type { HostFacts, HostReport } from "./host-facts.js";
 import type { RunningSandboxService, SandboxServiceOptions } from "./service.js";
 
 import { createBridgeCredential } from "./bridge-credential.js";
@@ -16,6 +17,12 @@ import { sandboxClasses, sandboxFlavours } from "./catalogue.js";
 import { dataPlaneSocketPath } from "./data-plane-relay-frames.js";
 import { startDataPlaneRelay } from "./data-plane-relay-server.js";
 import { createDecodeGuard, GUARD_SLICE } from "./decode-guard.js";
+import {
+  createGuardHistory,
+  GUARD_HISTORY_MAX_ROWS,
+  guardHistoryPath,
+  withGuardHistory,
+} from "./decode-history.js";
 import { readExecTokenKey } from "./exec-token-key.js";
 import { createGuardLeases } from "./guard-leases.js";
 import { createDecodeProbe, createPassiveObserver, createSliceThrottle } from "./guard-signals.js";
@@ -158,14 +165,22 @@ export function startSandboxSweep(
   return (): Promise<void> => (closing ??= stop());
 }
 
-export function createMeasuredSandboxService(
+export async function createMeasuredSandboxService(
   input: SandboxServiceInput,
 ): Promise<RunningSandboxService> {
   const { cellRoot, workspaceRoot, dependencyRoot, dependencyCacheRoot } = input.settings;
-  const guard =
+  const historyDb =
     input.guard === undefined && input.hostFacts === undefined
-      ? createDecodeGuard({
+      ? new Database(guardHistoryPath(input.settings.leaseDatabasePath))
+      : undefined;
+  const history =
+    historyDb === undefined ? undefined : createGuardHistory(historyDb, GUARD_HISTORY_MAX_ROWS);
+  const guard =
+    historyDb === undefined
+      ? undefined
+      : createDecodeGuard({
           thresholds: input.settings.guard,
+          ...(history === undefined ? {} : { history }),
           cpuQuotaPct: input.settings.pool.cpuQuotaPct,
           throttleEnabled:
             input.settings.cgroupParent === GUARD_SLICE && input.settings.pool.cpuQuotaPct > 0,
@@ -176,30 +191,41 @@ export function createMeasuredSandboxService(
           }),
           setQuota: createSliceThrottle(),
           nowMs: Date.now,
-        })
-      : undefined;
-  return createSandboxService({
-    ...input,
-    ...(guard === undefined ? {} : { guard }),
-    hostFacts:
-      input.hostFacts ??
-      createMeasuredHostFacts({
-        platform: process.platform,
-        ...(guard === undefined
-          ? {}
-          : { guardBand: () => guard.band(), guardProbes: () => guard.probes() }),
-        diskPaths: [
-          ...new Set([
-            "/",
-            cellRoot,
-            workspaceRoot,
-            dependencyRoot,
-            dependencyCacheRoot,
-            resolveEnv().LLAMA_CPP_MODELS,
-          ]),
-        ],
-      }),
-  });
+        });
+  let running: RunningSandboxService;
+  try {
+    running = await createSandboxService({
+      ...input,
+      ...(guard === undefined || historyDb === undefined
+        ? {}
+        : { guard: withGuardHistory(guard, historyDb) }),
+      hostFacts:
+        input.hostFacts ??
+        createMeasuredHostFacts({
+          platform: process.platform,
+          ...(guard === undefined
+            ? {}
+            : {
+                guardBand: (): GuardBand => guard.band(),
+                guardProbes: (): HostReport["guard"]["probes"] => guard.probes(),
+              }),
+          diskPaths: [
+            ...new Set([
+              "/",
+              cellRoot,
+              workspaceRoot,
+              dependencyRoot,
+              dependencyCacheRoot,
+              resolveEnv().LLAMA_CPP_MODELS,
+            ]),
+          ],
+        }),
+    });
+  } catch (error) {
+    historyDb?.close();
+    throw error;
+  }
+  return { ...running, ...(history === undefined ? {} : { guardHistory: history }) };
 }
 
 export async function createSandboxService(
