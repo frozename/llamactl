@@ -449,22 +449,33 @@ test("a slow reader that keeps making progress survives the drain deadline", asy
 });
 
 test("the backpressure cap drops a connection whose backlog exceeds the limit", async () => {
+  // Linux buffers MiB of unix-socket output in the kernel for a paused
+  // peer (macOS reports backpressure within KiB), and the cap observes
+  // only the userland backlog, so write until it trips instead of
+  // assuming a fixed payload saturates every platform. setImmediate
+  // yields a full poll turn so socket.writableLength stays honest.
+  let closed = false;
+  const frame = new Uint8Array(MAX_FRAME_BYTES);
   await listen(
-    ({ stdout }) => {
-      for (let index = 0; index < 8; index++) {
-        stdout(new Uint8Array(MAX_FRAME_BYTES));
+    async ({ stdout }) => {
+      for (let index = 0; index < 160 && !closed; index++) {
+        stdout(frame);
+        await new Promise<void>((resolve) => setImmediate(resolve));
       }
-      return Promise.resolve(0);
+      return 0;
     },
     { ...fastLimits, drainTimeoutMs: 60000, maxPendingOutputBytes: 2 * MAX_FRAME_BYTES },
   );
   const socket = connect();
+  socket.once("close", () => {
+    closed = true;
+  });
+  socket.on("error", () => undefined);
   await once(socket, "connect");
   socket.write(frameHeader());
   socket.write(encodeFrame(STDIN_EOF, new Uint8Array()));
   socket.pause();
-  socket.on("error", () => undefined);
-  const closed = await Promise.race([
+  const result = await Promise.race([
     new Promise<"closed">((resolve) =>
       socket.once("close", () => {
         resolve("closed");
@@ -472,7 +483,7 @@ test("the backpressure cap drops a connection whose backlog exceeds the limit", 
     ),
     Bun.sleep(2000).then(() => "timeout" as const),
   ]);
-  expect(closed).toBe("closed");
+  expect(result).toBe("closed");
 });
 
 test("uses a 0700 directory and 0600 socket and unlinks on idempotent close", async () => {
