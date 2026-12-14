@@ -1,23 +1,146 @@
 import type { Database } from "bun:sqlite";
 
-import type { GuardHistoryRecorder, GuardHistoryTick } from "./decode-guard.js";
+import { dirname, join } from "node:path";
+
+import type {
+  DecodeGuard,
+  GuardHistoryRecorder,
+  GuardHistoryTick,
+  SandboxGuardHandle,
+} from "./decode-guard.js";
+
+// Retain seven days of five-second ticks.
+export const GUARD_HISTORY_MAX_ROWS = 120_960;
+
+type HistoryQuery = {
+  ticks: GuardHistoryTick[];
+  truncated: boolean;
+  retainedLoss: number;
+  recordedLoss: number;
+  attributedSamples: number;
+  unattributedSamples: number;
+  attributedByLease: Record<string, number>;
+  complete: false;
+  eligibleForD39: false;
+};
+
+type LeaseEligibility = {
+  leaseId: string;
+  attributedSamples: number;
+  unattributedSamples: number;
+  status: "insufficient-attributed-samples" | "attributed-samples-present";
+  complete: false;
+  eligibleForD39: false;
+};
+
+type AttributionGroup = { lease: string | null; n: number };
+
+export function guardHistoryPath(leaseDatabasePath: string): string {
+  return join(dirname(leaseDatabasePath), "guard-history.sqlite");
+}
+
+function attributionGroups(db: Database, startMs: number, endMs: number): AttributionGroup[] {
+  return db
+    .query(
+      "SELECT json_extract(evidence,'$.attribution.leaseId') AS lease, SUM(json_array_length(evidence,'$.samples')) AS n FROM guard_history WHERE observed_at >= ? AND observed_at < ? GROUP BY lease",
+    )
+    .all(startMs, endMs) as AttributionGroup[];
+}
+
+function queryHistory(
+  db: Database,
+  maxRows: number,
+  startMs: number,
+  endMs: number,
+  limit: number,
+): HistoryQuery {
+  if (
+    !Number.isFinite(startMs) ||
+    !Number.isFinite(endMs) ||
+    startMs > endMs ||
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    limit > maxRows
+  )
+    throw new RangeError("invalid history window or limit");
+  const rows = db
+    .query(
+      "SELECT evidence FROM guard_history WHERE observed_at >= ? AND observed_at < ? ORDER BY observed_at, id LIMIT ?",
+    )
+    .all(startMs, endMs, limit + 1) as { evidence: string }[];
+  const meta = db.query("SELECT removed, lost FROM guard_history_meta WHERE id = 1").get() as {
+    removed: number;
+    lost: number;
+  };
+  let attributedSamples = 0;
+  let unattributedSamples = 0;
+  const attributedByLease: Record<string, number> = {};
+  for (const group of attributionGroups(db, startMs, endMs)) {
+    if (group.lease === null) {
+      unattributedSamples += group.n;
+    } else {
+      attributedSamples += group.n;
+      attributedByLease[group.lease] = (attributedByLease[group.lease] ?? 0) + group.n;
+    }
+  }
+  return {
+    ticks: rows.slice(0, limit).map((row) => JSON.parse(row.evidence) as GuardHistoryTick),
+    truncated: rows.length > limit,
+    retainedLoss: meta.removed,
+    recordedLoss: meta.lost,
+    attributedSamples,
+    unattributedSamples,
+    attributedByLease,
+    complete: false,
+    eligibleForD39: false,
+  };
+}
+
+function readEligibility(
+  db: Database,
+  leaseId: string,
+  startMs: number,
+  endMs: number,
+  minAttributedSamples: number,
+): LeaseEligibility {
+  if (
+    !Number.isFinite(startMs) ||
+    !Number.isFinite(endMs) ||
+    startMs > endMs ||
+    !Number.isSafeInteger(minAttributedSamples) ||
+    minAttributedSamples < 1
+  )
+    throw new RangeError("invalid history window or minimum");
+  let attributedSamples = 0;
+  let unattributedSamples = 0;
+  for (const group of attributionGroups(db, startMs, endMs)) {
+    if (group.lease === null) unattributedSamples += group.n;
+    else if (group.lease === leaseId) attributedSamples += group.n;
+  }
+  return {
+    leaseId,
+    attributedSamples,
+    unattributedSamples,
+    status:
+      attributedSamples < minAttributedSamples
+        ? "insufficient-attributed-samples"
+        : "attributed-samples-present",
+    complete: false,
+    eligibleForD39: false,
+  };
+}
 
 export function createGuardHistory(
   db: Database,
   maxRows: number,
 ): GuardHistoryRecorder & {
-  query(
+  query(startMs: number, endMs: number, limit: number): HistoryQuery;
+  leaseEligibility(
+    leaseId: string,
     startMs: number,
     endMs: number,
-    limit: number,
-  ): {
-    ticks: GuardHistoryTick[];
-    truncated: boolean;
-    retainedLoss: number;
-    recordedLoss: number;
-    complete: false;
-    eligibleForD39: false;
-  };
+    minAttributedSamples: number,
+  ): LeaseEligibility;
 } {
   if (!Number.isSafeInteger(maxRows) || maxRows < 1)
     throw new RangeError("invalid retention bound");
@@ -47,44 +170,32 @@ export function createGuardHistory(
     record(tick): void {
       write(tick);
     },
-    query(
-      startMs,
-      endMs,
-      limit,
-    ): {
-      ticks: GuardHistoryTick[];
-      truncated: boolean;
-      retainedLoss: number;
-      recordedLoss: number;
-      complete: false;
-      eligibleForD39: false;
-    } {
-      if (
-        !Number.isFinite(startMs) ||
-        !Number.isFinite(endMs) ||
-        startMs > endMs ||
-        !Number.isSafeInteger(limit) ||
-        limit < 1 ||
-        limit > maxRows
-      )
-        throw new RangeError("invalid history window or limit");
-      const rows = db
-        .query(
-          "SELECT evidence FROM guard_history WHERE observed_at >= ? AND observed_at < ? ORDER BY observed_at, id LIMIT ?",
-        )
-        .all(startMs, endMs, limit + 1) as { evidence: string }[];
-      const meta = db.query("SELECT removed, lost FROM guard_history_meta WHERE id = 1").get() as {
-        removed: number;
-        lost: number;
-      };
-      return {
-        ticks: rows.slice(0, limit).map((row) => JSON.parse(row.evidence) as GuardHistoryTick),
-        truncated: rows.length > limit,
-        retainedLoss: meta.removed,
-        recordedLoss: meta.lost,
-        complete: false,
-        eligibleForD39: false,
-      };
+    query: (startMs, endMs, limit) => queryHistory(db, maxRows, startMs, endMs, limit),
+    leaseEligibility: (leaseId, startMs, endMs, minAttributedSamples) =>
+      readEligibility(db, leaseId, startMs, endMs, minAttributedSamples),
+  };
+}
+
+export type GuardHistoryReader = Pick<
+  ReturnType<typeof createGuardHistory>,
+  "query" | "leaseEligibility"
+>;
+
+export function withGuardHistory(guard: DecodeGuard, db: Database): SandboxGuardHandle {
+  return {
+    start(ports): void {
+      guard.start(ports);
+    },
+    async stop(): Promise<void> {
+      try {
+        await guard.stop();
+      } finally {
+        try {
+          db.close();
+        } catch {
+          // History shutdown remains best effort.
+        }
+      }
     },
   };
 }
