@@ -449,11 +449,10 @@ test("a slow reader that keeps making progress survives the drain deadline", asy
 });
 
 test("the backpressure cap drops a connection whose backlog exceeds the limit", async () => {
-  // The cap counts bytes the relay still owns — outbox frames plus socket
-  // writes that no 'drain' has confirmed — so it trips deterministically
-  // once the payload exceeds the cap plus whatever the kernel and runtime
-  // may absorb without reporting backpressure. 32 MiB clears every
-  // plausible buffer on both Linux and macOS.
+  // The cap counts bytes handed to socket.write() that the kernel has not
+  // accepted, so it trips once the payload exceeds the cap plus whatever
+  // the kernel absorbs before reporting backpressure. 32 MiB clears every
+  // plausible send buffer on Linux and macOS.
   await listen(
     ({ stdout }) => {
       stdout(new Uint8Array(32 * 1024 * 1024));
@@ -476,6 +475,30 @@ test("the backpressure cap drops a connection whose backlog exceeds the limit", 
     Bun.sleep(2000).then(() => "timeout" as const),
   ]);
   expect(closed).toBe("closed");
+});
+
+test("a reader that keeps consuming survives output beyond the cap", async () => {
+  // The cap bounds backlog held for the peer, not cumulative output: a
+  // peer that keeps up survives arbitrarily much streamed output. The
+  // sleeps keep production near kernel+reader pace so the live backlog
+  // stays orders of magnitude below the 2 MiB cap while 8 MiB is sent.
+  const chunk = new Uint8Array(4 * 1024);
+  const chunks = 2048;
+  await listen(
+    async ({ stdout }) => {
+      for (let index = 0; index < chunks; index++) {
+        stdout(chunk);
+        if (index % 8 === 7) {
+          await Bun.sleep(1);
+        }
+      }
+      return 0;
+    },
+    { ...fastLimits, drainTimeoutMs: 60000, maxPendingOutputBytes: 2 * MAX_FRAME_BYTES },
+  );
+  const reply = await requestBytes("reader");
+  expect(reply.exit).toBe(0);
+  expect(reply.outBytes).toBe(chunks * chunk.length);
 });
 
 test("uses a 0700 directory and 0600 socket and unlinks on idempotent close", async () => {
