@@ -28,8 +28,26 @@ interface RelayRequest {
 }
 
 type Handle = (request: RelayRequest) => Promise<number>;
+
+export interface RelayLimits {
+  firstInputTimeoutMs: number;
+  drainTimeoutMs: number;
+  endGraceMs: number;
+  maxPendingOutputBytes: number;
+  maxConnectionsPerClient: number;
+}
+
 const maxConnections = 32;
 const headerTimeoutMs = 5000;
+const defaultLimits: RelayLimits = {
+  firstInputTimeoutMs: headerTimeoutMs,
+  drainTimeoutMs: 30000,
+  endGraceMs: 5000,
+  // Sits above the largest sandbox output limit (16 MiB) plus framing;
+  // liveness is enforced by the drain deadline, not by this cap.
+  maxPendingOutputBytes: 18 * 1024 * 1024,
+  maxConnectionsPerClient: 8,
+};
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
 function errorCode(error: unknown): string | undefined {
@@ -104,11 +122,19 @@ class RelayConnection {
   private header: RelayHeader | undefined;
   private stdinEof = false;
   private started = false;
+  private admittedClientId: string | undefined;
+  private flushedBaseline = 0;
   private readonly deadline: ReturnType<typeof setTimeout>;
+  private firstInputDeadline: ReturnType<typeof setTimeout> | undefined;
+  private drainWatchdog: ReturnType<typeof setTimeout> | undefined;
+  private endGrace: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
     private readonly socket: Socket,
     private readonly handle: Handle,
+    private readonly limits: RelayLimits,
+    private readonly admit: (clientId: string) => boolean,
+    private readonly release: (clientId: string) => void,
   ) {
     this.stdin = new ReadableStream<Uint8Array>(
       {
@@ -131,8 +157,26 @@ class RelayConnection {
       this.drain();
     });
     socket.on("error", () => socket.destroy());
+    socket.on("drain", () => {
+      if (this.drainWatchdog !== undefined) {
+        clearTimeout(this.drainWatchdog);
+        this.drainWatchdog = undefined;
+      }
+      this.trackPendingOutput();
+    });
+    socket.once("finish", () => {
+      this.endGrace = setTimeout(() => socket.destroy(), limits.endGraceMs);
+    });
     socket.once("close", () => {
       clearTimeout(this.deadline);
+      clearTimeout(this.firstInputDeadline);
+      clearTimeout(this.drainWatchdog);
+      clearTimeout(this.endGrace);
+      if (this.admittedClientId !== undefined) {
+        const clientId = this.admittedClientId;
+        this.admittedClientId = undefined;
+        this.release(clientId);
+      }
       this.pending = undefined;
       this.controller?.error(new Error("Data-plane relay disconnected"));
     });
@@ -177,10 +221,22 @@ class RelayConnection {
       const decoded: unknown = JSON.parse(utf8.decode(payload));
       this.header = RelayHeaderSchema.parse(decoded);
       clearTimeout(this.deadline);
+      if (!this.admit(this.header.clientId)) {
+        throw new Error("Data-plane relay per-client connection limit reached");
+      }
+      this.admittedClientId = this.header.clientId;
+      this.firstInputDeadline = setTimeout(
+        () => this.socket.destroy(),
+        this.limits.firstInputTimeoutMs,
+      );
       return;
     }
     if (this.stdinEof || (type !== STDIN && type !== STDIN_EOF)) {
       throw new Error("Unexpected data-plane relay frame");
+    }
+    if (this.firstInputDeadline !== undefined) {
+      clearTimeout(this.firstInputDeadline);
+      this.firstInputDeadline = undefined;
     }
     if (type === STDIN_EOF) {
       this.stdinEof = true;
@@ -191,6 +247,34 @@ class RelayConnection {
     }
   }
 
+  private trackPendingOutput(): void {
+    if (
+      this.socket.destroyed ||
+      this.socket.writableLength === 0 ||
+      this.drainWatchdog !== undefined
+    ) {
+      return;
+    }
+    this.armDrainWatchdog();
+  }
+
+  private armDrainWatchdog(): void {
+    // Progress is measured in flushed bytes so writes queued while the
+    // watchdog is armed cannot mask bytes the peer consumed meanwhile.
+    this.flushedBaseline = this.socket.bytesWritten - this.socket.writableLength;
+    this.drainWatchdog = setTimeout(() => {
+      this.drainWatchdog = undefined;
+      if (this.socket.destroyed || this.socket.writableLength === 0) {
+        return;
+      }
+      if (this.socket.bytesWritten - this.socket.writableLength > this.flushedBaseline) {
+        this.armDrainWatchdog();
+        return;
+      }
+      this.socket.destroy();
+    }, this.limits.drainTimeoutMs);
+  }
+
   private write(type: typeof STDOUT | typeof STDERR, bytes: Uint8Array): void {
     try {
       for (
@@ -198,8 +282,13 @@ class RelayConnection {
         offset < bytes.length && !this.socket.destroyed;
         offset += MAX_FRAME_BYTES
       ) {
+        if (this.socket.writableLength > this.limits.maxPendingOutputBytes) {
+          this.socket.destroy();
+          return;
+        }
         this.socket.write(encodeFrame(type, bytes.subarray(offset, offset + MAX_FRAME_BYTES)));
       }
+      this.trackPendingOutput();
     } catch {
       this.socket.destroy();
     }
@@ -223,6 +312,7 @@ class RelayConnection {
       }
       if (!this.socket.destroyed) {
         this.socket.end(encodeFrame(EXIT, Uint8Array.of(code)));
+        this.trackPendingOutput();
       }
     } catch {
       this.socket.destroy();
@@ -233,9 +323,11 @@ class RelayConnection {
 export async function startDataPlaneRelay({
   socketPath,
   handle,
+  limits,
 }: {
   socketPath: string;
   handle: Handle;
+  limits?: Partial<RelayLimits>;
 }): Promise<{ close(): Promise<void> }> {
   if (Buffer.byteLength(socketPath) > MAX_SOCKET_PATH_BYTES) {
     throw new Error("Data-plane relay socket path is too long");
@@ -243,6 +335,24 @@ export async function startDataPlaneRelay({
   ensurePrivateDirectory(dirname(socketPath));
   await removeStaleSocket(socketPath);
 
+  const resolved: RelayLimits = { ...defaultLimits, ...limits };
+  const admitted = new Map<string, number>();
+  const admit = (clientId: string): boolean => {
+    const live = admitted.get(clientId) ?? 0;
+    if (live >= resolved.maxConnectionsPerClient) {
+      return false;
+    }
+    admitted.set(clientId, live + 1);
+    return true;
+  };
+  const release = (clientId: string): void => {
+    const live = (admitted.get(clientId) ?? 0) - 1;
+    if (live <= 0) {
+      admitted.delete(clientId);
+    } else {
+      admitted.set(clientId, live);
+    }
+  };
   const sockets = new Set<Socket>();
   const server = createServer((socket) => {
     if (sockets.size >= maxConnections) {
@@ -251,7 +361,7 @@ export async function startDataPlaneRelay({
     }
     sockets.add(socket);
     socket.once("close", () => sockets.delete(socket));
-    new RelayConnection(socket, handle);
+    new RelayConnection(socket, handle, resolved, admit, release);
   });
   const listening = once(server, "listening");
   server.listen(socketPath);

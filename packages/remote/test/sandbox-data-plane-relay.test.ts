@@ -30,7 +30,7 @@ import {
   STDIN_EOF,
   STDOUT,
 } from "../src/sandbox/data-plane-relay-frames.js";
-import { startDataPlaneRelay } from "../src/sandbox/data-plane-relay-server.js";
+import { type RelayLimits, startDataPlaneRelay } from "../src/sandbox/data-plane-relay-server.js";
 
 type Handle = Parameters<typeof startDataPlaneRelay>[0]["handle"];
 type Relay = Awaited<ReturnType<typeof startDataPlaneRelay>>;
@@ -62,25 +62,51 @@ function emptyInput(): ReadableStream<Uint8Array> {
   });
 }
 
-async function listen(handle: Handle = () => Promise.resolve(0)): Promise<Relay> {
-  relay = await startDataPlaneRelay({ socketPath, handle });
+const fastLimits = {
+  firstInputTimeoutMs: 150,
+  drainTimeoutMs: 150,
+  endGraceMs: 100,
+  maxConnectionsPerClient: 8,
+} satisfies Partial<RelayLimits>;
+
+async function listen(
+  handle: Handle = () => Promise.resolve(0),
+  limits?: Partial<RelayLimits>,
+): Promise<Relay> {
+  relay = await startDataPlaneRelay({ socketPath, handle, limits });
   return relay;
 }
 
 async function request(
   stdin = emptyInput(),
   path = socketPath,
+  clientId: string = header.clientId,
 ): Promise<{ exit: number; output: string[] }> {
   const output: string[] = [];
   const exit = await relayDataPlane({
     socketPath: path,
-    clientId: header.clientId,
+    clientId,
     originalCommand: header.originalCommand,
     stdin,
     writeOut: (bytes) => output.push(`out:${Buffer.from(bytes).toString()}`),
     writeErr: (bytes) => output.push(`err:${Buffer.from(bytes).toString()}`),
   });
   return { exit, output };
+}
+
+async function requestBytes(clientId: string): Promise<{ exit: number; outBytes: number }> {
+  let outBytes = 0;
+  const exit = await relayDataPlane({
+    socketPath,
+    clientId,
+    originalCommand: header.originalCommand,
+    stdin: emptyInput(),
+    writeOut: (bytes) => {
+      outBytes += bytes.length;
+    },
+    writeErr: () => undefined,
+  });
+  return { exit, outBytes };
 }
 
 function connect(): Socket {
@@ -295,11 +321,158 @@ test("allocates at most 32 simultaneous relay connections", async () => {
   for (let count = 0; count < 32; count++) {
     const socket = connect();
     await once(socket, "connect");
-    socket.write(frameHeader());
+    socket.write(frameHeader({ ...header, clientId: `c${count.toString()}` }));
   }
   await full.promise;
   expect(await request()).toEqual({ exit: 69, output: [`err:${unavailable}`] });
   expect(calls).toBe(32);
+});
+
+test("a stalled reader is dropped after the drain deadline and frees its slot", async () => {
+  const payload = new Uint8Array(8 * 1024 * 1024);
+  const full = Promise.withResolvers<undefined>();
+  let entered = 0;
+  await listen(({ stdout }) => {
+    if (++entered === 32) {
+      full.resolve(undefined);
+    }
+    stdout(payload);
+    return Promise.resolve(0);
+  }, fastLimits);
+  for (let count = 0; count < 32; count++) {
+    const socket = connect();
+    await once(socket, "connect");
+    socket.write(frameHeader({ ...header, clientId: `p${count.toString()}` }));
+    socket.write(encodeFrame(STDIN_EOF, new Uint8Array()));
+    socket.pause();
+  }
+  await full.promise;
+  await Bun.sleep(fastLimits.drainTimeoutMs * 4);
+  const reply = await requestBytes("reader");
+  expect(reply.exit).toBe(0);
+  expect(reply.outBytes).toBe(8 * 1024 * 1024);
+});
+
+test("one client cannot exhaust the relay with header-only connections", async () => {
+  const seen = Promise.withResolvers<undefined>();
+  const released = Promise.withResolvers<undefined>();
+  let attackerCalls = 0;
+  let attackerClosed = 0;
+  await listen(async ({ clientId }) => {
+    if (clientId !== "attacker") {
+      return 0;
+    }
+    if (++attackerCalls === fastLimits.maxConnectionsPerClient) {
+      seen.resolve(undefined);
+    }
+    await new Promise<number>(() => undefined);
+    return 0;
+  }, fastLimits);
+  for (let count = 0; count < 32; count++) {
+    const socket = connect();
+    socket.once("close", () => {
+      if (++attackerClosed === 24) {
+        released.resolve(undefined);
+      }
+    });
+    await once(socket, "connect");
+    socket.write(frameHeader({ ...header, clientId: "attacker" }));
+  }
+  await seen.promise;
+  await Promise.race([released.promise, Bun.sleep(3000)]);
+  await Bun.sleep(10);
+  expect(await request(emptyInput(), socketPath, "victim")).toEqual({ exit: 0, output: [] });
+  expect(attackerCalls).toBeLessThanOrEqual(fastLimits.maxConnectionsPerClient);
+});
+
+test("header-only connections are dropped after the first-input deadline", async () => {
+  const full = Promise.withResolvers<undefined>();
+  let entered = 0;
+  await listen(async ({ stdin }) => {
+    if (++entered === 32) {
+      full.resolve(undefined);
+    }
+    await stdin.getReader().read();
+    return 0;
+  }, fastLimits);
+  for (let count = 0; count < 32; count++) {
+    const socket = connect();
+    await once(socket, "connect");
+    socket.write(frameHeader({ ...header, clientId: `h${count.toString()}` }));
+  }
+  await full.promise;
+  await Bun.sleep(fastLimits.firstInputTimeoutMs * 3);
+  expect(await request()).toEqual({ exit: 0, output: [] });
+});
+
+test("a slow reader that keeps making progress survives the drain deadline", async () => {
+  const payload = new Uint8Array(4 * 1024 * 1024);
+  const written: Buffer[] = [];
+  await listen(
+    async ({ stdout }) => {
+      stdout(payload);
+      for (let index = 0; index < 60; index++) {
+        await Bun.sleep(25);
+        stdout(new Uint8Array(0));
+      }
+      return 0;
+    },
+    { ...fastLimits, drainTimeoutMs: 300 },
+  );
+  const socket = connect();
+  socket.on("error", () => undefined);
+  await once(socket, "connect");
+  socket.write(frameHeader());
+  socket.write(encodeFrame(STDIN_EOF, new Uint8Array()));
+  socket.pause();
+  const closed = once(socket, "close");
+  const deadline = Date.now() + 10000;
+  while (!socket.destroyed && !socket.readableEnded && Date.now() < deadline) {
+    const chunk = (socket.read(256 * 1024) ?? socket.read()) as Buffer | null;
+    if (chunk === null) {
+      await Bun.sleep(30);
+      continue;
+    }
+    written.push(chunk);
+    await Bun.sleep(30);
+  }
+  const frames = [...new FrameDecoder().read(Buffer.concat(written))];
+  const exit = frames.at(-1);
+  expect(exit?.type).toBe(EXIT);
+  expect(exit?.payload).toEqual(Uint8Array.of(0));
+  expect(
+    frames
+      .filter((frame) => frame.type === STDOUT)
+      .reduce((sum, frame) => sum + frame.payload.length, 0),
+  ).toBe(payload.length);
+  await closed;
+});
+
+test("the backpressure cap drops a connection whose backlog exceeds the limit", async () => {
+  await listen(
+    ({ stdout }) => {
+      for (let index = 0; index < 8; index++) {
+        stdout(new Uint8Array(MAX_FRAME_BYTES));
+      }
+      return Promise.resolve(0);
+    },
+    { ...fastLimits, drainTimeoutMs: 60000, maxPendingOutputBytes: 2 * MAX_FRAME_BYTES },
+  );
+  const socket = connect();
+  await once(socket, "connect");
+  socket.write(frameHeader());
+  socket.write(encodeFrame(STDIN_EOF, new Uint8Array()));
+  socket.pause();
+  socket.on("error", () => undefined);
+  const closed = await Promise.race([
+    new Promise<"closed">((resolve) =>
+      socket.once("close", () => {
+        resolve("closed");
+      }),
+    ),
+    Bun.sleep(2000).then(() => "timeout" as const),
+  ]);
+  expect(closed).toBe("closed");
 });
 
 test("uses a 0700 directory and 0600 socket and unlinks on idempotent close", async () => {
