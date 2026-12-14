@@ -124,6 +124,12 @@ class RelayConnection {
   private started = false;
   private admittedClientId: string | undefined;
   private flushedBaseline = 0;
+  private readonly outbox: Uint8Array[] = [];
+  private outboxBytes = 0;
+  private pushedBytes = 0;
+  private flushedBytes = 0;
+  private outboxBlocked = false;
+  private endRequested = false;
   private readonly deadline: ReturnType<typeof setTimeout>;
   private firstInputDeadline: ReturnType<typeof setTimeout> | undefined;
   private drainWatchdog: ReturnType<typeof setTimeout> | undefined;
@@ -162,6 +168,9 @@ class RelayConnection {
         clearTimeout(this.drainWatchdog);
         this.drainWatchdog = undefined;
       }
+      this.flushedBytes = this.pushedBytes;
+      this.outboxBlocked = false;
+      this.flushOutbox();
       this.trackPendingOutput();
     });
     socket.once("finish", () => {
@@ -247,10 +256,14 @@ class RelayConnection {
     }
   }
 
+  private backlogBytes(): number {
+    return this.outboxBytes + this.pushedBytes - this.flushedBytes;
+  }
+
   private trackPendingOutput(): void {
     if (
       this.socket.destroyed ||
-      this.socket.writableLength === 0 ||
+      (this.socket.writableLength === 0 && this.backlogBytes() === 0) ||
       this.drainWatchdog !== undefined
     ) {
       return;
@@ -275,6 +288,32 @@ class RelayConnection {
     }, this.limits.drainTimeoutMs);
   }
 
+  private flushOutbox(): void {
+    while (!this.outboxBlocked && !this.socket.destroyed) {
+      const frame = this.outbox.shift();
+      if (frame === undefined) {
+        break;
+      }
+      this.outboxBytes -= frame.length;
+      this.pushedBytes += frame.length;
+      try {
+        if (!this.socket.write(frame)) {
+          this.outboxBlocked = true;
+        }
+      } catch {
+        this.socket.destroy();
+        return;
+      }
+    }
+    if (this.backlogBytes() > this.limits.maxPendingOutputBytes) {
+      this.socket.destroy();
+      return;
+    }
+    if (this.endRequested && this.outbox.length === 0 && !this.socket.destroyed) {
+      this.socket.end();
+    }
+  }
+
   private write(type: typeof STDOUT | typeof STDERR, bytes: Uint8Array): void {
     try {
       for (
@@ -282,11 +321,10 @@ class RelayConnection {
         offset < bytes.length && !this.socket.destroyed;
         offset += MAX_FRAME_BYTES
       ) {
-        if (this.socket.writableLength > this.limits.maxPendingOutputBytes) {
-          this.socket.destroy();
-          return;
-        }
-        this.socket.write(encodeFrame(type, bytes.subarray(offset, offset + MAX_FRAME_BYTES)));
+        const frame = encodeFrame(type, bytes.subarray(offset, offset + MAX_FRAME_BYTES));
+        this.outbox.push(frame);
+        this.outboxBytes += frame.length;
+        this.flushOutbox();
       }
       this.trackPendingOutput();
     } catch {
@@ -311,7 +349,13 @@ class RelayConnection {
         throw new Error("Invalid data-plane handler exit code");
       }
       if (!this.socket.destroyed) {
-        this.socket.end(encodeFrame(EXIT, Uint8Array.of(code)));
+        // The EXIT frame goes through the outbox so it cannot overtake
+        // stdout/stderr frames still queued behind backpressure.
+        const frame = encodeFrame(EXIT, Uint8Array.of(code));
+        this.outbox.push(frame);
+        this.outboxBytes += frame.length;
+        this.endRequested = true;
+        this.flushOutbox();
         this.trackPendingOutput();
       }
     } catch {

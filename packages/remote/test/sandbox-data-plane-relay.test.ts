@@ -73,7 +73,7 @@ async function listen(
   handle: Handle = () => Promise.resolve(0),
   limits?: Partial<RelayLimits>,
 ): Promise<Relay> {
-  relay = await startDataPlaneRelay({ socketPath, handle, limits });
+  relay = await startDataPlaneRelay({ socketPath, handle, ...(limits ? { limits } : {}) });
   return relay;
 }
 
@@ -449,11 +449,14 @@ test("a slow reader that keeps making progress survives the drain deadline", asy
 });
 
 test("the backpressure cap drops a connection whose backlog exceeds the limit", async () => {
+  // The cap counts bytes the relay still owns — outbox frames plus socket
+  // writes that no 'drain' has confirmed — so it trips deterministically
+  // once the payload exceeds the cap plus whatever the kernel and runtime
+  // may absorb without reporting backpressure. 32 MiB clears every
+  // plausible buffer on both Linux and macOS.
   await listen(
     ({ stdout }) => {
-      for (let index = 0; index < 8; index++) {
-        stdout(new Uint8Array(MAX_FRAME_BYTES));
-      }
+      stdout(new Uint8Array(32 * 1024 * 1024));
       return Promise.resolve(0);
     },
     { ...fastLimits, drainTimeoutMs: 60000, maxPendingOutputBytes: 2 * MAX_FRAME_BYTES },
