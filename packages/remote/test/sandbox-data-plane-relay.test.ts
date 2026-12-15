@@ -470,15 +470,32 @@ test("the backpressure cap drops a connection whose backlog exceeds the limit", 
   socket.write(encodeFrame(STDIN_EOF, new Uint8Array()));
   socket.pause();
   socket.on("error", () => undefined);
-  const closed = await Promise.race([
-    new Promise<"closed">((resolve) =>
-      socket.once("close", () => {
-        resolve("closed");
-      }),
-    ),
-    Bun.sleep(20000).then(() => "timeout" as const),
-  ]);
+  // A paused socket stops polling its fd's read interest, so a close that
+  // surfaces only as EPOLLIN/EPOLLRDHUP — Linux's report of this drop —
+  // is invisible until reads resume (kqueue keeps a dead read knote and
+  // macOS additionally reports the drop as ECONNRESET, both of which do
+  // reach a paused socket and may land during the dwell, so 'close' is
+  // armed first). The dwell is only a bound on the relay's synchronous
+  // outbox fill, then resume lets the pending close land. Attaching
+  // 'data' itself resumes the stream, so it must wait for resume().
+  const dropped = new Promise<"closed">((resolve) =>
+    socket.once("close", () => {
+      resolve("closed");
+    }),
+  );
+  await Bun.sleep(250);
+  let received = 0;
+  socket.on("data", (bytes: Buffer) => {
+    received += bytes.length;
+  });
+  socket.resume();
+  const closed = await Promise.race([dropped, Bun.sleep(20000).then(() => "timeout" as const)]);
   expect(closed).toBe("closed");
+  // 'close' alone cannot distinguish the cap's drop from a peer that
+  // drained the socket anyway; the byte count proves the connection
+  // ended mid-payload — the cap is 2 MiB, so little of the 66 MiB can
+  // have arrived.
+  expect(received).toBeLessThanOrEqual(8 * MAX_FRAME_BYTES);
 }, 30000);
 
 test("a reader that keeps consuming survives output beyond the cap", async () => {
