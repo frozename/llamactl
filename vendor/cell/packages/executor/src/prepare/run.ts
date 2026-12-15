@@ -10,6 +10,7 @@ import { type DependencyInputLimits, validateDependencyInputs } from "./lockfile
 import {
   type CacheTuple,
   type DependencyCacheStore,
+  type DependencyPreparePin,
   type DependencyPreparer,
   type DependencyViews,
   type EntryCheck,
@@ -42,6 +43,7 @@ type PreparedRun = WithPreparer & {
   readonly inputs: ValidatedInputs;
   readonly tuple: CacheTuple;
   readonly views: DependencyViews;
+  readonly retention: { pin: DependencyPreparePin | undefined; mayHaveView: boolean };
 };
 const quarantineS = 600;
 const unavailable = { ...execErrors.unavailable, message: "Dependency prepare unavailable" };
@@ -94,14 +96,19 @@ function sameViews(current: DependencyViews | null, next: DependencyViews): bool
   );
 }
 
-function exposed({ store, leaseId, tuple, views }: PreparedRun, hit: boolean): PrepareResult {
-  store.setView(leaseId, { ...tuple, members: views.members });
+function exposed(
+  { store, leaseId, tuple, views, retention }: PreparedRun,
+  hit: boolean,
+): PrepareResult {
+  if (retention.pin === undefined) store.setView(leaseId, { ...tuple, members: views.members });
+  else retention.pin.publishView(views.members);
   return { ok: true, reply: { cacheKey: tuple.cacheKey, hit } };
 }
 
 async function hit(ctx: PreparedRun): Promise<PrepareResult> {
   const { preparer, tuple, views, store, nowS } = ctx;
   if (quarantined(ctx)) return failed(unavailable);
+  ctx.retention.mayHaveView = true;
   if (!sameViews(preparer.currentViews(), views)) {
     await preparer.expose(views);
   }
@@ -121,13 +128,19 @@ function permitsFetch({ preparer, kind, prepareNetwork }: PreparedRun): boolean 
 async function fill(ctx: PreparedRun): Promise<PrepareResult> {
   const { preparer, tuple, views, store, nowS } = ctx;
   const previous = preparer.currentViews();
+  ctx.retention.mayHaveView = true;
   await preparer.suspend();
   try {
     requireLive(ctx);
     const result = await attemptFill(ctx);
     if (result.ok) {
       const { manifestSha256, bytes, inodes } = result;
-      store.recordEntry(tuple, { manifestSha256, bytes, inodes }, nowS());
+      store.recordEntry(
+        tuple,
+        { manifestSha256, bytes, inodes },
+        nowS(),
+        ctx.retention.pin === undefined ? undefined : result.publication,
+      );
       requireLive(ctx);
       await preparer.expose(views);
       requireLive(ctx);
@@ -137,6 +150,7 @@ async function fill(ctx: PreparedRun): Promise<PrepareResult> {
     if (result.reason === "build_failed")
       store.quarantine(tuple, nowS() + quarantineS, result.reason);
     await preparer.expose(previous);
+    ctx.retention.mayHaveView = false;
     return failed(unavailable);
   } catch (error) {
     // A sandbox-caused input rejection after proven recovery is reported, not retired.
@@ -207,9 +221,16 @@ async function prepare(ctx: WithPreparer): Promise<PrepareResult> {
   });
   const tuple = { client, namespace, cacheKey };
   const views = { namespace, cacheKey, members: inputs.members.map(({ path }) => path) };
-  const run = { ...ctx, inputs, tuple, views };
-  if (quarantined(run)) return failed(unavailable);
-  return (await sharedHit(run)) ?? (await exclusivePrepare(run));
+  const pin = ctx.store.pin?.(tuple, ctx.leaseId);
+  if (pin === false) return failed(unavailable);
+  const retention = { pin, mayHaveView: false };
+  const run = { ...ctx, inputs, tuple, views, retention };
+  try {
+    if (quarantined(run)) return failed(unavailable);
+    return (await sharedHit(run)) ?? (await exclusivePrepare(run));
+  } finally {
+    if (!retention.mayHaveView) pin?.release();
+  }
 }
 
 export async function runPrepare(ctx: RunPrepareContext): Promise<PrepareResult> {

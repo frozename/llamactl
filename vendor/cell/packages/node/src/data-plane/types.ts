@@ -106,6 +106,12 @@ export type DataPlaneDependencies = {
   readonly handlers: DataPlaneVerbHandlers;
   /** Node-wide limit on reserved sync-apply wire bytes, held through dispatch. Defaults to 1 GiB. */
   readonly bodyBudgetBytes?: number;
+  /** Reserved sync-body bytes one client may hold across leases once it already has a reservation. Defaults to half the effective bodyBudgetBytes. */
+  readonly bodyBudgetPerClientBytes?: number;
+  /** Minimum sustained sync-apply body rate once the grace period ends. Defaults to 1 MiB/s. */
+  readonly bodyMinBytesPerSecond?: number;
+  /** Grace period before the sync-apply body rate floor is enforced. Defaults to 5 s. */
+  readonly bodyRateGraceMs?: number;
   /** Elapsed time allowed separately for the header and for body framing through EOF. Defaults to 60 s. */
   readonly readDeadlineMs?: number;
 };

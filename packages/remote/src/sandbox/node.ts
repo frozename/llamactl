@@ -241,7 +241,7 @@ export async function createSandboxService(
     const platform = input.platform ?? process.platform;
     const backends =
       input.backends ?? backendsForPlatform(platform, backendOptions(settings, input.runtime));
-    const facts = input.hostFacts ?? unmeasuredHostFacts;
+    const facts = input.hostFacts ?? unmeasuredHostFacts(platform);
     const epochSeconds = input.epochSeconds ?? ((): number => Math.floor(Date.now() / 1000));
     const node = settings.nodeId ?? input.nodeName;
     const clientIds = (): readonly string[] => input.liveClients().map(({ id }) => id);

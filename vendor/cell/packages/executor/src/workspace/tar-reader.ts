@@ -1,10 +1,6 @@
-import {
-  type ArchiveEntry,
-  type ArchiveReader,
-  SyncLeaseInvalid,
-  SyncQuota,
-  SyncReject,
-} from "./sync.js";
+import type { ArchiveEntry, ArchiveReader } from "./sync-types.js";
+
+import { SyncLeaseInvalid, SyncQuota, SyncReject } from "./sync-errors.js";
 import {
   decimal,
   field,

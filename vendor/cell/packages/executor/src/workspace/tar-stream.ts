@@ -1,4 +1,4 @@
-import { SyncQuota } from "./sync.js";
+import { SyncQuota } from "./sync-errors.js";
 import { rejectMalformedTar } from "./tar-fields.js";
 import { maxArchiveWireBytes } from "./transfer-limits.js";
 

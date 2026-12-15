@@ -100,7 +100,8 @@ async function checkGate(
   override: Partial<MeasuredDeps>,
   reason: RefusalReason,
   useDefaults = false,
-): Promise<Awaited<ReturnType<typeof client.offer>>> {
+  offerRejects = false,
+): Promise<Awaited<ReturnType<typeof client.offer>> | undefined> {
   const root = mkdtempSync(join(tmpdir(), "llamactl-sandbox-gates-"));
   try {
     const settings = fixtureSettings(root, useDefaults);
@@ -119,6 +120,16 @@ async function checkGate(
     const restore = publishSandboxService(service.service);
     try {
       expect(await client.acquire(acquire)).toEqual({ ok: false, reason, detail: reason });
+      if (offerRejects) {
+        let rejected = false;
+        try {
+          await client.offer(undefined);
+        } catch {
+          rejected = true;
+        }
+        expect(rejected).toBe(true);
+        return undefined;
+      }
       return await client.offer(undefined);
     } finally {
       restore();
@@ -136,19 +147,22 @@ test.each([
     {
       readMeminfo: (): string => healthy.readMeminfo().replace("33554432", "10485760"),
     },
+    false,
   ],
-  ["load above ceiling", "LoadHigh", { loadavg: (): number[] => [5, 0, 0] }],
+  ["load above ceiling", "LoadHigh", { loadavg: (): number[] => [5, 0, 0] }, false],
   [
     "swap above ceiling",
     "SwapHigh",
     {
       readMeminfo: (): string => healthy.readMeminfo().replace("SwapFree: 400", "SwapFree: 200"),
     },
+    false,
   ],
   [
     "half a GiB free",
     "DiskLow",
     { statfs: (): FixtureStatfs => ({ ...healthy.statfs(""), bavail: 131_072 }) },
+    false,
   ],
   [
     "inode floor reached before guard",
@@ -156,8 +170,9 @@ test.each([
     {
       statfs: (): FixtureStatfs => ({ ...healthy.statfs(""), ffree: 8 }),
     },
+    false,
   ],
-  ["unknown meminfo", "HostMemoryHeadroomLow", { readMeminfo: (): string => "" }],
+  ["unknown meminfo", "HostMemoryHeadroomLow", { readMeminfo: (): string => "" }, false],
   [
     "a failed models statfs",
     "DiskLow",
@@ -167,30 +182,32 @@ test.each([
         return healthy.statfs(path);
       },
     },
+    false,
   ],
-  ["darwin facts", "HostMemoryHeadroomLow", { platform: "darwin" }],
-] satisfies readonly [string, RefusalReason, Partial<MeasuredDeps>][])(
+  // A darwin report cannot advertise the linux-only catalogue; the offer is unrepresentable.
+  ["darwin facts", "HostMemoryHeadroomLow", { platform: "darwin" }, true],
+] satisfies readonly [string, RefusalReason, Partial<MeasuredDeps>, boolean][])(
   "sandbox refuses %s",
-  async (_label, reason, override) => {
-    await checkGate(override, reason);
+  async (_label, reason, override, offerRejects) => {
+    await checkGate(override, reason, false, offerRejects);
   },
 );
 
 test("healthy facts satisfy the strict disk pick and reach the default closed guard", async () => {
   const offer = await checkGate({}, "InferenceGuardClosed");
-  expect(offer.host).toEqual({
+  expect(offer?.host).toEqual({
     load1: 1,
     swapPct: 0,
     swapTrend: "steady",
     freeDiskGiB: 100,
     freeInodesPct: 50,
   });
-  expect(offer.guard).toEqual({ state: "closed", probes: [] });
+  expect(offer?.guard).toEqual({ state: "closed", probes: [] });
 });
 
 test("priority zero is refused by a throttled guard even with healthy host facts", async () => {
   const offer = await checkGate({ guardBand: () => "throttled" }, "InferenceGuardClosed");
-  expect(offer.guard).toEqual({ state: "throttled", probes: [] });
+  expect(offer?.guard).toEqual({ state: "throttled", probes: [] });
 });
 
 test("the default disk floor refuses 10 GiB when the operator omits it", async () => {

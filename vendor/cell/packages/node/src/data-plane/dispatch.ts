@@ -118,7 +118,13 @@ async function dispatch(
   if (typeof args === "string") return failure(errors[args]);
   const release =
     args.verb === "sync-apply"
-      ? reserveSyncBody(auth.lease.id, args.args.bytes, input.deps.bodyBudgetBytes)
+      ? reserveSyncBody(
+          auth.lease.id,
+          input.clientId,
+          args.args.bytes,
+          input.deps.bodyBudgetBytes,
+          input.deps.bodyBudgetPerClientBytes,
+        )
       : undefined;
   if (args.verb === "sync-apply" && release === undefined) return failure(errors.bodyBudget);
   try {
@@ -132,7 +138,12 @@ async function dispatch(
 
 export async function handleDataPlane(input: HandleDataPlaneInput): Promise<number> {
   const output = new ReplyPipe(input);
-  const pipe = new RequestPipe(input.stdin, input.deps.readDeadlineMs);
+  const pipe = new RequestPipe(
+    input.stdin,
+    input.deps.readDeadlineMs,
+    input.deps.bodyMinBytesPerSecond,
+    input.deps.bodyRateGraceMs,
+  );
   let outcome: Outcome;
   try {
     outcome = await dispatch(input, pipe, output);

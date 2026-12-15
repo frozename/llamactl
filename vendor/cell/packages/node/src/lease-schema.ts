@@ -17,6 +17,7 @@ import {
 } from "@cell/contract";
 
 import { MIGRATE_OUTBOX_CURSORS } from "./lease-events-sql.js";
+import { LeaseStoreError } from "./lease-store-error.js";
 import { immediate } from "./lease-transactions.js";
 
 const WORKSPACE_COLUMNS = `
@@ -120,6 +121,8 @@ const MIGRATIONS = [
     members TEXT NOT NULL CHECK (json_valid(members) AND json_type(members) = 'array')
   ) STRICT;`,
 ];
+
+export const LEASE_SCHEMA_VERSION = MIGRATIONS.length;
 
 type LeaseState = "active" | "released" | "expired" | "preempted";
 const EXPIRY_REASONS = [
@@ -393,17 +396,27 @@ export function parseEvent(row: unknown): LeaseEvent {
 function schemaVersion(db: Database): number {
   const row: unknown = db.query("PRAGMA user_version").get();
   if (!isRecord(row) || !isInteger(row["user_version"]) || row["user_version"] < 0) {
-    throw new Error("Invalid lease database schema version");
+    throw new LeaseStoreError(
+      "schema-version-invalid",
+      "Invalid lease database schema version",
+      undefined,
+      LEASE_SCHEMA_VERSION,
+    );
   }
   const version = row["user_version"];
-  if (version > MIGRATIONS.length) {
-    throw new Error(`Unsupported lease database schema version ${String(version)}`);
+  if (version > LEASE_SCHEMA_VERSION) {
+    throw new LeaseStoreError(
+      "schema-newer-than-build",
+      `Unsupported lease database schema version ${String(version)}`,
+      version,
+      LEASE_SCHEMA_VERSION,
+    );
   }
   return version;
 }
 
 export function migrate(db: Database): void {
-  if (schemaVersion(db) === MIGRATIONS.length) {
+  if (schemaVersion(db) === LEASE_SCHEMA_VERSION) {
     return;
   }
   immediate(db, () => {

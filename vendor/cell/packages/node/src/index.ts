@@ -18,6 +18,7 @@ export type {
   ControlEventsRequest,
   ControlPlane,
   ControlPlaneDependencies,
+  ControlPreemptResult,
   ControlRequest,
   ControlResult,
   ControlUnitLease,
@@ -41,6 +42,11 @@ export {
   handleDataPlane,
   type HandleDataPlaneInput,
 } from "./data-plane/index.js";
+export type {
+  DependencyCollectionResult,
+  DependencyRetentionOwner,
+} from "./dependency-collection.js";
+export type { DependencyCollectionClaim } from "./dependency-retention-store.js";
 export { createNodeService } from "./node-service/index.js";
 export type {
   NodeService,

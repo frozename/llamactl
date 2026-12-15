@@ -8,7 +8,7 @@ import { createAdmissionWithStore } from "../admission-service.js";
 import { acquireHandler, createExecIssuer } from "./acquire.js";
 import { createAuth, internalError } from "./auth.js";
 import { createEventWake, eventsHandler } from "./events.js";
-import { createLifecycle, leaseHandlers } from "./leases.js";
+import { createLifecycle, leaseHandlers, preemptHandler } from "./leases.js";
 import { createCatalogue, offerDrainHandlers } from "./offer-drain.js";
 
 function positiveInt(value: number): number {
@@ -170,6 +170,7 @@ export function createControlPlaneWithStore(
     list: pending.wrap(list),
     events: pending.wrap(eventsHandler(auth, store, eventOptions)),
     drain: pending.wrap(drain),
+    preempt: pending.wrap(preemptHandler(store, lifecycle)),
     wake,
     sweep: (): Promise<void> => {
       if (closed.signal.aborted) return Promise.resolve();
