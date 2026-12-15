@@ -17,6 +17,7 @@ export * from "./errors.js";
 export {
   type EpochS,
   EpochSSchema,
+  FLAVOUR_HOST_OS,
   FLAVOUR_OS,
   FlavourSchema,
   isKindPreemptibility,

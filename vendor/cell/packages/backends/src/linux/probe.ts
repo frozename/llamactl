@@ -1,7 +1,8 @@
 import type { Resources } from "@cell/contract";
-import type { BackendProbe } from "@cell/executor";
 
 import { join } from "node:path";
+
+import type { LinuxBackendProbe, StorageIsolation } from "./types.js";
 
 import { EXEC_WRAPPER } from "./exec-wrapper.js";
 import { podmanCreateArgv } from "./paths.js";
@@ -14,6 +15,11 @@ import {
 import { requireProbeCommand } from "./probe-command.js";
 import { parseJson, parseProcMap } from "./probe-data.js";
 import { type CommandRequest, type CommandResult, podmanFailure } from "./process.js";
+import {
+  STORAGE_ISOLATION_REQUIRED_DETAIL,
+  storageLimitStatus,
+  type StorageProber,
+} from "./storage-limit.js";
 import {
   isDigestImage,
   isSafeId,
@@ -37,6 +43,9 @@ interface ProbeOptions {
   readonly idSource: () => string;
   readonly workspaceRoot: string;
   readonly dependencyRoot: string;
+  readonly dependencyCacheRoot: string;
+  readonly storageIsolation: StorageIsolation;
+  readonly storageProber: StorageProber;
   readonly cgroupParentSlice: string | undefined;
   readonly identityProvider: () => { readonly uid: number; readonly gid: number };
   readonly serviceUid: number;
@@ -52,7 +61,7 @@ export class LinuxProbe {
   constructor(options: ProbeOptions) {
     this.options = options;
   }
-  async probe(): Promise<BackendProbe> {
+  async probe(): Promise<LinuxBackendProbe> {
     if (this.options.images.size === 0)
       return { available: false, detail: "no images are allowlisted" };
     try {
@@ -73,19 +82,27 @@ export class LinuxProbe {
         this.options.runRoot,
       );
       if (runtimeProblem !== undefined) return { available: false, detail: runtimeProblem };
+      const storageLimit = await storageLimitStatus(this.options.storageProber, {
+        workspaceRoot: this.options.workspaceRoot,
+        cacheRoot: this.options.dependencyCacheRoot,
+        graphRoot: this.options.storageRoot,
+      });
+      if (this.options.storageIsolation === "required" && storageLimit === "unenforced")
+        return { available: false, detail: STORAGE_ISOLATION_REQUIRED_DETAIL, storageLimit };
       const probeImage = [...this.options.images][0];
       if (!isDigestImage(probeImage)) return { available: false, detail: UNAVAILABLE };
       const probeId = this.options.idSource();
       if (!isSafeId(probeId))
         return { available: false, detail: "Podman probe id source returned an invalid id" };
-      return await this.probeUnit(probeImage, probeId);
+      const probeResult = await this.probeUnit(probeImage, probeId);
+      return probeResult.available ? { ...probeResult, storageLimit } : probeResult;
     } catch (error) {
       const detail = error instanceof Error ? error.message : UNAVAILABLE;
       return { available: false, detail: detail.slice(0, 4096) };
     }
   }
 
-  private async probeUnit(image: string, probeId: string): Promise<BackendProbe> {
+  private async probeUnit(image: string, probeId: string): Promise<LinuxBackendProbe> {
     const leaseId = `probe-${probeId}`;
     const unit = safeLeaseName(leaseId);
     const workspace = join(this.options.workspaceRoot, leaseId);

@@ -134,7 +134,11 @@ export class RuntimeRegistry {
     await stopping;
     if (entry === undefined) return { cleaned: !this.unconfirmed.has(id) };
     const cleaned = !entry.runtime.isCleanupUnproven();
-    if (cleaned) this.entries.delete(id);
+    if (cleaned) {
+      // Unit removal alone cannot resolve a retired slot's unproven prepare work.
+      if (entry.retire === undefined) this.store.dependencyCache.retention.clearLeasePins(id);
+      this.entries.delete(id);
+    }
     return { cleaned, ...(entry.retire === undefined ? {} : { retire: entry.retire }) };
   }
 

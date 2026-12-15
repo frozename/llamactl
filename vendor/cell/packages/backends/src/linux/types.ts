@@ -1,5 +1,5 @@
 import type { Resources, SandboxKind } from "@cell/contract";
-import type { RegistryConfig } from "@cell/executor";
+import type { BackendProbe, RegistryConfig } from "@cell/executor";
 
 import type { DependencyFetcher } from "./dependency-preparer.js";
 
@@ -53,6 +53,8 @@ export interface LinuxBackendOptions {
   readonly workspaceGcTimeoutMs?: number;
   /** systemd slice verified by the probe and passed as the cgroup parent. */
   readonly cgroupParentSlice?: string;
+  /** "report" (default) only reports storageLimit; "required" makes the probe unavailable when storageLimit is "unenforced". */
+  readonly storageIsolation?: StorageIsolation;
 }
 
 export interface CreateUnitArgs {
@@ -65,6 +67,15 @@ export interface CreateUnitArgs {
 
 /** Outcome of a public invocation stop. `"unproven"` means the lease's slot must be retired. */
 export type InvocationStopResult = "proven" | "unproven";
+
+/** Storage-limit posture of the filesystem layout the backend reports. */
+export type StorageLimitStatus = "enforced" | "separated" | "unenforced";
+
+export type StorageIsolation = "report" | "required";
+
+export interface LinuxBackendProbe extends BackendProbe {
+  readonly storageLimit?: StorageLimitStatus;
+}
 
 export interface SpawnInArgs {
   readonly leaseId: string;

@@ -6,6 +6,7 @@ import { NodeSandboxRefusalSchema } from "./errors.js";
 import {
   BunVersion,
   EpochSSchema,
+  FLAVOUR_HOST_OS,
   FlavourSchema,
   isKindFlavour,
   isKindPreemptibility,
@@ -82,7 +83,11 @@ export const SandboxOfferSchema = z
       unique(classes.map(({ id }) => id)) &&
       classes.every((entry) => entry.flavours.every((flavour) => offeredFlavours.has(flavour)))
     );
-  }, "Offer kinds and flavours must cover exactly the offered kinds and all class flavours, with unique class IDs");
+  }, "Offer kinds and flavours must cover exactly the offered kinds and all class flavours, with unique class IDs")
+  .refine(
+    ({ os, flavours }) => flavours.every((flavour) => FLAVOUR_HOST_OS[flavour] === os),
+    "Offer flavours must run on the offer's host OS",
+  );
 
 export const AcquireRequestSchema = z.strictObject({
   client: Identifier,

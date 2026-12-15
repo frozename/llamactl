@@ -25,6 +25,13 @@ export type ControlError = {
 };
 export type ControlResult<T> = { ok: true; data: T } | { ok: false; error: ControlError };
 
+export type ControlPreemptResult = {
+  /** True only when this call committed the preemption; false on retry or ineligibility. */
+  preempted: boolean;
+  /** The lease's state after the call, or "unknown" when no row carries the id. */
+  state: "active" | "released" | "expired" | "preempted" | "unknown";
+};
+
 export type ControlUnitLease = Lease & {
   pool: string;
   slot: string;
@@ -90,6 +97,22 @@ export type ControlPlane = {
   list: Handler<Lease[]>;
   events: Handler<AsyncIterable<ControlEvent, void, unknown>, ControlEventsRequest>;
   drain: Handler<DrainResponse>;
+  /**
+   * Trusted in-process single-lease preemption. It is not a client procedure and must never
+   * be bound to a client transport or appear in the contract surface.
+   *
+   * Eligibility — an active, preemptible lease of a preemptible kind holding a confirmed
+   * exec grant — is rechecked inside the same IMMEDIATE transaction that records the
+   * `preempted` terminal state and emits the single `preempt` outbox event. A due expiry
+   * wins inside that transaction and is reported as `expired` with the normal `expire`
+   * event. Once the transaction commits, `{ preempted: true, state: "preempted" }` is
+   * returned even if cleanup then fails or `close()` begins: cleanup runs through the
+   * lifecycle and retries under `sweep()` until the unit is proven gone. A retry after a
+   * lost response returns `{ preempted: false, state: "preempted" }`; an ineligible lease
+   * reports its own state, a missing id reports `unknown`, and a malformed id is a
+   * BAD_REQUEST. Clients observe the `preempted` outcome, never `released`.
+   */
+  preempt(leaseId: string): Promise<ControlResult<ControlPreemptResult>>;
   /** The embedder must wake queued acquires when enabled, draining or gate measurements change. */
   wake(): void;
   /** The embedder schedules expiry and retries for unconfirmed unit cleanup. */

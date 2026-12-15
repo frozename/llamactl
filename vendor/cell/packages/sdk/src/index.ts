@@ -11,6 +11,7 @@ export {
   type DataExchangeReply,
 } from "./client-exchange.js";
 export type { ClientFileStat, ClientFileSystem } from "./client-filesystem.js";
+export type { ClientCapturedSource } from "./client-local.js";
 export * from "./exit.js";
 
 export { decodeWireJson } from "./json.js";

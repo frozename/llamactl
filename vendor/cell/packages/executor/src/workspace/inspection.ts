@@ -5,7 +5,7 @@ import {
   SyncPlanResponseSchema,
 } from "@cell/contract";
 
-import { SyncReject } from "./sync.js";
+import { SyncReject } from "./sync-errors.js";
 
 export type InspectedEntry =
   | { path: string; type: "file"; size: number; mtimeNs: bigint; mode: number; sha256: string }

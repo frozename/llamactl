@@ -5,6 +5,7 @@ import type { NodeService, NodeServiceDependencies } from "./types.js";
 
 import { createControlPlaneWithStore } from "../control-plane/compose.js";
 import { handleDataPlane } from "../data-plane/index.js";
+import { createDependencyCollection } from "../dependency-collection.js";
 import { LeaseStore } from "../lease-store.js";
 import { Activities } from "./activities.js";
 import { createHandlers } from "./handlers.js";
@@ -35,6 +36,29 @@ function serviceAdmission(deps: NodeServiceDependencies): ControlPlaneDependenci
   };
 }
 
+function dataPlaneFlowLimits(
+  deps: NodeServiceDependencies,
+): Pick<
+  DataPlaneDependencies,
+  | "bodyBudgetBytes"
+  | "bodyBudgetPerClientBytes"
+  | "bodyMinBytesPerSecond"
+  | "bodyRateGraceMs"
+  | "readDeadlineMs"
+> {
+  return {
+    ...(deps.bodyBudgetBytes === undefined ? {} : { bodyBudgetBytes: deps.bodyBudgetBytes }),
+    ...(deps.bodyBudgetPerClientBytes === undefined
+      ? {}
+      : { bodyBudgetPerClientBytes: deps.bodyBudgetPerClientBytes }),
+    ...(deps.bodyMinBytesPerSecond === undefined
+      ? {}
+      : { bodyMinBytesPerSecond: deps.bodyMinBytesPerSecond }),
+    ...(deps.bodyRateGraceMs === undefined ? {} : { bodyRateGraceMs: deps.bodyRateGraceMs }),
+    ...(deps.readDeadlineMs === undefined ? {} : { readDeadlineMs: deps.readDeadlineMs }),
+  };
+}
+
 /** Owns restart, workspace recovery and shutdown for one node database. */
 export async function createNodeService(deps: NodeServiceDependencies): Promise<NodeService> {
   const closing = new AbortController();
@@ -54,6 +78,12 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
         },
   );
   try {
+    const collection = createDependencyCollection(
+      store.dependencyCache.retention,
+      deps.dependencyRetention,
+      now,
+      closing.signal,
+    );
     // A previous process's absent registry entry is not proof an isolation unit is gone.
     // Without a backend lister, production crash orphans keep their slots reserved.
     const unconfirmed = new Set(
@@ -80,8 +110,7 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
         transitions,
         closing.signal,
       ),
-      ...(deps.bodyBudgetBytes === undefined ? {} : { bodyBudgetBytes: deps.bodyBudgetBytes }),
-      ...(deps.readDeadlineMs === undefined ? {} : { readDeadlineMs: deps.readDeadlineMs }),
+      ...dataPlaneFlowLimits(deps),
     };
     await store.recoverWorkspaces((lease) => resolveLeaseBackend(deps, lease));
     let closed: Promise<void> | undefined;
@@ -92,12 +121,14 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
         const [stopped] = await Promise.all([registry.close(), activities.close()]);
         store.recordStoppedUnits(stopped);
       } finally {
+        await collection?.settled();
         store.close();
       }
     }
     return {
       control: plane,
       handle: (input) => handleDataPlane({ ...input, deps: data }),
+      ...(collection === undefined ? {} : { collectDependencies: collection.collect }),
       close: () => (closed ??= close()),
     };
   } catch (error) {

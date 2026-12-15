@@ -22,6 +22,7 @@ export function execCommand(
   container: string,
   baseEnvironment: Readonly<Record<string, string>>,
   envAllowlist: ReadonlySet<string>,
+  envFile: string,
 ): Pick<StreamCommandRequest, "argv" | "env" | "metricsMarker" | "streamsClosedMarker"> {
   const cwd = validateSpawnArgs(args, envAllowlist);
   const metricsMarker = `cell-metrics-${randomUUID()}`;
@@ -33,10 +34,9 @@ export function execCommand(
     cwd,
   ];
   const env = { ...baseEnvironment };
-  for (const [key, value] of Object.entries(args.env).sort(([a], [b]) => a.localeCompare(b))) {
-    argv.push("--env", key);
-    env[key] = value;
-  }
+  // Client values travel by env file: argv values would show in host process listings,
+  // and the Podman client process environment is read by Podman itself.
+  if (Object.keys(args.env).length > 0) argv.push("--env-file", envFile);
   argv.push("--env", INVOCATION_ENVIRONMENT_NAME);
   env[INVOCATION_ENVIRONMENT_NAME] = invocationMarker(args.execId);
   argv.push(
