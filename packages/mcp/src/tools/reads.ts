@@ -9,6 +9,7 @@ import {
   server as serverMod,
   workloadRuntime,
 } from "@llamactl/core";
+import { omitUndefined } from "@llamactl/core/object";
 import {
   config as kubecfg,
   modelHostStore,
@@ -110,7 +111,22 @@ export function registerReadTools(server: McpServer): void {
       },
     },
     async ({ workload }) => {
-      const status = await serverMod.serverStatus({ name: workload });
+      let endpoint;
+      try {
+        endpoint = workloadStore.loadWorkloadByName(workload).spec.endpoint;
+      } catch {
+        endpoint = undefined;
+      }
+      const endpointOverride =
+        endpoint === undefined
+          ? undefined
+          : omitUndefined({ host: endpoint.host, port: endpoint.port });
+      const status = await serverMod.serverStatus(
+        { name: workload },
+        undefined,
+        undefined,
+        endpointOverride,
+      );
       const stage =
         status.rel === null
           ? undefined

@@ -312,6 +312,7 @@ export async function runExpose(args: string[], deps: ExposeDeps = {}): Promise<
   const advertised = await fetchAdvertisedEndpoint(
     node,
     workloadName,
+    manifest.spec.endpoint,
     getClient,
     result.statusSection.endpoint ?? null,
   );
@@ -370,6 +371,7 @@ async function applyExposeManifest(
 async function fetchAdvertisedEndpoint(
   node: string,
   workloadName: string,
+  endpoint: workloadSchema.ModelRun["spec"]["endpoint"],
   getClient: typeof getNodeClientByName,
   fallback: string | null,
 ): Promise<string | null> {
@@ -377,7 +379,7 @@ async function fetchAdvertisedEndpoint(
     // A version-skewed agent can omit the field over the wire despite the
     // non-optional static type; never clear the endpoint we already have.
     const status: { advertisedEndpoint?: string | null } = await getClient(node).serverStatus.query(
-      { workload: workloadName },
+      { workload: workloadName, ...(endpoint !== undefined ? { endpoint } : {}) },
     );
     return status.advertisedEndpoint ?? fallback;
   } catch {
