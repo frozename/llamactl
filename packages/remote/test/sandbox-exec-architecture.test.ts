@@ -77,7 +77,7 @@ test("the forced command and relay do not access lease storage, recovery, or pro
 
 test("the Linux backend pins the container child's XDG and bus configuration", () => {
   const backend = readFileSync(
-    join(repo, "vendor/cell/packages/backends/src/linux/index.ts"),
+    join(repo, "vendor/cell/packages/backends/src/linux/backend-options.ts"),
     "utf8",
   );
   expect(backend).toContain("XDG_RUNTIME_DIR: `/run/user/${");

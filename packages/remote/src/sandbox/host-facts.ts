@@ -1,4 +1,4 @@
-import { arch, availableParallelism, loadavg, platform } from "node:os";
+import { arch, availableParallelism, loadavg } from "node:os";
 
 import type { SandboxOffer } from "./service.js";
 
@@ -12,24 +12,27 @@ export interface HostFacts {
   hostReport(): HostReport;
 }
 
-export const unmeasuredHostFacts: HostFacts = {
-  // An unmeasured host cannot grant a lease.
-  gateInputs: () => undefined,
-  hostGateFacts: () => undefined,
-  hostReport: () => ({
-    os: platform() as HostReport["os"],
-    arch: arch(),
-    cpuCount: availableParallelism(),
-    host: {
-      load1: loadavg()[0] ?? 0,
-      swapPct: 100,
-      swapTrend: "steady",
-      freeDiskGiB: 0,
-      freeInodesPct: 0,
-    },
-    guard: { state: "closed", probes: [] },
-  }),
-};
+// An unmeasured host cannot grant a lease. The reported os follows the configured
+// platform so the offer stays coherent with the catalogue the service was built for.
+export function unmeasuredHostFacts(platform: string): HostFacts {
+  return {
+    gateInputs: () => undefined,
+    hostGateFacts: () => undefined,
+    hostReport: () => ({
+      os: platform as HostReport["os"],
+      arch: arch(),
+      cpuCount: availableParallelism(),
+      host: {
+        load1: loadavg()[0] ?? 0,
+        swapPct: 100,
+        swapTrend: "steady",
+        freeDiskGiB: 0,
+        freeInodesPct: 0,
+      },
+      guard: { state: "closed", probes: [] },
+    }),
+  };
+}
 
 // Share one sample across the gate's 250 ms polls and offer reads.
 export const HOST_FACTS_TTL_MS = 2000;
