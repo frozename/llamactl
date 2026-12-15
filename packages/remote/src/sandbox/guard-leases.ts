@@ -1,9 +1,10 @@
+import type { ControlPlane } from "@cell/node";
+
 import type { GuardLease, GuardLeases } from "./decode-guard.js";
-import type { SandboxService } from "./service.js";
 
 export function createGuardLeases(
-  control: Pick<SandboxService["control"], "list" | "release">,
-  bearer: (client: string, procedure: "sandbox.list" | "sandbox.release") => string,
+  control: Pick<ControlPlane, "list" | "preempt">,
+  bearer: (client: string, procedure: "sandbox.list") => string,
   clientIds: () => readonly string[],
 ): GuardLeases {
   return {
@@ -21,12 +22,12 @@ export function createGuardLeases(
       return leases;
     },
     async preempt(lease): Promise<void> {
-      // Release is the available operation until cell exposes preemption.
-      const result = await control.release({
-        bearer: bearer(lease.client, "sandbox.release"),
-        input: { leaseId: lease.leaseId },
-      });
-      if (!result.ok) throw new Error("Unable to release lease");
+      // preempt is Cell's trusted in-process operation; a lease already terminal or unknown counts as done.
+      const result = await control.preempt(lease.leaseId);
+      if (!result.ok) throw new Error("Unable to preempt lease");
+      if (!result.data.preempted && result.data.state === "active") {
+        throw new Error("Lease was not eligible for preemption");
+      }
     },
   };
 }

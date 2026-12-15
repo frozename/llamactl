@@ -193,11 +193,13 @@ test("injected handle starts and stops", async () => {
     expect(stopped).toBe(true);
   });
 });
-test("createGuardLeases lists owners and releases using the owner bearer", async () => {
-  const calls: unknown[] = [];
+test("createGuardLeases preempts through the in-process preempt, never release", async () => {
+  const listCalls: unknown[] = [];
+  const preemptCalls: string[] = [];
+  const releaseCalls: unknown[] = [];
   const control = {
     list: (args: unknown) => {
-      calls.push(args);
+      listCalls.push(args);
       return Promise.resolve({
         ok: true,
         data: [
@@ -206,9 +208,13 @@ test("createGuardLeases lists owners and releases using the owner bearer", async
         ],
       });
     },
+    preempt: (leaseId: string) => {
+      preemptCalls.push(leaseId);
+      return Promise.resolve({ ok: true, data: { preempted: true, state: "preempted" } });
+    },
     release: (args: unknown) => {
-      calls.push(args);
-      return Promise.resolve({ ok: true });
+      releaseCalls.push(args);
+      return Promise.reject(new Error("release must not be called"));
     },
   } as unknown as Parameters<typeof createGuardLeases>[0];
   const leases = createGuardLeases(
@@ -218,10 +224,62 @@ test("createGuardLeases lists owners and releases using the owner bearer", async
   );
   expect(await leases.active()).toEqual([{ leaseId: "a", client: "ci", preemptible: true }]);
   await leases.preempt({ leaseId: "a", client: "ci", preemptible: true });
-  expect(calls).toEqual([
-    { bearer: `ci:sandbox.list`, input: {} },
-    { bearer: `ci:sandbox.release`, input: { leaseId: "a" } },
-  ]);
+  expect(listCalls).toEqual([{ bearer: `ci:sandbox.list`, input: {} }]);
+  expect(preemptCalls).toEqual(["a"]);
+  expect(releaseCalls).toEqual([]);
+});
+test("preempt treats already-terminal or missing leases as done", async () => {
+  for (const state of ["preempted", "expired", "released", "unknown"] as const) {
+    const control = {
+      preempt: () => Promise.resolve({ ok: true, data: { preempted: false, state } }),
+    } as unknown as Parameters<typeof createGuardLeases>[0];
+    const leases = createGuardLeases(
+      control,
+      () => "token",
+      () => ["ci"],
+    );
+    await leases.preempt({ leaseId: "a", client: "ci", preemptible: true });
+  }
+});
+test("preempt surfaces an internal error like release failures did", async () => {
+  const control = {
+    preempt: () =>
+      Promise.resolve({
+        ok: false,
+        error: { code: "INTERNAL_SERVER_ERROR", message: "x" },
+      }),
+    release: () => Promise.resolve({ ok: true }),
+  } as unknown as Parameters<typeof createGuardLeases>[0];
+  const leases = createGuardLeases(
+    control,
+    () => "token",
+    () => ["ci"],
+  );
+  let failed = false;
+  try {
+    await leases.preempt({ leaseId: "a", client: "ci", preemptible: true });
+  } catch {
+    failed = true;
+  }
+  expect(failed).toBe(true);
+});
+test("preempt surfaces an ineligible still-active lease", async () => {
+  const control = {
+    preempt: () => Promise.resolve({ ok: true, data: { preempted: false, state: "active" } }),
+    release: () => Promise.resolve({ ok: true }),
+  } as unknown as Parameters<typeof createGuardLeases>[0];
+  const leases = createGuardLeases(
+    control,
+    () => "token",
+    () => ["ci"],
+  );
+  let failed = false;
+  try {
+    await leases.preempt({ leaseId: "a", client: "ci", preemptible: true });
+  } catch {
+    failed = true;
+  }
+  expect(failed).toBe(true);
 });
 test("list failure propagates", async () => {
   const control = { list: () => Promise.resolve({ ok: false }) } as unknown as Parameters<
