@@ -27,6 +27,7 @@ export {
   parseOmlxActivity,
   parseOmlxModelsStatus,
 } from "./omlx.js";
+export { modelHostServedModelIds, servedModelFlagValuesFromExtraArgs } from "./served-model-ids.js";
 export type {
   EngineAdapter,
   EngineBootEnv,

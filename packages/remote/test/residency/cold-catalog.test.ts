@@ -177,6 +177,101 @@ describe("buildDeclaredModelEntries", () => {
     ]);
   });
 
+  test("a llamacpp ModelHost declares its rel, basename and served ids in both flag forms", async () => {
+    const mod = await residencyCatalog();
+    expect(typeof mod.buildDeclaredModelEntries).toBe("function");
+
+    const entries = mod.buildDeclaredModelEntries!({
+      nodeName: "local",
+      modelHosts: [
+        hostManifest("host-a", {
+          engine: "llamacpp",
+          extraArgs: [
+            "--alias",
+            "fast-a",
+            "--alias=fast-inline",
+            "-a",
+            "short-a",
+            "--served-model-name",
+            "gufo-a",
+            "--served-model-name=gufo-b",
+          ],
+        }),
+      ],
+      modelRuns: [],
+      liveModelIds: new Set<string>(),
+    });
+
+    expect(entries.map((entry) => entry["id"])).toEqual([
+      "fast-a",
+      "fast-inline",
+      "gufo-a",
+      "gufo-b",
+      "m.gguf",
+      "org/repo/m.gguf",
+      "short-a",
+    ]);
+    for (const entry of entries) {
+      expect(entry).toMatchObject({
+        workload: "host-a",
+        kind: "ModelHost",
+        ownerNodeId: "local",
+        state: "cold",
+        autoLoadEligible: true,
+      });
+    }
+  });
+
+  test("a ModelRun keeps its existing rel and --alias declaration behavior", async () => {
+    const mod = await residencyCatalog();
+    expect(typeof mod.buildDeclaredModelEntries).toBe("function");
+
+    const entries = mod.buildDeclaredModelEntries!({
+      nodeName: "local",
+      modelHosts: [],
+      modelRuns: [
+        runManifest("run-a", {
+          target: { kind: "rel", value: "org/repo/run.gguf" },
+          extraArgs: ["--alias", "run-alias", "--served-model-name", "not-a-modelrun-id"],
+        }),
+      ],
+      liveModelIds: new Set<string>(),
+    });
+
+    expect(entries.map((entry) => entry["id"])).toEqual(["org/repo/run.gguf", "run-alias"]);
+  });
+
+  test("a ModelHost served-id collision is flagged like any duplicate declared id", async () => {
+    const mod = await residencyCatalog();
+    expect(typeof mod.buildDeclaredModelEntries).toBe("function");
+
+    const entries = mod.buildDeclaredModelEntries!({
+      nodeName: "local",
+      modelHosts: [
+        hostManifest("host-a", {
+          engine: "llamacpp",
+          extraArgs: ["--served-model-name=shared-id"],
+        }),
+        hostManifest("host-b", { hostedModels: [{ rel: "shared-id" }] }),
+      ],
+      modelRuns: [],
+      liveModelIds: new Set<string>(),
+    });
+
+    const collided = entries.filter((entry) => entry["id"] === "shared-id");
+    expect(collided).toHaveLength(2);
+    for (const entry of collided) {
+      expect(entry).toMatchObject({
+        state: "unavailable",
+        autoLoadEligible: false,
+        reason: "alias-collision",
+      });
+    }
+    expect(new Set(collided.map((entry) => entry["workload"]))).toEqual(
+      new Set(["host-a", "host-b"]),
+    );
+  });
+
   test("a disabled ModelHost and ModelRun declare disabled entries", async () => {
     const mod = await residencyCatalog();
     expect(typeof mod.buildDeclaredModelEntries).toBe("function");

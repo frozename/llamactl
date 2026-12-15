@@ -15,7 +15,8 @@
  * stat-ing it — no credentials, no kubeconfig.
  */
 import { routingCatalog } from "@llamactl/core";
-import { basename, isAbsolute, join } from "node:path";
+import { modelHostServedModelIds } from "@llamactl/core/engines";
+import { isAbsolute, join } from "node:path";
 
 import type { ModelHostManifest } from "../workload/modelhost-schema.js";
 import type { ModelRun } from "../workload/schema.js";
@@ -57,14 +58,8 @@ function aliasIdsFromExtraArgs(extraArgs: readonly string[]): string[] {
   return out;
 }
 
-// Mirrors resolveModelAliases in server/modelhost.ts — the deduped
-// [rel, basename(rel)] of hostedModels[0]. Copied rather than imported:
-// server/modelhost.ts is the launch path, this module stays
-// manifest-pure.
 function hostClaimIds(host: ModelHostManifest): string[] {
-  const first = host.spec.hostedModels[0];
-  if (first === undefined) return [];
-  return [...new Set([first.rel, basename(first.rel)])];
+  return modelHostServedModelIds(host.spec);
 }
 
 // First route model per workload: the model a live route reports as the

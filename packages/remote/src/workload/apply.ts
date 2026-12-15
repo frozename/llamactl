@@ -5,7 +5,7 @@ import type { MeasuredEnvelope } from "@llamactl/core/resources/memory";
 import type { spawn as nodeSpawn } from "node:child_process";
 
 import { server as serverMod, target as targetMod } from "@llamactl/core";
-import { ENGINES } from "@llamactl/core/engines";
+import { ENGINES, modelHostServedModelIds } from "@llamactl/core/engines";
 import {
   computeModelHostSpecHash,
   readModelHostState,
@@ -37,7 +37,6 @@ import {
   measuredCalibrationStorePath,
   readMeasuredMemoryCalibration,
 } from "@llamactl/fleet-supervisor/measured-memory";
-import { basename } from "node:path";
 
 import type { BegunEvictionOps, EvictionOperationOpts } from "../residency/eviction-operation.js";
 import type { GatewayDispatch } from "./gateway-handlers/types.js";
@@ -880,9 +879,8 @@ function writeModelHostSidecar(
   manifest: ModelHostManifest,
   status: { state: string; pid?: number | null },
   resolved: ReturnType<typeof resolveEnv>,
-  rel: string,
 ): void {
-  const modelAliases = Array.from(new Set([rel, basename(rel)]));
+  const modelAliases = modelHostServedModelIds(manifest.spec);
   const readiness = normalizeReadiness(manifest.spec.readiness);
   const existing = readModelHostState({ name: manifest.metadata.name }, resolved);
   // Only write the local sidecar when this controller owns the process
@@ -976,8 +974,7 @@ async function applyModelHostManifest(
     const started = await startModelHostProcess(client, manifest, opts.managedBudget !== undefined);
     if (!started.ok) return { ok: false, error: started.error };
 
-    if (opts.managedBudget === undefined)
-      writeModelHostSidecar(manifest, started.status, resolved, firstHostedModel.rel);
+    if (opts.managedBudget === undefined) writeModelHostSidecar(manifest, started.status, resolved);
 
     return {
       ok: true,
@@ -1151,7 +1148,7 @@ async function convergeModelHostReplacement(
     );
   }
 
-  writeModelHostSidecar(manifest, started.status, resolved, firstHostedModel.rel);
+  writeModelHostSidecar(manifest, started.status, resolved);
   return {
     ok: true,
     kind: "ModelHost",
