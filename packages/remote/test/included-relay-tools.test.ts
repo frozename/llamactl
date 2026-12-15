@@ -148,7 +148,7 @@ function messagesToolFrames(): string[] {
           id: "msg_synthetic",
           type: "message",
           role: "assistant",
-          model: "claude-test",
+          model: "test-model",
           content: [],
           stop_reason: null,
         },
@@ -273,7 +273,7 @@ async function assertToolFramesStream(
       "content-type": "application/json",
       authorization: "Bearer " + fixture.principal.token,
     },
-    body: JSON.stringify({ model: "claude-test", stream: true }),
+    body: JSON.stringify({ model: "test-model", stream: true }),
   });
   expect(res.status).toBe(200);
   expect(res.headers.get("content-type")).toBe("text/event-stream");
@@ -348,7 +348,7 @@ test("a chunked body without Content-Length is refused with 413 and an empty bod
   try {
     const stream = new ReadableStream<Uint8Array>({
       start(controller): void {
-        controller.enqueue(new TextEncoder().encode(JSON.stringify({ model: "claude-test" })));
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ model: "test-model" })));
         controller.close();
       },
     });
@@ -370,8 +370,8 @@ test("a chunked body without Content-Length is refused with 413 and an empty bod
 
 test("a body above 1 MiB is refused with 413 and an empty body at the boundary", async () => {
   const paddedJsonBody = (bytes: number): string => {
-    const shell = JSON.stringify({ model: "claude-test", pad: "" });
-    const body = JSON.stringify({ model: "claude-test", pad: "x".repeat(bytes - shell.length) });
+    const shell = JSON.stringify({ model: "test-model", pad: "" });
+    const body = JSON.stringify({ model: "test-model", pad: "x".repeat(bytes - shell.length) });
     if (body.length !== bytes) throw new Error("fixture body length drift");
     return body;
   };
@@ -405,7 +405,7 @@ test("x-api-key alone authenticates, bearer plus key is 401 and discovery-only P
       fetch(fixture.origin + "/included/v1/messages", {
         method: "POST",
         headers,
-        body: JSON.stringify({ model: "claude-test" }),
+        body: JSON.stringify({ model: "test-model" }),
       });
     const byKey = await post({
       "content-type": "application/json",
@@ -448,7 +448,7 @@ test("beta and SDK headers are dropped; only the swapped trio reaches the upstre
         "x-stainless-lang": "js",
         "x-consumer": "forged",
       },
-      body: JSON.stringify({ model: "claude-test" }),
+      body: JSON.stringify({ model: "test-model" }),
     });
     expect(res.status).toBe(200);
     const headers = fixture.state.calls[0]?.headers ?? {};
@@ -461,6 +461,19 @@ test("beta and SDK headers are dropped; only the swapped trio reaches the upstre
     for (const name of Object.keys(headers)) {
       expect(name.startsWith("x-stainless")).toBe(false);
     }
+    // The runtime adds transport headers of its own; everything else the
+    // upstream sees must be exactly the swapped trio.
+    const transport = new Set([
+      "accept",
+      "accept-encoding",
+      "connection",
+      "content-length",
+      "host",
+      "transfer-encoding",
+      "user-agent",
+    ]);
+    const forwarded = new Set(Object.keys(headers).filter((name) => !transport.has(name)));
+    expect(forwarded).toEqual(new Set(["authorization", "content-type", "idempotency-key"]));
     const read = await fetch(fixture.origin + "/included/v1/capacity", {
       headers: { authorization: "Bearer " + fixture.principal.token },
     });
@@ -489,7 +502,7 @@ test("the upstream fetch carries the 100 s timeout and dies with the client", as
         "content-type": "application/json",
         authorization: "Bearer " + fixture.principal.token,
       },
-      body: JSON.stringify({ model: "claude-test" }),
+      body: JSON.stringify({ model: "test-model" }),
       signal: abort.signal,
     }).catch((): null => null);
     await Bun.sleep(200);
