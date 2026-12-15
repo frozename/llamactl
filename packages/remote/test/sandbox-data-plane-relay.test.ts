@@ -449,12 +449,13 @@ test("a slow reader that keeps making progress survives the drain deadline", asy
 });
 
 test("the backpressure cap drops a connection whose backlog exceeds the limit", async () => {
-  // The cap counts bytes the relay still holds in its own outbox, so it
-  // trips once the payload exceeds the cap plus whatever kernel and
-  // runtime buffers absorb before write() reports backpressure. cap +
-  // 64 MiB clears every plausible send buffer on Linux and macOS, and the
-  // wait for 'close' is bounded generously rather than assuming a fixed
-  // saturation speed.
+  // The cap counts bytes the relay still holds in its own outbox —
+  // output socket.write() reported as not yet accepted by the kernel —
+  // so it trips as soon as queued output exceeds the cap regardless of
+  // OS send-buffer size or runtime buffering. cap + 64 MiB clears every
+  // plausible kernel absorption, and the wait for 'close' is bounded
+  // generously rather than assuming a fixed saturation speed; the test
+  // timeout must clear that bound.
   const outBytes = 2 * MAX_FRAME_BYTES + 64 * 1024 * 1024;
   await listen(
     ({ stdout }) => {
@@ -475,10 +476,10 @@ test("the backpressure cap drops a connection whose backlog exceeds the limit", 
         resolve("closed");
       }),
     ),
-    Bun.sleep(15000).then(() => "timeout" as const),
+    Bun.sleep(20000).then(() => "timeout" as const),
   ]);
   expect(closed).toBe("closed");
-});
+}, 30000);
 
 test("a reader that keeps consuming survives output beyond the cap", async () => {
   // The cap bounds output the relay still owns, not cumulative output: a

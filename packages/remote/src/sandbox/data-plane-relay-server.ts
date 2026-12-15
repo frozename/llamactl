@@ -1,5 +1,14 @@
-import { once } from "node:events";
-import { createConnection, createServer, type Socket } from "node:net";
+// Relay server for the sandbox data plane. The listener is Bun.listen's
+// native unix socket, not node:net, because the output cap must measure
+// bytes the relay still owns. Bun's socket.write() is unbuffered: it
+// returns the byte count sendto(2) accepted and never retries the rest
+// internally, so "queued in the outbox" === "not yet accepted by the
+// kernel" identically on every OS. The node:net compatibility Socket
+// buffers between write() and the kernel on Linux — write() keeps
+// returning true and writableLength stays ~0 for a peer that never
+// reads — which made any cap derived from those values unenforceable.
+
+import { createConnection } from "node:net";
 import { dirname } from "node:path";
 
 import { chmodSync, lstatSync, mkdirSync, unlinkSync } from "../safe-fs.js";
@@ -49,6 +58,8 @@ const defaultLimits: RelayLimits = {
   maxConnectionsPerClient: 8,
 };
 const utf8 = new TextDecoder("utf-8", { fatal: true });
+
+type RelaySocket = Bun.Socket<RelayConnection | undefined>;
 
 function errorCode(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException).code;
@@ -127,6 +138,9 @@ class RelayConnection {
   private outboxBytes = 0;
   private outboxBlocked = false;
   private endRequested = false;
+  private endSent = false;
+  private closed = false;
+  private cleanedUp = false;
   private acceptedBytes = 0;
   private progressBaseline = 0;
   private readonly deadline: ReturnType<typeof setTimeout>;
@@ -135,7 +149,7 @@ class RelayConnection {
   private endGrace: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
-    private readonly socket: Socket,
+    private readonly socket: RelaySocket,
     private readonly handle: Handle,
     private readonly limits: RelayLimits,
     private readonly admit: (clientId: string) => boolean,
@@ -156,41 +170,69 @@ class RelayConnection {
       },
       new ByteLengthQueuingStrategy({ highWaterMark: MAX_FRAME_BYTES }),
     );
-    this.deadline = setTimeout(() => socket.destroy(), headerTimeoutMs);
-    socket.on("data", (chunk: Buffer) => {
-      this.pending = this.decoder.read(chunk);
-      this.drain();
-    });
-    socket.on("error", () => socket.destroy());
-    socket.on("drain", () => {
-      if (this.drainWatchdog !== undefined) {
-        clearTimeout(this.drainWatchdog);
-        this.drainWatchdog = undefined;
-      }
-      this.outboxBlocked = false;
-      this.flushOutbox();
-      this.trackPendingOutput();
-    });
-    socket.once("finish", () => {
-      this.endGrace = setTimeout(() => socket.destroy(), limits.endGraceMs);
-    });
-    socket.once("close", () => {
-      clearTimeout(this.deadline);
-      clearTimeout(this.firstInputDeadline);
+    this.deadline = setTimeout(() => {
+      this.terminate();
+    }, headerTimeoutMs);
+  }
+
+  onData(chunk: Uint8Array): void {
+    if (this.closed) {
+      return;
+    }
+    this.pending = this.decoder.read(chunk);
+    this.drain();
+  }
+
+  onSocketDrain(): void {
+    if (this.drainWatchdog !== undefined) {
       clearTimeout(this.drainWatchdog);
-      clearTimeout(this.endGrace);
-      if (this.admittedClientId !== undefined) {
-        const clientId = this.admittedClientId;
-        this.admittedClientId = undefined;
-        this.release(clientId);
-      }
-      this.pending = undefined;
-      this.controller?.error(new Error("Data-plane relay disconnected"));
-    });
+      this.drainWatchdog = undefined;
+    }
+    this.outboxBlocked = false;
+    this.flushOutbox();
+    this.trackPendingOutput();
+  }
+
+  onError(): void {
+    this.terminate();
+  }
+
+  onPeerEnd(): void {
+    // The peer closed its write side; finish ours gracefully — flush
+    // whatever output is still queued, then FIN (bounded by endGrace).
+    this.endRequested = true;
+    this.flushOutbox();
+  }
+
+  onClose(): void {
+    this.closed = true;
+    if (this.cleanedUp) {
+      return;
+    }
+    this.cleanedUp = true;
+    clearTimeout(this.deadline);
+    clearTimeout(this.firstInputDeadline);
+    clearTimeout(this.drainWatchdog);
+    clearTimeout(this.endGrace);
+    if (this.admittedClientId !== undefined) {
+      const clientId = this.admittedClientId;
+      this.admittedClientId = undefined;
+      this.release(clientId);
+    }
+    this.pending = undefined;
+    this.controller?.error(new Error("Data-plane relay disconnected"));
+  }
+
+  private terminate(): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    this.socket.terminate();
   }
 
   private drain(): void {
-    if (this.socket.destroyed) {
+    if (this.closed) {
       return;
     }
     try {
@@ -200,7 +242,7 @@ class RelayConnection {
         void this.reply(this.header);
       }
     } catch {
-      this.socket.destroy();
+      this.terminate();
     }
   }
 
@@ -232,10 +274,9 @@ class RelayConnection {
         throw new Error("Data-plane relay per-client connection limit reached");
       }
       this.admittedClientId = this.header.clientId;
-      this.firstInputDeadline = setTimeout(
-        () => this.socket.destroy(),
-        this.limits.firstInputTimeoutMs,
-      );
+      this.firstInputDeadline = setTimeout(() => {
+        this.terminate();
+      }, this.limits.firstInputTimeoutMs);
       return;
     }
     if (this.stdinEof || (type !== STDIN && type !== STDIN_EOF)) {
@@ -254,94 +295,107 @@ class RelayConnection {
     }
   }
 
-  // Pending output the relay itself still holds: outbox frames it has not
-  // handed to socket.write() (or not fully, when Bun reports a short count).
-  // The cap counts only these bytes — kernel send-buffer size, autotuning
-  // and runtime-internal buffering decide when write() starts refusing,
-  // but once it does, every further byte lands here identically on every
-  // OS. A peer that keeps consuming drains the outbox on every 'drain', so
-  // the cap bounds stall size, not total throughput.
+  // Pending output the relay itself still holds: outbox bytes that
+  // socket.write() has not fully handed to the kernel. Bun's write() is
+  // unbuffered and reports the accepted byte count, so outboxBytes is
+  // exactly the backlog the relay owns on every OS — the cap and the
+  // drain deadline can both measure it directly. A peer that keeps
+  // consuming drains the outbox on every socket 'drain', so the cap
+  // bounds stall size, not total throughput.
   private trackPendingOutput(): void {
-    if (
-      this.socket.destroyed ||
-      this.drainWatchdog !== undefined ||
-      (this.outboxBytes === 0 && this.socket.writableLength === 0)
-    ) {
+    if (this.closed || this.drainWatchdog !== undefined || this.outboxBytes === 0) {
       return;
     }
     this.armDrainWatchdog();
   }
 
   private armDrainWatchdog(): void {
-    // Progress is measured in bytes socket.write() has accepted from the
-    // relay, so frames queued while the watchdog is armed cannot mask a
-    // dead peer.
+    // Progress is measured in bytes the kernel has accepted via
+    // socket.write(), so frames queued while the watchdog is armed
+    // cannot mask a dead peer.
     this.progressBaseline = this.acceptedBytes;
     this.drainWatchdog = setTimeout(() => {
       this.drainWatchdog = undefined;
-      if (this.socket.destroyed || (this.outboxBytes === 0 && this.socket.writableLength === 0)) {
+      if (this.closed || this.outboxBytes === 0) {
         return;
       }
       if (this.acceptedBytes > this.progressBaseline) {
         this.armDrainWatchdog();
         return;
       }
-      this.socket.destroy();
+      this.terminate();
     }, this.limits.drainTimeoutMs);
   }
 
   private flushOutbox(): void {
-    while (!this.outboxBlocked && !this.socket.destroyed) {
-      const frame = this.outbox.shift();
-      if (frame === undefined) {
+    while (!this.outboxBlocked && !this.closed) {
+      if (!this.flushHeadFrame()) {
         break;
-      }
-      this.outboxBytes -= frame.length;
-      try {
-        // `false` means the socket accepted the frame but wants no more
-        // until 'drain'; a short count means only that many bytes were
-        // taken and the tail still belongs to the relay.
-        const result = this.socket.write(frame) as unknown as boolean | number;
-        if (result === false) {
-          this.acceptedBytes += frame.length;
-          this.outboxBlocked = true;
-          break;
-        }
-        if (typeof result === "number" && result < frame.length) {
-          this.acceptedBytes += result;
-          const rest = frame.subarray(result);
-          this.outbox.unshift(rest);
-          this.outboxBytes += rest.length;
-          this.outboxBlocked = true;
-          break;
-        }
-        this.acceptedBytes += frame.length;
-      } catch {
-        this.socket.destroy();
-        return;
       }
     }
     if (this.outboxBytes > this.limits.maxPendingOutputBytes) {
-      this.socket.destroy();
+      this.terminate();
       return;
     }
-    if (
-      this.endRequested &&
-      this.outbox.length === 0 &&
-      !this.socket.destroyed &&
-      !this.socket.writableEnded
-    ) {
-      this.socket.end();
+    this.maybeEnd();
+  }
+
+  // Returns true while frames remain writable: false means the outbox is
+  // empty, the socket refused the tail of the head frame (blocked until
+  // 'drain'), or the socket is gone.
+  private flushHeadFrame(): boolean {
+    const frame = this.outbox[0];
+    if (frame === undefined) {
+      return false;
     }
+    let written: number;
+    try {
+      written = this.socket.write(frame);
+    } catch {
+      this.terminate();
+      return false;
+    }
+    if (written < 0) {
+      this.terminate();
+      return false;
+    }
+    this.acceptedBytes += written;
+    this.outboxBytes -= written;
+    if (written < frame.length) {
+      this.outbox[0] = frame.subarray(written);
+      this.outboxBlocked = true;
+      return false;
+    }
+    this.outbox.shift();
+    return true;
+  }
+
+  private maybeEnd(): void {
+    if (!this.endRequested || this.outbox.length !== 0 || this.closed || this.endSent) {
+      return;
+    }
+    this.endSent = true;
+    try {
+      // shutdown(SHUT_WR), not socket.end(): end() tears the socket down
+      // immediately, which can discard data still queued for a peer that
+      // is draining slowly (it surfaces as ECONNRESET). shutdown keeps
+      // the fd alive so the FIN is delivered after every accepted byte.
+      this.socket.shutdown(true);
+    } catch {
+      this.terminate();
+      return;
+    }
+    // Give the peer a grace period to read the tail and close before
+    // tearing the socket down — a peer's FIN is not proof it finished
+    // reading, so the fd must outlive it by endGraceMs.
+    this.endGrace = setTimeout(() => {
+      this.terminate();
+    }, this.limits.endGraceMs);
   }
 
   private write(type: typeof STDOUT | typeof STDERR, bytes: Uint8Array): void {
     try {
-      for (
-        let offset = 0;
-        offset < bytes.length && !this.socket.destroyed;
-        offset += MAX_FRAME_BYTES
-      ) {
+      for (let offset = 0; offset < bytes.length && !this.closed; offset += MAX_FRAME_BYTES) {
         const frame = encodeFrame(type, bytes.subarray(offset, offset + MAX_FRAME_BYTES));
         this.outbox.push(frame);
         this.outboxBytes += frame.length;
@@ -349,7 +403,7 @@ class RelayConnection {
       }
       this.trackPendingOutput();
     } catch {
-      this.socket.destroy();
+      this.terminate();
     }
   }
 
@@ -369,7 +423,7 @@ class RelayConnection {
       if (!Number.isInteger(code) || code < 0 || code > 255) {
         throw new Error("Invalid data-plane handler exit code");
       }
-      if (!this.socket.destroyed) {
+      if (!this.closed) {
         // The EXIT frame goes through the outbox so it cannot overtake
         // stdout/stderr frames still queued behind backpressure.
         const frame = encodeFrame(EXIT, Uint8Array.of(code));
@@ -380,7 +434,7 @@ class RelayConnection {
         this.trackPendingOutput();
       }
     } catch {
-      this.socket.destroy();
+      this.terminate();
     }
   }
 }
@@ -418,33 +472,71 @@ export async function startDataPlaneRelay({
       admitted.set(clientId, live);
     }
   };
-  const sockets = new Set<Socket>();
-  const server = createServer((socket) => {
-    if (sockets.size >= maxConnections) {
-      socket.destroy();
-      return;
+  const sockets = new Set<RelaySocket>();
+  let notifyDrained: (() => void) | undefined;
+  const finish = (socket: RelaySocket): void => {
+    socket.data?.onClose();
+    sockets.delete(socket);
+    if (sockets.size === 0) {
+      notifyDrained?.();
     }
-    sockets.add(socket);
-    socket.once("close", () => sockets.delete(socket));
-    new RelayConnection(socket, handle, resolved, admit, release);
+  };
+  const listener = Bun.listen<RelayConnection | undefined>({
+    unix: socketPath,
+    // Peer FIN must not auto-close the socket: a peer that FINs may still
+    // be draining its read queue, and closing our fd while data is queued
+    // for it discards the tail as ECONNRESET. Peer-end and our own FIN are
+    // handled explicitly through onPeerEnd/shutdown + the endGrace bound.
+    allowHalfOpen: true,
+    socket: {
+      open(socket): void {
+        if (sockets.size >= maxConnections) {
+          socket.terminate();
+          return;
+        }
+        sockets.add(socket);
+        socket.data = new RelayConnection(socket, handle, resolved, admit, release);
+      },
+      data(socket, chunk): void {
+        socket.data?.onData(chunk);
+      },
+      drain(socket): void {
+        socket.data?.onSocketDrain();
+      },
+      end(socket): void {
+        socket.data?.onPeerEnd();
+      },
+      close(socket): void {
+        finish(socket);
+      },
+      error(socket): void {
+        socket.data?.onError();
+        finish(socket);
+      },
+    },
   });
-  const listening = once(server, "listening");
-  server.listen(socketPath);
-  await listening;
 
   let identity: PathIdentity | undefined;
   let closing: Promise<void> | undefined;
   async function stop(): Promise<void> {
     try {
-      const stopped = new Promise<void>((resolve) =>
-        server.close(() => {
-          resolve();
-        }),
-      );
-      for (const socket of sockets) {
-        socket.destroy();
+      listener.stop();
+      for (const socket of [...sockets]) {
+        socket.terminate();
       }
-      await stopped;
+      if (sockets.size !== 0) {
+        // terminate() reports through the socket's close handler, which
+        // is delivered on a later tick; bound the wait so a wedged
+        // socket can never stall service shutdown.
+        await new Promise<void>((resolve) => {
+          const guard = setTimeout(resolve, 2000);
+          notifyDrained = (): void => {
+            clearTimeout(guard);
+            resolve();
+          };
+        });
+        notifyDrained = undefined;
+      }
       if (identity !== undefined) {
         unlinkSocket(socketPath, identity);
       }
