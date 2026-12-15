@@ -72,6 +72,7 @@ export function nextBand(
 }
 
 type Sample = { at: number; source: string; decodeTps: number; baseline: boolean };
+type GuardState = { samples: Sample[]; probes: HostReport["guard"]["probes"] };
 export type GuardHistorySample = {
   kind: "passive" | "probe";
   source: string;
@@ -90,6 +91,17 @@ export type GuardHistoryTick = {
   gap: boolean;
   error: string | null;
   lostBefore: number;
+  attribution: {
+    leaseId: string | null;
+    activeLeases: number | null;
+    reason:
+      | "single-lease"
+      | "no-lease"
+      | "multiple-leases"
+      | "lease-changed"
+      | "leases-unknown"
+      | "window-unbounded";
+  };
 };
 export type GuardHistoryRecorder = { record(tick: GuardHistoryTick): void | Promise<void> };
 
@@ -286,6 +298,71 @@ function newEvidence(
     gap: false,
     error: null,
     lostBefore: 0,
+    attribution: { leaseId: null, activeLeases: null, reason: "leases-unknown" },
+  };
+}
+
+// A tick's window is bounded by lease snapshots; attribute its samples only
+// when every boundary held the same single lease. A lease acquired and released
+// entirely between two snapshots cannot be observed from snapshots.
+function attributeWindow(
+  previous: { leaseId: string; atMs: number } | undefined,
+  opening: readonly GuardLease[] | undefined,
+  closing: readonly GuardLease[] | undefined,
+  now: number,
+): GuardHistoryTick["attribution"] {
+  if (opening === undefined || closing === undefined)
+    return { leaseId: null, activeLeases: closing?.length ?? null, reason: "leases-unknown" };
+  const activeLeases = closing.length;
+  const leaseId = closing[0]?.leaseId;
+  if (activeLeases !== 1 || leaseId === undefined)
+    return {
+      leaseId: null,
+      activeLeases,
+      reason: activeLeases === 0 ? "no-lease" : "multiple-leases",
+    };
+  if (opening.length !== 1 || opening[0]?.leaseId !== leaseId)
+    return {
+      leaseId: null,
+      activeLeases,
+      reason: opening.length > 1 ? "multiple-leases" : "lease-changed",
+    };
+  if (previous === undefined || now - previous.atMs > 2 * GUARD_SAMPLE_INTERVAL_MS)
+    return { leaseId: null, activeLeases, reason: "window-unbounded" };
+  if (previous.leaseId !== leaseId) return { leaseId: null, activeLeases, reason: "lease-changed" };
+  return { leaseId, activeLeases, reason: "single-lease" };
+}
+
+function createWindowTracker(
+  deps: Dependencies,
+  ports: () => GuardPorts | undefined,
+): {
+  close(
+    now: number,
+    opening: readonly GuardLease[] | undefined,
+    evidence: GuardHistoryTick | undefined,
+  ): Promise<void>;
+  clear(): void;
+} {
+  let windowLease: { leaseId: string; atMs: number } | undefined;
+  return {
+    clear(): void {
+      windowLease = undefined;
+    },
+    async close(now, opening, evidence): Promise<void> {
+      if (evidence === undefined) return;
+      let closing: readonly GuardLease[] | undefined;
+      try {
+        closing = await ports()?.leases.active();
+      } catch {
+        /* The closing read only bounds attribution. */
+      }
+      evidence.attribution = attributeWindow(windowLease, opening, closing, now);
+      windowLease =
+        closing?.length === 1 && closing[0] !== undefined
+          ? { leaseId: closing[0].leaseId, atMs: deps.nowMs() }
+          : undefined;
+    },
   };
 }
 
@@ -298,13 +375,11 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
   let closedSince: number | undefined;
   let appliedQuota: number | undefined;
   const history = historyDelivery(deps.history);
-  const state: { samples: Sample[]; probes: HostReport["guard"]["probes"] } = {
-    samples: [],
-    probes: [],
-  };
-  function add(now: number, source: string, decodeTps: number): void {
+  const window = createWindowTracker(deps, () => ports);
+  const state: GuardState = { samples: [], probes: [] };
+  const add = (now: number, source: string, decodeTps: number): void => {
     addSample(state.samples, now, source, decodeTps, band === "open");
-  }
+  };
   const collector = createCollector(deps, () => ports, add);
   function decide(now: number, currentRatio: number | undefined): void {
     if (currentRatio === undefined) return;
@@ -318,11 +393,13 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
       /* Wake is advisory. */
     }
   }
+  function quotaFor(value: GuardBand): number {
+    return value === "open"
+      ? deps.cpuQuotaPct
+      : Math.max(1, Math.floor(deps.cpuQuotaPct * GUARD_THROTTLE_FACTOR));
+  }
   async function reconcile(): Promise<void> {
-    const desired =
-      band === "open"
-        ? deps.cpuQuotaPct
-        : Math.max(1, Math.floor(deps.cpuQuotaPct * GUARD_THROTTLE_FACTOR));
+    const desired = quotaFor(band);
     if (deps.throttleEnabled && desired !== appliedQuota && (await deps.setQuota(desired)))
       appliedQuota = desired;
   }
@@ -344,6 +421,7 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
     try {
       const leases = await collector.readLeases(evidence);
       await collector.collect(now, leases, evidence);
+      await window.close(now, leases, evidence);
       const currentRatio = calculateRatio(state, band, now, deps.thresholds);
       decide(now, currentRatio);
       await reconcile();
@@ -355,6 +433,7 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
       )
         await preempt(leases ?? []);
     } catch (error) {
+      window.clear();
       if (evidence) {
         evidence.error = "tick-failed";
         evidence.gap = true;
@@ -363,10 +442,7 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
     } finally {
       if (evidence) {
         evidence.postBand = band;
-        evidence.desiredQuota =
-          band === "open"
-            ? deps.cpuQuotaPct
-            : Math.max(1, Math.floor(deps.cpuQuotaPct * GUARD_THROTTLE_FACTOR));
+        evidence.desiredQuota = quotaFor(band);
         evidence.lastAppliedQuota = appliedQuota ?? null;
         evidence.gap ||= evidence.samples.length === 0;
         history.send(evidence);
