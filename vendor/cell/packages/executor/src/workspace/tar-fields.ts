@@ -1,5 +1,5 @@
 import { paxMilliseconds } from "./mtime.js";
-import { SyncReject } from "./sync.js";
+import { SyncReject } from "./sync-errors.js";
 
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 

@@ -1,19 +1,31 @@
-import type { CacheTuple, DependencyCacheStore } from "@cell/executor";
+import type {
+  CacheTuple,
+  DependencyCachePublication,
+  DependencyCacheStore,
+  DependencyPreparePin,
+} from "@cell/executor";
 import type { Database } from "bun:sqlite";
 
+import {
+  DependencyRetentionStore,
+  tupleParams,
+  writeDependencyView,
+} from "./dependency-retention-store.js";
 import { immediate } from "./lease-transactions.js";
 
 type TupleParams = [string, string, string];
 
-function tupleParams({ client, namespace, cacheKey }: CacheTuple): TupleParams {
-  return [client, namespace, cacheKey];
-}
-
 export class SqliteDependencyCacheStore implements DependencyCacheStore {
+  readonly retention: DependencyRetentionStore;
   private readonly db: Database;
 
   constructor(db: Database) {
     this.db = db;
+    this.retention = new DependencyRetentionStore(db);
+  }
+
+  pin(tuple: CacheTuple, leaseId: string): DependencyPreparePin | false | undefined {
+    return this.retention.pin(tuple, leaseId);
   }
 
   quarantinedUntil(tuple: CacheTuple, nowS: number): number | undefined {
@@ -60,8 +72,10 @@ export class SqliteDependencyCacheStore implements DependencyCacheStore {
     tuple: CacheTuple,
     { manifestSha256, bytes, inodes }: { manifestSha256: string; bytes: number; inodes: number },
     nowS: number,
+    publication?: DependencyCachePublication,
   ): void {
     immediate(this.db, () => {
+      this.retention.assertWritable(tuple);
       this.db.run(
         `INSERT INTO dependency_entries
            (client, namespace, cacheKey, manifestSha256, bytes, inodes, createdAtS, lastUsedAtS)
@@ -71,6 +85,7 @@ export class SqliteDependencyCacheStore implements DependencyCacheStore {
            inodes = excluded.inodes, lastUsedAtS = excluded.lastUsedAtS`,
         [...tupleParams(tuple), manifestSha256, bytes, inodes, nowS, nowS],
       );
+      this.retention.recordPublication(tuple, publication);
     });
   }
 
@@ -85,6 +100,7 @@ export class SqliteDependencyCacheStore implements DependencyCacheStore {
 
   removeEntry(tuple: CacheTuple): void {
     immediate(this.db, () => {
+      this.retention.assertWritable(tuple);
       this.db.run(
         "DELETE FROM dependency_entries WHERE client = ? AND namespace = ? AND cacheKey = ?",
         tupleParams(tuple),
@@ -96,15 +112,11 @@ export class SqliteDependencyCacheStore implements DependencyCacheStore {
     immediate(this.db, () => {
       if (view === null) {
         this.db.run("DELETE FROM dependency_views WHERE leaseId = ?", [leaseId]);
+        this.retention.clearLeasePins(leaseId);
         return;
       }
-      this.db.run(
-        `INSERT INTO dependency_views (leaseId, client, namespace, cacheKey, members)
-         SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM leases WHERE id = ? AND state = 'active')
-         ON CONFLICT (leaseId) DO UPDATE SET client = excluded.client,
-           namespace = excluded.namespace, cacheKey = excluded.cacheKey, members = excluded.members`,
-        [leaseId, ...tupleParams(view), JSON.stringify(view.members), leaseId],
-      );
+      this.retention.assertWritable(view);
+      writeDependencyView(this.db, leaseId, view);
     });
   }
 }

@@ -22,7 +22,7 @@ const forbidden = [
   /['`]systemctl/,
 ];
 const allowed =
-  /^(\.\/(decode-guard|guard-[a-z-]+|host-facts|service)\.js|\.\.\/workload\/(inference-observations|bounded-json)\.js|@llamactl\/fleet-supervisor|@llamactl\/core\/config\/agent-sandbox-config)$/;
+  /^(\.\/(decode-guard|guard-[a-z-]+|host-facts|service)\.js|\.\.\/workload\/(inference-observations|bounded-json)\.js|@llamactl\/fleet-supervisor|@llamactl\/core\/config\/agent-sandbox-config|@cell\/node)$/;
 // Kills: spawner-verb
 test("command literals following the executable are allowlisted", () => {
   const source = readFileSync(join(dir, "guard-signals.ts"), "utf8");

@@ -1,5 +1,6 @@
 import {
   type Lease,
+  LeaseIdSchema,
   LeaseSchema,
   ListRequestSchema,
   ListResponseSchema,
@@ -13,7 +14,7 @@ import type { LeaseStore } from "../lease-store.js";
 import type { ExecIssuer } from "./acquire.js";
 import type { ControlPlane, ControlUnitLease, ControlUnits } from "./types.js";
 
-import { type ControlAuth, forbidden, reply } from "./auth.js";
+import { badRequest, type ControlAuth, forbidden, internalError, reply } from "./auth.js";
 
 export function renderLease(node: string, lease: StoredLease): Lease | undefined {
   const { grant, admission } = lease;
@@ -132,6 +133,22 @@ export function createLifecycle(
   }
 
   return { transitions, start, finished, sweep, waitForStart };
+}
+
+export function preemptHandler(store: LeaseStore, lifecycle: Lifecycle): ControlPlane["preempt"] {
+  return async (leaseId) => {
+    if (!LeaseIdSchema.safeParse(leaseId).success) return badRequest();
+    let preemption;
+    try {
+      preemption = store.preemptEligible(leaseId);
+    } catch {
+      return internalError();
+    }
+    // The committed reply does not depend on cleanup: a failed or interrupted stop retries
+    // under the cleanup-pending fence and sweep.
+    await lifecycle.transitions(preemption.transitions).catch(() => undefined);
+    return reply({ preempted: preemption.outcome === "preempted", state: preemption.state });
+  };
 }
 
 export function leaseHandlers(

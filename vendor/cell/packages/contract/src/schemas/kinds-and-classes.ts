@@ -83,6 +83,13 @@ export const FLAVOUR_OS = Object.freeze({
   "linux-guest": "linux",
   "darwin-vm": "darwin",
 } satisfies Record<Flavour, z.infer<typeof OsSchema>>);
+// Host OS of each flavour's backend, per the docs/architecture.md flavours table.
+export const FLAVOUR_HOST_OS = Object.freeze({
+  "linux-container": "linux",
+  "darwin-native": "darwin",
+  "linux-guest": "darwin",
+  "darwin-vm": "darwin",
+} satisfies Record<Flavour, z.infer<typeof OsSchema>>);
 
 export type EpochS = z.infer<typeof EpochSSchema>;
 export type Resources = z.infer<typeof ResourcesSchema>;

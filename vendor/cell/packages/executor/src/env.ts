@@ -11,6 +11,11 @@ export interface EnvEntry {
  * a CELL_* name appears anywhere in the repository without an entry here.
  */
 export const ENV = {
+  CELL_REAL_PODMAN: {
+    description:
+      'Set to "local" to skip the real-Podman test suites on an unprovisioned host. Never opts out on CI.',
+    sensitive: false,
+  },
   CELL_ROOT: {
     description:
       "Absolute directory holding the node's workspaces, caches and state. Default ~/.cell.",

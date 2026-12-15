@@ -148,13 +148,29 @@ class WorkspaceTransaction {
     for (const { entry, key } of ordered) await this.prepareEntry(batchFd, entry, key, owner);
     await permit();
     await this.removePaths(workspaceFd, batch.remove);
-    for (const { entry, key } of [
-      ...directories,
-      ...ordered.filter(({ entry }) => entry.type !== "directory"),
-    ]) {
-      await setImmediate();
-      this.input.check();
-      await this.publishEntry(batchFd, workspaceFd, entry, key);
+    let rootFilesPending = false;
+    try {
+      for (const { entry, key } of [
+        ...directories,
+        ...ordered.filter(({ entry }) => entry.type !== "directory"),
+      ]) {
+        await setImmediate();
+        this.input.check();
+        const rootFile = entry.type === "file" && !entry.path.includes("/");
+        if (!rootFile && rootFilesPending) {
+          rootFilesPending = false;
+          await this.fs.syncDirectory(workspaceFd);
+          this.input.check();
+        }
+        if (rootFile) {
+          this.fs.moveEntry(batchFd, key, workspaceFd, entry.path);
+          rootFilesPending = true;
+        } else {
+          await this.publishEntry(batchFd, workspaceFd, entry, key);
+        }
+      }
+    } finally {
+      if (rootFilesPending) await this.fs.syncDirectory(workspaceFd);
     }
     for (const { entry } of directories.reverse()) {
       this.input.check();

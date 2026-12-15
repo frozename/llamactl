@@ -30,6 +30,17 @@ type Source = {
   bytes: number;
 };
 
+export type ClientCapturedSource = {
+  /** Absolute POSIX path of an immutable directory holding the captured bytes.
+   * Never a Git worktree; Git is not consulted. */
+  readonly root: string;
+  /** Worktree-relative paths Git tracked at capture time. */
+  readonly tracked: readonly string[];
+  /** Worktree-relative non-ignored untracked paths at capture time; intersected
+   * with the enrollment's exact allowlist. */
+  readonly untracked: readonly string[];
+};
+
 function digest(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
@@ -195,6 +206,24 @@ async function buildSnapshot(source: Source): Promise<Snapshot> {
   };
 }
 
+async function collect(
+  fs: ClientFileSystem,
+  root: string,
+  tracked: ReadonlySet<string>,
+  others: () => Promise<ReadonlySet<string>>,
+  allowed: ReadonlySet<string>,
+): Promise<Snapshot> {
+  const source: Source = { fs, root, entries: new Map(), bytes: 0 };
+  for (const path of tracked) await addEntry(source, path, true);
+  if (allowed.size !== 0) {
+    const candidates = await others();
+    for (const path of allowed) {
+      if (candidates.has(path) && !tracked.has(path)) await addEntry(source, path, false);
+    }
+  }
+  return await buildSnapshot(source);
+}
+
 async function snapshot(
   fs: ClientFileSystem,
   git: string,
@@ -203,15 +232,52 @@ async function snapshot(
 ): Promise<Snapshot> {
   const allowed = untrackedSource(untracked);
   const tracked = new Set((await trackedPaths(git, root, ["--cached"])).filter(trackedSource));
-  const source: Source = { fs, root, entries: new Map(), bytes: 0 };
-  for (const path of tracked) await addEntry(source, path, true);
-  if (allowed.size !== 0) {
-    const others = new Set(await trackedPaths(git, root, ["--others", "--exclude-standard"]));
-    for (const path of allowed) {
-      if (others.has(path) && !tracked.has(path)) await addEntry(source, path, false);
+  return await collect(
+    fs,
+    root,
+    tracked,
+    async () => new Set(await trackedPaths(git, root, ["--others", "--exclude-standard"])),
+    allowed,
+  );
+}
+
+function insideRoot(path: string, root: string): boolean {
+  return path === root || path.startsWith(root === "/" ? "/" : `${root}/`);
+}
+
+function capturedPaths(paths: readonly string[], which: string): Set<string> {
+  if (!Array.isArray(paths) || !paths.every((path) => typeof path === "string")) {
+    throw new TypeError(`Invalid captured ${which} inventory`);
+  }
+  for (const path of paths) pathParts(path);
+  const unique = new Set(paths);
+  if (unique.size !== paths.length) throw new TypeError(`Duplicate captured ${which} path`);
+  return unique;
+}
+
+async function capturedSnapshot(
+  fs: ClientFileSystem,
+  captured: ClientCapturedSource,
+  enrolledRoot: string,
+  untracked: readonly string[],
+): Promise<Snapshot> {
+  const root = absolutePath(captured.root);
+  if (insideRoot(root, enrolledRoot) || insideRoot(enrolledRoot, root)) {
+    throw new TypeError("Captured source overlaps the enrolled worktree");
+  }
+  const trackedInventory = capturedPaths(captured.tracked, "tracked");
+  const untrackedInventory = capturedPaths(captured.untracked, "untracked");
+  for (const path of untrackedInventory) {
+    if (trackedInventory.has(path)) {
+      throw new TypeError("Captured path is both tracked and untracked");
     }
   }
-  return await buildSnapshot(source);
+  const tracked = new Set<string>();
+  for (const path of trackedInventory) {
+    if (trackedSource(path)) tracked.add(path);
+  }
+  const allowed = untrackedSource(untracked);
+  return await collect(fs, root, tracked, () => Promise.resolve(untrackedInventory), allowed);
 }
 
 const empty = { snapshot: { manifest: [], entries: [] }, allowlistedExecEnv: {} };
@@ -220,6 +286,7 @@ export function createLocal(
   fs: ClientFileSystem,
   stateDir: string,
   git: string,
+  captured?: ClientCapturedSource,
 ): RunClientDependencies["readLocal"] {
   return async (worktree) => {
     try {
@@ -238,7 +305,10 @@ export function createLocal(
         disabled: false,
         allowlisted: true,
         allowlistedExecEnv: state.execEnv,
-        snapshot: await snapshot(fs, git, root, repo.untracked),
+        snapshot:
+          captured === undefined
+            ? await snapshot(fs, git, root, repo.untracked)
+            : await capturedSnapshot(fs, captured, root, repo.untracked),
       };
     } catch {
       throw new DeferError("client_error");

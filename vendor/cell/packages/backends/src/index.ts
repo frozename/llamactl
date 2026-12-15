@@ -14,8 +14,12 @@ export {
   type DependencyFetchRequest,
   type LinuxBackendConfiguration,
   type LinuxBackendOptions,
+  type LinuxBackendProbe,
   type LinuxHelperEntry,
   type SpawnInArgs,
+  type StorageIsolation,
+  type StorageLimitStatus,
+  type StorageProber,
   type StreamCommandRequest,
   type StreamingCommandResult,
 } from "./linux/index.js";

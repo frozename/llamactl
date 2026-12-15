@@ -60,8 +60,10 @@ export {
 export { runPrepare, type RunPrepareContext } from "./prepare/run.js";
 export {
   type CacheTuple,
+  type DependencyCachePublication,
   type DependencyCacheStore,
   type DependencyInputs,
+  type DependencyPreparePin,
   type DependencyPreparer,
   type DependencyViews,
   type EntryCheck,

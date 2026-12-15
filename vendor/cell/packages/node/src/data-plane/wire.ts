@@ -6,6 +6,8 @@ export const maxLineBytes = 16 * 1024 * 1024;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const lf = 10;
 const defaultReadDeadlineMs = 60_000;
+const defaultBodyMinBytesPerSecond = 1024 * 1024;
+const defaultBodyRateGraceMs = 5_000;
 
 export class ReadDeadlineExceeded extends Error {}
 
@@ -41,11 +43,20 @@ class Bytes {
 export class RequestPipe {
   private readonly reader: ReadableStreamDefaultReader<Uint8Array>;
   private readonly readDeadlineMs: number;
+  private readonly bodyMinBytesPerSecond: number;
+  private readonly bodyRateGraceMs: number;
   private pending: Uint8Array | undefined;
 
-  constructor(stdin: ReadableStream<Uint8Array>, readDeadlineMs = defaultReadDeadlineMs) {
+  constructor(
+    stdin: ReadableStream<Uint8Array>,
+    readDeadlineMs = defaultReadDeadlineMs,
+    bodyMinBytesPerSecond = defaultBodyMinBytesPerSecond,
+    bodyRateGraceMs = defaultBodyRateGraceMs,
+  ) {
     this.reader = stdin.getReader();
     this.readDeadlineMs = readDeadlineMs;
+    this.bodyMinBytesPerSecond = bodyMinBytesPerSecond;
+    this.bodyRateGraceMs = bodyRateGraceMs;
   }
 
   header(): Promise<string | undefined> {
@@ -70,12 +81,52 @@ export class RequestPipe {
   }
 
   body(length: number): Promise<Uint8Array | undefined> {
-    return this.withDeadline((end) => this.readBody(length, end));
+    return this.withDeadline((end) => this.readBodyWithinRate(length, end));
   }
 
-  private async readBody(length: number, end: number): Promise<Uint8Array | undefined> {
+  private async readBodyWithinRate(length: number, end: number): Promise<Uint8Array | undefined> {
+    const start = performance.now();
+    const progress = { received: this.pending?.length ?? 0 };
+    const violation = Promise.withResolvers<never>();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = (): void => {
+      if (progress.received >= length) return;
+      const required = Math.min(
+        length,
+        (this.bodyMinBytesPerSecond * (performance.now() - start - this.bodyRateGraceMs)) / 1000,
+      );
+      if (progress.received < required) {
+        violation.reject(new ReadDeadlineExceeded());
+        return;
+      }
+      // Next instant at which the current byte count would drop below the rate floor.
+      timer = setTimeout(
+        check,
+        Math.max(
+          0,
+          start +
+            this.bodyRateGraceMs +
+            ((progress.received + 1) * 1000) / this.bodyMinBytesPerSecond -
+            performance.now(),
+        ),
+      );
+    };
+    timer = setTimeout(check, this.bodyRateGraceMs);
+    try {
+      return await Promise.race([this.readBody(length, end, progress), violation.promise]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async readBody(
+    length: number,
+    end: number,
+    progress: { received: number },
+  ): Promise<Uint8Array | undefined> {
     let offset = this.pending?.length ?? 0;
     if (offset > length) return undefined;
+    progress.received = offset;
     const body = new Uint8Array(length);
     if (this.pending !== undefined) body.set(this.pending);
     this.pending = undefined;
@@ -85,6 +136,7 @@ export class RequestPipe {
       if (chunk.value.length > length - offset) return undefined;
       body.set(chunk.value, offset);
       offset += chunk.value.length;
+      progress.received = offset;
     }
   }
 

@@ -35,8 +35,20 @@ export interface DependencyViews {
 
 export type EntryCheck = "valid" | "absent" | "corrupt";
 
+/** A storage owner's proof of an exact, independently removable publication. */
+export interface DependencyCachePublication {
+  readonly owner: string;
+  readonly generation: string;
+}
+
 export type FillOutcome =
-  | { ok: true; manifestSha256: string; bytes: number; inodes: number }
+  | {
+      ok: true;
+      manifestSha256: string;
+      bytes: number;
+      inodes: number;
+      publication?: DependencyCachePublication;
+    }
   | { ok: false; reason: "build_failed" | "aborted" | "unavailable"; detail: string };
 
 export interface DependencyPreparer {
@@ -55,6 +67,8 @@ export interface DependencyPreparer {
 }
 
 export interface DependencyCacheStore {
+  /** False means the tuple is fenced. Undefined means retention is disabled. */
+  pin?(t: CacheTuple, leaseId: string): DependencyPreparePin | false | undefined;
   quarantinedUntil(t: CacheTuple, nowS: number): number | undefined;
   quarantine(t: CacheTuple, untilS: number, reason: string): void;
   entry(t: CacheTuple): { manifestSha256: string } | undefined;
@@ -62,10 +76,18 @@ export interface DependencyCacheStore {
     t: CacheTuple,
     s: { manifestSha256: string; bytes: number; inodes: number },
     nowS: number,
+    publication?: DependencyCachePublication,
   ): void;
   touch(t: CacheTuple, nowS: number): void;
   removeEntry(t: CacheTuple): void;
   setView(leaseId: string, v: (CacheTuple & { members: readonly string[] }) | null): void;
+}
+
+export interface DependencyPreparePin {
+  /** Keep the current pin as the mounted reference and retire earlier references for this unit. */
+  publishView(members: readonly string[]): void;
+  /** Valid only when this attempt proved it left no new view. */
+  release(): void;
 }
 
 export class PrepareInputError extends Error {}

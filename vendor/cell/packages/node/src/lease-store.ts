@@ -1,5 +1,9 @@
-import type { ManifestEntry, NodeSandboxRefusal, SandboxExecClaimsV1 } from "@cell/contract";
-
+import {
+  isKindPreemptibility,
+  type ManifestEntry,
+  type NodeSandboxRefusal,
+  type SandboxExecClaimsV1,
+} from "@cell/contract";
 import { type IsolationBackend, SyncLeaseInvalid } from "@cell/executor";
 import { Database } from "bun:sqlite";
 
@@ -50,6 +54,11 @@ type Renewal =
   | { kind: "expired" }
   | { kind: "unknown" }
   | { kind: "not-owned" };
+
+type Preemption = {
+  outcome: "preempted" | "ineligible" | "unknown";
+  state: StoredLease["state"] | "unknown";
+};
 
 export type PoolRefusal = "PoolMemoryExhausted" | "CpuQuotaExhausted" | "ConcurrencyCap";
 
@@ -416,6 +425,31 @@ export class LeaseStore {
 
   preempt(id: string): Changed {
     return this.finishLease(id, null, "preempted");
+  }
+
+  /**
+   * Guarded preemption for the in-process control plane: eligibility is rechecked inside the
+   * same IMMEDIATE transaction that records the terminal state and its single outbox event.
+   * A lease already ended by this mutate's expiry pass reports its terminal state instead.
+   */
+  preemptEligible(id: string): Preemption & Transitions {
+    return this.mutate(null, (now, events): Preemption => {
+      const lease = this.lookupLease(id);
+      if (lease === null) return { outcome: "unknown", state: "unknown" };
+      if (
+        lease.state === "active" &&
+        lease.admission?.preemptible === true &&
+        isKindPreemptibility({ kind: lease.kind, preemptible: true }) &&
+        lease.grant?.execVerbs !== undefined
+      ) {
+        const ended = this.end(id, null, "preempted", now);
+        if (ended !== null) {
+          events.push(this.emit(ended, "preempt", now));
+          return { outcome: "preempted", state: "preempted" };
+        }
+      }
+      return { outcome: "ineligible", state: lease.state };
+    });
   }
 
   /** Call only after the backend proves the unit is gone, not just that cleanup was requested. */
