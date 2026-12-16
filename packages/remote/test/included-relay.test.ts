@@ -145,3 +145,87 @@ test("scoped native relay uses a single Sirius hop independent of agent operatio
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("included pool status with several slots is available whenever freeSlots exceeds zero", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "included-"));
+  const principal = generateToken(),
+    operator = generateToken(),
+    upstream = generateToken();
+  let snapshot: Record<string, unknown> = {};
+  const fake = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      if (new URL(req.url).pathname === "/included/v1/capacity") {
+        return Response.json(snapshot);
+      }
+      return new Response("data: native\n\n", {
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+  const original = process.env["LLAMACTL_INCLUDED_RELAY_FILE"];
+  const path = join(dir, "relay.json");
+  const tokenFile = join(dir, "gateway");
+  writeFileSync(tokenFile, upstream.token, { mode: 0o600 });
+  writeFileSync(
+    path,
+    JSON.stringify({
+      schemaVersion: 1,
+      port: fake.port,
+      clients: [{ tokenHash: principal.hash, tokenFile }],
+    }),
+  );
+  process.env["LLAMACTL_INCLUDED_RELAY_FILE"] = path;
+  const agent = startAgentServer({ tokenHash: operator.hash });
+  try {
+    const models = (): Promise<Response> =>
+      fetch(agent.url + "/included/v1/models", {
+        headers: { authorization: "Bearer " + principal.token },
+      });
+    const listed = async (): Promise<string[]> => {
+      const res = await models();
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { object: string; data: { id: string }[] };
+      expect(body.object).toBe("list");
+      return body.data.map((row) => row.id);
+    };
+    const pool = (fields: Record<string, unknown>): void => {
+      snapshot = {
+        schemaVersion: 1,
+        validUntil: Date.now() + 30000,
+        resources: [
+          {
+            resource: "pool",
+            protocol: "responses",
+            group: "test",
+            availability: "available",
+            maxConcurrency: 1,
+            freeSlots: 1,
+            eligibleForBackgroundWork: false,
+            ...fields,
+          },
+        ],
+      };
+    };
+    // Legacy single-slot payloads keep parsing and behaving identically.
+    pool({});
+    expect(await listed()).toEqual(["pool"]);
+    pool({ availability: "unavailable", freeSlots: 0 });
+    expect(await listed()).toEqual([]);
+    // A pool with more than one slot is available while any slot is free.
+    pool({ maxConcurrency: 3, freeSlots: 2 });
+    expect(await listed()).toEqual(["pool"]);
+    pool({ maxConcurrency: 3, freeSlots: 0, availability: "unavailable" });
+    expect(await listed()).toEqual([]);
+    // freeSlots above maxConcurrency fails closed as a schema mismatch.
+    pool({ maxConcurrency: 2, freeSlots: 3 });
+    expect((await models()).status).toBe(503);
+  } finally {
+    if (original === undefined) delete process.env["LLAMACTL_INCLUDED_RELAY_FILE"];
+    else process.env["LLAMACTL_INCLUDED_RELAY_FILE"] = original;
+    await agent.stop();
+    await fake.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
