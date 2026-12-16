@@ -98,7 +98,56 @@ Decision needed: Cell version reporting in offers. Options: report only the cont
 - **Expired token or failed renewal:** stop data-plane operations for that lease; never retry with an expired token.
 - **Relay loss during attach:** preserve only contract-defined cursor state and allow resume only when Cell confirms the lease and cursor are valid.
 - **Decode guard closed or admission headroom low:** refuse new work; brokered inference obeys the node’s enforcement policy.
+- **Attach interruption or relay backpressure:** terminate or suspend the stream according to the pinned Cell contract; bound buffered data and preserve only contract-defined cursor state. Never silently drop output or replay input.
+- **Invalid, stale, or cross-lease cursor:** refuse resume before forwarding bytes. Do not disclose another lease’s stream state.
+- **Lease expiry, suspension, or node restart:** stop operations when the lease or token is no longer valid. Resume only through the Cell snapshot/resume contract; do not infer that a suspended lease is active.
+- **Inference route unavailable or capability revoked:** fail the agent’s inference call without opening another route or using a provider credential. Revocation must take effect for that lease-scoped capability.
+- **Quota or resource exhaustion:** refuse acquisition using the pinned contract’s refusal reason. Do not admit work by exceeding the pool carve-out or weakening inference headroom protections.
+- **Filesystem refusal or quota exhaustion:** return the contract-defined error; enforce path confinement, protected-path rules, and per-call limits. Do not retry through host filesystem access.
+- **Sync-in or sync-out failure:** report the failure to the client and preserve the worktree of record on the orchestrator host. Do not move git credentials into the lease or push from the lease.
+- **Client state missing, corrupt, or inaccessible:** stop lease operations that require that state and report a recoverable client error. Do not recreate credentials or lease identity implicitly.
+- **Mixed client and node contract versions:** fail closed with the defined mismatch behavior. Do not guess at procedure, event, token, or cursor compatibility.
+- **Rollback with active leases:** stop offering new interactive leases, then handle existing leases using the pinned Cell lifecycle contract. Do not revoke or discard active lease state without a defined recovery path.
 
-## Status
+## 10. Rollout and rollback
 
-This draft ended early: section 9 was cut off mid-list, and any remaining failure cases and later sections (for example rollout stages, test plan and acceptance criteria) are missing. It needs completion before review.
+Rollout is gated on the Cell contract and implementation landing first. The required Cell v2 contract decisions, ADRs, implementation, and conformance must be complete before llamactl exposes interactive kinds. The Cell pin must then move through the reviewed-pin process, including its review addendum. WP-078 does not change Cell’s contract independently.
+
+1. **Prepare:** implement the relay stream behavior, procedures, client lease state, auth and exit-table updates, and tests behind per-node opt-in. Keep interactive classes absent by default. Preserve existing check/build behavior and inference admission safeguards.
+2. **Validate without offers:** run contract conformance and the new auth, relay, token, and failure-path suites against the candidate pin. Verify that older pins return `KindNotOffered` and never fall back to host execution.
+3. **Review and provision:** complete the required security review addendum before any node offers an interactive kind. Provision the Linux node’s Cell capability and pool configuration with interactive offers still disabled; record the chosen pool and class settings.
+4. **Enable a limited pilot:** enable the classes only on an explicitly opted-in node and client. Measure end-to-end attach latency through the relay, including reconnect behavior, and record the result. Confirm that the decode guard and inference headroom protections remain effective under co-located inference and agent load.
+5. **Expand only after acceptance:** broaden availability only after the acceptance criteria below are met and the operational review approves the recorded measurements.
+
+Rollback is to disable interactive offers and revert the llamactl Cell pin. Keep the feature disabled while a pin is being reverted or a node is being restarted. Resolve active leases under the pinned lifecycle contract before removing support they require. Rollback must not enable host execution as a substitute, bypass authentication, or weaken inference safeguards. The existing check/build path remains unchanged.
+
+## 11. Open decisions
+
+- **Decision needed: Cell contract version and dependency order.** Agent, attach, and filesystem capabilities require the Cell v2 work and currently reserved v1 capabilities. Resolve the relevant Cell ADRs and issues, including the agent-kind design and attach version, before pinning and exposing these capabilities.
+- **Decision needed: control and data-plane boundary.** Confirm that `sandbox.*` procedures authorize and manage the operation while the relay-backed data plane carries interactive bytes.
+- **Decision needed: attach transport and semantics.** Select the Cell attach version and specify cursor ordering, replay, reattach, resize, disconnect, and cancellation behavior. The recommendation in section 6 is to use the Cell v2 framed mux.
+- **Decision needed: brokered inference capability.** Specify how the lease-scoped bearer is minted, scoped to inference only, attributed, revoked, and counted by the decode guard. The lease must have no other egress and must contain no provider key or operator credential.
+- **Decision needed: pool sizing and admission policy.** Select the Linux node’s carve-out, per-kind slot counts and limits, and the policy for non-preemptible leases when inference pressure rises. Clarify which settings require restart and what happens to active leases during that restart.
+- **Decision needed: long-lease token lifecycle.** Define renewal cadence before the 900-second token limit, token custody and replacement behavior, and key rotation and lease-ID non-reuse across restarts, including suspended leases.
+- **Decision needed: catalogue classes.** Set the exact limits, supported flavours, and idle TTLs for `workspace-standard` and `agent-standard`, consistent with the Cell contract and the node’s resource budget.
+- **Decision needed: client state ownership and placement.** Confirm llamactl as owner of the protocol state needed to renew and attach, with Penumbra retaining the worker-level lease reference and outcome. Keep the single-node model unless multi-node placement is explicitly brought into scope.
+- **Decision needed: signal capability gating.** The current llamactl verb list includes `signal`, but the Cell dispatcher does not implement it. Gate it until implementation and conformance agree; do not advertise it based only on the llamactl list.
+- **Decision needed: offer version identity.** Decide whether offers report the contract version and vendored Cell commit, as recommended in section 8, or a different compatibility identity.
+
+## 12. Tests and acceptance
+
+Tests should cover the new T2 surface in the sandbox T2 suite, alongside the existing decode-guard and exit-table suites. Use the pinned Cell contract fixtures and conformance suite for all request, response, event, refusal, and token shapes.
+
+Acceptance requires:
+
+- The feature is off by default and explicitly enabled per node; unsupported classes on an older pin return `KindNotOffered`, with no fallback.
+- The auth matrix covers every new procedure for sandbox clients, operators, missing claims, disabled services, expired credentials, unrelated leases, and revoked capabilities. A sandbox bearer can reach new procedures only for its own leases; operator access does not confer lease data-plane authority.
+- The lease-scoped inference bearer can call only the intended inference route, is individually revocable, and cannot invoke sandbox procedures, data-plane operations, or any other endpoint.
+- Attach streams preserve bounded buffering and backpressure, handle EOF and termination correctly, and resume only with a valid Cell-defined cursor for the same lease. Tests exercise disconnect, reconnect, invalid cursor, cross-lease cursor, and stale lease cases.
+- Filesystem and signal operations enforce the pinned contract’s bounds, path and lease authorization, concurrency behavior, and refusal semantics.
+- Exec-token tests cover expiry, renewal, replacement, replay rejection, and invalidation after lease expiry or suspension. Tokens are never placed in argv or logs.
+- The decode guard continues to preempt or refuse sandbox load under inference pressure according to policy. Tests cover admission refusal, throttling, and guard closure without allowing pool or host-headroom limits to be bypassed.
+- Git credentials and push remain on the orchestrator host; no client, operator, node, or provider credentials enter the lease. Sync-in and sync-out remain mediated by the client.
+- The exit-code and auth tables include the T2 procedures and their pinned refusal outcomes. Contract mismatch remains client-synthesized.
+- End-to-end interactive latency through the relay is measured and recorded before the pilot is accepted. No SSH-exec-per-keystroke path is used.
+- The required security review addendum is complete before an interactive kind is offered, and rollback by disabling offers and reverting the pin is documented and exercised against the defined active-lease lifecycle.
