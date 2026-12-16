@@ -107,15 +107,19 @@ const capacity = z.strictObject({
   validUntil: z.int().positive(),
   resources: z
     .array(
-      z.strictObject({
-        resource: z.string().min(1).max(128),
-        protocol: z.enum(["messages", "responses"]),
-        group: z.string().min(1),
-        availability: z.enum(["available", "unavailable"]),
-        maxConcurrency: z.literal(1),
-        freeSlots: z.union([z.literal(0), z.literal(1)]),
-        eligibleForBackgroundWork: z.boolean(),
-      }),
+      z
+        .strictObject({
+          resource: z.string().min(1).max(128),
+          protocol: z.enum(["messages", "responses"]),
+          group: z.string().min(1),
+          availability: z.enum(["available", "unavailable"]),
+          maxConcurrency: z.int().min(1).max(16),
+          freeSlots: z.int().min(0),
+          eligibleForBackgroundWork: z.boolean(),
+        })
+        .refine((row) => row.freeSlots <= row.maxConcurrency, {
+          message: "freeSlots must not exceed maxConcurrency",
+        }),
     )
     .max(1024),
 });
@@ -126,7 +130,7 @@ function coherentCapacity(rows: z.infer<typeof capacity>["resources"]): boolean 
     if (seen.has(row.resource)) return false;
     seen.add(row.resource);
     const available = row.availability === "available";
-    if (available !== (row.freeSlots === 1)) return false;
+    if (available !== row.freeSlots > 0) return false;
     if (row.eligibleForBackgroundWork && !available) return false;
   }
   return true;
@@ -146,7 +150,7 @@ async function projectModels(response: Response): Promise<Response> {
   )
     return unavailable();
   const data = snapshot.resources
-    .filter((r) => r.availability === "available" && r.freeSlots === 1)
+    .filter((r) => r.availability === "available" && r.freeSlots > 0)
     .map((r) => ({ id: r.resource, object: "model" }));
   return Response.json({ object: "list", data }, { headers: { "cache-control": "no-store" } });
 }
