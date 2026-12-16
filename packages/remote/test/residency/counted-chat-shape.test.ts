@@ -543,14 +543,22 @@ describe("counted chat tool-call history", () => {
     ).toBeUndefined();
   });
 
-  test("(h8) reasoning_content is capped at 65536 characters", () => {
-    const withReasoning = (length: number): Record<string, unknown> => ({
+  // Replayed reasoning is not capped per message; the request body size limit
+  // is the resource bound, so a heavy-thinking turn may exceed 64Ki characters.
+  test("(h8) long reasoning_content counts, but must still be a string", () => {
+    const longToolCall: Record<string, unknown> = {
       role: "assistant",
-      content: "answer",
-      reasoning_content: "r".repeat(length),
-    });
-    expect(kind(toolRequest([withReasoning(65_536)]))).toBe("function-tools");
-    expect(kind(toolRequest([withReasoning(65_537)]))).toBeUndefined();
+      content: null,
+      reasoning_content: "r".repeat(200_000),
+      tool_calls: [callShape("c0")],
+    };
+    expect(kind(toolRequest([longToolCall, resultFor("c0")]))).toBe("function-tools");
+    expect(
+      kind(toolRequest([{ role: "assistant", content: "answer", reasoning_content: 7 }])),
+    ).toBeUndefined();
+    expect(
+      kind(toolRequest([{ role: "assistant", reasoning_content: "because" }])),
+    ).toBeUndefined();
   });
 
   test("(h9) a tool-call message needs between 1 and 16 calls", () => {

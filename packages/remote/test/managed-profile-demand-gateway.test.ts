@@ -527,6 +527,47 @@ test("accepts Pi's initial tools and follow-up reasoning and tool-result turns u
   expect(f.calls).toEqual(["switch:alpha", "listed:alpha-id", "chat", "listed:alpha-id", "chat"]);
 });
 
+test("forwards a tool history whose middle turn replays an 84Ki reasoning block", async () => {
+  const body = JSON.stringify({
+    model: alpha.alias,
+    messages: [
+      { role: "user", content: "Call square with n=2 once." },
+      {
+        role: "assistant",
+        content: null,
+        reasoning_content: "r".repeat(84_781),
+        tool_calls: [
+          {
+            id: "call_long",
+            type: "function",
+            function: { name: "square", arguments: '{"n":2}' },
+          },
+        ],
+      },
+      { role: "tool", content: "4", tool_call_id: "call_long" },
+    ],
+    stream: true,
+    tools: [
+      {
+        type: "function",
+        function: {
+          name: "square",
+          parameters: {
+            type: "object",
+            properties: { n: { type: "integer" } },
+            required: ["n"],
+          },
+        },
+      },
+    ],
+  });
+  const f = fixture();
+  const response = await f.gateway()(postChat(body));
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe(body);
+  expect(f.calls).toEqual(["switch:alpha", "listed:alpha-id", "chat"]);
+});
+
 test("a long cold-start allowance applies to the exact alias only", async () => {
   const f = fixture();
   const gate = Promise.withResolvers<boolean>();
