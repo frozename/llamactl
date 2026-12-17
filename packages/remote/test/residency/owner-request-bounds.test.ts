@@ -406,6 +406,9 @@ test("counted owner admission refuses invalid reasoning controls", () => {
     { chat_template_kwargs: { reasoning_effort: "ultra" } },
     { chat_template_kwargs: { enable_thinking: "false" } },
     { chat_template_kwargs: { foo: 1 } },
+    { reasoning_effort: null },
+    { chat_template_kwargs: { reasoning_effort: null } },
+    { chat_template_kwargs: { enable_thinking: null } },
   ];
   for (const controls of invalidControls) {
     expect(bound({ ...textChat(), ...controls }, "text")).toEqual({ code: "InvalidRequest" });
