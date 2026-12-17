@@ -736,7 +736,7 @@ function reasoningChatBody(controls: Record<string, unknown>, tools = false): st
 }
 
 test.each(reasoningEfforts)(
-  "forwards Qwen reasoning controls on text chat byte-identically (%s)",
+  "forwards reasoning controls on text chat byte-identically (%s)",
   async (effort) => {
     const f = fixture();
     const body = reasoningChatBody(reasoningControls(effort));
@@ -747,7 +747,7 @@ test.each(reasoningEfforts)(
 );
 
 test.each(reasoningEfforts)(
-  "forwards Qwen reasoning controls on streamed function-tools chat byte-identically (%s)",
+  "forwards reasoning controls on streamed function-tools chat byte-identically (%s)",
   async (effort) => {
     const f = fixture();
     const body = reasoningChatBody(reasoningControls(effort), true);
@@ -777,9 +777,14 @@ test("forwards either reasoning control alone byte-identically", async () => {
 
 const invalidReasoningControls: { name: string; controls: Record<string, unknown> }[] = [
   { name: "an invalid effort", controls: { reasoning_effort: "ultra" } },
+  { name: "a null effort", controls: { reasoning_effort: null } },
   {
     name: "an invalid nested effort",
     controls: { chat_template_kwargs: { reasoning_effort: "ultra" } },
+  },
+  {
+    name: "a null nested effort",
+    controls: { chat_template_kwargs: { reasoning_effort: null } },
   },
   { name: "non-object kwargs", controls: { chat_template_kwargs: "low" } },
   { name: "an unknown kwargs key", controls: { chat_template_kwargs: { foo: 1 } } },
@@ -787,6 +792,7 @@ const invalidReasoningControls: { name: string; controls: Record<string, unknown
     name: "non-boolean thinking",
     controls: { chat_template_kwargs: { enable_thinking: "false" } },
   },
+  { name: "null thinking", controls: { chat_template_kwargs: { enable_thinking: null } } },
 ];
 
 test.each(invalidReasoningControls)(
@@ -801,6 +807,22 @@ test.each(invalidReasoningControls)(
     }
   },
 );
+
+test("rejects an unknown top-level text chat key before activation", async () => {
+  const f = fixture();
+  const response = await f.gateway()(
+    postChat(
+      JSON.stringify({
+        model: alpha.alias,
+        messages: [{ role: "user", content: "hello" }],
+        logprobs: true,
+      }),
+    ),
+  );
+  expect(response.status).toBe(400);
+  expect(await code(response)).toBe("unsupported_managed_chat");
+  expect(f.calls).toEqual([]);
+});
 
 test("accepts the Pi ACP first turn and forwards ordered text parts unchanged", async () => {
   const f = fixture();

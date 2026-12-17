@@ -222,9 +222,12 @@ describe("counted chat reasoning controls", () => {
   test("(r3) invalid reasoning values are refused in either shape", () => {
     const invalidControls: Record<string, unknown>[] = [
       { reasoning_effort: "ultra" },
+      { reasoning_effort: null },
       { chat_template_kwargs: "low" },
       { chat_template_kwargs: { reasoning_effort: "ultra" } },
+      { chat_template_kwargs: { reasoning_effort: null } },
       { chat_template_kwargs: { enable_thinking: "false" } },
+      { chat_template_kwargs: { enable_thinking: null } },
       { chat_template_kwargs: { foo: 1 } },
     ];
     for (const controls of invalidControls) {

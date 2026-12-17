@@ -103,6 +103,7 @@ const textChat = reasoningChatControlsSchema
     frequency_penalty: z.number().min(-2).max(2).optional(),
     presence_penalty: z.number().min(-2).max(2).optional(),
   })
+  .strict()
   .refine((body) => body.stream_options === undefined || body.stream === true);
 
 const textParts = z
