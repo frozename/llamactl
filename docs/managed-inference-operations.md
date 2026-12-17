@@ -86,9 +86,25 @@ Each client receives one unique scoped front credential. The private file contai
 | openai-responses   | `/included/v1`                | `/included/v1/responses` |
 | anthropic-messages | `/included`                   | `/included/v1/messages`  |
 
-Pi's exact Messages query `?beta=true` is accepted for the standard text fixture. The relay drops that query and SDK-specific headers. Beta features are outside the profile. Pi's volatile UUID cache hint is stripped before authorization and dispatch. Never point Pi directly at Sirius. Use Penumbra `docs/included-inference`, with tools, plugins, warm sessions and retries disabled. Treat an aborted signal as cancellation even if the adapter returns an empty result. The short test timeout needs separate live qualification. A fresh one-turn profile does not establish multi-turn attribution.
+Pi's exact Messages query `?beta=true` is accepted for the standard text fixture. The relay drops that query and SDK-specific headers; the header decision is recorded under Relay conformance below. Beta features are outside the profile. Pi's volatile UUID cache hint is stripped before authorization and dispatch. Never point Pi directly at Sirius. Use Penumbra `docs/included-inference`, with tools, plugins, warm sessions and retries disabled. Treat an aborted signal as cancellation even if the adapter returns an empty result. The short test timeout needs separate live qualification. A fresh one-turn profile does not establish multi-turn attribution.
 
 See Sirius `docs/contracts/managed-inference/v1/README.md` for the offline test, settlement checks and recovery. Suspend new sends before removing relay mappings. Keep Sirius and the ledger available until open attempts have final evidence. Confirm existing local health independently.
+
+## Relay conformance: limits, tool frames, headers
+
+`packages/remote/test/included-relay-tools.test.ts` pins this contract against a local fake upstream; the suite makes no provider calls.
+
+Limits, stated as contract:
+
+- Routes are exactly `POST /included/v1/messages`, `POST /included/v1/responses` and the `GET capacity` and `models` reads. Any other path, and any query other than empty or the exact `?beta=true` on the messages route, is 404.
+- Credentials are the scoped bearer or `x-api-key`, exactly one of them; both together is 401. A discovery-only credential may read but its POST is 403. A missing or malformed relay file is 503.
+- A POST must be `application/json` with no `content-encoding`; otherwise 415 with an empty body. `Content-Length` is required; a missing or unsafe value, or a body under 1 byte or over 1 MiB, is 413 with an empty body. Error bodies are untyped today; a typed error body is out of scope.
+- The upstream call carries a 100-second timeout, refuses redirects and never retries. A client disconnect cancels the in-flight upstream request.
+- Only `content-type`, `retry-after` and `x-request-id` cross back to the client, plus `cache-control: no-store`. Everything else on the upstream response, cookies included, is dropped.
+
+Agentic clients and tool frames. The relay forwards request and response bodies as opaque streams, so tool-call frames, Anthropic `tool_use` content blocks and Responses `response.output_item.*` events, pass through unchanged, unbuffered and in order, exactly as text frames do, and before any settlement. The relay adds no settlement-time gating of its own: reservations gate spend on the Sirius side and settlement is bookkeeping there. An agentic client may therefore run its tool loop through the included profile. The Penumbra Pi adapter guidance above (tools, plugins, warm sessions and retries disabled) constrains that adapter's live qualification, not the relay itself.
+
+Header policy, decided for #1664: keep the current drop. The relay forwards exactly three request headers upstream: the swapped `authorization`, `content-type` and `idempotency-key`. `anthropic-beta`, `anthropic-version` and SDK-specific headers such as `x-stainless-*` are dropped, and no allowlist ships: no flag and no code change. This stays consistent with the native-passthrough direction in #132, only semantic standard headers cross the seam and beta/version semantics remain outside the included profile. A future decision to allowlist specific beta values must land behind a default-off flag with the extra credential review that relay header changes require. Because beta headers never cross, beta-gated tool features stay unavailable through the relay even when a client sends them.
 
 ## Resident gateway integration
 
