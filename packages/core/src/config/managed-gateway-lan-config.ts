@@ -235,18 +235,115 @@ function refineListen(
   }
 }
 
+/**
+ * The allowFrom breadth rule. An entry needs allowAnySource: true when it
+ * covers a large share of an address family:
+ *   - an IPv4 prefix shorter than /8;
+ *   - an IPv6 prefix shorter than /16;
+ *   - an IPv6 prefix that contains the whole IPv4-mapped block ::ffff:0:0/96
+ *     (on a dual-stack listener that is every IPv4 source) or the whole
+ *     IPv4-compatible block ::/96, in any spelling;
+ *   - an IPv6 prefix inside either block whose embedded IPv4 prefix would be
+ *     shorter than /8 (for example ::ffff:0.0.0.0/97).
+ * The list as a whole also needs allowAnySource when its entries together
+ * cover every IPv4 source, counting mapped and compatible IPv6 entries as the
+ * IPv4 ranges they embed (for example 0.0.0.0/1 plus 128.0.0.0/1).
+ */
+export const LAN_ALLOW_FROM_MIN_IPV4_PREFIX = 8;
+export const LAN_ALLOW_FROM_MIN_IPV6_PREFIX = 16;
+
+const IPV4_IN_IPV6_BITS = 96;
+const MAPPED_BLOCK = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+const COMPATIBLE_BLOCK = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const IPV4_SPACE = 2 ** 32;
+
+interface ParsedCidr {
+  bytes: number[];
+  prefix: number;
+}
+
+function parseCidr(entry: string): ParsedCidr | null {
+  const slash = entry.lastIndexOf("/");
+  if (slash < 0) return null;
+  const bytes = parseIpBytes(entry.slice(0, slash));
+  const prefixText = entry.slice(slash + 1);
+  if (bytes === null || !/^\d{1,3}$/.test(prefixText)) return null;
+  const prefix = Number(prefixText);
+  return prefix <= bytes.length * 8 ? { bytes, prefix } : null;
+}
+
+// True when the first `bits` bits of `bytes` equal those of `block`.
+function leadingBitsMatch(
+  bytes: readonly number[],
+  block: readonly number[],
+  bits: number,
+): boolean {
+  for (let index = 0; index * 8 < bits; index += 1) {
+    const take = Math.min(8, bits - index * 8);
+    const mask = (0xff << (8 - take)) & 0xff;
+    if (((bytes[index] ?? 0) & mask) !== ((block[index] ?? 0) & mask)) return false;
+  }
+  return true;
+}
+
+// The IPv4 range [start, end) an entry covers: a v4 entry directly, a v6
+// entry inside the mapped or compatible block through the address it embeds,
+// and a v6 entry that contains either whole block as all of IPv4.
+function ipv4RangeOf(cidr: ParsedCidr): [number, number] | null {
+  const { bytes, prefix } = cidr;
+  let v4: number[];
+  let v4Prefix: number;
+  if (bytes.length === 4) {
+    v4 = bytes;
+    v4Prefix = prefix;
+  } else {
+    const blocks = [MAPPED_BLOCK, COMPATIBLE_BLOCK];
+    if (prefix <= IPV4_IN_IPV6_BITS) {
+      return blocks.some((block) => leadingBitsMatch(bytes, block, prefix))
+        ? [0, IPV4_SPACE]
+        : null;
+    }
+    if (!blocks.some((block) => leadingBitsMatch(bytes, block, IPV4_IN_IPV6_BITS))) return null;
+    v4 = bytes.slice(12);
+    v4Prefix = prefix - IPV4_IN_IPV6_BITS;
+  }
+  const start = v4.reduce((acc, byte) => acc * 256 + byte, 0);
+  return [start, start + 2 ** (32 - v4Prefix)];
+}
+
+function isBroadAllowFromEntry(cidr: ParsedCidr): boolean {
+  if (cidr.bytes.length === 16 && cidr.prefix < LAN_ALLOW_FROM_MIN_IPV6_PREFIX) return true;
+  const range = ipv4RangeOf(cidr);
+  return range !== null && range[1] - range[0] > 2 ** (32 - LAN_ALLOW_FROM_MIN_IPV4_PREFIX);
+}
+
+/** True when the entries together cover every IPv4 source address. */
+export function lanAllowFromCoversAllIpv4(entries: readonly string[]): boolean {
+  const ranges = entries
+    .map((entry) => parseCidr(entry))
+    .map((cidr) => (cidr === null ? null : ipv4RangeOf(cidr)))
+    .filter((range): range is [number, number] => range !== null)
+    .sort((a, b) => a[0] - b[0]);
+  let covered = 0;
+  for (const [start, end] of ranges) {
+    if (start > covered) return false;
+    covered = Math.max(covered, end);
+  }
+  return covered >= IPV4_SPACE;
+}
+
 function refineAllowFrom(
   config: Pick<ManagedGatewayLanConfig, "allowFrom" | "allowAnySource">,
   ctx: z.RefinementCtx,
 ): void {
+  const anySource = config.allowAnySource === true;
   for (const [index, entry] of config.allowFrom.entries()) {
-    const slash = entry.lastIndexOf("/");
-    const bytes = parseIpBytes(entry.slice(0, slash));
-    const prefix = Number(entry.slice(slash + 1));
-    if (bytes === null || !Number.isInteger(prefix) || prefix < 0 || prefix > bytes.length * 8) {
+    const cidr = parseCidr(entry);
+    if (cidr === null) {
       ctx.addIssue({ code: "custom", message: "Expected a CIDR", path: ["allowFrom", index] });
       continue;
     }
+    const { bytes, prefix } = cidr;
     const hostBitsSet = bytes.some((byte, byteIndex) => {
       const networkBits = Math.min(8, Math.max(0, prefix - byteIndex * 8));
       return (byte & (0xff >> networkBits)) !== 0;
@@ -257,13 +354,21 @@ function refineAllowFrom(
         message: "allowFrom entries must be network addresses with no host bits set",
         path: ["allowFrom", index],
       });
-    } else if (prefix === 0 && config.allowAnySource !== true) {
+    } else if (isBroadAllowFromEntry(cidr) && !anySource) {
       ctx.addIssue({
         code: "custom",
-        message: "a /0 allowFrom entry requires allowAnySource: true",
+        message:
+          "an allowFrom entry shorter than IPv4 /8 or IPv6 /16, or covering the IPv4-mapped or IPv4-compatible block, requires allowAnySource: true",
         path: ["allowFrom", index],
       });
     }
+  }
+  if (!anySource && lanAllowFromCoversAllIpv4(config.allowFrom)) {
+    ctx.addIssue({
+      code: "custom",
+      message: "allowFrom entries that together cover all of IPv4 require allowAnySource: true",
+      path: ["allowFrom"],
+    });
   }
 }
 
@@ -573,12 +678,22 @@ interface StampedRead {
   stamp?: LanConfigFileStamp;
 }
 
+export interface LanConfigReadOptions {
+  /**
+   * Test seam: called with the config path after the file is opened and its
+   * descriptor checked, before any byte is read from that descriptor.
+   */
+  onCheckedOpen?: (path: string) => void;
+}
+
 function readConfigBytes(
   path: string,
+  options: LanConfigReadOptions,
 ): { bytes: Buffer; stamp: LanConfigFileStamp } | LanConfigFailure {
   const opened = openCheckedFile(path, "the LAN configuration file");
   if ("ok" in opened) return opened;
   try {
+    options.onCheckedOpen?.(path);
     const bytes = readCappedFd(opened.fd);
     if (bytes === null) {
       return {
@@ -612,8 +727,12 @@ function validateConfig(raw: unknown, deps: ManagedGatewayLanConfigDeps): LanCon
   return { ok: true, config: parsed.data, plaintextWarning: "plaintext" in parsed.data.tls };
 }
 
-function readStamped(path: string, deps: ManagedGatewayLanConfigDeps): StampedRead {
-  const read = readConfigBytes(path);
+function readStamped(
+  path: string,
+  deps: ManagedGatewayLanConfigDeps,
+  options: LanConfigReadOptions = {},
+): StampedRead {
+  const read = readConfigBytes(path, options);
   if ("ok" in read) return { result: read };
   let raw: unknown;
   try {
@@ -649,8 +768,9 @@ function redactResult(
 export function readManagedGatewayLanConfig(
   path: string,
   deps: ManagedGatewayLanConfigDeps,
+  options: LanConfigReadOptions = {},
 ): LanConfigReadResult {
-  return redactResult(readStamped(path, deps).result, deps);
+  return redactResult(readStamped(path, deps, options).result, deps);
 }
 
 export interface LanConfigWriteOptions {

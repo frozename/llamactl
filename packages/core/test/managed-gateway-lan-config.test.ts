@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import {
   createLanConfigCache,
+  lanAllowFromCoversAllIpv4,
   lanConfigFileStampsEqual,
   lanFileHasUnsafeOwnerOrMode,
   lookupAliasCap,
@@ -15,6 +16,7 @@ import {
 import {
   chmodSync,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdtempSync,
   readdirSync,
@@ -173,6 +175,23 @@ test("refuses multicast and broadcast listen addresses even with allowWildcard",
   }
 });
 
+test("refuses mapped and compatible multicast and broadcast listen forms", (): void => {
+  const cases: [string, string][] = [
+    ["::ffff:224.0.0.1", "multicast"],
+    ["::FFFF:239.255.255.255", "multicast"],
+    ["::224.0.0.1", "multicast"],
+    ["::ffff:255.255.255.255", "broadcast"],
+    ["::255.255.255.255", "broadcast"],
+  ];
+  for (const [listen, kind] of cases) {
+    const result = readManagedGatewayLanConfig(writeRaw({ listen, allowWildcard: true }), DEPS);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.detail).toBe(`listen: listen must not be a ${kind} address`);
+  }
+  // The same embedding of a unicast address is still accepted.
+  expect(readManagedGatewayLanConfig(writeRaw({ listen: "::ffff:192.0.2.7" }), DEPS).ok).toBe(true);
+});
+
 test("refuses ports that collide with llamactl reserved ports", (): void => {
   for (const port of [7944, 7947, 7843, 17951, 17953, 17967]) {
     const result = readManagedGatewayLanConfig(writeRaw({ port }), DEPS);
@@ -199,6 +218,72 @@ test("refuses a /0 allowFrom prefix unless allowAnySource is explicit", (): void
       readManagedGatewayLanConfig(writeRaw({ allowFrom: [cidr], allowAnySource: true }), DEPS).ok,
     ).toBe(true);
   }
+});
+
+test("refuses allowFrom entries broader than IPv4 /8 or IPv6 /16 without allowAnySource", (): void => {
+  const broad = ["0.0.0.0/1", "128.0.0.0/1", "192.0.0.0/7", "::/1", "8000::/1", "2000::/15"];
+  for (const cidr of broad) {
+    expect(readManagedGatewayLanConfig(writeRaw({ allowFrom: [cidr] }), DEPS).ok).toBe(false);
+    expect(
+      readManagedGatewayLanConfig(writeRaw({ allowFrom: [cidr], allowAnySource: true }), DEPS).ok,
+    ).toBe(true);
+  }
+  for (const cidr of ["10.0.0.0/8", "2001::/16"]) {
+    expect(readManagedGatewayLanConfig(writeRaw({ allowFrom: [cidr] }), DEPS).ok).toBe(true);
+  }
+});
+
+test("refuses allowFrom entries covering the mapped or compatible IPv4 block", (): void => {
+  const broad = [
+    "::ffff:0:0/96",
+    "::ffff:0.0.0.0/96",
+    "::FFFF:0:0/96",
+    "0:0:0:0:0:ffff:0:0/96",
+    "::fffe:0:0/95",
+    "::/80",
+    "::/64",
+    "::/96",
+    "::0.0.0.0/96",
+    "::ffff:0.0.0.0/97",
+    "::ffff:128.0.0.0/97",
+    "::ffff:192.0.0.0/103",
+    "::0.0.0.0/97",
+  ];
+  for (const cidr of broad) {
+    expect(readManagedGatewayLanConfig(writeRaw({ allowFrom: [cidr] }), DEPS).ok).toBe(false);
+    expect(
+      readManagedGatewayLanConfig(writeRaw({ allowFrom: [cidr], allowAnySource: true }), DEPS).ok,
+    ).toBe(true);
+  }
+  for (const cidr of ["::ffff:10.0.0.0/104", "::ffff:192.0.2.0/120", "::1/128", "2001:db8::/96"]) {
+    expect(readManagedGatewayLanConfig(writeRaw({ allowFrom: [cidr] }), DEPS).ok).toBe(true);
+  }
+});
+
+test("refuses an allowFrom list that together covers all of IPv4", (): void => {
+  expect(lanAllowFromCoversAllIpv4(["0.0.0.0/1", "128.0.0.0/1"])).toBe(true);
+  expect(lanAllowFromCoversAllIpv4(["128.0.0.0/1", "::ffff:0.0.0.0/97"])).toBe(true);
+  expect(lanAllowFromCoversAllIpv4(["0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/1"])).toBe(true);
+  expect(lanAllowFromCoversAllIpv4(["::ffff:0:0/96"])).toBe(true);
+  expect(lanAllowFromCoversAllIpv4(["0.0.0.0/1", "192.0.0.0/2"])).toBe(false);
+  expect(lanAllowFromCoversAllIpv4(["0.0.0.0/2", "128.0.0.0/1"])).toBe(false);
+  expect(lanAllowFromCoversAllIpv4(["192.0.2.0/24", "2001:db8::/32"])).toBe(false);
+
+  const parsed = ManagedGatewayLanConfigSchema.safeParse(
+    rawConfig({ allowFrom: ["0.0.0.0/1", "128.0.0.0/1"] }),
+  );
+  expect(parsed.success).toBe(false);
+  const listIssue = parsed.error?.issues.find(
+    (issue) => issue.path.length === 1 && issue.path[0] === "allowFrom",
+  );
+  expect(listIssue?.message).toBe(
+    "allowFrom entries that together cover all of IPv4 require allowAnySource: true",
+  );
+  expect(
+    ManagedGatewayLanConfigSchema.safeParse(
+      rawConfig({ allowFrom: ["0.0.0.0/1", "128.0.0.0/1"], allowAnySource: true }),
+    ).success,
+  ).toBe(true);
 });
 
 test("requires allowFrom entries to be network addresses", (): void => {
@@ -640,6 +725,52 @@ test("the writer never follows a planted symlink at its tmp path", (): void => {
   }).toThrow();
   expect(readFileSync(victim, "utf8")).toBe("victim\n");
   expect(lstatSync(tmp).isSymbolicLink()).toBe(true);
+});
+
+test("the writer creates its tmp file exclusively and never reuses a planted one", (): void => {
+  const path = configPath();
+  const config = ManagedGatewayLanConfigSchema.parse(rawConfig());
+
+  const plantedTmp = join(dir, `.lan.json.tmp-${String(process.pid)}-plantedfile`);
+  writeFileSync(plantedTmp, "planted\n", { mode: 0o600 });
+  expect(() => {
+    writeManagedGatewayLanConfig(path, config, { randomSuffix: () => "plantedfile" });
+  }).toThrow();
+  expect(readFileSync(plantedTmp, "utf8")).toBe("planted\n");
+
+  const victim = join(dir, "victim.json");
+  writeFileSync(victim, "victim\n", { mode: 0o600 });
+  const linkedTmp = join(dir, `.lan.json.tmp-${String(process.pid)}-plantedlink`);
+  linkSync(victim, linkedTmp);
+  expect(() => {
+    writeManagedGatewayLanConfig(path, config, { randomSuffix: () => "plantedlink" });
+  }).toThrow();
+  expect(readFileSync(victim, "utf8")).toBe("victim\n");
+  expect(readFileSync(linkedTmp, "utf8")).toBe("victim\n");
+  expect(lstatSync(victim).nlink).toBe(2);
+  expect(() => lstatSync(path)).toThrow();
+});
+
+test("the reader returns the bytes of the checked descriptor, not a swapped path", (): void => {
+  const path = writeRaw();
+  const swapped = join(dir, "swapped-lan.json");
+  writeFileSync(swapped, JSON.stringify(rawConfig({ port: 8444 })), { mode: 0o600 });
+  chmodSync(swapped, 0o600);
+  let hookPath: string | undefined;
+  const result = readManagedGatewayLanConfig(path, DEPS, {
+    onCheckedOpen: (opened) => {
+      hookPath = opened;
+      renameSync(opened, join(dir, "moved-lan.json"));
+      renameSync(swapped, opened);
+    },
+  });
+  expect(hookPath).toBe(path);
+  expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({ port: 8444 });
+  if (result.ok) {
+    expect(result.config.port).toBe(8443);
+  } else {
+    expect(result.code).toBe("lan_config_unreadable");
+  }
 });
 
 test("the writer creates the tmp file at mode 0600 before rename", (): void => {
