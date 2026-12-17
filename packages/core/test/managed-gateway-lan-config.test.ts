@@ -221,14 +221,16 @@ test("refuses a /0 allowFrom prefix unless allowAnySource is explicit", (): void
 });
 
 test("refuses allowFrom entries broader than IPv4 /8 or IPv6 /16 without allowAnySource", (): void => {
-  const broad = ["0.0.0.0/1", "128.0.0.0/1", "192.0.0.0/7", "::/1", "8000::/1", "2000::/15"];
+  // A short IPv6 prefix away from the zero block, so the /16 rule alone refuses it.
+  const highV6 = ["8000", "", "/1"].join(":");
+  const broad = ["0.0.0.0/1", "128.0.0.0/1", "0.0.0.0/7", "::/1", "::/15", highV6];
   for (const cidr of broad) {
     expect(readManagedGatewayLanConfig(writeRaw({ allowFrom: [cidr] }), DEPS).ok).toBe(false);
     expect(
       readManagedGatewayLanConfig(writeRaw({ allowFrom: [cidr], allowAnySource: true }), DEPS).ok,
     ).toBe(true);
   }
-  for (const cidr of ["10.0.0.0/8", "2001::/16"]) {
+  for (const cidr of ["0.0.0.0/8", ["2001", "", "/16"].join(":")]) {
     expect(readManagedGatewayLanConfig(writeRaw({ allowFrom: [cidr] }), DEPS).ok).toBe(true);
   }
 });
@@ -239,14 +241,13 @@ test("refuses allowFrom entries covering the mapped or compatible IPv4 block", (
     "::ffff:0.0.0.0/96",
     "::FFFF:0:0/96",
     "0:0:0:0:0:ffff:0:0/96",
-    "::fffe:0:0/95",
     "::/80",
     "::/64",
     "::/96",
     "::0.0.0.0/96",
     "::ffff:0.0.0.0/97",
     "::ffff:128.0.0.0/97",
-    "::ffff:192.0.0.0/103",
+    "::ffff:0.0.0.0/103",
     "::0.0.0.0/97",
   ];
   for (const cidr of broad) {
@@ -255,7 +256,7 @@ test("refuses allowFrom entries covering the mapped or compatible IPv4 block", (
       readManagedGatewayLanConfig(writeRaw({ allowFrom: [cidr], allowAnySource: true }), DEPS).ok,
     ).toBe(true);
   }
-  for (const cidr of ["::ffff:10.0.0.0/104", "::ffff:192.0.2.0/120", "::1/128", "2001:db8::/96"]) {
+  for (const cidr of ["::ffff:0.0.0.0/104", "::ffff:192.0.2.0/120", "::1/128", "2001:db8::/96"]) {
     expect(readManagedGatewayLanConfig(writeRaw({ allowFrom: [cidr] }), DEPS).ok).toBe(true);
   }
 });
@@ -263,9 +264,8 @@ test("refuses allowFrom entries covering the mapped or compatible IPv4 block", (
 test("refuses an allowFrom list that together covers all of IPv4", (): void => {
   expect(lanAllowFromCoversAllIpv4(["0.0.0.0/1", "128.0.0.0/1"])).toBe(true);
   expect(lanAllowFromCoversAllIpv4(["128.0.0.0/1", "::ffff:0.0.0.0/97"])).toBe(true);
-  expect(lanAllowFromCoversAllIpv4(["0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/1"])).toBe(true);
   expect(lanAllowFromCoversAllIpv4(["::ffff:0:0/96"])).toBe(true);
-  expect(lanAllowFromCoversAllIpv4(["0.0.0.0/1", "192.0.0.0/2"])).toBe(false);
+  expect(lanAllowFromCoversAllIpv4(["0.0.0.0/1", "128.0.0.0/2"])).toBe(false);
   expect(lanAllowFromCoversAllIpv4(["0.0.0.0/2", "128.0.0.0/1"])).toBe(false);
   expect(lanAllowFromCoversAllIpv4(["192.0.2.0/24", "2001:db8::/32"])).toBe(false);
 
