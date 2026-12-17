@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -9,7 +9,14 @@ import {
   createParkingSnapshotWriter,
   type ManagedProfileParkingSnapshot,
 } from "../src/proxy/managed-profile-parking-capture.js";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from "../src/safe-fs.js";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "../src/safe-fs.js";
 
 function event(requestId: number): ManagedProfileParkingEvent {
   return { kind: "leave", requestId, atMs: requestId * 4, outcome: "cancelled" };
@@ -118,6 +125,54 @@ describe("parking snapshot writer", () => {
     );
     expect(await writer.flush()).toBe(false);
     expect(readdirSync(dir).filter((name) => name.startsWith(".shadow.json."))).toEqual([]);
+  });
+
+  test("a planted file at the temporary name is never clobbered", async () => {
+    const dir = tempDir();
+    const file = join(dir, "shadow.json");
+    const uuid = "00000000-0000-4000-8000-000000000000";
+    const planted = join(dir, `.shadow.json.${uuid}.tmp`);
+    writeFileSync(planted, "planted", "utf8");
+    const lines: string[] = [];
+    const uuidSpy = spyOn(crypto, "randomUUID").mockImplementation(() => uuid);
+    try {
+      const writer = createParkingSnapshotWriter(
+        file,
+        () => snapshot(0, [event(1)]),
+        (line) => {
+          lines.push(line);
+        },
+      );
+      expect(await writer.flush()).toBe(false);
+    } finally {
+      uuidSpy.mockRestore();
+    }
+    expect(await Bun.file(planted).text()).toBe("planted");
+    expect(await Bun.file(file).exists()).toBe(false);
+    expect(lines).toEqual([JSON.stringify({ event: "profile_parking_snapshot_write_error" })]);
+  });
+
+  test("the default logger reports write errors on stderr", async () => {
+    const dir = tempDir();
+    const stderr: string[] = [];
+    const stdout: string[] = [];
+    const errorSpy = spyOn(console, "error").mockImplementation((...args: unknown[]): void => {
+      stderr.push(args.map(String).join(" "));
+    });
+    const logSpy = spyOn(console, "log").mockImplementation((...args: unknown[]): void => {
+      stdout.push(args.map(String).join(" "));
+    });
+    try {
+      const writer = createParkingSnapshotWriter(join(dir, "missing", "shadow.json"), () =>
+        snapshot(),
+      );
+      expect(await writer.flush()).toBe(false);
+    } finally {
+      errorSpy.mockRestore();
+      logSpy.mockRestore();
+    }
+    expect(stderr).toEqual([JSON.stringify({ event: "profile_parking_snapshot_write_error" })]);
+    expect(stdout).toEqual([]);
   });
 
   test("concurrent flushes share one write", async () => {

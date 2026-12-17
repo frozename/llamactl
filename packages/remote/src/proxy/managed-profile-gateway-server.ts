@@ -74,8 +74,15 @@ async function importIncludedRelay(): Promise<IncludedRelay> {
   return (await import("../server/included-relay.js")).relayIncluded;
 }
 
+// Stream parity with the production bundle: the ready line goes to stdout
+// (console.log there) and every error event to stderr (console.error). The
+// launch agent splits the two streams into separate logs.
 function stdoutLogLine(line: string): void {
   process.stdout.write(line + "\n");
+}
+
+function stderrLogLine(line: string): void {
+  console.error(line);
 }
 
 export interface ManagedProfileGatewayServerDeps {
@@ -87,7 +94,12 @@ export interface ManagedProfileGatewayServerDeps {
   loadRelayIncludedImpl?: () => Promise<IncludedRelay>;
   createDemandGatewayImpl?: typeof createManagedProfileDemandGateway;
   readFileImpl?: (path: string) => Promise<string>;
+  /** Informational lines (the ready event); defaults to stdout. */
   logLine?: (line: string) => void;
+  /** Error events (seats invalid, snapshot write error); defaults to stderr. */
+  errorLine?: (line: string) => void;
+  /** Interval seam for the shadow snapshot flush cadence. */
+  setIntervalImpl?: (callback: () => void, ms: number) => ReturnType<typeof setInterval>;
 }
 
 export interface ManagedProfileGatewayServer {
@@ -120,12 +132,12 @@ function parseFleetProfileSeats(value: unknown): FleetProfileSeats {
 async function readFleetProfileSeats(
   path: string,
   readFile: (path: string) => Promise<string>,
-  logLine: (line: string) => void,
+  errorLine: (line: string) => void,
 ): Promise<FleetProfileSeats> {
   try {
     return parseFleetProfileSeats(JSON.parse(await readFile(path)));
   } catch {
-    logLine(JSON.stringify({ event: "profile_gateway_seats_invalid" }));
+    errorLine(JSON.stringify({ event: "profile_gateway_seats_invalid" }));
     return {};
   }
 }
@@ -133,10 +145,11 @@ async function readFleetProfileSeats(
 function startSnapshotWriter(
   file: string,
   capture: ReturnType<typeof createManagedProfileParkingCapture>,
-  logLine: (line: string) => void,
+  errorLine: (line: string) => void,
+  setIntervalImpl: (callback: () => void, ms: number) => ReturnType<typeof setInterval>,
 ): { writer: ParkingSnapshotWriter; interval: ReturnType<typeof setInterval> } {
-  const writer = createParkingSnapshotWriter(file, capture.snapshot, logLine);
-  const interval = setInterval((): void => {
+  const writer = createParkingSnapshotWriter(file, capture.snapshot, errorLine);
+  const interval = setIntervalImpl((): void => {
     void writer.flush();
   }, SHADOW_FLUSH_INTERVAL_MS);
   interval.unref();
@@ -290,11 +303,13 @@ export async function managedProfileGatewayConfigFromEnv(
   env: NodeJS.ProcessEnv,
   readFile: (path: string) => Promise<string> = defaultReadFile,
 ): Promise<ManagedProfileGatewayServerConfig> {
-  const shadowSnapshotPath = nonEmptyEnv(env["FLEET_PROFILE_SHADOW_SNAPSHOT"]);
+  // Matches the bundle: an empty snapshot path is set-but-not-absolute and an
+  // empty port is Number("") === 0, so both throw rather than fall back.
+  const shadowSnapshotPath = env["FLEET_PROFILE_SHADOW_SNAPSHOT"];
   if (shadowSnapshotPath !== undefined && !isAbsolute(shadowSnapshotPath)) {
     throw new Error("InvalidFleetProfileShadowSnapshot");
   }
-  const port = Number(nonEmptyEnv(env["FLEET_PROFILE_PORT"]) ?? "7947");
+  const port = Number(env["FLEET_PROFILE_PORT"] ?? "7947");
   if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === 7944) {
     throw new Error("InvalidFleetProfilePort");
   }
@@ -326,6 +341,11 @@ export function createManagedProfileGatewayServer(
   const loadRelayIncluded = deps.loadRelayIncludedImpl ?? importIncludedRelay;
   const readFile = deps.readFileImpl ?? defaultReadFile;
   const logLine = deps.logLine ?? stdoutLogLine;
+  const errorLine = deps.errorLine ?? stderrLogLine;
+  const setIntervalImpl =
+    deps.setIntervalImpl ??
+    ((callback: () => void, ms: number): ReturnType<typeof setInterval> =>
+      setInterval(callback, ms));
   const ownerFor = deps.ownerFor ?? defaultOwnerFor(cfg.configPath);
 
   // The relay reads LLAMACTL_INCLUDED_RELAY_FILE itself, so pass the
@@ -398,13 +418,14 @@ export function createManagedProfileGatewayServer(
 
   async function start(): Promise<void> {
     if (cfg.seatsPath !== undefined) {
-      seats = await readFleetProfileSeats(cfg.seatsPath, readFile, logLine);
+      seats = await readFleetProfileSeats(cfg.seatsPath, readFile, errorLine);
     }
     if (cfg.shadowSnapshotPath !== undefined && capture !== undefined) {
       ({ writer: shadowWriter, interval: shadowInterval } = startSnapshotWriter(
         cfg.shadowSnapshotPath,
         capture,
-        logLine,
+        errorLine,
+        setIntervalImpl,
       ));
     }
     server = deps.serve({

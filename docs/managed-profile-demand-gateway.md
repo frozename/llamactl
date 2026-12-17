@@ -23,10 +23,15 @@ variables:
   the `port` and `token` files used for the handoff-drain query. Without it,
   the drain check fails closed.
 - `FLEET_PROFILE_SHADOW_SNAPSHOT` — optional absolute path for the parked-request
-  shadow snapshot.
+  shadow snapshot. Set but empty is rejected at startup, as in the bundle.
 - `LLAMACTL_INCLUDED_RELAY_FILE` — optional absolute path to the included-relay
   settings file. When unset, `/included` returns unavailable.
-- `FLEET_PROFILE_PORT` — optional loopback listen port, defaulting to 7947.
+- `FLEET_PROFILE_PORT` — optional loopback listen port, defaulting to 7947. Set
+  but empty is rejected at startup, as in the bundle.
+
+The ready line is written to stdout; error events
+(`profile_gateway_seats_invalid`, `profile_parking_snapshot_write_error`) go to
+stderr.
 
 The first source-build swap must add `FLEET_PROFILE_SEATS` and
 `LLAMACTL_INCLUDED_RELAY_FILE` to the launch agent environment.

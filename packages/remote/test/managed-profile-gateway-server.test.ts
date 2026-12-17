@@ -248,10 +248,8 @@ describe("FLEET_PROFILE_* env validation", () => {
     const cfg = await managedProfileGatewayConfigFromEnv(
       {
         ...baseEnv,
-        FLEET_PROFILE_PORT: "",
         FLEET_PROFILE_PENUMBRA_STATE: "",
         FLEET_PROFILE_SEATS: "",
-        FLEET_PROFILE_SHADOW_SNAPSHOT: "",
         LLAMACTL_INCLUDED_RELAY_FILE: "",
       },
       stubBindingsReadFile(),
@@ -261,6 +259,36 @@ describe("FLEET_PROFILE_* env validation", () => {
     expect(cfg).not.toHaveProperty("seatsPath");
     expect(cfg).not.toHaveProperty("shadowSnapshotPath");
     expect(cfg).not.toHaveProperty("includedRelayFile");
+  });
+
+  test("an empty snapshot path throws like the bundle (fail-closed)", async () => {
+    await expectRejects(
+      managedProfileGatewayConfigFromEnv(
+        { ...baseEnv, FLEET_PROFILE_SHADOW_SNAPSHOT: "" },
+        stubBindingsReadFile(),
+      ),
+      "InvalidFleetProfileShadowSnapshot",
+    );
+  });
+
+  test("an empty port throws like the bundle (fail-closed)", async () => {
+    await expectRejects(
+      managedProfileGatewayConfigFromEnv(
+        { ...baseEnv, FLEET_PROFILE_PORT: "" },
+        stubBindingsReadFile(),
+      ),
+      "InvalidFleetProfilePort",
+    );
+  });
+
+  test("an empty snapshot path is reported before an empty port", async () => {
+    await expectRejects(
+      managedProfileGatewayConfigFromEnv(
+        { ...baseEnv, FLEET_PROFILE_PORT: "", FLEET_PROFILE_SHADOW_SNAPSHOT: "" },
+        stubBindingsReadFile(),
+      ),
+      "InvalidFleetProfileShadowSnapshot",
+    );
   });
 
   test("allows an empty bindings array", async () => {
@@ -311,6 +339,61 @@ describe("seats file", () => {
     expect(await clear("__proto__", "profile-a")).toBe(true);
   });
 
+  test("inherited owner or profile names never query the daemon", async () => {
+    const maps: [string, FleetProfileSeats][] = [
+      ["empty", {}],
+      ["plain", seats],
+    ];
+    const cases: [string, string][] = [
+      ["constructor", "name"],
+      ["__proto__", "toString"],
+      ["owner-a", "toString"],
+      ["owner-a", "constructor"],
+    ];
+    for (const [label, map] of maps) {
+      for (const [owner, profile] of cases) {
+        const fetches: string[] = [];
+        const reads: string[] = [];
+        const clear = createHandoffsClear({
+          getSeats: (): FleetProfileSeats => map,
+          stateDir: "state-dir",
+          fetchImpl: (input: string | URL | Request): Response => {
+            fetches.push(input instanceof Request ? input.url : input.toString());
+            return Response.json({ handoffs: [] });
+          },
+          readFile: (path: string): Promise<string> => {
+            reads.push(path);
+            return Promise.resolve(path.endsWith("/port") ? "8123" : "tok");
+          },
+        });
+        expect([label, owner, profile, await clear(owner, profile)]).toEqual([
+          label,
+          owner,
+          profile,
+          false,
+        ]);
+        expect(fetches).toEqual([]);
+        expect(reads).toEqual([]);
+      }
+    }
+  });
+
+  test("an empty seat id never queries the daemon", async () => {
+    const fetches: string[] = [];
+    const clear = createHandoffsClear({
+      getSeats: (): FleetProfileSeats => ({ "owner-a": { "profile-a": "" } }),
+      stateDir: "state-dir",
+      fetchImpl: (input: string | URL | Request): Response => {
+        fetches.push(input instanceof Request ? input.url : input.toString());
+        return Response.json({ handoffs: [] });
+      },
+      readFile: (path: string): Promise<string> =>
+        Promise.resolve(path.endsWith("/port") ? "8123" : "tok"),
+    });
+    expect(await clear("owner-a", "profile-a")).toBe(false);
+    expect(fetches).toEqual([]);
+  });
+
   test("a valid seats map reaches the daemon", async () => {
     const dir = mkdtempSync(join(tmpdir(), "mpg-seats-"));
     tempDirs.push(dir);
@@ -348,6 +431,7 @@ describe("seats file", () => {
         serve: stubServe([]),
         ownerFor: (): ManagedProfileDemandOwner => stubOwner([], undefined),
         logLine: (): undefined => undefined,
+        errorLine: (): undefined => undefined,
       },
     );
     await server.start();
@@ -366,6 +450,7 @@ describe("seats file", () => {
       const seatsPath = join(dir, "seats.json");
       writeFileSync(seatsPath, contents, "utf8");
       const lines: string[] = [];
+      const errors: string[] = [];
       const server = createManagedProfileGatewayServer(
         {
           port: 7947,
@@ -379,12 +464,15 @@ describe("seats file", () => {
           logLine: (line: string): void => {
             lines.push(line);
           },
+          errorLine: (line: string): void => {
+            errors.push(line);
+          },
         },
       );
       await server.start();
       await server.stop();
-      const events = lines.map((line) => (JSON.parse(line) as { event?: string }).event);
-      expect(events.filter((event) => event === "profile_gateway_seats_invalid")).toHaveLength(1);
+      expect(errors).toEqual([JSON.stringify({ event: "profile_gateway_seats_invalid" })]);
+      expect(lines.some((line) => line.includes("profile_gateway_seats_invalid"))).toBe(false);
     }
   });
 
@@ -424,6 +512,7 @@ describe("seats file", () => {
           return new Response(null, { status: 500 });
         },
         logLine: (): undefined => undefined,
+        errorLine: (): undefined => undefined,
       },
     );
     await server.start();
@@ -657,9 +746,11 @@ describe("gateway server fetch order", () => {
     server: ReturnType<typeof createManagedProfileGatewayServer>;
     records: ServeRecord[];
     lines: string[];
+    errors: string[];
   } {
     const records: ServeRecord[] = [];
     const lines: string[] = [];
+    const errors: string[] = [];
     const server = createManagedProfileGatewayServer(
       {
         port: 7947,
@@ -673,10 +764,13 @@ describe("gateway server fetch order", () => {
         logLine: (line: string): void => {
           lines.push(line);
         },
+        errorLine: (line: string): void => {
+          errors.push(line);
+        },
         ...deps,
       },
     );
-    return { server, records, lines };
+    return { server, records, lines, errors };
   }
 
   test("passes the production demand-gateway limits", () => {
@@ -902,6 +996,7 @@ describe("gateway server fetch order", () => {
         serve: stubServe([]),
         ownerFor: (): ManagedProfileDemandOwner => stubOwner([], undefined),
         logLine: (): undefined => undefined,
+        errorLine: (): undefined => undefined,
       },
     );
     await shadowServer.start();
@@ -913,29 +1008,140 @@ describe("gateway server fetch order", () => {
   test("a missing shadow directory logs once and health continues", async () => {
     const dir = mkdtempSync(join(tmpdir(), "mpg-shadow-missing-"));
     tempDirs.push(dir);
-    const originalSetInterval = globalThis.setInterval;
-    const fastSetInterval = ((callback: () => void) =>
-      originalSetInterval(callback, 1)) as unknown as typeof setInterval;
-    const intervalSpy = spyOn(globalThis, "setInterval").mockImplementation(fastSetInterval);
-    const { server, lines } = makeServer(
-      {},
+    const { server, lines, errors } = makeServer(
+      {
+        setIntervalImpl: (callback: () => void): ReturnType<typeof setInterval> =>
+          setInterval(callback, 1),
+      },
       { shadowSnapshotPath: join(dir, "missing", "shadow.json") },
     );
     await server.start();
-    intervalSpy.mockRestore();
     const errorLine = JSON.stringify({ event: "profile_parking_snapshot_write_error" });
     const deadline = performance.now() + 500;
-    while (!lines.includes(errorLine) && performance.now() < deadline) {
+    while (!errors.includes(errorLine) && performance.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 1));
     }
-    expect(lines.filter((line) => line === errorLine)).toHaveLength(1);
+    expect(errors.filter((line) => line === errorLine)).toHaveLength(1);
     const health = await server.fetchLoopback(
       new Request("http://127.0.0.1:7947/health"),
       fakeServer(),
     );
     expect(health.status).toBe(200);
     await server.stop();
-    expect(lines.filter((line) => line === errorLine)).toHaveLength(1);
+    expect(errors.filter((line) => line === errorLine)).toHaveLength(1);
+    expect(lines.includes(errorLine)).toBe(false);
+  });
+
+  test("default logging sends the ready line to stdout and error events to stderr", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "mpg-streams-"));
+    tempDirs.push(dir);
+    const seatsPath = join(dir, "seats.json");
+    writeFileSync(seatsPath, "{not-json", "utf8");
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const logSpy = spyOn(process.stdout, "write").mockImplementation(
+      (chunk: string | Uint8Array): boolean => {
+        stdout.push(String(chunk).trimEnd());
+        return true;
+      },
+    );
+    const errorSpy = spyOn(console, "error").mockImplementation((...args: unknown[]): void => {
+      stderr.push(args.map(String).join(" "));
+    });
+    const ticks: (() => void)[] = [];
+    try {
+      const server = createManagedProfileGatewayServer(
+        {
+          port: 7947,
+          bindings: [alpha],
+          configPath: "config.yaml",
+          seatsPath,
+          shadowSnapshotPath: join(dir, "missing", "shadow.json"),
+        },
+        {
+          serve: stubServe([]),
+          ownerFor: (): ManagedProfileDemandOwner => stubOwner([], undefined),
+          setIntervalImpl: (callback: () => void): ReturnType<typeof setInterval> => {
+            ticks.push(callback);
+            return setInterval(() => undefined, 60_000);
+          },
+        },
+      );
+      await server.start();
+      await server.stop();
+    } finally {
+      logSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+    const events = (lines: string[]): unknown[] =>
+      lines.map((line) => (JSON.parse(line) as { event?: string }).event);
+    expect(events(stdout)).toEqual(["profile_gateway_ready"]);
+    expect(events(stderr)).toEqual([
+      "profile_gateway_seats_invalid",
+      "profile_parking_snapshot_write_error",
+    ]);
+    expect(ticks).toHaveLength(1);
+  });
+
+  test("the shadow snapshot flushes on a 5 s interval", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "mpg-interval-"));
+    tempDirs.push(dir);
+    const snapshotPath = join(dir, "shadow.json");
+    const intervals: { callback: () => void; ms: number }[] = [];
+    const { server } = makeServer(
+      {
+        setIntervalImpl: (callback: () => void, ms: number): ReturnType<typeof setInterval> => {
+          intervals.push({ callback, ms });
+          return setInterval(() => undefined, 60_000);
+        },
+      },
+      { shadowSnapshotPath: snapshotPath },
+    );
+    await server.start();
+    expect(intervals.map(({ ms }) => ms)).toEqual([5000]);
+    expect(await Bun.file(snapshotPath).exists()).toBe(false);
+    intervals[0]?.callback();
+    const deadline = performance.now() + 500;
+    while (!(await Bun.file(snapshotPath).exists()) && performance.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(await Bun.file(snapshotPath).exists()).toBe(true);
+    await server.stop();
+  });
+
+  test("the shadow capture retains 1024 events", async () => {
+    for (const [observed, retained, dropped] of [
+      [1024, 1024, 0],
+      [1025, 1024, 1],
+    ] as const) {
+      const dir = mkdtempSync(join(tmpdir(), "mpg-capacity-"));
+      tempDirs.push(dir);
+      const snapshotPath = join(dir, "shadow.json");
+      const seen: ManagedProfileDemandGatewayOptions[] = [];
+      const { server } = makeServer(
+        {
+          createDemandGatewayImpl: (options: ManagedProfileDemandGatewayOptions) => {
+            seen.push(options);
+            return (): Promise<Response> => Promise.resolve(new Response(null, { status: 204 }));
+          },
+          setIntervalImpl: (): ReturnType<typeof setInterval> =>
+            setInterval(() => undefined, 60_000),
+        },
+        { shadowSnapshotPath: snapshotPath },
+      );
+      const observe = seen[0]?.observeParking;
+      if (observe === undefined) throw new Error("observeParking was not wired");
+      for (let requestId = 0; requestId < observed; requestId++) {
+        observe({ kind: "leave", requestId, atMs: requestId, outcome: "cancelled" });
+      }
+      await server.start();
+      await server.stop();
+      const written = JSON.parse(await Bun.file(snapshotPath).text()) as {
+        droppedEvents: number;
+        events: unknown[];
+      };
+      expect([written.events.length, written.droppedEvents]).toEqual([retained, dropped]);
+    }
   });
 
   test("the configured relay file is passed through to the environment", () => {
