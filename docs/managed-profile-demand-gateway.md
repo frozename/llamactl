@@ -6,6 +6,36 @@ route or a flag. Empty bindings preserve the existing handler untouched. Do not 
 the overlay before private ingress authentication, since admitting a mapped chat can
 request a real switch on its owner.
 
+## Running from source
+
+`packages/remote/src/proxy/managed-profile-gateway-main.ts` is the source
+entrypoint for the loopback fleet-profile gateway. It reads these environment
+variables:
+
+- `FLEET_PROFILE_BINDINGS` — required path to the JSON binding list. An empty
+  array is valid and leaves chat traffic to the fallback.
+- `FLEET_PROFILE_CONFIG` — required path to the kubeconfig used to resolve
+  owner nodes and credentials.
+- `FLEET_PROFILE_SEATS` — optional path to the JSON seat map
+  `{ owner: { profile: seat } }`. A missing file leaves an empty map, so every
+  migrate-away is refused as busy.
+- `FLEET_PROFILE_PENUMBRA_STATE` — optional daemon state directory containing
+  the `port` and `token` files used for the handoff-drain query. Without it,
+  the drain check fails closed.
+- `FLEET_PROFILE_SHADOW_SNAPSHOT` — optional absolute path for the parked-request
+  shadow snapshot. Set but empty is rejected at startup, as in the bundle.
+- `LLAMACTL_INCLUDED_RELAY_FILE` — optional absolute path to the included-relay
+  settings file. When unset, `/included` returns unavailable.
+- `FLEET_PROFILE_PORT` — optional loopback listen port, defaulting to 7947. Set
+  but empty is rejected at startup, as in the bundle.
+
+The ready line is written to stdout; error events
+(`profile_gateway_seats_invalid`, `profile_parking_snapshot_write_error`) go to
+stderr.
+
+The first source-build swap must add `FLEET_PROFILE_SEATS` and
+`LLAMACTL_INCLUDED_RELAY_FILE` to the launch agent environment.
+
 ## Compose on the gateway
 
 Resolve each named owner's direct HTTPS endpoint and pinned certificate from the
