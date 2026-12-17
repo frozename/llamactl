@@ -225,7 +225,8 @@ test("refuses allowFrom entries broader than IPv4 /8 or IPv6 /16 without allowAn
       readManagedGatewayLanConfig(writeRaw({ allowFrom: [cidr], allowAnySource: true }), DEPS).ok,
     ).toBe(true);
   }
-  for (const cidr of ["0.0.0.0/8", "2001::/16"]) {
+  // 2001::/16 would contain Teredo 2001::/32; 2400::/16 embeds no IPv4.
+  for (const cidr of ["0.0.0.0/8", "2400::/16"]) {
     expect(readManagedGatewayLanConfig(writeRaw({ allowFrom: [cidr] }), DEPS).ok).toBe(true);
   }
 });
@@ -349,6 +350,32 @@ test("applies the embedded IPv4 /8 rule inside translation prefixes", (): void =
   for (const cidr of ["64:ff9b:1::/104", "64:ff9b:1::c000:200/128"]) {
     expect(acceptsAllowFrom(cidr)).toBe(true);
   }
+});
+
+test("refuses broad Teredo allowFrom entries", (): void => {
+  // 2001::/32 itself, a prefix containing it, and entries inside it shorter
+  // than /104 (the client IPv4 is the low 32 bits).
+  for (const cidr of ["2001::/32", "2001::/16", "2001:0:c000:200::/64", "2001:0:c000:200::/103"]) {
+    expect(acceptsAllowFrom(cidr)).toBe(false);
+    expect(acceptsAllowFrom(cidr, true)).toBe(true);
+  }
+  for (const cidr of ["2001:0:c000:200::/104", "2001:0:c000:200::/128"]) {
+    expect(acceptsAllowFrom(cidr)).toBe(true);
+  }
+  // 2001:db8::/32 (documentation) is outside 2001:0000::/32, so not Teredo.
+  expect(acceptsAllowFrom("2001:db8::/32")).toBe(true);
+  // 2000::/15 contains 2001::/32 although its own leading bits differ from it.
+  for (const cidr of ["2001::/32", "2001::/16", "2000::/15", "2001:0:c000:200::/103"]) {
+    expect(allowFromIssue([cidr])).toBe(
+      "an allowFrom entry overlapping the Teredo prefix 2001::/32 must be /104 or longer and must not contain it, unless allowAnySource: true",
+    );
+  }
+});
+
+test("does not count Teredo entries toward IPv4 coverage", (): void => {
+  // The client IPv4 is obfuscated, so Teredo entries map to no IPv4 range.
+  expect(lanAllowFromCoversAllIpv4(["2001::/32"])).toBe(false);
+  expect(lanAllowFromCoversAllIpv4(["0.0.0.0/1", "2001::/33"])).toBe(false);
 });
 
 test("counts fixed-layout translation entries toward IPv4 coverage", (): void => {

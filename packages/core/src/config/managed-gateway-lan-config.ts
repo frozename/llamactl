@@ -258,10 +258,19 @@ function refineListen(
  * longer NAT64 prefix, so the embedded address is not at a fixed position;
  * an entry there needs a prefix of /104 or longer, which pins at least the
  * first 8 IPv4 bits under every layout that fits in the /48.
+ * Teredo (2001::/32, RFC 4380) addresses are
+ * 2001:0:<server IPv4>:<flags>:<port>:<obfuscated client IPv4>, so they
+ * embed IPv4 clients too. An entry that contains or equals 2001::/32 needs
+ * allowAnySource, and so does an entry inside it shorter than /104: the
+ * client IPv4 is the low 32 bits, and /104 pins at least 8 of them.
+ * (2001:db8::/32, the documentation prefix, is outside 2001::/32.)
  * The list as a whole also needs allowAnySource when its entries together
  * cover every IPv4 source, counting entries in the fixed-layout blocks above
  * (all but the local-use NAT64 prefix) as the IPv4 ranges they embed (for
- * example 0.0.0.0/1 plus 128.0.0.0/1).
+ * example 0.0.0.0/1 plus 128.0.0.0/1). Teredo entries do not count toward
+ * that check: the client bits are obfuscated (inverted), so a Teredo entry
+ * does not map to an IPv4 range in the plain spelling; the per-entry /104
+ * floor above bounds each one instead.
  */
 export const LAN_ALLOW_FROM_MIN_IPV4_PREFIX = 8;
 export const LAN_ALLOW_FROM_MIN_IPV6_PREFIX = 16;
@@ -292,6 +301,11 @@ const IPV4_EMBEDDINGS: readonly Ipv4Embedding[] = [
 const NAT64_LOCAL_USE_BLOCK = [0, 0x64, 0xff, 0x9b, 0, 0x01];
 const NAT64_LOCAL_USE_BITS = 48;
 const NAT64_LOCAL_USE_MIN_PREFIX = 96 + LAN_ALLOW_FROM_MIN_IPV4_PREFIX;
+
+// 2001::/32, Teredo: the obfuscated client IPv4 is the low 32 bits.
+const TEREDO_BLOCK = [0x20, 0x01, 0, 0];
+const TEREDO_BITS = 32;
+const TEREDO_MIN_PREFIX = 96 + LAN_ALLOW_FROM_MIN_IPV4_PREFIX;
 
 // IPv6 scopes that are never globally routable; a prefix wholly inside one
 // is exempt from the IPv6 /16 floor.
@@ -379,11 +393,23 @@ function isBroadNat64LocalUse(cidr: ParsedCidr): boolean {
   );
 }
 
+// True when the entry contains, equals or lies inside 2001::/32 with a prefix
+// too short to pin 8 bits of the embedded Teredo client IPv4.
+function isBroadTeredo(cidr: ParsedCidr): boolean {
+  return (
+    cidr.prefix < TEREDO_MIN_PREFIX &&
+    leadingBitsMatch(cidr.bytes, TEREDO_BLOCK, Math.min(cidr.prefix, TEREDO_BITS))
+  );
+}
+
 /** Why an entry needs allowAnySource, as a refusal detail; null when it does not. */
 function broadAllowFromReason(cidr: ParsedCidr): string | null {
   if (cidr.bytes.length === 16) {
     if (isBroadNat64LocalUse(cidr)) {
       return `an allowFrom entry overlapping the NAT64 local-use prefix 64:ff9b:1::/48 must be /${String(NAT64_LOCAL_USE_MIN_PREFIX)} or longer and must not contain it, unless allowAnySource: true`;
+    }
+    if (isBroadTeredo(cidr)) {
+      return `an allowFrom entry overlapping the Teredo prefix 2001::/32 must be /${String(TEREDO_MIN_PREFIX)} or longer and must not contain it, unless allowAnySource: true`;
     }
     const range = ipv4RangeOf(cidr);
     if (range !== null && range[1] - range[0] > 2 ** (32 - LAN_ALLOW_FROM_MIN_IPV4_PREFIX)) {
