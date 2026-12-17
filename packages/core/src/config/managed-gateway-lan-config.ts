@@ -164,7 +164,9 @@ export const ManagedGatewayLanConfigSchema = z
     schemaVersion: z.literal(1),
     listen: z.string(),
     allowWildcard: z.literal(true).optional(),
-    // Explicit opt-in for a /0 allowFrom entry (every source address).
+    // Explicit opt-in for broad allowFrom coverage: any entry the breadth
+    // rule refuses (see LAN_ALLOW_FROM_MIN_IPV4_PREFIX), or a list whose
+    // entries together cover every IPv4 source.
     allowAnySource: z.literal(true).optional(),
     port: z
       .int()
@@ -239,23 +241,64 @@ function refineListen(
  * The allowFrom breadth rule. An entry needs allowAnySource: true when it
  * covers a large share of an address family:
  *   - an IPv4 prefix shorter than /8;
- *   - an IPv6 prefix shorter than /16;
- *   - an IPv6 prefix that contains the whole IPv4-mapped block ::ffff:0:0/96
- *     (on a dual-stack listener that is every IPv4 source) or the whole
- *     IPv4-compatible block ::/96, in any spelling;
- *   - an IPv6 prefix inside either block whose embedded IPv4 prefix would be
- *     shorter than /8 (for example ::ffff:0.0.0.0/97).
+ *   - an IPv6 prefix shorter than /16, unless it lies entirely within the
+ *     link-local scope fe80::/10 or the unique-local scope fc00::/7 (so
+ *     fe80::/10, fc00::/7 and fd00::/8 are accepted; neither scope is
+ *     globally routable). fe00::/9 straddles fe80::/10 and is refused;
+ *   - an IPv6 prefix that contains, or equals, a block that embeds all of
+ *     IPv4, in any spelling: the IPv4-mapped block ::ffff:0:0/96 (on a
+ *     dual-stack listener that is every IPv4 source), the IPv4-compatible
+ *     block ::/96, the SIIT block ::ffff:0:0:0/96, the NAT64 well-known
+ *     prefix 64:ff9b::/96, the NAT64 local-use prefix 64:ff9b:1::/48 and the
+ *     6to4 prefix 2002::/16;
+ *   - an IPv6 prefix inside one of those blocks whose embedded IPv4 prefix
+ *     would be shorter than /8 (for example ::ffff:0.0.0.0/97, or
+ *     2002:c000::/20, whose 6to4 address embeds 192.0.0.0/4).
+ * Inside 64:ff9b:1::/48 the operator picks the RFC 6052 layout of each
+ * longer NAT64 prefix, so the embedded address is not at a fixed position;
+ * an entry there needs a prefix of /104 or longer, which pins at least the
+ * first 8 IPv4 bits under every layout that fits in the /48.
  * The list as a whole also needs allowAnySource when its entries together
- * cover every IPv4 source, counting mapped and compatible IPv6 entries as the
- * IPv4 ranges they embed (for example 0.0.0.0/1 plus 128.0.0.0/1).
+ * cover every IPv4 source, counting entries in the fixed-layout blocks above
+ * (all but the local-use NAT64 prefix) as the IPv4 ranges they embed (for
+ * example 0.0.0.0/1 plus 128.0.0.0/1).
  */
 export const LAN_ALLOW_FROM_MIN_IPV4_PREFIX = 8;
 export const LAN_ALLOW_FROM_MIN_IPV6_PREFIX = 16;
 
-const IPV4_IN_IPV6_BITS = 96;
-const MAPPED_BLOCK = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
-const COMPATIBLE_BLOCK = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const IPV4_SPACE = 2 ** 32;
+
+/** An IPv6 block that carries a whole IPv4 address right after its prefix. */
+interface Ipv4Embedding {
+  block: readonly number[];
+  bits: number;
+}
+
+// Each block's 32 IPv4 bits start at bit `bits`, which is byte-aligned.
+const IPV4_EMBEDDINGS: readonly Ipv4Embedding[] = [
+  // ::ffff:0:0/96, IPv4-mapped
+  { block: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff], bits: 96 },
+  // ::/96, IPv4-compatible
+  { block: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], bits: 96 },
+  // ::ffff:0:0:0/96, SIIT IPv4-translated
+  { block: [0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0], bits: 96 },
+  // 64:ff9b::/96, NAT64 well-known prefix
+  { block: [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0], bits: 96 },
+  // 2002::/16, 6to4
+  { block: [0x20, 0x02], bits: 16 },
+];
+
+// 64:ff9b:1::/48, NAT64 local-use: the IPv4 position depends on the layout.
+const NAT64_LOCAL_USE_BLOCK = [0, 0x64, 0xff, 0x9b, 0, 0x01];
+const NAT64_LOCAL_USE_BITS = 48;
+const NAT64_LOCAL_USE_MIN_PREFIX = 96 + LAN_ALLOW_FROM_MIN_IPV4_PREFIX;
+
+// IPv6 scopes that are never globally routable; a prefix wholly inside one
+// is exempt from the IPv6 /16 floor.
+const IPV6_LAN_SCOPES: readonly { block: readonly number[]; bits: number }[] = [
+  { block: [0xfe, 0x80], bits: 10 }, // fe80::/10, link-local
+  { block: [0xfc], bits: 7 }, // fc00::/7, unique-local
+];
 
 interface ParsedCidr {
   bytes: number[];
@@ -286,35 +329,74 @@ function leadingBitsMatch(
   return true;
 }
 
+// True when the entry lies entirely within a LAN-only IPv6 scope.
+function isWithinIpv6LanScope(cidr: ParsedCidr): boolean {
+  return IPV6_LAN_SCOPES.some(
+    (scope) => cidr.prefix >= scope.bits && leadingBitsMatch(cidr.bytes, scope.block, scope.bits),
+  );
+}
+
 // The IPv4 range [start, end) an entry covers: a v4 entry directly, a v6
-// entry inside the mapped or compatible block through the address it embeds,
-// and a v6 entry that contains either whole block as all of IPv4.
+// entry inside a fixed-layout embedding block through the address it
+// embeds, and a v6 entry that contains a whole embedding block as all of
+// IPv4.
 function ipv4RangeOf(cidr: ParsedCidr): [number, number] | null {
   const { bytes, prefix } = cidr;
-  let v4: number[];
+  let v4: readonly number[];
   let v4Prefix: number;
   if (bytes.length === 4) {
     v4 = bytes;
     v4Prefix = prefix;
   } else {
-    const blocks = [MAPPED_BLOCK, COMPATIBLE_BLOCK];
-    if (prefix <= IPV4_IN_IPV6_BITS) {
-      return blocks.some((block) => leadingBitsMatch(bytes, block, prefix))
-        ? [0, IPV4_SPACE]
-        : null;
+    if (
+      IPV4_EMBEDDINGS.some(
+        (embedding) => prefix <= embedding.bits && leadingBitsMatch(bytes, embedding.block, prefix),
+      )
+    ) {
+      return [0, IPV4_SPACE];
     }
-    if (!blocks.some((block) => leadingBitsMatch(bytes, block, IPV4_IN_IPV6_BITS))) return null;
-    v4 = bytes.slice(12);
-    v4Prefix = prefix - IPV4_IN_IPV6_BITS;
+    const inside = IPV4_EMBEDDINGS.find(
+      (embedding) =>
+        prefix > embedding.bits && leadingBitsMatch(bytes, embedding.block, embedding.bits),
+    );
+    if (inside === undefined) return null;
+    const offset = inside.bits / 8;
+    v4 = bytes.slice(offset, offset + 4);
+    v4Prefix = Math.min(32, prefix - inside.bits);
   }
-  const start = v4.reduce((acc, byte) => acc * 256 + byte, 0);
-  return [start, start + 2 ** (32 - v4Prefix)];
+  const size = 2 ** (32 - v4Prefix);
+  const address = v4.reduce((acc, byte) => acc * 256 + byte, 0);
+  const start = address - (address % size);
+  return [start, start + size];
 }
 
-function isBroadAllowFromEntry(cidr: ParsedCidr): boolean {
-  if (cidr.bytes.length === 16 && cidr.prefix < LAN_ALLOW_FROM_MIN_IPV6_PREFIX) return true;
-  const range = ipv4RangeOf(cidr);
-  return range !== null && range[1] - range[0] > 2 ** (32 - LAN_ALLOW_FROM_MIN_IPV4_PREFIX);
+// True when the entry contains, equals or lies inside 64:ff9b:1::/48 with a
+// prefix too short to pin 8 IPv4 bits under every RFC 6052 layout.
+function isBroadNat64LocalUse(cidr: ParsedCidr): boolean {
+  return (
+    cidr.prefix < NAT64_LOCAL_USE_MIN_PREFIX &&
+    leadingBitsMatch(cidr.bytes, NAT64_LOCAL_USE_BLOCK, Math.min(cidr.prefix, NAT64_LOCAL_USE_BITS))
+  );
+}
+
+/** Why an entry needs allowAnySource, as a refusal detail; null when it does not. */
+function broadAllowFromReason(cidr: ParsedCidr): string | null {
+  if (cidr.bytes.length === 16) {
+    if (isBroadNat64LocalUse(cidr)) {
+      return `an allowFrom entry overlapping the NAT64 local-use prefix 64:ff9b:1::/48 must be /${String(NAT64_LOCAL_USE_MIN_PREFIX)} or longer and must not contain it, unless allowAnySource: true`;
+    }
+    const range = ipv4RangeOf(cidr);
+    if (range !== null && range[1] - range[0] > 2 ** (32 - LAN_ALLOW_FROM_MIN_IPV4_PREFIX)) {
+      return `an allowFrom entry must not contain an IPv4-embedding block (::ffff:0:0/96, ::/96, ::ffff:0:0:0/96, 64:ff9b::/96, 2002::/16), and an entry inside one must embed an IPv4 prefix of /${String(LAN_ALLOW_FROM_MIN_IPV4_PREFIX)} or longer, unless allowAnySource: true`;
+    }
+    if (cidr.prefix < LAN_ALLOW_FROM_MIN_IPV6_PREFIX && !isWithinIpv6LanScope(cidr)) {
+      return `an IPv6 allowFrom entry must be /${String(LAN_ALLOW_FROM_MIN_IPV6_PREFIX)} or longer, or lie within link-local fe80::/10 or unique-local fc00::/7, unless allowAnySource: true`;
+    }
+    return null;
+  }
+  return cidr.prefix < LAN_ALLOW_FROM_MIN_IPV4_PREFIX
+    ? `an IPv4 allowFrom entry must be /${String(LAN_ALLOW_FROM_MIN_IPV4_PREFIX)} or longer unless allowAnySource: true`
+    : null;
 }
 
 /** True when the entries together cover every IPv4 source address. */
@@ -354,13 +436,11 @@ function refineAllowFrom(
         message: "allowFrom entries must be network addresses with no host bits set",
         path: ["allowFrom", index],
       });
-    } else if (isBroadAllowFromEntry(cidr) && !anySource) {
-      ctx.addIssue({
-        code: "custom",
-        message:
-          "an allowFrom entry shorter than IPv4 /8 or IPv6 /16, or covering the IPv4-mapped or IPv4-compatible block, requires allowAnySource: true",
-        path: ["allowFrom", index],
-      });
+    } else if (!anySource) {
+      const reason = broadAllowFromReason(cidr);
+      if (reason !== null) {
+        ctx.addIssue({ code: "custom", message: reason, path: ["allowFrom", index] });
+      }
     }
   }
   if (!anySource && lanAllowFromCoversAllIpv4(config.allowFrom)) {
@@ -682,6 +762,8 @@ export interface LanConfigReadOptions {
   /**
    * Test seam: called with the config path after the file is opened and its
    * descriptor checked, before any byte is read from that descriptor.
+   * Test-only; production callers must not set it.
+   * @internal
    */
   onCheckedOpen?: (path: string) => void;
 }
