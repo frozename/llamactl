@@ -1,17 +1,20 @@
 // LAN ingress configuration for the managed-profile demand gateway (#1680 P1).
 // The listener reads this file once at startup and hot-reloads the client
 // blocks on change; socket settings (listen, port, tls) are fixed per run.
+import { randomBytes } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 
 import {
-  chmodSync,
   closeSync,
+  constants,
+  fchmodSync,
+  fstatSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
+  readSync,
   renameSync,
   unlinkSync,
   writeSync,
@@ -28,24 +31,115 @@ const tokenHashSchema = z.string().regex(/^[0-9a-f]{64}$/, "Expected a hex token
 // These ports belong to other llamactl listeners; a LAN bind on one of them
 // would break the fleet (agent :7843, mDNS/relay and the loopback fallbacks).
 const RESERVED_PORTS = new Set([7944, 7947, 7843, 17951, 17953, 17967]);
-const WILDCARD_V4 = "0.0.0.0";
-const WILDCARD_V6 = "::";
+
+/** Config, certificate and key files larger than this are refused unread. */
+export const LAN_CONFIG_MAX_FILE_BYTES = 1024 * 1024;
+
+// Platform open flags; O_NOFOLLOW and O_NONBLOCK are absent on some platforms.
+const platformFlags = constants as Partial<typeof constants>;
+const O_NOFOLLOW = platformFlags.O_NOFOLLOW ?? 0;
+const O_NONBLOCK = platformFlags.O_NONBLOCK ?? 0;
 
 function isLiteralIp(value: string): boolean {
   return z.ipv4().safeParse(value).success || z.ipv6().safeParse(value).success;
 }
 
+function parseIpv4(text: string): number[] | null {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(text);
+  if (match === null) return null;
+  const bytes = match.slice(1).map(Number);
+  return bytes.every((byte) => byte <= 255) ? bytes : null;
+}
+
+function parseIpv6Groups(part: string): number[] | null {
+  if (part === "") return [];
+  const groups: number[] = [];
+  for (const group of part.split(":")) {
+    if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+    groups.push(Number.parseInt(group, 16));
+  }
+  return groups;
+}
+
+function parseIpv6(text: string): number[] | null {
+  let source = text.toLowerCase();
+  const lastColon = source.lastIndexOf(":");
+  if (lastColon < 0) return null;
+  const last = source.slice(lastColon + 1);
+  if (last.includes(".")) {
+    const v4 = parseIpv4(last);
+    if (v4 === null) return null;
+    const [a = 0, b = 0, c = 0, d = 0] = v4;
+    source = `${source.slice(0, lastColon + 1)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const halves = source.split("::");
+  if (halves.length > 2) return null;
+  const head = parseIpv6Groups(halves[0] ?? "");
+  const tail = halves.length === 2 ? parseIpv6Groups(halves[1] ?? "") : [];
+  if (head === null || tail === null) return null;
+  let groups: number[];
+  if (halves.length === 2) {
+    const missing = 8 - head.length - tail.length;
+    if (missing < 1) return null;
+    groups = [...head, ...Array.from({ length: missing }, () => 0), ...tail];
+  } else {
+    groups = head;
+  }
+  if (groups.length !== 8) return null;
+  return groups.flatMap((group) => [group >> 8, group & 0xff]);
+}
+
+/** Parse a literal IP into its address bytes (4 or 16), or null. */
+function parseIpBytes(text: string): number[] | null {
+  return parseIpv4(text) ?? parseIpv6(text);
+}
+
+// The IPv4 address embedded in an IPv4-mapped (::ffff:a.b.c.d) or
+// IPv4-compatible (::a.b.c.d) IPv6 address, if any.
+function embeddedIpv4(bytes: readonly number[]): number[] | null {
+  if (bytes.length !== 16) return null;
+  if (!bytes.slice(0, 10).every((byte) => byte === 0)) return null;
+  const marker = [bytes[10], bytes[11]];
+  const mapped = marker[0] === 0xff && marker[1] === 0xff;
+  const compatible = marker[0] === 0 && marker[1] === 0;
+  return mapped || compatible ? bytes.slice(12) : null;
+}
+
+type ListenClass = "unspecified" | "multicast" | "broadcast" | "unicast";
+
+function classifyListenBytes(bytes: readonly number[]): ListenClass {
+  if (bytes.every((byte) => byte === 0)) return "unspecified";
+  if (bytes.length === 4) {
+    const first = bytes[0] ?? 0;
+    if (first >= 224 && first <= 239) return "multicast";
+    if (bytes.every((byte) => byte === 255)) return "broadcast";
+    return "unicast";
+  }
+  if (bytes[0] === 0xff) return "multicast";
+  const v4 = embeddedIpv4(bytes);
+  return v4 === null ? "unicast" : classifyListenBytes(v4);
+}
+
+const cidrSchema = z.union([z.cidrv4(), z.cidrv6()]);
+
 const lanClientSchema = z
   .strictObject({
     id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/, "Expected a client id"),
     tokenHash: tokenHashSchema,
-    models: z.array(aliasSchema).min(1).max(32),
+    models: z.array(aliasSchema).min(1).max(32).refine(isUnique, "Expected unique models"),
     // Only these aliases may trigger on-demand activation; every other
     // allowed alias stays resident-only (D2 amendment).
-    activateModels: z.array(aliasSchema).max(32).default([]),
+    activateModels: z
+      .array(aliasSchema)
+      .max(32)
+      .refine(isUnique, "Expected unique activateModels")
+      .default([]),
     // Absent means never revert to the default profile after a switch.
     idleRevertMs: z.int().min(60_000).max(86_400_000).optional(),
-    routes: z.array(z.enum(["chat.completions", "models"])).min(1),
+    routes: z
+      .array(z.enum(["chat.completions", "models"]))
+      .min(1)
+      .refine(isUnique, "Expected unique routes"),
     maxInFlight: z.int().min(1).max(8),
     disabled: z.boolean().optional(),
     createdAt: z.iso.datetime({ offset: true }),
@@ -55,11 +149,23 @@ const lanClientSchema = z
     path: ["activateModels"],
   });
 
+function isUnique(values: readonly string[]): boolean {
+  return new Set(values).size === values.length;
+}
+
+// A null-prototype record, so inherited names such as "constructor" never
+// read as an alias cap.
+function toNullPrototype(record: Record<string, number>): Record<string, number> {
+  return Object.assign(Object.create(null) as Record<string, number>, record);
+}
+
 export const ManagedGatewayLanConfigSchema = z
   .strictObject({
     schemaVersion: z.literal(1),
     listen: z.string(),
     allowWildcard: z.literal(true).optional(),
+    // Explicit opt-in for a /0 allowFrom entry (every source address).
+    allowAnySource: z.literal(true).optional(),
     port: z
       .int()
       .min(1024)
@@ -72,10 +178,7 @@ export const ManagedGatewayLanConfigSchema = z
       z.strictObject({ certFile: absolutePath, keyFile: absolutePath }),
       z.strictObject({ plaintext: z.literal(true) }),
     ]),
-    allowFrom: z
-      .array(z.union([z.cidrv4(), z.cidrv6()]))
-      .min(1)
-      .max(32),
+    allowFrom: z.array(cidrSchema).min(1).max(32),
     maxBodyBytes: z
       .int()
       .min(1024)
@@ -83,16 +186,20 @@ export const ManagedGatewayLanConfigSchema = z
       .default(4 * 1024 * 1024),
     maxInFlightTotal: z.int().min(1).max(16).default(4),
     requestTimeoutSec: z.int().min(30).max(960).default(960),
-    aliasCaps: z.record(aliasSchema, z.int().min(1).max(8)),
+    aliasCaps: z.record(aliasSchema, z.int().min(1).max(8)).transform(toNullPrototype),
     audit: z.strictObject({
       file: absolutePath,
-      maxBytes: z.int().default(64 * 1024 * 1024),
-      keep: z.int().max(5).default(2),
+      maxBytes: z
+        .int()
+        .min(1024)
+        .default(64 * 1024 * 1024),
+      keep: z.int().min(0).max(5).default(2),
     }),
     clients: z.array(lanClientSchema).max(64),
   })
   .superRefine((config, ctx) => {
     refineListen(config, ctx);
+    refineAllowFrom(config, ctx);
     refineClientUniqueness(config, ctx);
     refineAliasCoverage(config, ctx);
   });
@@ -101,21 +208,62 @@ function refineListen(
   config: Pick<ManagedGatewayLanConfig, "listen" | "allowWildcard">,
   ctx: z.RefinementCtx,
 ): void {
-  if (!isLiteralIp(config.listen)) {
+  const bytes = isLiteralIp(config.listen) ? parseIpBytes(config.listen) : null;
+  if (bytes === null) {
     ctx.addIssue({
       code: "custom",
       message: "listen must be a literal IPv4 or IPv6 address, not a hostname",
       path: ["listen"],
     });
-  } else if (
-    (config.listen === WILDCARD_V4 || config.listen === WILDCARD_V6) &&
-    config.allowWildcard !== true
-  ) {
+    return;
+  }
+  // Decided from the parsed bytes, so every spelling of the unspecified
+  // address ("::0", "0:0:0:0:0:0:0:0", "::ffff:0.0.0.0", ...) counts.
+  const kind = classifyListenBytes(bytes);
+  if (kind === "multicast" || kind === "broadcast") {
+    ctx.addIssue({
+      code: "custom",
+      message: `listen must not be a ${kind} address`,
+      path: ["listen"],
+    });
+  } else if (kind === "unspecified" && config.allowWildcard !== true) {
     ctx.addIssue({
       code: "custom",
       message: "a wildcard bind requires allowWildcard: true",
       path: ["listen"],
     });
+  }
+}
+
+function refineAllowFrom(
+  config: Pick<ManagedGatewayLanConfig, "allowFrom" | "allowAnySource">,
+  ctx: z.RefinementCtx,
+): void {
+  for (const [index, entry] of config.allowFrom.entries()) {
+    const slash = entry.lastIndexOf("/");
+    const bytes = parseIpBytes(entry.slice(0, slash));
+    const prefix = Number(entry.slice(slash + 1));
+    if (bytes === null || !Number.isInteger(prefix) || prefix < 0 || prefix > bytes.length * 8) {
+      ctx.addIssue({ code: "custom", message: "Expected a CIDR", path: ["allowFrom", index] });
+      continue;
+    }
+    const hostBitsSet = bytes.some((byte, byteIndex) => {
+      const networkBits = Math.min(8, Math.max(0, prefix - byteIndex * 8));
+      return (byte & (0xff >> networkBits)) !== 0;
+    });
+    if (hostBitsSet) {
+      ctx.addIssue({
+        code: "custom",
+        message: "allowFrom entries must be network addresses with no host bits set",
+        path: ["allowFrom", index],
+      });
+    } else if (prefix === 0 && config.allowAnySource !== true) {
+      ctx.addIssue({
+        code: "custom",
+        message: "a /0 allowFrom entry requires allowAnySource: true",
+        path: ["allowFrom", index],
+      });
+    }
   }
 }
 
@@ -141,6 +289,14 @@ function refineClientUniqueness(
   }
 }
 
+/** The cap for an alias, read only from own properties of aliasCaps. */
+export function lookupAliasCap(
+  aliasCaps: Readonly<Record<string, number>>,
+  alias: string,
+): number | undefined {
+  return Object.hasOwn(aliasCaps, alias) ? aliasCaps[alias] : undefined;
+}
+
 function refineAliasCoverage(
   config: Pick<ManagedGatewayLanConfig, "aliasCaps" | "maxInFlightTotal" | "clients">,
   ctx: z.RefinementCtx,
@@ -156,7 +312,7 @@ function refineAliasCoverage(
   }
   for (const [index, client] of config.clients.entries()) {
     for (const model of client.models) {
-      if (config.aliasCaps[model] === undefined) {
+      if (lookupAliasCap(config.aliasCaps, model) === undefined) {
         ctx.addIssue({
           code: "custom",
           message: `alias "${model}" has no aliasCaps entry`,
@@ -180,73 +336,210 @@ export type LanConfigReadResult =
   | { ok: true; config: ManagedGatewayLanConfig; plaintextWarning: boolean }
   | { ok: false; code: string; detail: string };
 
+type LanConfigFailure = Extract<LanConfigReadResult, { ok: false }>;
+
+const HEX_RUN = /[0-9A-Fa-f]{64,}/g;
+
+// Strips the known credential hashes and any run of 64 or more hex
+// characters, so no detail can echo a token hash.
 function redact(text: string, hashes: readonly string[]): string {
   let out = text;
   for (const hash of hashes) {
-    out = out.replaceAll(hash, "[redacted]");
+    if (hash !== "") out = out.replaceAll(hash, "[redacted]");
   }
-  return out;
+  return out.replaceAll(HEX_RUN, "[redacted]");
 }
 
 function firstIssueMessage(error: z.ZodError): string {
   const issue = error.issues[0];
   if (issue === undefined) return "the LAN configuration is invalid";
-  const at = issue.path.length > 0 ? `${issue.path.join(".")}: ` : "";
+  const at = issue.path.length > 0 ? `${issue.path.map(String).join(".")}: ` : "";
   return `${at}${issue.message}`;
 }
 
-// Same shape as the included-relay check: a regular file, owned by the
-// current uid, never group- or world-writable. lstat rejects symlinks.
-function fileSafetyFailure(path: string, label: string): LanConfigReadResult | undefined {
-  let stat: ReturnType<typeof lstatSync>;
+/**
+ * The stamp that keys the reload cache: D5's (dev, ino, mtimeMs, size), plus
+ * mode and uid so a chmod or chown that makes the file unsafe is re-checked
+ * at once instead of serving the cached config.
+ */
+export interface LanConfigFileStamp {
+  dev: number;
+  ino: number;
+  mtimeMs: number;
+  size: number;
+  mode: number;
+  uid: number;
+}
+
+export function lanConfigFileStampsEqual(a: LanConfigFileStamp, b: LanConfigFileStamp): boolean {
+  return (
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.mtimeMs === b.mtimeMs &&
+    a.size === b.size &&
+    a.mode === b.mode &&
+    a.uid === b.uid
+  );
+}
+
+function stampOf(stat: { [K in keyof LanConfigFileStamp]: number | bigint }): LanConfigFileStamp {
+  return {
+    dev: Number(stat.dev),
+    ino: Number(stat.ino),
+    mtimeMs: Number(stat.mtimeMs),
+    size: Number(stat.size),
+    mode: Number(stat.mode),
+    uid: Number(stat.uid),
+  };
+}
+
+/**
+ * True when a file is owned by someone other than `uid` or is group- or
+ * world-writable. The owner check is skipped when `uid` is undefined, which
+ * is the case where `process.getuid` does not exist (non-POSIX platforms);
+ * the mode check still applies there.
+ */
+export function lanFileHasUnsafeOwnerOrMode(
+  stat: { uid: number; mode: number },
+  uid: number | undefined,
+): boolean {
+  return (uid !== undefined && stat.uid !== uid) || (stat.mode & 0o022) !== 0;
+}
+
+interface OpenedFile {
+  fd: number;
+  stat: ReturnType<typeof fstatSync>;
+}
+
+function isSymlinkOpenError(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return code === "ELOOP" || code === "EMLINK";
+}
+
+/**
+ * Open a file with O_NOFOLLOW and check the opened descriptor: a regular
+ * file, owned by the current uid, not group- or world-writable, optionally an
+ * exact mode, and at most LAN_CONFIG_MAX_FILE_BYTES. The caller reads from
+ * the returned fd, so the bytes read are the bytes that were checked.
+ */
+function openCheckedFile(
+  path: string,
+  label: string,
+  exactMode?: number,
+): OpenedFile | LanConfigFailure {
+  if (O_NOFOLLOW === 0) {
+    // No O_NOFOLLOW on this platform: fall back to an lstat refusal.
+    try {
+      if (lstatSync(path).isSymbolicLink()) {
+        return {
+          ok: false,
+          code: "lan_config_unreadable",
+          detail: `${label} must be a regular file, not a symlink`,
+        };
+      }
+    } catch {
+      return {
+        ok: false,
+        code: "lan_config_unreadable",
+        detail: `${label} is missing or not readable`,
+      };
+    }
+  }
+  let fd: number;
   try {
-    stat = lstatSync(path);
-  } catch {
+    fd = openSync(path, constants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  } catch (err) {
     return {
       ok: false,
       code: "lan_config_unreadable",
-      detail: `${label} is missing or not readable`,
+      detail: isSymlinkOpenError(err)
+        ? `${label} must be a regular file, not a symlink`
+        : `${label} is missing or not readable`,
     };
   }
-  if (!stat.isFile() || stat.isSymbolicLink()) {
+  const failure = checkOpenedFile(fd, label, exactMode);
+  if ("ok" in failure) {
+    closeSync(fd);
+    return failure;
+  }
+  return { fd, stat: failure.stat };
+}
+
+function checkOpenedFile(
+  fd: number,
+  label: string,
+  exactMode: number | undefined,
+): { stat: ReturnType<typeof fstatSync> } | LanConfigFailure {
+  let stat: ReturnType<typeof fstatSync>;
+  try {
+    stat = fstatSync(fd);
+  } catch {
+    return { ok: false, code: "lan_config_unreadable", detail: `${label} is not readable` };
+  }
+  if (!stat.isFile()) {
     return {
       ok: false,
       code: "lan_config_unreadable",
       detail: `${label} must be a regular file, not a symlink`,
     };
   }
-  const uid = process.getuid?.();
-  if ((uid !== undefined && stat.uid !== uid) || (stat.mode & 0o022) !== 0) {
+  if (lanFileHasUnsafeOwnerOrMode(stat, process.getuid?.())) {
     return {
       ok: false,
       code: "lan_config_unsafe",
       detail: `${label} must be owned by the current user and not group- or world-writable`,
     };
   }
+  if (exactMode !== undefined && (stat.mode & 0o777) !== exactMode) {
+    return {
+      ok: false,
+      code: "lan_config_unsafe",
+      detail: `${label} must be mode 0${exactMode.toString(8)}`,
+    };
+  }
+  if (stat.size > LAN_CONFIG_MAX_FILE_BYTES) {
+    return { ok: false, code: "lan_config_unsafe", detail: `${label} is larger than 1 MiB` };
+  }
+  return { stat };
+}
+
+// Reads at most LAN_CONFIG_MAX_FILE_BYTES from fd; null when the file holds
+// more than that (it may have grown after the fstat).
+function readCappedFd(fd: number): Buffer | null {
+  const buffer = Buffer.alloc(LAN_CONFIG_MAX_FILE_BYTES + 1);
+  let total = 0;
+  for (;;) {
+    const count = readSync(fd, buffer, total, buffer.length - total, null);
+    if (count === 0) break;
+    total += count;
+    if (total > LAN_CONFIG_MAX_FILE_BYTES) return null;
+  }
+  return buffer.subarray(0, total);
+}
+
+function tlsFileFailure(
+  path: string,
+  label: string,
+  exactMode?: number,
+): LanConfigFailure | undefined {
+  const opened = openCheckedFile(path, label, exactMode);
+  if ("ok" in opened) return opened;
+  closeSync(opened.fd);
   return undefined;
 }
 
-function keySafetyFailure(path: string): LanConfigReadResult | undefined {
-  const failure = fileSafetyFailure(path, "the TLS key file");
-  if (failure !== undefined) return failure;
-  try {
-    if ((lstatSync(path).mode & 0o777) !== 0o600) {
-      return {
-        ok: false,
-        code: "lan_config_unsafe",
-        detail: "the TLS key file must be mode 0600",
-      };
-    }
-  } catch {
-    return { ok: false, code: "lan_config_unreadable", detail: "the TLS key file is not readable" };
-  }
-  return undefined;
+function tlsFailure(config: ManagedGatewayLanConfig): LanConfigFailure | undefined {
+  if ("plaintext" in config.tls) return undefined;
+  return (
+    tlsFileFailure(config.tls.certFile, "the TLS certificate file") ??
+    tlsFileFailure(config.tls.keyFile, "the TLS key file", 0o600)
+  );
 }
 
 function bindingFailure(
   config: ManagedGatewayLanConfig,
   deps: ManagedGatewayLanConfigDeps,
-): LanConfigReadResult | undefined {
+): LanConfigFailure | undefined {
   const bindings = new Set(deps.bindingAliases);
   for (const client of config.clients) {
     for (const model of client.models) {
@@ -265,7 +558,7 @@ function bindingFailure(
 function collisionFailure(
   config: ManagedGatewayLanConfig,
   deps: ManagedGatewayLanConfigDeps,
-): LanConfigReadResult | undefined {
+): LanConfigFailure | undefined {
   const others = new Set(deps.otherCredentialHashes);
   if (!config.clients.some((client) => others.has(client.tokenHash))) return undefined;
   return {
@@ -275,69 +568,150 @@ function collisionFailure(
   };
 }
 
-function tlsFileFailure(config: ManagedGatewayLanConfig): LanConfigReadResult | undefined {
-  if ("plaintext" in config.tls) return undefined;
-  return (
-    fileSafetyFailure(config.tls.certFile, "the TLS certificate file") ??
-    keySafetyFailure(config.tls.keyFile)
-  );
+interface StampedRead {
+  result: LanConfigReadResult;
+  stamp?: LanConfigFileStamp;
+}
+
+function readConfigBytes(
+  path: string,
+): { bytes: Buffer; stamp: LanConfigFileStamp } | LanConfigFailure {
+  const opened = openCheckedFile(path, "the LAN configuration file");
+  if ("ok" in opened) return opened;
+  try {
+    const bytes = readCappedFd(opened.fd);
+    if (bytes === null) {
+      return {
+        ok: false,
+        code: "lan_config_unsafe",
+        detail: "the LAN configuration file is larger than 1 MiB",
+      };
+    }
+    return { bytes, stamp: stampOf(opened.stat) };
+  } catch {
+    return {
+      ok: false,
+      code: "lan_config_unreadable",
+      detail: "the LAN configuration file is not readable",
+    };
+  } finally {
+    closeSync(opened.fd);
+  }
+}
+
+function validateConfig(raw: unknown, deps: ManagedGatewayLanConfigDeps): LanConfigReadResult {
+  const parsed = ManagedGatewayLanConfigSchema.safeParse(raw);
+  if (!parsed.success) {
+    return { ok: false, code: "lan_config_invalid", detail: firstIssueMessage(parsed.error) };
+  }
+  const failure =
+    tlsFailure(parsed.data) ??
+    bindingFailure(parsed.data, deps) ??
+    collisionFailure(parsed.data, deps);
+  if (failure !== undefined) return failure;
+  return { ok: true, config: parsed.data, plaintextWarning: "plaintext" in parsed.data.tls };
+}
+
+function readStamped(path: string, deps: ManagedGatewayLanConfigDeps): StampedRead {
+  const read = readConfigBytes(path);
+  if ("ok" in read) return { result: read };
+  let raw: unknown;
+  try {
+    raw = JSON.parse(read.bytes.toString("utf8"));
+  } catch {
+    return {
+      result: {
+        ok: false,
+        code: "lan_config_invalid",
+        detail: "the LAN configuration file is not valid JSON",
+      },
+      stamp: read.stamp,
+    };
+  }
+  return { result: validateConfig(raw, deps), stamp: read.stamp };
+}
+
+function redactResult(
+  result: LanConfigReadResult,
+  deps: ManagedGatewayLanConfigDeps,
+): LanConfigReadResult {
+  return result.ok
+    ? result
+    : { ...result, detail: redact(result.detail, deps.otherCredentialHashes) };
 }
 
 /**
  * Read and validate the LAN config. Never throws: every failure becomes
  * `{ ok: false, code, detail }`, and no detail ever echoes a token hash.
+ * The config, certificate and key are each opened with O_NOFOLLOW and checked
+ * through the opened descriptor; the config bytes are read from that same fd.
  */
 export function readManagedGatewayLanConfig(
   path: string,
   deps: ManagedGatewayLanConfigDeps,
 ): LanConfigReadResult {
-  const configFailure = fileSafetyFailure(path, "the LAN configuration file");
-  if (configFailure !== undefined) return configFailure;
-  let raw: unknown;
+  return redactResult(readStamped(path, deps).result, deps);
+}
+
+export interface LanConfigWriteOptions {
+  /** Test seam: the random tmp-name suffix (default: 12 random hex chars). */
+  randomSuffix?: () => string;
+  /** Test seam: called with the tmp path and fd right after it is created. */
+  onTmpFileOpen?: (tmp: string, fd: number) => void;
+}
+
+function writeAll(fd: number, body: string): void {
+  const bytes = Buffer.from(body, "utf8");
+  let offset = 0;
+  while (offset < bytes.length) {
+    offset += writeSync(fd, bytes, offset, bytes.length - offset);
+  }
+}
+
+function fsyncDirectory(dir: string): void {
+  const fd = openSync(dir, constants.O_RDONLY);
   try {
-    raw = JSON.parse(readFileSync(path, "utf8"));
-  } catch {
-    return {
-      ok: false,
-      code: "lan_config_invalid",
-      detail: "the LAN configuration file is not valid JSON",
-    };
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
   }
-  const parsed = ManagedGatewayLanConfigSchema.safeParse(raw);
-  if (!parsed.success) {
-    return {
-      ok: false,
-      code: "lan_config_invalid",
-      detail: redact(firstIssueMessage(parsed.error), deps.otherCredentialHashes),
-    };
-  }
-  const tlsFailure = tlsFileFailure(parsed.data);
-  if (tlsFailure !== undefined) return tlsFailure;
-  const bindingIssue = bindingFailure(parsed.data, deps);
-  if (bindingIssue !== undefined) return bindingIssue;
-  const collision = collisionFailure(parsed.data, deps);
-  if (collision !== undefined) return collision;
-  return { ok: true, config: parsed.data, plaintextWarning: "plaintext" in parsed.data.tls };
 }
 
 /**
- * Atomically replace the config: a sibling tmp file at 0600, fsync, then
- * rename, so a reader never sees a partial file or a wider-mode window.
+ * Atomically replace the config. The sibling tmp file has a random name and
+ * is created exclusively (O_EXCL, plus O_NOFOLLOW where available) at 0600,
+ * so a planted file or symlink is never followed. The fd is fchmodded and
+ * fsynced, renamed over the target, and the directory is fsynced. On failure
+ * only the tmp file this call created is removed.
  */
-export function writeManagedGatewayLanConfig(path: string, config: ManagedGatewayLanConfig): void {
+export function writeManagedGatewayLanConfig(
+  path: string,
+  config: ManagedGatewayLanConfig,
+  options: LanConfigWriteOptions = {},
+): void {
   const body = JSON.stringify(ManagedGatewayLanConfigSchema.parse(config), null, 2) + "\n";
   const dir = dirname(path);
-  mkdirSync(dir, { recursive: true });
-  const tmp = join(dir, `.${basename(path)}.tmp-${String(process.pid)}-${String(Date.now())}`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const suffix = options.randomSuffix?.() ?? randomBytes(6).toString("hex");
+  const tmp = join(dir, `.${basename(path)}.tmp-${String(process.pid)}-${suffix}`);
   let fd: number | undefined;
+  let created = false;
   try {
-    fd = openSync(tmp, "w", 0o600);
-    writeSync(fd, body);
+    fd = openSync(
+      tmp,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | O_NOFOLLOW,
+      0o600,
+    );
+    created = true;
+    options.onTmpFileOpen?.(tmp, fd);
+    fchmodSync(fd, 0o600);
+    writeAll(fd, body);
     fsyncSync(fd);
     closeSync(fd);
     fd = undefined;
-    chmodSync(tmp, 0o600);
     renameSync(tmp, path);
+    created = false;
+    fsyncDirectory(dir);
   } catch (err) {
     if (fd !== undefined) {
       try {
@@ -346,10 +720,12 @@ export function writeManagedGatewayLanConfig(path: string, config: ManagedGatewa
         // the descriptor may already be closed; the original error stands
       }
     }
-    try {
-      unlinkSync(tmp);
-    } catch {
-      // the tmp file may not exist; the original error stands
+    if (created) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // the tmp file may already be gone; the original error stands
+      }
     }
     throw err;
   }
@@ -361,34 +737,39 @@ export interface LanConfigCache {
 
 /**
  * Hot-reload cache for the LAN config (D5): the file is re-read only when
- * (dev, ino, mtimeMs, size) changes. An invalid re-read fails closed with
- * `lan_config_invalid`; the stale config is never served again.
+ * (dev, ino, mtimeMs, size) changes, or its mode or owner changes. An invalid re-read fails closed with
+ * `lan_config_invalid`; the stale config is never served again. A same-size
+ * content change whose mtime is restored to the old value is not detected;
+ * that is the accepted D5 trade-off, since setting an arbitrary mtime needs
+ * the file owner's privilege.
  */
 export function createLanConfigCache(
   path: string,
   deps: ManagedGatewayLanConfigDeps,
 ): LanConfigCache {
-  let stamp: string | null = null;
+  let stamp: LanConfigFileStamp | null = null;
   let cached: LanConfigReadResult | null = null;
   return {
     read(): LanConfigReadResult {
-      let next: string;
+      let current: LanConfigFileStamp;
       try {
-        const stat = lstatSync(path);
-        next = [String(stat.dev), String(stat.ino), String(stat.mtimeMs), String(stat.size)].join(
-          ":",
-        );
+        current = stampOf(lstatSync(path));
       } catch {
         stamp = null;
+        cached = null;
         return {
           ok: false,
           code: "lan_config_invalid",
           detail: "the LAN configuration file is not readable",
         };
       }
-      if (next === stamp && cached !== null) return cached;
-      stamp = next;
-      const result = readManagedGatewayLanConfig(path, deps);
+      if (cached !== null && stamp !== null && lanConfigFileStampsEqual(current, stamp)) {
+        return cached;
+      }
+      const read = readStamped(path, deps);
+      // Key the cache on the stamp of the bytes actually read when known.
+      stamp = read.stamp ?? current;
+      const result = redactResult(read.result, deps);
       cached = result.ok
         ? result
         : { ok: false, code: "lan_config_invalid", detail: result.detail };

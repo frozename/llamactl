@@ -6,6 +6,7 @@ import {
   createLanConfigCache,
   lanConfigFileStampsEqual,
   lanFileHasUnsafeOwnerOrMode,
+  lookupAliasCap,
   type ManagedGatewayLanConfig,
   ManagedGatewayLanConfigSchema,
   readManagedGatewayLanConfig,
@@ -195,20 +196,13 @@ test("refuses a /0 allowFrom prefix unless allowAnySource is explicit", (): void
   for (const cidr of ["0.0.0.0/0", "::/0"]) {
     expect(readManagedGatewayLanConfig(writeRaw({ allowFrom: [cidr] }), DEPS).ok).toBe(false);
     expect(
-      readManagedGatewayLanConfig(
-        writeRaw({ allowFrom: [cidr], allowAnySource: true }),
-        DEPS,
-      ).ok,
+      readManagedGatewayLanConfig(writeRaw({ allowFrom: [cidr], allowAnySource: true }), DEPS).ok,
     ).toBe(true);
   }
 });
 
 test("requires allowFrom entries to be network addresses", (): void => {
-  for (const allowFrom of [
-    ["192.0.2.1/24"],
-    ["2001:db8::1/32"],
-    ["0.0.0.1/0"],
-  ]) {
+  for (const allowFrom of [["192.0.2.1/24"], ["2001:db8::1/32"], ["0.0.0.1/0"]]) {
     expect(
       readManagedGatewayLanConfig(writeRaw({ allowFrom, allowAnySource: true }), DEPS).ok,
     ).toBe(false);
@@ -354,6 +348,19 @@ test("prototype property names do not satisfy aliasCaps coverage", (): void => {
       deps,
     );
     expect(owned.ok).toBe(true);
+  }
+});
+
+test("parsed aliasCaps has a null prototype and lookupAliasCap reads own keys only", (): void => {
+  const result = readManagedGatewayLanConfig(writeRaw(), DEPS);
+  expect(result.ok).toBe(true);
+  if (!result.ok) return;
+  expect(Object.getPrototypeOf(result.config.aliasCaps)).toBeNull();
+  expect(lookupAliasCap(result.config.aliasCaps, "alias-a")).toBe(2);
+  const plain: Record<string, number> = { "alias-a": 1 };
+  for (const name of ["constructor", "toString", "valueOf", "hasOwnProperty", "alias-b"]) {
+    expect(lookupAliasCap(result.config.aliasCaps, name)).toBeUndefined();
+    expect(lookupAliasCap(plain, name)).toBeUndefined();
   }
 });
 
@@ -573,11 +580,20 @@ test("refuses an oversize config file", (): void => {
   expect(result.ok).toBe(false);
 });
 
+test("refuses an oversize TLS certificate file", (): void => {
+  writeFileSync(certFile, "c".repeat(1024 * 1024 + 1));
+  const result = readManagedGatewayLanConfig(writeRaw(), DEPS);
+  expect(result.ok).toBe(false);
+  if (!result.ok) expect(result.code).toBe("lan_config_unsafe");
+});
+
 test("the owner check rejects a different uid and is skipped when no uid exists", (): void => {
   expect(lanFileHasUnsafeOwnerOrMode({ uid: 1000, mode: 0o600 }, 1001)).toBe(true);
   expect(lanFileHasUnsafeOwnerOrMode({ uid: 1000, mode: 0o600 }, 1000)).toBe(false);
   expect(lanFileHasUnsafeOwnerOrMode({ uid: 1000, mode: 0o600 }, undefined)).toBe(false);
-  expect(lanFileHasUnsafeOwnerOrMode({ uid: 1000, mode: 0o604 }, undefined)).toBe(true);
+  expect(lanFileHasUnsafeOwnerOrMode({ uid: 1000, mode: 0o602 }, undefined)).toBe(true);
+  expect(lanFileHasUnsafeOwnerOrMode({ uid: 1000, mode: 0o620 }, 1000)).toBe(true);
+  expect(lanFileHasUnsafeOwnerOrMode({ uid: 1000, mode: 0o644 }, 1000)).toBe(false);
 });
 
 test("never throws on garbage input", (): void => {
@@ -699,6 +715,14 @@ test("the cache normalizes an unsafe reload to lan_config_invalid", (): void => 
   const invalid = cache.read();
   expect(invalid.ok).toBe(false);
   if (!invalid.ok) expect(invalid.code).toBe("lan_config_invalid");
+  chmodSync(path, 0o600);
+  expect(cache.read().ok).toBe(true);
+  const real = join(dir, "real-lan.json");
+  renameSync(path, real);
+  symlinkSync(real, path);
+  const symlinked = cache.read();
+  expect(symlinked.ok).toBe(false);
+  if (!symlinked.ok) expect(symlinked.code).toBe("lan_config_invalid");
 });
 
 test("the cache picks up a same-size in-place edit when only mtime changes", (): void => {
@@ -762,13 +786,15 @@ test("the cache picks up an in-place edit when only size changes", (): void => {
   if (result.ok) expect(result.config.port).toBe(10000);
 });
 
-test("the cache stamp comparison includes dev, ino, mtimeMs and size", (): void => {
-  const base = { dev: 1, ino: 2, mtimeMs: 3, size: 4 };
+test("the cache stamp comparison includes dev, ino, mtimeMs, size, mode and uid", (): void => {
+  const base = { dev: 1, ino: 2, mtimeMs: 3, size: 4, mode: 0o100600, uid: 5 };
   expect(lanConfigFileStampsEqual(base, { ...base })).toBe(true);
   expect(lanConfigFileStampsEqual(base, { ...base, dev: 9 })).toBe(false);
   expect(lanConfigFileStampsEqual(base, { ...base, ino: 9 })).toBe(false);
   expect(lanConfigFileStampsEqual(base, { ...base, mtimeMs: 9 })).toBe(false);
   expect(lanConfigFileStampsEqual(base, { ...base, size: 9 })).toBe(false);
+  expect(lanConfigFileStampsEqual(base, { ...base, mode: 0o100664 })).toBe(false);
+  expect(lanConfigFileStampsEqual(base, { ...base, uid: 9 })).toBe(false);
 });
 
 test("the cache flags plaintext configs on every read", (): void => {
