@@ -1,9 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type {
   ManagedProfileDemandBinding,
+  ManagedProfileDemandGatewayOptions,
   ManagedProfileDemandOwner,
   ManagedProfileDemandState,
 } from "../src/proxy/managed-profile-demand-gateway.js";
@@ -15,13 +16,12 @@ import {
   createManagedProfileGatewayServer,
   type FleetProfileSeats,
   type GatewayFetch,
-  isHandoffTargetClear,
   managedProfileGatewayConfigFromEnv,
   type ManagedProfileGatewayServe,
   type ManagedProfileGatewayServerDeps,
   type ManagedProfileGatewayServerHandle,
 } from "../src/proxy/managed-profile-gateway-server.js";
-import { mkdtempSync, writeFileSync } from "../src/safe-fs.js";
+import { mkdtempSync, rmSync, writeFileSync } from "../src/safe-fs.js";
 
 const alpha: ManagedProfileDemandBinding = {
   alias: "alias-a",
@@ -41,6 +41,11 @@ const seats: FleetProfileSeats = {
 };
 
 const tempDirs: string[] = [];
+
+afterEach(() => {
+  let dir: string | undefined;
+  while ((dir = tempDirs.pop()) !== undefined) rmSync(dir, { recursive: true, force: true });
+});
 
 function selectedState(binding: ManagedProfileDemandBinding): ManagedProfileDemandState {
   return {
@@ -131,20 +136,32 @@ function stubBindingsReadFile(): (path: string) => Promise<string> {
   return (): Promise<string> => Promise.resolve(JSON.stringify([alpha, beta]));
 }
 
+async function expectRejects(promise: Promise<unknown>, message: string): Promise<void> {
+  let rejection: unknown;
+  try {
+    await promise;
+  } catch (error) {
+    rejection = error;
+  }
+  expect(rejection).toBeInstanceOf(Error);
+  expect((rejection as Error).message).toContain(message);
+}
+
 describe("FLEET_PROFILE_* env validation", () => {
   const baseEnv: NodeJS.ProcessEnv = {
     FLEET_PROFILE_BINDINGS: "bindings.json",
     FLEET_PROFILE_CONFIG: "config.yaml",
   };
 
-  test("rejects a non-integer, out-of-range or reserved port", () => {
-    for (const port of ["abc", "80", "70000", "7944", "7947.5"]) {
-      expect(
+  test("rejects a non-integer, out-of-range or reserved port", async () => {
+    for (const port of ["abc", "80", "1023", "70000", "7944", "7947.5"]) {
+      await expectRejects(
         managedProfileGatewayConfigFromEnv(
           { ...baseEnv, FLEET_PROFILE_PORT: port },
           stubBindingsReadFile(),
         ),
-      ).rejects.toThrow("InvalidFleetProfilePort");
+        "InvalidFleetProfilePort",
+      );
     }
   });
 
@@ -160,31 +177,35 @@ describe("FLEET_PROFILE_* env validation", () => {
     }
   });
 
-  test("requires FLEET_PROFILE_BINDINGS", () => {
-    expect(
+  test("requires FLEET_PROFILE_BINDINGS", async () => {
+    await expectRejects(
       managedProfileGatewayConfigFromEnv({ FLEET_PROFILE_CONFIG: "c" }, stubBindingsReadFile()),
-    ).rejects.toThrow("MissingFleetProfileBindings");
-    expect(
+      "MissingFleetProfileBindings",
+    );
+    await expectRejects(
       managedProfileGatewayConfigFromEnv(
         { ...baseEnv, FLEET_PROFILE_BINDINGS: "" },
         stubBindingsReadFile(),
       ),
-    ).rejects.toThrow("MissingFleetProfileBindings");
+      "MissingFleetProfileBindings",
+    );
   });
 
-  test("requires FLEET_PROFILE_CONFIG (no bundled local default)", () => {
-    expect(
+  test("requires FLEET_PROFILE_CONFIG (no bundled local default)", async () => {
+    await expectRejects(
       managedProfileGatewayConfigFromEnv({ FLEET_PROFILE_BINDINGS: "b" }, stubBindingsReadFile()),
-    ).rejects.toThrow("MissingFleetProfileConfig");
+      "MissingFleetProfileConfig",
+    );
   });
 
   test("requires FLEET_PROFILE_SHADOW_SNAPSHOT to be absolute when set", async () => {
-    expect(
+    await expectRejects(
       managedProfileGatewayConfigFromEnv(
         { ...baseEnv, FLEET_PROFILE_SHADOW_SNAPSHOT: "relative/snapshot.json" },
         stubBindingsReadFile(),
       ),
-    ).rejects.toThrow("InvalidFleetProfileShadowSnapshot");
+      "InvalidFleetProfileShadowSnapshot",
+    );
     const cfg = await managedProfileGatewayConfigFromEnv(
       { ...baseEnv, FLEET_PROFILE_SHADOW_SNAPSHOT: "/tmp/snapshot.json" },
       stubBindingsReadFile(),
@@ -207,6 +228,44 @@ describe("FLEET_PROFILE_* env validation", () => {
     expect(cfg.includedRelayFile).toBe("/tmp/relay.json");
     expect(cfg.bindings).toEqual([alpha, beta]);
     expect(cfg.configPath).toBe("config.yaml");
+  });
+
+  test("validates the snapshot path before the port", async () => {
+    await expectRejects(
+      managedProfileGatewayConfigFromEnv(
+        {
+          ...baseEnv,
+          FLEET_PROFILE_PORT: "not-a-port",
+          FLEET_PROFILE_SHADOW_SNAPSHOT: "relative/snapshot.json",
+        },
+        stubBindingsReadFile(),
+      ),
+      "InvalidFleetProfileShadowSnapshot",
+    );
+  });
+
+  test("empty optional env values count as unset", async () => {
+    const cfg = await managedProfileGatewayConfigFromEnv(
+      {
+        ...baseEnv,
+        FLEET_PROFILE_PORT: "",
+        FLEET_PROFILE_PENUMBRA_STATE: "",
+        FLEET_PROFILE_SEATS: "",
+        FLEET_PROFILE_SHADOW_SNAPSHOT: "",
+        LLAMACTL_INCLUDED_RELAY_FILE: "",
+      },
+      stubBindingsReadFile(),
+    );
+    expect(cfg.port).toBe(7947);
+    expect(cfg).not.toHaveProperty("penumbraStatePath");
+    expect(cfg).not.toHaveProperty("seatsPath");
+    expect(cfg).not.toHaveProperty("shadowSnapshotPath");
+    expect(cfg).not.toHaveProperty("includedRelayFile");
+  });
+
+  test("allows an empty bindings array", async () => {
+    const cfg = await managedProfileGatewayConfigFromEnv(baseEnv, () => Promise.resolve("[]"));
+    expect(cfg.bindings).toEqual([]);
   });
 });
 
@@ -235,6 +294,21 @@ describe("seats file", () => {
     });
     expect(await clear("owner-a", "profile-unknown")).toBe(false);
     expect(await clear("owner-unknown", "profile-a")).toBe(false);
+  });
+
+  test("prototype-sensitive owner and profile names use own properties", async () => {
+    const trickySeats = JSON.parse(
+      '{"constructor":{"name":"seat-c"},"__proto__":{"profile-a":"seat-p"}}',
+    ) as FleetProfileSeats;
+    const clear = createHandoffsClear({
+      getSeats: (): FleetProfileSeats => trickySeats,
+      stateDir: "state-dir",
+      fetchImpl: (): Response => Response.json({ handoffs: [] }),
+      readFile: (path: string): Promise<string> =>
+        Promise.resolve(path.endsWith("/port") ? "8123" : "tok"),
+    });
+    expect(await clear("constructor", "name")).toBe(true);
+    expect(await clear("__proto__", "profile-a")).toBe(true);
   });
 
   test("a valid seats map reaches the daemon", async () => {
@@ -270,10 +344,93 @@ describe("seats file", () => {
         configPath: "config.yaml",
         seatsPath: join(tmpdir(), "definitely-missing-seats-file.json"),
       },
-      { serve: stubServe([]), ownerFor: (): ManagedProfileDemandOwner => stubOwner([], undefined) },
+      {
+        serve: stubServe([]),
+        ownerFor: (): ManagedProfileDemandOwner => stubOwner([], undefined),
+        logLine: (): undefined => undefined,
+      },
     );
     await server.start();
     await server.stop();
+  });
+
+  test("an invalid seats file logs one invalid line and falls back", async () => {
+    for (const contents of [
+      '{"owner-a":{"profile-a":3}}',
+      '["owner-a"]',
+      '"owner-a"',
+      "{not-json",
+    ]) {
+      const dir = mkdtempSync(join(tmpdir(), "mpg-invalid-seats-"));
+      tempDirs.push(dir);
+      const seatsPath = join(dir, "seats.json");
+      writeFileSync(seatsPath, contents, "utf8");
+      const lines: string[] = [];
+      const server = createManagedProfileGatewayServer(
+        {
+          port: 7947,
+          bindings: [alpha],
+          configPath: "config.yaml",
+          seatsPath,
+        },
+        {
+          serve: stubServe([]),
+          ownerFor: (): ManagedProfileDemandOwner => stubOwner([], undefined),
+          logLine: (line: string): void => {
+            lines.push(line);
+          },
+        },
+      );
+      await server.start();
+      await server.stop();
+      const events = lines.map((line) => (JSON.parse(line) as { event?: string }).event);
+      expect(events.filter((event) => event === "profile_gateway_seats_invalid")).toHaveLength(1);
+    }
+  });
+
+  test("start loads seats from disk and feeds handoffsClear end to end", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "mpg-live-seats-"));
+    tempDirs.push(dir);
+    writeFileSync(join(dir, "port"), "8123\n", "utf8");
+    writeFileSync(join(dir, "token"), "tok", "utf8");
+    const seatsPath = join(dir, "seats.json");
+    writeFileSync(seatsPath, JSON.stringify({ "owner-a": { "profile-b": "seat-a" } }), "utf8");
+    const incumbentState: ManagedProfileDemandState = {
+      ownerNodeId: "owner-a",
+      ledger: "available",
+      profile: { kind: "selected", profile: "profile-b" },
+      claims: [{ workload: "workload-b", state: "resident" }],
+      leases: [{ workload: "workload-b", phase: "open" }],
+    };
+    const calls: string[] = [];
+    const handoffFetches: string[] = [];
+    const server = createManagedProfileGatewayServer(
+      {
+        port: 7947,
+        bindings: [alpha],
+        configPath: "config.yaml",
+        seatsPath,
+        penumbraStatePath: dir,
+      },
+      {
+        serve: stubServe([]),
+        ownerFor: (): ManagedProfileDemandOwner => stubOwner(calls, incumbentState),
+        fetchImpl: (input: string | URL | Request): Response => {
+          const url = new URL(input instanceof Request ? input.url : String(input));
+          if (url.pathname === "/handoffs") {
+            handoffFetches.push(url.href);
+            return Response.json({ handoffs: [] });
+          }
+          return new Response(null, { status: 500 });
+        },
+        logLine: (): undefined => undefined,
+      },
+    );
+    await server.start();
+    await server.fetchLoopback(chatRequest("alias-a"), fakeServer());
+    await server.stop();
+    expect(handoffFetches).toHaveLength(1);
+    expect(calls).toContain("apply:profile-a:profile-b");
   });
 });
 
@@ -340,18 +497,53 @@ describe("handoffsClear", () => {
     expect(cancelled).toBe(true);
   });
 
-  test("returns false when the body exceeds the 8 MiB cap", async () => {
-    const oversized = new ReadableStream({
-      start(controller): void {
-        controller.enqueue(new Uint8Array(9 * 1024 * 1024).fill(120));
-        controller.close();
-      },
+  test("accepts exactly 8 MiB and refuses 8 MiB plus one byte", async () => {
+    const prefix = '{"handoffs":[],"padding":"';
+    const suffix = '"}';
+    for (const [bytes, expected] of [
+      [8 * 1024 * 1024, true],
+      [8 * 1024 * 1024 + 1, false],
+    ] as const) {
+      const padding = "x".repeat(bytes - prefix.length - suffix.length);
+      const clear = clearFor({
+        stateDir: "/tmp/state",
+        fetchImpl: (): Response => new Response(prefix + padding + suffix),
+      });
+      expect(await clear("owner-a", "profile-a")).toBe(expected);
+    }
+  });
+
+  test("passes a 2500 ms abort signal to a hanging daemon fetch", async () => {
+    const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const observed: number[] = [];
+    const timeoutSpy = spyOn(AbortSignal, "timeout").mockImplementation((milliseconds: number) => {
+      observed.push(milliseconds);
+      return originalTimeout(1);
     });
-    const clear = clearFor({
-      stateDir: "/tmp/state",
-      fetchImpl: (): Response => new Response(oversized),
-    });
-    expect(await clear("owner-a", "profile-a")).toBe(false);
+    try {
+      let aborted = false;
+      const clear = clearFor({
+        stateDir: "/tmp/state",
+        fetchImpl: (_input: string | URL | Request, init?: RequestInit): Promise<Response> =>
+          new Promise<Response>((_resolve, reject) => {
+            const signal = init?.signal;
+            if (signal === undefined || signal === null) throw new Error("missing abort signal");
+            signal.addEventListener(
+              "abort",
+              () => {
+                aborted = true;
+                reject(new Error("aborted"));
+              },
+              { once: true },
+            );
+          }),
+      });
+      expect(await clear("owner-a", "profile-a")).toBe(false);
+      expect(aborted).toBe(true);
+      expect(observed).toContain(2500);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
   });
 
   test("returns true when no active handoff targets the seat", async () => {
@@ -388,19 +580,6 @@ describe("handoffsClear", () => {
       fetchImpl: (): Response => new Response("{not json"),
     });
     expect(await malformed("owner-a", "profile-a")).toBe(false);
-  });
-});
-
-describe("isHandoffTargetClear", () => {
-  test("blocks on active rows only, and throws on a malformed payload", () => {
-    expect(isHandoffTargetClear({ handoffs: [] }, "seat-a")).toBe(true);
-    expect(
-      isHandoffTargetClear({ handoffs: [{ to_agent: "seat-a", status: "completed" }] }, "seat-a"),
-    ).toBe(true);
-    expect(
-      isHandoffTargetClear({ handoffs: [{ to_agent: "seat-a", status: "dispatched" }] }, "seat-a"),
-    ).toBe(false);
-    expect(() => isHandoffTargetClear({ nope: true }, "seat-a")).toThrow();
   });
 });
 
@@ -443,12 +622,30 @@ describe("handoff-guarded owner", () => {
     await owner.apply("profile-b", "profile-a");
     await owner.apply("profile-a");
     await owner.apply("profile-a", "profile-a");
+    await owner.apply("profile-a", "");
     expect(checked).toEqual(["owner-a:profile-a"]);
     expect(calls).toEqual([
       "apply:profile-b:profile-a",
       "apply:profile-a:",
       "apply:profile-a:profile-a",
+      "apply:profile-a:",
     ]);
+  });
+
+  test("spreads the client so methods and extra properties keep their identity", async () => {
+    const calls: string[] = [];
+    const client = Object.assign(stubOwner(calls, undefined), { extra: "kept" });
+    const owner = createHandoffGuardedOwner(
+      client,
+      "owner-a",
+      (): Promise<boolean> => Promise.resolve(true),
+    );
+    expect(Reflect.get(owner, "readState")).toBe(Reflect.get(client, "readState"));
+    expect(Reflect.get(owner, "hasServingModel")).toBe(Reflect.get(client, "hasServingModel"));
+    expect(Reflect.get(owner, "chat")).toBe(Reflect.get(client, "chat"));
+    expect((owner as typeof owner & { extra: string }).extra).toBe("kept");
+    await owner.apply("profile-a");
+    expect(calls).toEqual(["apply:profile-a:"]);
   });
 });
 
@@ -482,6 +679,23 @@ describe("gateway server fetch order", () => {
     return { server, records, lines };
   }
 
+  test("passes the production demand-gateway limits", () => {
+    const seen: ManagedProfileDemandGatewayOptions[] = [];
+    makeServer({
+      createDemandGatewayImpl: (options: ManagedProfileDemandGatewayOptions) => {
+        seen.push(options);
+        return (): Promise<Response> => Promise.resolve(new Response(null, { status: 204 }));
+      },
+    });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.limits).toEqual({
+      maxBodyBytes: 4 * 1024 * 1024,
+      maxWaitingPerOwner: 8,
+      waitMs: 120000,
+      busyRetryWaitMs: 240000,
+    });
+  });
+
   test("/health reports ok and the binding count without auth", async () => {
     const { server } = makeServer();
     const response = await server.fetchLoopback(
@@ -510,10 +724,11 @@ describe("gateway server fetch order", () => {
   test("/included is routed to the relay with a 105 s timeout", async () => {
     const seen: { url: string }[] = [];
     const { server } = makeServer({
-      relayIncludedImpl: (request: Request, url: URL): Promise<Response> => {
-        seen.push({ url: url.pathname });
-        return Promise.resolve(new Response("relayed " + request.method));
-      },
+      loadRelayIncludedImpl: (): Promise<(request: Request, url: URL) => Promise<Response>> =>
+        Promise.resolve((request: Request, url: URL): Promise<Response> => {
+          seen.push({ url: url.pathname });
+          return Promise.resolve(new Response("relayed " + request.method));
+        }),
     });
     const served = fakeServer();
     const response = await server.fetchLoopback(
@@ -525,6 +740,46 @@ describe("gateway server fetch order", () => {
     expect(served.timeouts).toEqual([
       { url: "http://127.0.0.1:7947/included/v1/models", seconds: 105 },
     ]);
+  });
+
+  test("the relay module loader is not called before the first /included request", async () => {
+    let loads = 0;
+    const { server } = makeServer({
+      loadRelayIncludedImpl: (): Promise<(request: Request, url: URL) => Promise<Response>> => {
+        loads += 1;
+        return Promise.resolve((): Promise<Response> => Promise.resolve(new Response("relayed")));
+      },
+    });
+    const health = await server.fetchLoopback(
+      new Request("http://127.0.0.1:7947/health"),
+      fakeServer(),
+    );
+    expect(health.status).toBe(200);
+    expect(loads).toBe(0);
+    const response = await server.fetchLoopback(
+      new Request("http://127.0.0.1:7947/included/v1/models"),
+      fakeServer(),
+    );
+    expect(response.status).toBe(200);
+    expect(loads).toBe(1);
+  });
+
+  test("only the exact /included/ prefix is routed to the relay", async () => {
+    let loads = 0;
+    const { server } = makeServer({
+      loadRelayIncludedImpl: (): Promise<(request: Request, url: URL) => Promise<Response>> => {
+        loads += 1;
+        return Promise.resolve((): Promise<Response> => Promise.resolve(new Response("relayed")));
+      },
+    });
+    for (const path of ["/includedx/v1/models", "/incl/v1/models", "/included"]) {
+      const response = await server.fetchLoopback(
+        new Request("http://127.0.0.1:7947" + path),
+        fakeServer(),
+      );
+      expect(response.status).toBe(404);
+    }
+    expect(loads).toBe(0);
   });
 
   test("a non-/v1 path is a 404 with no body", async () => {
@@ -655,10 +910,47 @@ describe("gateway server fetch order", () => {
     expect(written.formatVersion).toBe(1);
   });
 
+  test("a missing shadow directory logs once and health continues", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "mpg-shadow-missing-"));
+    tempDirs.push(dir);
+    const originalSetInterval = globalThis.setInterval;
+    const fastSetInterval = ((callback: () => void) =>
+      originalSetInterval(callback, 1)) as unknown as typeof setInterval;
+    const intervalSpy = spyOn(globalThis, "setInterval").mockImplementation(fastSetInterval);
+    const { server, lines } = makeServer(
+      {},
+      { shadowSnapshotPath: join(dir, "missing", "shadow.json") },
+    );
+    await server.start();
+    intervalSpy.mockRestore();
+    const errorLine = JSON.stringify({ event: "profile_parking_snapshot_write_error" });
+    const deadline = performance.now() + 500;
+    while (!lines.includes(errorLine) && performance.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    expect(lines.filter((line) => line === errorLine)).toHaveLength(1);
+    const health = await server.fetchLoopback(
+      new Request("http://127.0.0.1:7947/health"),
+      fakeServer(),
+    );
+    expect(health.status).toBe(200);
+    await server.stop();
+    expect(lines.filter((line) => line === errorLine)).toHaveLength(1);
+  });
+
   test("the configured relay file is passed through to the environment", () => {
     const previous = process.env["LLAMACTL_INCLUDED_RELAY_FILE"];
     const { server } = makeServer({}, { includedRelayFile: "/tmp/relay-settings.json" });
     expect(process.env["LLAMACTL_INCLUDED_RELAY_FILE"]).toBe("/tmp/relay-settings.json");
+    expect(server).toBeDefined();
+    if (previous === undefined) delete process.env["LLAMACTL_INCLUDED_RELAY_FILE"];
+    else process.env["LLAMACTL_INCLUDED_RELAY_FILE"] = previous;
+  });
+
+  test("an empty relay file value is not passed through to the environment", () => {
+    const previous = process.env["LLAMACTL_INCLUDED_RELAY_FILE"];
+    const { server } = makeServer({}, { includedRelayFile: "" });
+    expect(process.env["LLAMACTL_INCLUDED_RELAY_FILE"]).toBe(previous);
     expect(server).toBeDefined();
     if (previous === undefined) delete process.env["LLAMACTL_INCLUDED_RELAY_FILE"];
     else process.env["LLAMACTL_INCLUDED_RELAY_FILE"] = previous;

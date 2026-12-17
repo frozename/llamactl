@@ -9,12 +9,11 @@ import { z } from "zod";
 import type { ResidencyApplyProfileResult } from "../residency/apply-profile.js";
 
 import { readPeerText } from "../residency/peer-cold.js";
-import { relayIncluded as defaultRelayIncluded } from "../server/included-relay.js";
+import { isHandoffTargetClear } from "./handoff-targets.js";
 import {
   createManagedProfileDemandGateway,
   type ManagedProfileDemandBinding,
   type ManagedProfileDemandOwner,
-  type ManagedProfileDemandState,
 } from "./managed-profile-demand-gateway.js";
 import { createPinnedManagedProfileDemandOwner } from "./managed-profile-demand-owner.js";
 import {
@@ -69,13 +68,24 @@ export type GatewayFetch = (
   init?: RequestInit,
 ) => Response | Promise<Response>;
 
+type IncludedRelay = (request: Request, url: URL) => Promise<Response>;
+
+async function importIncludedRelay(): Promise<IncludedRelay> {
+  return (await import("../server/included-relay.js")).relayIncluded;
+}
+
+function stdoutLogLine(line: string): void {
+  process.stdout.write(line + "\n");
+}
+
 export interface ManagedProfileGatewayServerDeps {
   serve: ManagedProfileGatewayServe;
   /** Raw pinned client for an owner; the server wraps it with the handoff guard. */
   ownerFor?: (ownerNodeId: string) => ManagedProfileDemandOwner;
   fetchImpl?: GatewayFetch;
   readPeerTextImpl?: typeof readPeerText;
-  relayIncludedImpl?: (request: Request, url: URL) => Promise<Response>;
+  loadRelayIncludedImpl?: () => Promise<IncludedRelay>;
+  createDemandGatewayImpl?: typeof createManagedProfileDemandGateway;
   readFileImpl?: (path: string) => Promise<string>;
   logLine?: (line: string) => void;
 }
@@ -88,36 +98,61 @@ export interface ManagedProfileGatewayServer {
 
 export type FleetProfileSeats = Record<string, Record<string, string>>;
 
-const seatsSchema = z.record(z.string(), z.record(z.string(), z.string()));
-const bindingSchema = z
-  .array(
-    z.object({
-      alias: z.string().min(1),
-      ownerNodeId: z.string().min(1),
-      profile: z.string().min(1),
-      workload: z.string().min(1),
-      activationMode: z.enum(["on-demand", "resident-only"]).optional(),
-      activationWaitMs: z.number().int().positive().optional(),
-    }),
-  )
-  .min(1);
-
-/**
- * Minimal drain check for the daemon's `GET /handoffs` payload: a seat is not
- * clear while any handoff row still targeting it is in an active status. The
- * query already filters, so a row of any other status still blocks
- * (fail-closed) and a malformed payload throws, which the caller turns into
- * false.
- */
-export function isHandoffTargetClear(payload: unknown, seat: string): boolean {
-  const activeStatuses = new Set(["pending", "approved", "redirected", "dispatched"]);
-  const parsed = z
-    .object({
-      handoffs: z.array(z.object({ to_agent: z.string(), status: z.string() })),
-    })
-    .parse(payload);
-  return !parsed.handoffs.some((row) => activeStatuses.has(row.status) && row.to_agent === seat);
+function parseFleetProfileSeats(value: unknown): FleetProfileSeats {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error("InvalidFleetProfileSeats");
+  }
+  const seats = Object.create(null) as FleetProfileSeats;
+  for (const [owner, profiles] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof profiles !== "object" || profiles === null || Array.isArray(profiles)) {
+      throw new Error("InvalidFleetProfileSeats");
+    }
+    const ownerSeats = Object.create(null) as Record<string, string>;
+    for (const [profile, seat] of Object.entries(profiles as Record<string, unknown>)) {
+      if (typeof seat !== "string") throw new Error("InvalidFleetProfileSeats");
+      ownerSeats[profile] = seat;
+    }
+    seats[owner] = ownerSeats;
+  }
+  return seats;
 }
+
+async function readFleetProfileSeats(
+  path: string,
+  readFile: (path: string) => Promise<string>,
+  logLine: (line: string) => void,
+): Promise<FleetProfileSeats> {
+  try {
+    return parseFleetProfileSeats(JSON.parse(await readFile(path)));
+  } catch {
+    logLine(JSON.stringify({ event: "profile_gateway_seats_invalid" }));
+    return {};
+  }
+}
+
+function startSnapshotWriter(
+  file: string,
+  capture: ReturnType<typeof createManagedProfileParkingCapture>,
+  logLine: (line: string) => void,
+): { writer: ParkingSnapshotWriter; interval: ReturnType<typeof setInterval> } {
+  const writer = createParkingSnapshotWriter(file, capture.snapshot, logLine);
+  const interval = setInterval((): void => {
+    void writer.flush();
+  }, SHADOW_FLUSH_INTERVAL_MS);
+  interval.unref();
+  return { writer, interval };
+}
+
+const bindingSchema = z.array(
+  z.object({
+    alias: z.string().min(1),
+    ownerNodeId: z.string().min(1),
+    profile: z.string().min(1),
+    workload: z.string().min(1),
+    activationMode: z.enum(["on-demand", "resident-only"]).optional(),
+    activationWaitMs: z.number().int().positive().optional(),
+  }),
+);
 
 export interface HandoffsClearOptions {
   /** Read at call time, so a seats file loaded after construction still counts. */
@@ -132,7 +167,10 @@ export function createHandoffsClear(
   options: HandoffsClearOptions,
 ): (owner: string, from: string) => Promise<boolean> {
   return async (owner: string, from: string): Promise<boolean> => {
-    const seat = options.getSeats()[owner]?.[from];
+    const seats = options.getSeats();
+    const ownerSeats = Object.hasOwn(seats, owner) ? seats[owner] : undefined;
+    const seat =
+      ownerSeats !== undefined && Object.hasOwn(ownerSeats, from) ? ownerSeats[from] : undefined;
     if (seat === undefined || seat === "") return false;
     try {
       const stateDir = options.stateDir;
@@ -210,11 +248,9 @@ export function createHandoffGuardedOwner(
   handoffsClear: (owner: string, from: string) => Promise<boolean>,
 ): ManagedProfileDemandOwner {
   return {
-    readState: (signal): Promise<ManagedProfileDemandState | undefined> => client.readState(signal),
-    hasServingModel: (alias, signal): Promise<boolean> => client.hasServingModel(alias, signal),
-    chat: (req): Promise<Response> => client.chat(req),
+    ...client,
     apply: async (to, from): Promise<ResidencyApplyProfileResult> => {
-      if (from !== undefined && from !== to && !(await handoffsClear(ownerNodeId, from))) {
+      if (from && from !== to && !(await handoffsClear(ownerNodeId, from))) {
         return {
           ok: false,
           dryRun: false,
@@ -246,11 +282,19 @@ function defaultOwnerFor(configPath: string): (ownerNodeId: string) => ManagedPr
   };
 }
 
+function nonEmptyEnv(value: string | undefined): string | undefined {
+  return value === undefined || value === "" ? undefined : value;
+}
+
 export async function managedProfileGatewayConfigFromEnv(
   env: NodeJS.ProcessEnv,
   readFile: (path: string) => Promise<string> = defaultReadFile,
 ): Promise<ManagedProfileGatewayServerConfig> {
-  const port = Number(env["FLEET_PROFILE_PORT"] ?? "7947");
+  const shadowSnapshotPath = nonEmptyEnv(env["FLEET_PROFILE_SHADOW_SNAPSHOT"]);
+  if (shadowSnapshotPath !== undefined && !isAbsolute(shadowSnapshotPath)) {
+    throw new Error("InvalidFleetProfileShadowSnapshot");
+  }
+  const port = Number(nonEmptyEnv(env["FLEET_PROFILE_PORT"]) ?? "7947");
   if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === 7944) {
     throw new Error("InvalidFleetProfilePort");
   }
@@ -259,20 +303,15 @@ export async function managedProfileGatewayConfigFromEnv(
   const bindings = bindingSchema.parse(JSON.parse(await readFile(bindingsPath)));
   const configPath = env["FLEET_PROFILE_CONFIG"];
   if (!configPath) throw new Error("MissingFleetProfileConfig");
-  const shadowSnapshotPath = env["FLEET_PROFILE_SHADOW_SNAPSHOT"];
-  if (shadowSnapshotPath !== undefined && !isAbsolute(shadowSnapshotPath)) {
-    throw new Error("InvalidFleetProfileShadowSnapshot");
-  }
-  const seatsPath = env["FLEET_PROFILE_SEATS"];
-  const includedRelayFile = env["LLAMACTL_INCLUDED_RELAY_FILE"];
+  const seatsPath = nonEmptyEnv(env["FLEET_PROFILE_SEATS"]);
+  const penumbraStatePath = nonEmptyEnv(env["FLEET_PROFILE_PENUMBRA_STATE"]);
+  const includedRelayFile = nonEmptyEnv(env["LLAMACTL_INCLUDED_RELAY_FILE"]);
   return {
     port,
     bindings,
     configPath,
     ...(seatsPath === undefined ? {} : { seatsPath }),
-    ...(env["FLEET_PROFILE_PENUMBRA_STATE"] === undefined
-      ? {}
-      : { penumbraStatePath: env["FLEET_PROFILE_PENUMBRA_STATE"] }),
+    ...(penumbraStatePath === undefined ? {} : { penumbraStatePath }),
     ...(shadowSnapshotPath === undefined ? {} : { shadowSnapshotPath }),
     ...(includedRelayFile === undefined ? {} : { includedRelayFile }),
   };
@@ -284,19 +323,14 @@ export function createManagedProfileGatewayServer(
 ): ManagedProfileGatewayServer {
   const fetchImpl = deps.fetchImpl ?? fetch;
   const readPeerTextImpl = deps.readPeerTextImpl ?? readPeerText;
-  const relayIncluded = deps.relayIncludedImpl ?? defaultRelayIncluded;
+  const loadRelayIncluded = deps.loadRelayIncludedImpl ?? importIncludedRelay;
   const readFile = deps.readFileImpl ?? defaultReadFile;
-  const logLine =
-    deps.logLine ??
-    ((line: string): void => {
-      process.stdout.write(line + "\n");
-    });
+  const logLine = deps.logLine ?? stdoutLogLine;
   const ownerFor = deps.ownerFor ?? defaultOwnerFor(cfg.configPath);
 
   // The relay reads LLAMACTL_INCLUDED_RELAY_FILE itself, so pass the
   // configured value through; unset keeps the relay's own default.
-  if (cfg.includedRelayFile !== undefined)
-    process.env["LLAMACTL_INCLUDED_RELAY_FILE"] = cfg.includedRelayFile;
+  if (cfg.includedRelayFile) process.env["LLAMACTL_INCLUDED_RELAY_FILE"] = cfg.includedRelayFile;
 
   let seats: FleetProfileSeats = {};
   const handoffsClear = createHandoffsClear({
@@ -313,7 +347,8 @@ export function createManagedProfileGatewayServer(
     cfg.shadowSnapshotPath === undefined
       ? undefined
       : createManagedProfileParkingCapture(SHADOW_CAPTURE_CAPACITY);
-  const route = createManagedProfileDemandGateway({
+  const createDemandGateway = deps.createDemandGatewayImpl ?? createManagedProfileDemandGateway;
+  const route = createDemandGateway({
     bindings: cfg.bindings,
     ownerFor: (ownerNodeId: string) => owners.get(ownerNodeId),
     fallback,
@@ -330,6 +365,7 @@ export function createManagedProfileGatewayServer(
   let shadowInterval: ReturnType<typeof setInterval> | undefined;
   let server: ManagedProfileGatewayServerHandle | undefined;
   let stopping = false;
+  let stopPromise: Promise<void> | undefined;
   const onSignal = (): void => {
     void stop();
   };
@@ -348,6 +384,7 @@ export function createManagedProfileGatewayServer(
     if (stopping) return Response.json({ error: { code: "gateway_stopping" } }, { status: 503 });
     if (url.pathname.startsWith("/included/")) {
       served.timeout(request, INCLUDED_TIMEOUT_SECONDS);
+      const relayIncluded = await loadRelayIncluded();
       return await relayIncluded(request, url);
     }
     if (!url.pathname.startsWith("/v1/")) return new Response(null, { status: 404 });
@@ -361,20 +398,14 @@ export function createManagedProfileGatewayServer(
 
   async function start(): Promise<void> {
     if (cfg.seatsPath !== undefined) {
-      try {
-        seats = seatsSchema.parse(JSON.parse(await readFile(cfg.seatsPath)));
-      } catch {
-        // Fail-closed: an unreadable seats file behaves like a missing one.
-        seats = {};
-      }
+      seats = await readFleetProfileSeats(cfg.seatsPath, readFile, logLine);
     }
     if (cfg.shadowSnapshotPath !== undefined && capture !== undefined) {
-      shadowWriter = createParkingSnapshotWriter(cfg.shadowSnapshotPath, capture.snapshot);
-      const interval = setInterval((): void => {
-        shadowWriter?.flush();
-      }, SHADOW_FLUSH_INTERVAL_MS);
-      interval.unref();
-      shadowInterval = interval;
+      ({ writer: shadowWriter, interval: shadowInterval } = startSnapshotWriter(
+        cfg.shadowSnapshotPath,
+        capture,
+        logLine,
+      ));
     }
     server = deps.serve({
       hostname: "127.0.0.1",
@@ -388,14 +419,26 @@ export function createManagedProfileGatewayServer(
     process.on("SIGTERM", onSignal);
   }
 
-  async function stop(): Promise<void> {
-    if (stopping) return;
-    stopping = true;
+  async function stopOnce(): Promise<void> {
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
     if (shadowInterval !== undefined) clearInterval(shadowInterval);
-    await server?.stop();
-    shadowWriter?.flush();
+    try {
+      await server?.stop();
+    } catch {
+      // Closing the listener must not skip the final snapshot flush.
+    }
+    try {
+      await shadowWriter?.flush();
+    } catch {
+      // Snapshot publication is fail-open.
+    }
+  }
+
+  function stop(): Promise<void> {
+    stopping = true;
+    stopPromise ??= stopOnce().catch((): undefined => undefined);
+    return stopPromise;
   }
 
   return { fetchLoopback, start, stop };

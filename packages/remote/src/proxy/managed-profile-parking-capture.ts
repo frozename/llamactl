@@ -1,6 +1,8 @@
+import { basename, dirname, join } from "node:path";
+
 import type { ManagedProfileParkingEvent } from "./managed-profile-demand-gateway.js";
 
-import { atomicWriteFileSync } from "../atomic-write.js";
+import { open, rename, unlink } from "../safe-fs.js";
 
 const MAX_CAPTURE_EVENTS = 4096;
 
@@ -42,18 +44,59 @@ export function createManagedProfileParkingCapture(capacity: number): {
 }
 
 export interface ParkingSnapshotWriter {
-  flush(): void;
+  flush(): Promise<boolean>;
 }
 
-// Serializes the current capture to `path` on demand (atomic rename, so a
+async function publish(file: string, snapshot: ManagedProfileParkingSnapshot): Promise<void> {
+  const temporary = join(dirname(file), `.${basename(file)}.${crypto.randomUUID()}.tmp`);
+  const handle = await open(temporary, "wx", 0o600);
+  try {
+    try {
+      await handle.writeFile(JSON.stringify(snapshot) + "\n");
+    } finally {
+      await handle.close();
+    }
+    await rename(temporary, file);
+  } finally {
+    await unlink(temporary).catch(() => undefined);
+  }
+}
+
+// Serializes the current capture to `file` on demand (atomic rename, so a
 // reader never sees a truncated snapshot). The caller owns the cadence.
 export function createParkingSnapshotWriter(
-  path: string,
+  file: string,
   snapshot: () => ManagedProfileParkingSnapshot,
+  logLine: (line: string) => void = (line: string): void => {
+    console.error(line);
+  },
 ): ParkingSnapshotWriter {
+  let pending: Promise<boolean> | undefined;
+  let previousCount = -1;
+  let reportedError = false;
+  const write = async (): Promise<boolean> => {
+    try {
+      const current = snapshot();
+      const count = current.droppedEvents + current.events.length;
+      if (count === previousCount) return true;
+      await publish(file, current);
+      previousCount = count;
+      reportedError = false;
+      return true;
+    } catch {
+      if (!reportedError) {
+        logLine(JSON.stringify({ event: "profile_parking_snapshot_write_error" }));
+        reportedError = true;
+      }
+      return false;
+    }
+  };
   return {
-    flush: (): void => {
-      atomicWriteFileSync(path, JSON.stringify(snapshot()));
+    flush(): Promise<boolean> {
+      pending ??= write().finally(() => {
+        pending = undefined;
+      });
+      return pending;
     },
   };
 }
