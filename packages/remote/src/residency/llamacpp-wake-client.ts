@@ -394,24 +394,45 @@ async function probeReadiness(
   ctx: WakeDriverContext,
   external: AbortSignal | undefined,
 ): Promise<WakeStartOutcome> {
-  const deadline = AbortSignal.timeout(ctx.readinessTimeoutMs);
+  const { signal: deadline, clear } = readinessDeadline(ctx.readinessTimeoutMs);
   const signal = external === undefined ? deadline : AbortSignal.any([external, deadline]);
-  for (;;) {
-    if (external?.aborted) {
-      return "cancelled";
+  try {
+    for (;;) {
+      if (external?.aborted) {
+        return "cancelled";
+      }
+      if (deadline.aborted) {
+        return "readiness-failed";
+      }
+      const step = await readinessStep(ctx, signal, external, deadline);
+      if (step === "ready") {
+        return "ready";
+      }
+      if (step !== "retry") {
+        return step;
+      }
+      await abortableDelay(ctx.readinessPollMs, external, deadline);
     }
-    if (deadline.aborted) {
-      return "readiness-failed";
-    }
-    const step = await readinessStep(ctx, signal, external, deadline);
-    if (step === "ready") {
-      return "ready";
-    }
-    if (step !== "retry") {
-      return step;
-    }
-    await abortableDelay(ctx.readinessPollMs, external, deadline);
+  } finally {
+    clear();
   }
+}
+
+/**
+ * The readiness deadline owns its timer instead of using
+ * AbortSignal.timeout: under Bun 1.3.14 removing the last abort listener
+ * from a timeout signal cancels its timer, and the poll sleep adds and
+ * removes one on every iteration, so the deadline would never fire.
+ */
+function readinessDeadline(ms: number): { signal: AbortSignal; clear: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException("The readiness deadline elapsed.", "TimeoutError"));
+  }, ms);
+  const clear = (): void => {
+    clearTimeout(timer);
+  };
+  return { signal: controller.signal, clear };
 }
 
 async function readinessStep(

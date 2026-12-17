@@ -26,8 +26,14 @@ import {
   createTargetAdmissionAuthority,
   declaredModelHostMemoryGiB,
   defaultNodeBudgetGiB,
+  estimateModelHostMemoryCharge,
   estimateModelHostMemoryGiB,
+  estimateWorkloadMemoryCharge,
   estimateWorkloadMemoryGiB,
+  modelHostAdmissionCharge,
+  modelHostAdmissionChargeGiB,
+  type ModelHostAdmissionChargeGiBInput,
+  type ModelHostMemoryEstimateBasis,
   reservedForNodeBreakdown,
   sumReservedForNode,
 } from "./admission.js";
@@ -838,15 +844,6 @@ test("two resident-declared hosts cannot both be admitted on a 32 GiB node", () 
 // #277 DF-04: modelHostAdmissionChargeGiB lands with the fix. The symbol is
 // read through a Record cast so each case fails by assertion at base, not by
 // import.
-type ModelHostAdmissionChargeInput = {
-  estimateGiB: number | null;
-  residencyPolicyPresent: boolean;
-  envelope: MeasuredEnvelope | null | undefined;
-  candidateKey?: string;
-  nowMs?: number;
-  maxAgeMs?: number;
-};
-
 const ENVELOPE_KEY_INPUT: MemoryCalibrationKey = {
   artifactRevision: "rev-a",
   engine: "omlx",
@@ -895,7 +892,7 @@ const measuredEnvelopeLiteral = (envelopeBytes: number): MeasuredEnvelope => ({
 test("modelHostAdmissionChargeGiB charges a measured envelope above the declared charge under a residency policy", () => {
   const charge = (admissionMod as Record<string, unknown>)["modelHostAdmissionChargeGiB"];
   expect(typeof charge).toBe("function");
-  const chargeGiB = charge as (input: ModelHostAdmissionChargeInput) => number | null;
+  const chargeGiB = charge as (input: ModelHostAdmissionChargeGiBInput) => number | null;
   expect(
     chargeGiB({
       estimateGiB: 6,
@@ -910,7 +907,7 @@ test("modelHostAdmissionChargeGiB charges a measured envelope above the declared
 test("measured envelope never lowers the declared charge", () => {
   const charge = (admissionMod as Record<string, unknown>)["modelHostAdmissionChargeGiB"];
   expect(typeof charge).toBe("function");
-  const chargeGiB = charge as (input: ModelHostAdmissionChargeInput) => number | null;
+  const chargeGiB = charge as (input: ModelHostAdmissionChargeGiBInput) => number | null;
   expect(
     chargeGiB({
       estimateGiB: 18,
@@ -925,10 +922,10 @@ test("measured envelope never lowers the declared charge", () => {
 test("no policy or no usable measurement leaves the charge unchanged", () => {
   const charge = (admissionMod as Record<string, unknown>)["modelHostAdmissionChargeGiB"];
   expect(typeof charge).toBe("function");
-  const chargeGiB = charge as (input: ModelHostAdmissionChargeInput) => number | null;
+  const chargeGiB = charge as (input: ModelHostAdmissionChargeGiBInput) => number | null;
   const cases: {
     label: string;
-    input: ModelHostAdmissionChargeInput;
+    input: ModelHostAdmissionChargeGiBInput;
     expected: number | null;
   }[] = [
     {
@@ -1022,7 +1019,7 @@ test("no policy or no usable measurement leaves the charge unchanged", () => {
 test("null estimate with a policy and a measurement charges the measurement", () => {
   const charge = (admissionMod as Record<string, unknown>)["modelHostAdmissionChargeGiB"];
   expect(typeof charge).toBe("function");
-  const chargeGiB = charge as (input: ModelHostAdmissionChargeInput) => number | null;
+  const chargeGiB = charge as (input: ModelHostAdmissionChargeGiBInput) => number | null;
   expect(
     chargeGiB({
       estimateGiB: null,
@@ -1037,8 +1034,8 @@ test("null estimate with a policy and a measurement charges the measurement", ()
 test("stale measured envelope falls back to the estimate", () => {
   const charge = (admissionMod as Record<string, unknown>)["modelHostAdmissionChargeGiB"];
   expect(typeof charge).toBe("function");
-  const chargeGiB = charge as (input: ModelHostAdmissionChargeInput) => number | null;
-  const input: ModelHostAdmissionChargeInput = {
+  const chargeGiB = charge as (input: ModelHostAdmissionChargeGiBInput) => number | null;
+  const input: ModelHostAdmissionChargeGiBInput = {
     estimateGiB: 6,
     residencyPolicyPresent: true,
     envelope: measuredEnvelopeGiB(20),
@@ -1052,7 +1049,7 @@ test("stale measured envelope falls back to the estimate", () => {
 test("key-mismatched measured envelope falls back to the estimate", () => {
   const charge = (admissionMod as Record<string, unknown>)["modelHostAdmissionChargeGiB"];
   expect(typeof charge).toBe("function");
-  const chargeGiB = charge as (input: ModelHostAdmissionChargeInput) => number | null;
+  const chargeGiB = charge as (input: ModelHostAdmissionChargeGiBInput) => number | null;
   expect(
     chargeGiB({
       estimateGiB: 6,
@@ -1068,7 +1065,7 @@ test("key-mismatched measured envelope falls back to the estimate", () => {
 test("envelope from an older producer without measuredAtMs is ignored", () => {
   const charge = (admissionMod as Record<string, unknown>)["modelHostAdmissionChargeGiB"];
   expect(typeof charge).toBe("function");
-  const chargeGiB = charge as (input: ModelHostAdmissionChargeInput) => number | null;
+  const chargeGiB = charge as (input: ModelHostAdmissionChargeGiBInput) => number | null;
   type LegacyKnownEnvelope = {
     known: true;
     key: string;
@@ -1103,7 +1100,7 @@ test("envelope from an older producer without measuredAtMs is ignored", () => {
 test("measured envelope is ignored without a candidate calibration key", () => {
   const charge = (admissionMod as Record<string, unknown>)["modelHostAdmissionChargeGiB"];
   expect(typeof charge).toBe("function");
-  const chargeGiB = charge as (input: ModelHostAdmissionChargeInput) => number | null;
+  const chargeGiB = charge as (input: ModelHostAdmissionChargeGiBInput) => number | null;
   expect(
     chargeGiB({
       estimateGiB: 6,
@@ -1265,5 +1262,391 @@ test("measuredEnvelopeAdmissibility names why an envelope is ignored", () => {
   ];
   for (const c of cases) {
     expect(admissibility(c.input)).toEqual(c.expected);
+  }
+});
+
+test("estimateWorkloadMemoryCharge reports its basis without changing the estimate", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "llamactl-workload-charge-basis-"));
+  const modelsDir = join(tmp, "models");
+  try {
+    mkdirSync(modelsDir, { recursive: true });
+    const gguf = join(modelsDir, "x.gguf");
+    writeFileSync(gguf, "");
+    truncateSync(gguf, 10 * 1024 ** 3);
+    const resolved = resolveEnv({ LLAMA_CPP_MODELS: modelsDir });
+
+    const rel = mkManifest("rel");
+    const gib = estimateWorkloadMemoryGiB(rel, resolved);
+    if (gib === null) throw new Error("expected the existing estimator to charge the rel file");
+    expect(gib).toBeCloseTo(11, 6);
+    expect(estimateWorkloadMemoryCharge(rel, resolved)).toEqual({
+      gib,
+      basis: "heuristic-gguf-1.1",
+    });
+
+    const gateway = mkManifest("gateway");
+    gateway.spec.gateway = true;
+    const alias = mkManifest("alias");
+    alias.spec.target = { kind: "alias", value: "x" };
+    const missing = mkManifest("missing");
+    missing.spec.target = { kind: "rel", value: "gone.gguf" };
+    for (const manifest of [gateway, alias, missing]) {
+      expect(estimateWorkloadMemoryGiB(manifest, resolved)).toBe(null);
+      expect(estimateWorkloadMemoryCharge(manifest, resolved)).toEqual({
+        gib: null,
+        basis: "none",
+      });
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("estimateModelHostMemoryCharge reports the basis for every existing estimate fixture", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "llamactl-modelhost-charge-basis-"));
+  const modelsDir = join(tmp, "models");
+  const rel = "mlx-community/big-model";
+  const streamedRel = "mlx-community/streamed-weights";
+  try {
+    mkdirSync(join(modelsDir, rel), { recursive: true });
+    mkdirSync(join(modelsDir, streamedRel), { recursive: true });
+    const weights = join(modelsDir, rel, "weights.bin");
+    const streamedWeights = join(modelsDir, streamedRel, "weights.bin");
+    writeFileSync(weights, "");
+    writeFileSync(streamedWeights, "");
+    truncateSync(weights, 23 * 1024 ** 3);
+    truncateSync(streamedWeights, 60 * 1024 ** 3);
+    const resolved = resolveEnv({ LLAMA_CPP_MODELS: modelsDir });
+    const cases: {
+      label: string;
+      host: ModelHostManifest;
+      basis: ModelHostMemoryEstimateBasis;
+    }[] = [
+      {
+        label: "declared expected memory",
+        host: mkModelHost("declared", { expectedMemoryGiB: 24, rel }),
+        basis: "declared",
+      },
+      {
+        label: "directory fallback",
+        host: mkModelHost("fallback", { rel }),
+        basis: "heuristic-dir-2x",
+      },
+      {
+        label: "streamed resident memory",
+        host: mkModelHost("streamed", { residentGiB: 100, diskBackedGiB: 103, rel: streamedRel }),
+        basis: "declared",
+      },
+      {
+        label: "streamed fallback control",
+        host: mkModelHost("control", { rel: streamedRel }),
+        basis: "heuristic-dir-2x",
+      },
+      {
+        label: "expected wins over smaller resident",
+        host: mkModelHost("smaller-resident", { expectedMemoryGiB: 24, residentGiB: 10, rel }),
+        basis: "declared",
+      },
+      {
+        label: "resident wins over smaller expected",
+        host: mkModelHost("larger-resident", { expectedMemoryGiB: 24, residentGiB: 30, rel }),
+        basis: "declared",
+      },
+      {
+        label: "resident only",
+        host: mkModelHost("resident-only", { residentGiB: 12, rel }),
+        basis: "declared",
+      },
+      {
+        label: "disk-backed only",
+        host: mkModelHost("disk-only", { diskBackedGiB: 103, rel: streamedRel }),
+        basis: "none",
+      },
+      {
+        label: "disk-backed with expected memory",
+        host: mkModelHost("disk-and-expected", {
+          diskBackedGiB: 103,
+          expectedMemoryGiB: 30,
+          rel: streamedRel,
+        }),
+        basis: "declared",
+      },
+      {
+        label: "missing weights path",
+        host: mkModelHost("missing", { rel: "gone" }),
+        basis: "none",
+      },
+    ];
+    for (const c of cases) {
+      const gib = estimateModelHostMemoryGiB(c.host, resolved);
+      expect({ label: c.label, charge: estimateModelHostMemoryCharge(c.host, resolved) }).toEqual({
+        label: c.label,
+        charge: { gib, basis: c.basis },
+      });
+    }
+
+    const empty = mkModelHost("empty", { rel });
+    empty.spec.hostedModels = [];
+    expect(estimateModelHostMemoryGiB(empty, resolved)).toBe(null);
+    expect(estimateModelHostMemoryCharge(empty, resolved)).toEqual({ gib: null, basis: "none" });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("modelHostAdmissionCharge reports measured only when measurement raises the charge", () => {
+  expect(
+    modelHostAdmissionCharge({
+      estimateGiB: 6,
+      estimateBasis: "declared",
+      residencyPolicyPresent: true,
+      envelope: measuredEnvelopeGiB(20),
+      candidateKey: ENVELOPE_KEY,
+      nowMs: ENVELOPE_NOW_MS,
+    }),
+  ).toEqual({ gib: 20, basis: "measured" });
+  expect(
+    modelHostAdmissionCharge({
+      estimateGiB: 18,
+      estimateBasis: "heuristic-dir-2x",
+      residencyPolicyPresent: true,
+      envelope: measuredEnvelopeGiB(10),
+      candidateKey: ENVELOPE_KEY,
+      nowMs: ENVELOPE_NOW_MS,
+    }),
+  ).toEqual({ gib: 18, basis: "heuristic-dir-2x" });
+  expect(
+    modelHostAdmissionCharge({
+      estimateGiB: 6,
+      estimateBasis: "declared",
+      residencyPolicyPresent: true,
+      envelope: measuredEnvelopeGiB(6),
+      candidateKey: ENVELOPE_KEY,
+      nowMs: ENVELOPE_NOW_MS,
+    }),
+  ).toEqual({ gib: 6, basis: "declared" });
+  expect(
+    modelHostAdmissionCharge({
+      estimateGiB: null,
+      estimateBasis: "none",
+      residencyPolicyPresent: true,
+      envelope: measuredEnvelopeGiB(8),
+      candidateKey: ENVELOPE_KEY,
+      nowMs: ENVELOPE_NOW_MS,
+    }),
+  ).toEqual({ gib: 8, basis: "measured" });
+  expect(
+    modelHostAdmissionCharge({
+      estimateGiB: 6,
+      estimateBasis: "declared",
+      residencyPolicyPresent: false,
+      envelope: measuredEnvelopeGiB(20),
+      candidateKey: ENVELOPE_KEY,
+      nowMs: ENVELOPE_NOW_MS,
+    }),
+  ).toEqual({ gib: 6, basis: "declared" });
+  expect(
+    modelHostAdmissionCharge({
+      estimateGiB: 6,
+      estimateBasis: "declared",
+      residencyPolicyPresent: true,
+      envelope: null,
+      candidateKey: ENVELOPE_KEY,
+      nowMs: ENVELOPE_NOW_MS,
+    }),
+  ).toEqual({ gib: 6, basis: "declared" });
+});
+
+test("modelHostAdmissionCharge reports why an unusable measured envelope was ignored", () => {
+  expect(
+    modelHostAdmissionCharge({
+      estimateGiB: 6,
+      estimateBasis: "declared",
+      residencyPolicyPresent: true,
+      envelope: measuredEnvelopeGiB(20),
+      candidateKey: ENVELOPE_KEY,
+      nowMs: ENVELOPE_NOW_MS + 1001,
+      maxAgeMs: 1000,
+    }),
+  ).toEqual({ gib: 6, basis: "declared", measuredIgnored: "stale" });
+  expect(
+    modelHostAdmissionCharge({
+      estimateGiB: 6,
+      estimateBasis: "declared",
+      residencyPolicyPresent: true,
+      envelope: measuredEnvelopeGiB(20),
+      candidateKey: "other-key",
+      nowMs: ENVELOPE_NOW_MS,
+    }),
+  ).toEqual({ gib: 6, basis: "declared", measuredIgnored: "key-mismatch" });
+});
+
+test("modelHostAdmissionCharge preserves every existing charge fixture exactly", () => {
+  const legacyUnstampedEnvelope = {
+    known: true,
+    key: ENVELOPE_KEY,
+    provenance: "measured",
+    sampleCount: 3,
+    peakBytes: 20 * 1024 ** 3,
+    calibrationOverheadBytes: 0,
+    envelopeBytes: 20 * 1024 ** 3,
+    attribution: "process",
+  } as unknown as MeasuredEnvelope;
+  const cases: { label: string; input: ModelHostAdmissionChargeGiBInput }[] = [
+    {
+      label: "measured above estimate",
+      input: {
+        estimateGiB: 6,
+        residencyPolicyPresent: true,
+        envelope: measuredEnvelopeGiB(20),
+        candidateKey: ENVELOPE_KEY,
+        nowMs: ENVELOPE_NOW_MS,
+      },
+    },
+    {
+      label: "measured below estimate",
+      input: {
+        estimateGiB: 18,
+        residencyPolicyPresent: true,
+        envelope: measuredEnvelopeGiB(10),
+        candidateKey: ENVELOPE_KEY,
+        nowMs: ENVELOPE_NOW_MS,
+      },
+    },
+    {
+      label: "no residency policy",
+      input: {
+        estimateGiB: 6,
+        residencyPolicyPresent: false,
+        envelope: measuredEnvelopeGiB(20),
+      },
+    },
+    {
+      label: "envelope null",
+      input: { estimateGiB: 6, residencyPolicyPresent: true, envelope: null },
+    },
+    {
+      label: "envelope undefined",
+      input: { estimateGiB: 6, residencyPolicyPresent: true, envelope: undefined },
+    },
+    {
+      label: "envelope not known",
+      input: {
+        estimateGiB: 6,
+        residencyPolicyPresent: true,
+        envelope: { known: false, reason: "insufficient-samples" },
+      },
+    },
+    {
+      label: "envelopeBytes NaN",
+      input: {
+        estimateGiB: 6,
+        residencyPolicyPresent: true,
+        envelope: measuredEnvelopeLiteral(Number.NaN),
+      },
+    },
+    {
+      label: "envelopeBytes negative",
+      input: {
+        estimateGiB: 6,
+        residencyPolicyPresent: true,
+        envelope: measuredEnvelopeLiteral(-1),
+      },
+    },
+    {
+      label: "envelopeBytes infinite",
+      input: {
+        estimateGiB: 6,
+        residencyPolicyPresent: true,
+        envelope: measuredEnvelopeLiteral(Number.POSITIVE_INFINITY),
+      },
+    },
+    {
+      label: "null estimate without policy",
+      input: {
+        estimateGiB: null,
+        residencyPolicyPresent: false,
+        envelope: measuredEnvelopeGiB(20),
+      },
+    },
+    {
+      label: "null estimate with policy and negative envelope",
+      input: {
+        estimateGiB: null,
+        residencyPolicyPresent: true,
+        envelope: measuredEnvelopeLiteral(-1),
+      },
+    },
+    {
+      label: "null estimate with policy and measurement",
+      input: {
+        estimateGiB: null,
+        residencyPolicyPresent: true,
+        envelope: measuredEnvelopeGiB(8),
+        candidateKey: ENVELOPE_KEY,
+        nowMs: ENVELOPE_NOW_MS,
+      },
+    },
+    {
+      label: "envelope exactly at max age",
+      input: {
+        estimateGiB: 6,
+        residencyPolicyPresent: true,
+        envelope: measuredEnvelopeGiB(20),
+        candidateKey: ENVELOPE_KEY,
+        nowMs: ENVELOPE_NOW_MS + 1000,
+        maxAgeMs: 1000,
+      },
+    },
+    {
+      label: "stale envelope",
+      input: {
+        estimateGiB: 6,
+        residencyPolicyPresent: true,
+        envelope: measuredEnvelopeGiB(20),
+        candidateKey: ENVELOPE_KEY,
+        nowMs: ENVELOPE_NOW_MS + 1001,
+        maxAgeMs: 1000,
+      },
+    },
+    {
+      label: "key mismatch",
+      input: {
+        estimateGiB: 6,
+        residencyPolicyPresent: true,
+        envelope: measuredEnvelopeGiB(20),
+        candidateKey: "other-key",
+        nowMs: ENVELOPE_NOW_MS,
+        maxAgeMs: 1000,
+      },
+    },
+    {
+      label: "legacy unstamped envelope",
+      input: {
+        estimateGiB: 6,
+        residencyPolicyPresent: true,
+        envelope: legacyUnstampedEnvelope,
+        candidateKey: ENVELOPE_KEY,
+        nowMs: ENVELOPE_NOW_MS,
+      },
+    },
+    {
+      label: "missing candidate key",
+      input: {
+        estimateGiB: 6,
+        residencyPolicyPresent: true,
+        envelope: measuredEnvelopeGiB(20),
+        nowMs: ENVELOPE_NOW_MS,
+      },
+    },
+  ];
+  for (const c of cases) {
+    const estimateBasis: ModelHostMemoryEstimateBasis =
+      c.input.estimateGiB === null ? "none" : "declared";
+    const result = modelHostAdmissionCharge({ ...c.input, estimateBasis });
+    expect({ label: c.label, gib: result.gib }).toEqual({
+      label: c.label,
+      gib: modelHostAdmissionChargeGiB(c.input),
+    });
   }
 });

@@ -9,6 +9,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { collectAgentStatus, formatAgentStatus } from "../src/commands/agent-status.js";
 import { buildServeOptions, parseServeFlags, runAgent } from "../src/commands/agent.js";
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "../src/safe-fs.js";
 import { parseJsonArray } from "./helpers.js";
@@ -97,6 +98,42 @@ function writeAgentConfig(dir: string, bearerTokens: readonly Record<string, str
 }
 
 describe("agent token last-used", () => {
+  test("status shows primary and current named last use without exposing revoked or stale activity", async () => {
+    const dir = newAgentDir();
+    const current = "2026-03-01T00:00:00.000Z";
+    writeAgentConfig(dir, [
+      bearerEntry("ci", current),
+      bearerEntry("reused", current),
+      bearerEntry("default", current),
+    ]);
+    writeFileSync(
+      join(dir, "bearer-last-used.json"),
+      JSON.stringify({
+        default: current,
+        ci: current,
+        "named:default": current,
+        revoked: current,
+        reused: "2025-11-01T00:00:00.000Z",
+      }),
+    );
+    const configPath = join(dir, "agent.yaml");
+    const cfg = agentConfigMod.loadAgentConfig(configPath);
+    const report = await collectAgentStatus({
+      configPath,
+      cfg,
+      probe: () => Promise.resolve(false),
+    });
+    expect(report.bearerLastUsed).toEqual({
+      default: current,
+      ci: current,
+      "named:default": current,
+      reused: null,
+    });
+    expect(formatAgentStatus(report)).toContain(`ci last used ${current}`);
+    expect(formatAgentStatus(report)).toContain("reused last used unknown");
+    expect(JSON.stringify(report)).not.toContain(cfg.tokenHash);
+  });
+
   test("token list shows lastUsed from bearer-last-used.json, skipping a record older than the entry", async () => {
     capture();
     try {

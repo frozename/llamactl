@@ -1,49 +1,77 @@
 #!/usr/bin/env bun
-import { runAdmit } from "./commands/admit.js";
-import { runAgent } from "./commands/agent.js";
-import { runArtifacts } from "./commands/artifacts.js";
-import { runBench } from "./commands/bench.js";
-import { runCandidate } from "./commands/candidate.js";
-import { runCatalog } from "./commands/catalog.js";
-import { runComposite } from "./commands/composite.js";
-import { runConsole } from "./commands/console.js";
-import { runController } from "./commands/controller.js";
-import { runCostGuardian } from "./commands/cost-guardian.js";
-import { runCtx } from "./commands/ctx.js";
-import { runDeployNode } from "./commands/deploy.js";
-import { runDisable } from "./commands/disable.js";
-import { runDiscover } from "./commands/discover.js";
-import { runDoctor } from "./commands/doctor.js";
-import { runEmbersynth } from "./commands/embersynth.js";
-import { runEnable } from "./commands/enable.js";
-import { runEnv } from "./commands/env.js";
-import { runEval } from "./commands/eval.js";
-import { runExpose } from "./commands/expose.js";
-import { runFleet } from "./commands/fleet.js";
-import { runHeal } from "./commands/heal.js";
-import { runInfra } from "./commands/infra.js";
-import { runInit } from "./commands/init.js";
-import { runKeepAlive } from "./commands/keepAlive.js";
-import { runLMStudio } from "./commands/lmstudio.js";
-import { runNode } from "./commands/node.js";
-import { runPlan } from "./commands/plan.js";
-import { runProject } from "./commands/project.js";
-import { runPull } from "./commands/pull.js";
-import { runQualification } from "./commands/qualification.js";
-import { runRag } from "./commands/rag.js";
-import { runRecommendations } from "./commands/recommendations.js";
-import { runResidency } from "./commands/residency.js";
-import { runRunbookCmd } from "./commands/runbook.js";
-import { runServer } from "./commands/server.js";
-import { runSirius } from "./commands/sirius.js";
-import { runSupervisor } from "./commands/supervisor.js";
-import { runTunnel } from "./commands/tunnel.js";
-import { runUninstall } from "./commands/uninstall.js";
-import { runUpdate } from "./commands/update/index.js";
-import { runVersion } from "./commands/version.js";
-import { runWorkload } from "./commands/workload-status.js";
-import { runApply, runDelete, runDescribe, runGet } from "./commands/workload.js";
-import { extractGlobalFlags, setGlobals } from "./dispatcher.js";
+import { runCellHelperIfRequested } from "@cell/backends/helper-entry";
+
+// A helper invocation must exit before any CLI modules initialize.
+if (await runCellHelperIfRequested()) {
+  process.exit(0);
+}
+
+const {
+  extractGlobalFlags,
+  runAdmit,
+  runAgent,
+  runApply,
+  runArtifacts,
+  runBench,
+  runCandidate,
+  runCatalog,
+  runComposite,
+  runConsole,
+  runController,
+  runCostGuardian,
+  runCtx,
+  runDelete,
+  runDeployNode,
+  runDescribe,
+  runDisable,
+  runDiscover,
+  runDoctor,
+  runEmbersynth,
+  runEnable,
+  runEnv,
+  runEval,
+  runExpose,
+  runFleet,
+  runGet,
+  runHeal,
+  runInfra,
+  runInit,
+  runKeepAlive,
+  runLMStudio,
+  runNode,
+  runPlan,
+  runProject,
+  runPull,
+  runQualification,
+  runRag,
+  runRecommendations,
+  runResidency,
+  runRunbookCmd,
+  runServer,
+  runSirius,
+  runSupervisor,
+  runTunnel,
+  runUninstall,
+  runUpdate,
+  runVersion,
+  runWorkload,
+  setGlobals,
+} = await import("./cli-modules.js");
+
+const [rawCommand, ...rawArgs] = process.argv.slice(2);
+switch (rawCommand ?? "") {
+  case "sandbox": {
+    let code: number;
+    try {
+      const { runSandbox } = await import("./commands/sandbox.js");
+      code = await runSandbox(rawArgs);
+    } catch {
+      process.stderr.write("llamactl sandbox: DEFER client_error\n");
+      code = 75;
+    }
+    process.exit(code);
+  }
+}
 
 const USAGE = `llamactl — local-first toolkit for running llama.cpp
 
@@ -51,6 +79,7 @@ Usage:
   llamactl env --eval                         Emit POSIX export lines for eval
   llamactl env --json                         Emit the resolved environment as JSON
   llamactl --version [--json]                 Print version (+ git sha/date for source installs)
+  llamactl sandbox --help                     Run remote checks and inspect sandbox leases
   llamactl catalog list [all|builtin|custom]  List curated + custom catalog rows
       [--json|--tsv]
   llamactl bench show <target>                Latest tuned bench record for target
@@ -395,6 +424,9 @@ async function main(argv: string[]): Promise<number> {
 let parsedArgv: string[];
 try {
   const { globals, rest } = extractGlobalFlags(process.argv.slice(2));
+  if (rest[0] === "sandbox") {
+    process.exit(64);
+  }
   setGlobals(globals);
   parsedArgv = rest;
 } catch (err) {

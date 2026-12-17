@@ -3,7 +3,10 @@ import { dirname } from "node:path";
 
 import type { FleetJournalEntry } from "./types.js";
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "./safe-fs.js";
+import { readJournalLines } from "./journal-reader.js";
+import { appendFileSync, existsSync, mkdirSync } from "./safe-fs.js";
+
+// The lease and recent-move readers stream the journal with the same per-line cap as executor and snapshot reads (#367).
 
 export function defaultFleetJournalPath(): string {
   const base = process.env["DEV_STORAGE"] ?? `${homedir()}/.llamactl`;
@@ -22,9 +25,8 @@ export function appendFleetJournal(entry: FleetJournalEntry, path: string): void
 
 export function readCurrentLeaseHolder(journalPath: string): string | null {
   if (!existsSync(journalPath)) return null;
-  const raw = readFileSync(journalPath, "utf8");
   let latest: { ts: string; holder: string } | null = null;
-  for (const line of raw.split("\n")) {
+  for (const line of readJournalLines(journalPath)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
@@ -81,10 +83,9 @@ export function readRecentMovesFromJournal(
   journalPath: string,
 ): { workload: string; movedAtMs: number }[] {
   if (!existsSync(journalPath)) return [];
-  const raw = readFileSync(journalPath, "utf8");
   const latestByWorkload = new Map<string, number>();
 
-  for (const line of raw.split("\n")) {
+  for (const line of readJournalLines(journalPath)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     const move = parseMoveLine(trimmed);

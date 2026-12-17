@@ -19,6 +19,7 @@ import {
   openNodeManagedAdmission,
 } from "../residency/target-admission-policy.js";
 import { existsSync } from "../safe-fs.js";
+import { sandboxPoolCarveOutGiB } from "../sandbox/pool-carve-out.js";
 import { liveLockHolder } from "../workload/lock.js";
 import { listModelHosts } from "../workload/modelhost-store.js";
 import { defaultWorkloadsDir } from "../workload/store.js";
@@ -34,6 +35,7 @@ export interface ManagedAgentDependencies {
   nowMs?: () => number;
   onCapacityAudit?: (entry: ManagedCapacityAudit) => void;
   ownerActivity?: StartAgentOptions["managedOwnerActivity"];
+  ownerProfileCutoff?: StartAgentOptions["managedOwnerProfileCutoff"];
   selectEngineTransport?: StartAgentOptions["selectManagedEngineTransport"];
   validateParkedCredit?: ValidateParkedCredit;
 }
@@ -177,6 +179,17 @@ async function stageNativeOmlxReattachments(
   };
 }
 
+function ownerOverrides(
+  deps: ManagedAgentDependencies,
+): Pick<StartAgentOptions, "managedOwnerActivity" | "managedOwnerProfileCutoff"> {
+  return {
+    ...(deps.ownerActivity === undefined ? {} : { managedOwnerActivity: deps.ownerActivity }),
+    ...(deps.ownerProfileCutoff === undefined
+      ? {}
+      : { managedOwnerProfileCutoff: deps.ownerProfileCutoff }),
+  };
+}
+
 export async function startManagedAgentServer(
   opts: StartAgentOptions,
   nodeName: string | undefined,
@@ -211,9 +224,11 @@ export async function startManagedAgentServer(
     };
     checkOtherWorkloads();
     const nativeOwner = stageNativeOmlxOwner(opts, deps, resolved);
+    const sandboxPoolGiB = sandboxPoolCarveOutGiB(opts.sandbox);
     const runtime = await openNodeManagedAdmission({
       nodeName,
       aliases: ["local"],
+      ...(sandboxPoolGiB === undefined ? {} : { sandboxPoolGiB }),
       readCapacity:
         deps.readCapacity ??
         ((includeSwapIo): ManagedCapacitySample => readLocalManagedCapacity({ includeSwapIo })),
@@ -271,7 +286,7 @@ export async function startManagedAgentServer(
       managedInferenceHolds: inferenceHolds,
       selectManagedEngineTransport: deps.selectEngineTransport ?? nativeOwner?.select,
       selectManagedEngineReadiness: nativeOwner?.readiness,
-      ...(deps.ownerActivity === undefined ? {} : { managedOwnerActivity: deps.ownerActivity }),
+      ...ownerOverrides(deps),
     });
     attach();
     const swapMonitor = setInterval(runtime.refreshQuietSwapProof, QUIET_SWAP_WINDOW_MS).unref();

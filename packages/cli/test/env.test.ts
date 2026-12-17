@@ -61,7 +61,10 @@ describe("llamactl env", () => {
     const r = runCli(["env", "--json"], temp.env);
     expect(r.code).toBe(0);
     const parsed = parseJsonRecord(r.stdout);
-    expect("machine" in parsed).toBe(false);
+    expect(parsed["LLAMA_CPP_MACHINE_PLATFORM"]).toMatch(/^(darwin|linux|windows|other)$/);
+    expect(Number(parsed["LLAMA_CPP_MACHINE_MEMORY_BYTES"])).toBeGreaterThan(0);
+    expect(parsed["LLAMA_CPP_MACHINE_MEMORY_TIER"]).toMatch(/^(16g|32g|48g|64g|96g|128g\+)$/);
+    expect(parsed["LLAMA_CPP_MACHINE_PROFILE_SOURCE"]).toBe("env");
     expect(r.stderr).toMatch(
       /^machine: platform=\S+ memory=\S+ tier=\S+ profile=macbook-pro-48g source=env$/m,
     );

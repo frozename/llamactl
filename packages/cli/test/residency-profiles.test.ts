@@ -549,7 +549,7 @@ describe("llamactl residency profiles", () => {
     expect(code).toBe(0);
     expect(stderr).toBe("");
     expect(stdout).toContain(
-      "  profiles --node <name> [--json]   Read-only listing of declared residency profiles",
+      "  profiles --node <name> [--json] [--managed]   Read-only listing of declared residency profiles",
     );
     expect(rec.calls).toEqual([]);
     expect(rec.nodes).toEqual([]);

@@ -28,6 +28,7 @@ import {
   classifyFetchError,
   createAgentOmlxNativeClient,
   nativeBindingCurrent,
+  readOmlxControlJson,
 } from "./engine-client.js";
 
 export type OmlxNativeCapability =
@@ -138,12 +139,11 @@ async function probeOnce(
     await drainBody(response);
     return { mode: "unknown", reason: "HttpError", httpStatus: response.status };
   }
-  let body: unknown;
-  try {
-    body = await response.json();
-  } catch {
+  const read = await readOmlxControlJson(response);
+  if (!read.ok) {
     return { mode: "unknown", reason: "MalformedResponse", httpStatus: null };
   }
+  const body = read.value;
   if (!isModelsStatusBody(body)) {
     return { mode: "unknown", reason: "MalformedResponse", httpStatus: null };
   }

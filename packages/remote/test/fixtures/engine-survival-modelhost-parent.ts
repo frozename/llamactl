@@ -22,6 +22,8 @@ interface ParentConfig {
   readonly runtimeDir: string;
   readonly env: NodeJS.ProcessEnv;
   readonly resultPath: string;
+  readonly ownerPid?: number;
+  readonly maxLifetimeMs?: number;
 }
 
 const raw = process.argv[2];
@@ -50,4 +52,21 @@ atomicWriteFileSync(config.resultPath, JSON.stringify(outcome));
 // Hold the loop so the parent lives until the test signals it. The engine is
 // already detached by startModelHost, so killing this process must not take
 // it down.
-setInterval(() => undefined, 1 << 30);
+// #335: exit once the owning test runner is gone or the lifetime bound
+// passes, so a killed runner cannot orphan this parent. The interval itself
+// is not unref'd: it is what parks the loop.
+const ownerPid = config.ownerPid;
+const parkDeadline = Date.now() + (config.maxLifetimeMs ?? 10 * 60_000);
+setInterval(() => {
+  let ownerAlive = true;
+  if (ownerPid !== undefined) {
+    try {
+      process.kill(ownerPid, 0);
+    } catch (error) {
+      ownerAlive = (error as NodeJS.ErrnoException).code === "EPERM";
+    }
+  }
+  if (!ownerAlive || Date.now() > parkDeadline) {
+    process.exit(0);
+  }
+}, 250);

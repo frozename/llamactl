@@ -40,6 +40,7 @@ import { LOCAL_NODE_NAME } from "@llamactl/core/config/schema";
 import { checkServingReadiness, formatHostForUrl } from "@llamactl/core/engines";
 import { resolveEnv } from "@llamactl/core/env";
 import {
+  type LocalEngineDemand,
   selectLocalEngineReadiness,
   withLocalEngineBody,
 } from "@llamactl/core/residency/engine-forwarder";
@@ -1235,6 +1236,23 @@ function admit(
   return run;
 }
 
+function workerSubmitCutoff(
+  state: HostState,
+  deployment: Deployment,
+  envelope: Envelope,
+  claims: Claims,
+  backend: WorkerRpcBackend,
+): Rejection | undefined {
+  const checkOwner = state.ownerAdmission?.checkWorkerSubmit;
+  if (checkOwner === undefined) return undefined;
+  const demand =
+    backend === localModelBackend
+      ? workerOwnerRequest(state.workerId, deployment, envelope, claims)
+      : undefined;
+  const refusal = checkOwner(demand);
+  return refusal === undefined ? undefined : immediateRejection(refusal);
+}
+
 function submit(
   state: HostState,
   claimsIn: Claims | undefined,
@@ -1271,6 +1289,14 @@ function submit(
       code: "target-unavailable",
       message: "the declared model has no exact local serving route",
     });
+  const cutoff = workerSubmitCutoff(
+    state,
+    owned.deployment,
+    input.envelope,
+    claims,
+    execution.backend,
+  );
+  if (cutoff !== undefined) return rejectedWith(cutoff);
   const residency = acquireResidency(state, owned.deployment);
   if ("rejection" in residency) return rejectedWith(residency.rejection);
   const run = admit(state, claims, input, owned.deployment, execution.backend, residency.lease);
@@ -1690,6 +1716,21 @@ async function* streamOwnerAdmission(
   yield* runAttempt(state, record, run, signal, { pending });
 }
 
+function workerOwnerRequest(
+  workerId: string,
+  deployment: Deployment,
+  envelope: Envelope,
+  owner: Pick<Claims, "serviceId" | "credentialScopeId">,
+): LocalEngineDemand {
+  const workload = routingCatalog.workloadOfDeployment(deployment.deploymentId, workerId);
+  return {
+    target: `${engineBaseUrl(deployment.endpoint)}/chat/completions`,
+    body: JSON.stringify(localBackendRequest(deployment, envelope)),
+    principal: { service: owner.serviceId, scope: owner.credentialScopeId },
+    ...(workload === null ? {} : { workload }),
+  };
+}
+
 function acquireOwnerPermit(
   state: HostState,
   record: AttemptRecord,
@@ -1697,14 +1738,10 @@ function acquireOwnerPermit(
 ): OwnerReservation | undefined {
   const admission = state.ownerAdmission;
   if (admission === undefined || run.backend !== localModelBackend) return undefined;
-  const workload = routingCatalog.workloadOfDeployment(run.deployment.deploymentId, state.workerId);
-  const permit = admission.acquire({
-    target: `${engineBaseUrl(run.deployment.endpoint)}/chat/completions`,
-    body: JSON.stringify(localBackendRequest(run.deployment, run.envelope)),
+  const permit = admission.acquireAcceptedWorkerStream({
+    ...workerOwnerRequest(state.workerId, run.deployment, run.envelope, record.owner),
     deadlineMs: run.envelope.deadline,
     clientSignal: run.controller.signal,
-    principal: { service: record.owner.serviceId, scope: record.owner.credentialScopeId },
-    ...(workload === null ? {} : { workload }),
     ...(run.lease === undefined ? {} : { engineSignal: run.lease.signal }),
   });
   if (permit === undefined || "refusal" in permit) return permit;

@@ -2,6 +2,7 @@
 import { join } from "node:path";
 
 import { launchGateRefusal } from "./matrix/launch-gate.js";
+import { llamaServerModelSourceEnvRefusal } from "./model-source-env.js";
 import { runThroughput } from "./runners/throughput.js";
 import { existsSync, mkdirSync } from "./safe-fs.js";
 import { killServer, spawnServer, waitForHealth } from "./server.js";
@@ -33,6 +34,12 @@ if (refusal !== null) {
   process.exit(4);
 }
 
+const sourceEnv = llamaServerModelSourceEnvRefusal(modelPath);
+if (sourceEnv !== null) {
+  process.stderr.write(`cli-stub: ${sourceEnv}\n`);
+  process.exit(4);
+}
+
 const ts = new Date().toISOString().replaceAll(/[:.]/g, "-");
 const outDir = join(DEV_STORAGE, "eval", ts);
 mkdirSync(outDir, { recursive: true });
@@ -42,6 +49,7 @@ const server = spawnServer(
   `${LLAMA_CPP_BIN}/llama-server`,
   {
     modelPath,
+    catalogName: modelRel,
     port: 18181,
     ub,
   },

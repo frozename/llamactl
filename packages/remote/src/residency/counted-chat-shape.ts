@@ -8,7 +8,6 @@ const MAX_SCHEMA_DEPTH = 8;
 const MAX_SCHEMA_NODES = 256;
 const MAX_ARGUMENT_DEPTH = 16;
 const MAX_ARGUMENT_NODES = 256;
-const MAX_REASONING_CHARS = 65_536;
 
 const TEXT_FIELDS = new Set([
   "model",
@@ -54,7 +53,7 @@ const messagesWithTools = z
         .strictObject({
           role: z.literal("assistant"),
           content: z.string().nullable().optional(),
-          reasoning_content: z.string().max(MAX_REASONING_CHARS).optional(),
+          reasoning_content: z.string().optional(),
           tool_calls: z.array(toolCall).min(1).max(MAX_CALLS).optional(),
         })
         .refine(

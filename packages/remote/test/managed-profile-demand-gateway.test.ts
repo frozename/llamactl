@@ -11,6 +11,7 @@ import {
   type ManagedProfileParkingEvent,
 } from "../src/proxy/managed-profile-demand-gateway.js";
 import { createManagedProfileParkingCapture } from "../src/proxy/managed-profile-parking-capture.js";
+import { type OwnerCutoffWork, OwnerProfileCutoff } from "../src/residency/owner-profile-cutoff.js";
 
 const alpha = { alias: "alpha-id", ownerNodeId: "mac", profile: "alpha", workload: "alpha-run" };
 const beta = { alias: "beta-id", ownerNodeId: "mac", profile: "beta", workload: "beta-host" };
@@ -296,6 +297,49 @@ describe("managed profile demand routing", () => {
     expect(f.calls.filter((name) => name === "switch:alpha")).toHaveLength(1);
   });
 
+  test("returns terminal overload without switching or parking an infeasible cutoff", async () => {
+    const cutoff = new OwnerProfileCutoff({
+      classify: (): OwnerCutoffWork => ({ ordering: { kind: "independent" } }),
+      verifyExclusiveIngress: (): boolean => true,
+      maxSwitchWaitMs: 1_000,
+    });
+    const calls: string[] = [];
+    const apply = cutoff.apply(
+      alpha.ownerNodeId,
+      () => {
+        calls.push("switch");
+        return Promise.resolve(result());
+      },
+      new AbortController().signal,
+    );
+    const f = fixture({
+      apply: (to) => {
+        calls.push("reserve");
+        const parkedAtMs = Date.now();
+        return apply({
+          requestId: "gateway-a:too-late",
+          independent: true,
+          from: beta.profile,
+          to,
+          expectedOperationId: "selected-beta",
+          parkedAtMs,
+          firstResponseDeadlineMs: parkedAtMs + 250,
+          switchMs: 100,
+          readinessMs: 100,
+          prefillMs: 100,
+        });
+      },
+    });
+    const response = await f.gateway({ busyRetryWaitMs: 2_000 })(request());
+    expect(response.status).toBe(429);
+    expect(await response.json()).toEqual({
+      error: { type: "overloaded_error", code: "managed_profile_busy" },
+    });
+    expect(response.headers.has("retry-after")).toBe(false);
+    expect(calls).toEqual(["reserve"]);
+    expect(f.calls).toEqual([]);
+  });
+
   test("returns retry when the native owner is busy without forwarding or reapplying", async () => {
     const f = fixture({
       apply: () => {
@@ -481,6 +525,47 @@ test("accepts Pi's initial tools and follow-up reasoning and tool-result turns u
     expect(await res.text()).toBe(body);
   }
   expect(f.calls).toEqual(["switch:alpha", "listed:alpha-id", "chat", "listed:alpha-id", "chat"]);
+});
+
+test("forwards a tool history whose middle turn replays an 84Ki reasoning block", async () => {
+  const body = JSON.stringify({
+    model: alpha.alias,
+    messages: [
+      { role: "user", content: "Call square with n=2 once." },
+      {
+        role: "assistant",
+        content: null,
+        reasoning_content: "r".repeat(84_781),
+        tool_calls: [
+          {
+            id: "call_long",
+            type: "function",
+            function: { name: "square", arguments: '{"n":2}' },
+          },
+        ],
+      },
+      { role: "tool", content: "4", tool_call_id: "call_long" },
+    ],
+    stream: true,
+    tools: [
+      {
+        type: "function",
+        function: {
+          name: "square",
+          parameters: {
+            type: "object",
+            properties: { n: { type: "integer" } },
+            required: ["n"],
+          },
+        },
+      },
+    ],
+  });
+  const f = fixture();
+  const response = await f.gateway()(postChat(body));
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe(body);
+  expect(f.calls).toEqual(["switch:alpha", "listed:alpha-id", "chat"]);
 });
 
 test("a long cold-start allowance applies to the exact alias only", async () => {
