@@ -112,6 +112,8 @@ test("counted-chat receipts require a dedicated scope and exact version, path an
     model: declared.id,
     messages: [{ role: "user", content: "one" }],
     max_tokens: 3,
+    reasoning_effort: "low",
+    chat_template_kwargs: { reasoning_effort: "low", enable_thinking: true },
   });
   const path = "/v1/chat/completions";
   const resolve = { ...resolveInput, version: 2, path, bodyDigest: peerColdBodyDigest(chat) };
@@ -173,6 +175,8 @@ test("text chat scope cannot authorize tools or consume a tool body through a te
     messages: [{ role: "user", content: "fixture tool" }],
     tools: [{ type: "function", function: { name: "fixture", parameters: { type: "object" } } }],
     max_tokens: 2,
+    reasoning_effort: "minimal",
+    chat_template_kwargs: { enable_thinking: false },
   });
   const path = "/v1/chat/completions";
   const textResolve = {
