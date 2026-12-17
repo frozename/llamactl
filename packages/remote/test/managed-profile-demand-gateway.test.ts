@@ -527,6 +527,47 @@ test("accepts Pi's initial tools and follow-up reasoning and tool-result turns u
   expect(f.calls).toEqual(["switch:alpha", "listed:alpha-id", "chat", "listed:alpha-id", "chat"]);
 });
 
+test("forwards a tool history whose middle turn replays an 84Ki reasoning block", async () => {
+  const body = JSON.stringify({
+    model: alpha.alias,
+    messages: [
+      { role: "user", content: "Call square with n=2 once." },
+      {
+        role: "assistant",
+        content: null,
+        reasoning_content: "r".repeat(84_781),
+        tool_calls: [
+          {
+            id: "call_long",
+            type: "function",
+            function: { name: "square", arguments: '{"n":2}' },
+          },
+        ],
+      },
+      { role: "tool", content: "4", tool_call_id: "call_long" },
+    ],
+    stream: true,
+    tools: [
+      {
+        type: "function",
+        function: {
+          name: "square",
+          parameters: {
+            type: "object",
+            properties: { n: { type: "integer" } },
+            required: ["n"],
+          },
+        },
+      },
+    ],
+  });
+  const f = fixture();
+  const response = await f.gateway()(postChat(body));
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe(body);
+  expect(f.calls).toEqual(["switch:alpha", "listed:alpha-id", "chat"]);
+});
+
 test("a long cold-start allowance applies to the exact alias only", async () => {
   const f = fixture();
   const gate = Promise.withResolvers<boolean>();
@@ -677,6 +718,111 @@ function postChat(body: string): Request {
     body,
   });
 }
+
+const reasoningEfforts = ["none", "off", "minimal", "low", "medium", "high", "xhigh"];
+
+function reasoningControls(effort: string): Record<string, unknown> {
+  return {
+    reasoning_effort: effort,
+    chat_template_kwargs: { reasoning_effort: effort, enable_thinking: effort !== "off" },
+  };
+}
+
+function reasoningChatBody(controls: Record<string, unknown>, tools = false): string {
+  const base = tools
+    ? { ...piAcpChat }
+    : { model: alpha.alias, messages: [{ role: "user", content: "hello" }] };
+  return JSON.stringify({ ...base, ...controls });
+}
+
+test.each(reasoningEfforts)(
+  "forwards reasoning controls on text chat byte-identically (%s)",
+  async (effort) => {
+    const f = fixture();
+    const body = reasoningChatBody(reasoningControls(effort));
+    const response = await f.gateway()(postChat(body));
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(body);
+  },
+);
+
+test.each(reasoningEfforts)(
+  "forwards reasoning controls on streamed function-tools chat byte-identically (%s)",
+  async (effort) => {
+    const f = fixture();
+    const body = reasoningChatBody(reasoningControls(effort), true);
+    const response = await f.gateway()(postChat(body));
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(body);
+  },
+);
+
+test("forwards either reasoning control alone byte-identically", async () => {
+  const controls: Record<string, unknown>[] = [
+    { reasoning_effort: "low" },
+    { chat_template_kwargs: {} },
+    { chat_template_kwargs: { reasoning_effort: "minimal" } },
+    { chat_template_kwargs: { enable_thinking: false } },
+  ];
+  for (const control of controls) {
+    for (const tools of [false, true]) {
+      const f = fixture();
+      const body = reasoningChatBody(control, tools);
+      const response = await f.gateway()(postChat(body));
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe(body);
+    }
+  }
+});
+
+const invalidReasoningControls: { name: string; controls: Record<string, unknown> }[] = [
+  { name: "an invalid effort", controls: { reasoning_effort: "ultra" } },
+  { name: "a null effort", controls: { reasoning_effort: null } },
+  {
+    name: "an invalid nested effort",
+    controls: { chat_template_kwargs: { reasoning_effort: "ultra" } },
+  },
+  {
+    name: "a null nested effort",
+    controls: { chat_template_kwargs: { reasoning_effort: null } },
+  },
+  { name: "non-object kwargs", controls: { chat_template_kwargs: "low" } },
+  { name: "an unknown kwargs key", controls: { chat_template_kwargs: { foo: 1 } } },
+  {
+    name: "non-boolean thinking",
+    controls: { chat_template_kwargs: { enable_thinking: "false" } },
+  },
+  { name: "null thinking", controls: { chat_template_kwargs: { enable_thinking: null } } },
+];
+
+test.each(invalidReasoningControls)(
+  "rejects $name in text and function-tools chats before activation",
+  async ({ controls }) => {
+    for (const tools of [false, true]) {
+      const f = fixture();
+      const response = await f.gateway()(postChat(reasoningChatBody(controls, tools)));
+      expect(response.status).toBe(400);
+      expect(await code(response)).toBe("unsupported_managed_chat");
+      expect(f.calls).toEqual([]);
+    }
+  },
+);
+
+test("rejects an unknown top-level text chat key before activation", async () => {
+  const f = fixture();
+  const response = await f.gateway()(
+    postChat(
+      JSON.stringify({
+        model: alpha.alias,
+        messages: [{ role: "user", content: "hello" }],
+        logprobs: true,
+      }),
+    ),
+  );
+  expect(response.status).toBe(400);
+  expect(await code(response)).toBe("unsupported_managed_chat");
+  expect(f.calls).toEqual([]);
+});
 
 test("accepts the Pi ACP first turn and forwards ordered text parts unchanged", async () => {
   const f = fixture();

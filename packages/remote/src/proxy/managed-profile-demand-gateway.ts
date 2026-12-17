@@ -2,7 +2,7 @@ import { z } from "zod";
 
 import type { ResidencyApplyProfileResult } from "../residency/apply-profile.js";
 
-import { countedChatKind } from "../residency/counted-chat-shape.js";
+import { countedChatKind, reasoningChatControlsSchema } from "../residency/counted-chat-shape.js";
 import {
   createFleetSequenceShadow,
   type FleetSequenceShadowOptions,
@@ -87,8 +87,8 @@ const chatMessage = z.strictObject({
   name: z.string().min(1).max(256).optional(),
 });
 const count = z.number().int().positive().optional();
-const textChat = z
-  .strictObject({
+const textChat = reasoningChatControlsSchema
+  .extend({
     model: z.string(),
     messages: z.array(chatMessage).min(1),
     n: z.literal(1).optional(),
@@ -103,6 +103,7 @@ const textChat = z
     frequency_penalty: z.number().min(-2).max(2).optional(),
     presence_penalty: z.number().min(-2).max(2).optional(),
   })
+  .strict()
   .refine((body) => body.stream_options === undefined || body.stream === true);
 
 const textParts = z

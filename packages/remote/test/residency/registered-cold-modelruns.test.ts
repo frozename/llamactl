@@ -542,14 +542,19 @@ async function assertPeerToolTurns(
       messages: [user, { ...call, reasoning_content: { data: "encoded" } }, result],
       max_tokens: 3,
     },
-    {
-      ...next,
-      messages: [user, { ...call, reasoning_content: "x".repeat(65_537) }, result],
-      max_tokens: 3,
-    },
   ]) {
     expect((await send(malformed)).status).toBe(400);
   }
+  // Replayed reasoning has no per-message cap; only the byte limits bound it.
+  expect(
+    (
+      await send({
+        ...next,
+        messages: [user, { ...call, reasoning_content: "x".repeat(65_537) }, result],
+        max_tokens: 3,
+      })
+    ).status,
+  ).toBe(413);
   return [first, next].flatMap((body) =>
     ["/v1/chat/completions/input_tokens", "/v1/chat/completions"].map((path) => ({
       path,

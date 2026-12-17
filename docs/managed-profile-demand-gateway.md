@@ -56,6 +56,8 @@ advertise a cold model as ready. Provision mapped aliases explicitly in clients
 such as Pi. Use the private gateway's `/v1` base URL and the same exact model ID
 that the owner will serve after activation. Pi's `openai-completions` first-tool
 and follow-up tool-result shapes are supported, including `reasoning_content`.
+The gateway never truncates or caps replayed `reasoning_content` per message;
+coding agents can replay thinking far past 64Ki characters in one turn.
 Pi ACP may use up to 256 text parts per message. The gateway forwards the
 original JSON with its text parts and rejects image, audio, and other part types.
 Do not use discovery to build the Pi list of cold aliases.
@@ -104,7 +106,10 @@ Do not use discovery to build the Pi list of cold aliases.
 
 Defaults are 1 MiB of JSON, 5 seconds to read the body, 8 waiters per owner
 including the initiating request, and up to 90 seconds to wait for activation
-and readiness. Set `activationWaitMs` on an individual alias binding when its
+and readiness. The `maxBodyBytes` body cap is the resource bound on session
+length: it defaults to 1 MiB and accepts explicit values up to a hard 10 MiB.
+Long agentic sessions that replay heavy reasoning may need a deployment to
+raise it; requests over the cap are refused with HTTP 413. Set `activationWaitMs` on an individual alias binding when its
 qualified cold load takes longer. An explicit binding is limited to 600,000 ms
 and does not extend other aliases' wait budgets. The activation wait does not
 include the response stream.
