@@ -315,7 +315,13 @@ export async function managedProfileGatewayConfigFromEnv(
   }
   const bindingsPath = env["FLEET_PROFILE_BINDINGS"];
   if (!bindingsPath) throw new Error("MissingFleetProfileBindings");
-  const bindings = bindingSchema.parse(JSON.parse(await readFile(bindingsPath)));
+  const bindings: ManagedProfileDemandBinding[] = bindingSchema
+    .parse(JSON.parse(await readFile(bindingsPath)))
+    .map(({ activationMode, activationWaitMs, ...binding }) => ({
+      ...binding,
+      ...(activationMode === undefined ? {} : { activationMode }),
+      ...(activationWaitMs === undefined ? {} : { activationWaitMs }),
+    }));
   const configPath = env["FLEET_PROFILE_CONFIG"];
   if (!configPath) throw new Error("MissingFleetProfileConfig");
   const seatsPath = nonEmptyEnv(env["FLEET_PROFILE_SEATS"]);
@@ -355,7 +361,7 @@ export function createManagedProfileGatewayServer(
   let seats: FleetProfileSeats = {};
   const handoffsClear = createHandoffsClear({
     getSeats: (): FleetProfileSeats => seats,
-    stateDir: cfg.penumbraStatePath,
+    ...(cfg.penumbraStatePath === undefined ? {} : { stateDir: cfg.penumbraStatePath }),
     fetchImpl,
     readFile,
     readPeerTextImpl,
