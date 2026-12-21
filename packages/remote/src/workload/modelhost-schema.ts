@@ -4,7 +4,7 @@ import type {
   ModelHostSpecForEngine,
 } from "@llamactl/core/engines/types";
 
-import { SPLASH_MODEL_ID, SPLASH_QWEN_ID } from "@llamactl/core/engines";
+import { isSplashQwen, SPLASH_MODEL_ID } from "@llamactl/core/engines";
 import { omitUndefined } from "@llamactl/core/object";
 import { isIP } from "node:net";
 import { basename, isAbsolute, normalize } from "node:path";
@@ -601,14 +601,15 @@ function splashIssues(
   if (spec.engine === "splash") {
     const model = spec.hostedModels[0];
     const invalid = {
-      apiKeyRef: (model?.rel === SPLASH_QWEN_ID) !== (spec.apiKeyRef !== undefined),
+      apiKeyRef: isSplashQwen(model?.rel) !== (spec.apiKeyRef !== undefined),
       splash: spec.splash === undefined,
       endpoint: spec.endpoint.host !== "127.0.0.1" || spec.allowExternalBind === true,
       extraArgs: spec.extraArgs.length > 0,
       env: spec.env !== undefined && Object.keys(spec.env).length > 0,
       readiness: spec.readiness !== undefined,
       hostedModels:
-        (model?.rel !== SPLASH_MODEL_ID && model?.rel !== SPLASH_QWEN_ID) ||
+        model === undefined ||
+        (model.rel !== SPLASH_MODEL_ID && !isSplashQwen(model.rel)) ||
         model.lora_path !== undefined ||
         model.dflash !== undefined,
     };

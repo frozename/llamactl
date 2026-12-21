@@ -41,3 +41,22 @@ language-only mode with one slot and an 8,192-token context. Both profiles
 require loopback and reject arbitrary extra arguments, environment
 overrides and custom readiness checks. Stop the managed host before
 replacing an executable or checkpoint in place.
+
+### Mixed precision for Qwen4
+
+To serve the oQ4e checkpoint, set hostedModels[0].rel to
+`local/Qwen4-35B-A3B-oQ4e-mtp` and modelDir to a separate local directory
+with the corresponding weights. Keep the same offline DFlash2 draft.
+The MTP suffix describes the checkpoint. Splash uses DFlash2 for decoding.
+
+The tested weight source is
+[mlx-community oQ4e](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/1818a053e7a73515b84be7661dd628c4db7e375f).
+Stage its original safetensors shards, index, config, generation config and
+preprocessor JSON files together with the compatible Qwen4 tokenizer.json,
+tokenizer_config.json, merges.txt, vocab.json and chat_template.jinja from
+[the 4-bit MLX conversion](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/tree/8f55c0174eea7d6ee46ccaefdc1b59b219800209).
+Check hashes and compare rendered prompt tokens before switching.
+The adapter checks representative 8-bit recurrent and attention projections
+to catch a uniform 4-bit checkpoint under the mixed model ID.
+Readiness requires the exact configured ID. Switching models requires
+stopping the old host and updating the gateway target as well.

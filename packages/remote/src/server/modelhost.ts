@@ -14,7 +14,7 @@ import {
   type EngineName,
   ENGINES,
   formatHostForUrl,
-  SPLASH_QWEN_ID,
+  isSplashQwen,
   SPLASH_READINESS,
 } from "@llamactl/core/engines";
 import {
@@ -495,7 +495,12 @@ async function splashListenerMatches(
 
 type HostProbe = ReturnType<NonNullable<StartModelHostOptions["probeReady"]>>;
 
-async function verifyQwenListing(url: string, apiKey: string, signal: AbortSignal): HostProbe {
+async function verifyQwenListing(
+  expectedId: string,
+  url: string,
+  apiKey: string,
+  signal: AbortSignal,
+): HostProbe {
   const response = await fetch(url + "/v1/models", {
     redirect: "error",
     signal,
@@ -504,8 +509,8 @@ async function verifyQwenListing(url: string, apiKey: string, signal: AbortSigna
   const data = response.ok
     ? ((await response.json()) as { data?: { id: string; max_model_len: number }[] }).data
     : undefined;
-  return data?.length === 1 && data[0]?.id === SPLASH_QWEN_ID && data[0].max_model_len === 524288
-    ? { ready: true, modelIds: [SPLASH_QWEN_ID] }
+  return data?.length === 1 && data[0]?.id === expectedId && data[0].max_model_len === 524288
+    ? { ready: true, modelIds: [expectedId] }
     : { ready: false, modelIds: [] };
 }
 
@@ -533,7 +538,9 @@ async function probeQwenSplash(
   while (!signal.aborted) {
     if (await qwenReady(url, signal)) {
       if (!(await splashListenerMatches(opts, manifest, pid))) return failed;
-      return await verifyQwenListing(url, key.apiKey, signal).catch(() => failed);
+      const expectedId = manifest.spec.hostedModels[0]?.rel;
+      if (!expectedId) return failed;
+      return await verifyQwenListing(expectedId, url, key.apiKey, signal).catch(() => failed);
     }
     await Bun.sleep(150);
   }
@@ -545,15 +552,16 @@ function adoptionProbe(
   manifest: ModelHostManifest,
   engine: (typeof ENGINES)[keyof typeof ENGINES],
   pid: number,
+  timeoutMs: number,
 ): HostProbe {
-  if (manifest.spec.engine === "splash" && manifest.spec.hostedModels[0]?.rel === SPLASH_QWEN_ID) {
-    return probeQwenSplash(opts, manifest, pid, ADOPT_PROBE_TIMEOUT_MS);
+  if (manifest.spec.engine === "splash" && isSplashQwen(manifest.spec.hostedModels[0]?.rel)) {
+    return probeQwenSplash(opts, manifest, pid, timeoutMs);
   }
   const endpoint = manifest.spec.endpoint;
   const readiness = modelHostReadiness(manifest);
   return opts.probeReady
-    ? opts.probeReady(endpoint, ADOPT_PROBE_TIMEOUT_MS, readiness)
-    : engine.probeReady(endpoint, ADOPT_PROBE_TIMEOUT_MS, readiness);
+    ? opts.probeReady(endpoint, timeoutMs, readiness)
+    : engine.probeReady(endpoint, timeoutMs, readiness);
 }
 
 function buildModelHostSpec(manifest: ModelHostManifest): ModelHostSpecForEngine {
@@ -918,7 +926,13 @@ async function adoptOrDeferStartingHost(
   const currentHash = computeModelHostSpecHash(specForHash(manifest.spec));
   if (starting.specHash === undefined || starting.specHash !== currentHash) return null;
   const declaredReadiness = modelHostReadiness(manifest);
-  const readiness = await adoptionProbe(opts, manifest, engine, starting.pid).catch(() => ({
+  const readiness = await adoptionProbe(
+    opts,
+    manifest,
+    engine,
+    starting.pid,
+    ADOPT_PROBE_TIMEOUT_MS,
+  ).catch(() => ({
     ready: false,
     modelIds: [] as string[],
   }));
@@ -1097,7 +1111,13 @@ async function adoptUnchangedHost(
   const currentHash = computeModelHostSpecHash(specForHash(manifest.spec));
   if (priorState.specHash === undefined || priorState.specHash !== currentHash) return null;
   const declaredReadiness = modelHostReadiness(manifest);
-  const readiness = await adoptionProbe(opts, manifest, engine, priorState.pid).catch(() => ({
+  const readiness = await adoptionProbe(
+    opts,
+    manifest,
+    engine,
+    priorState.pid,
+    ADOPT_PROBE_TIMEOUT_MS,
+  ).catch(() => ({
     ready: false,
     modelIds: [] as string[],
   }));
@@ -1823,7 +1843,7 @@ async function awaitModelHostReadiness(
     scoped !== null || (opts.commitReadiness !== undefined && opts.spawn === undefined);
   const exitWatch = watchExit ? watchChildExit(child) : null;
   const readinessWork =
-    manifest.spec.engine === "splash" && manifest.spec.hostedModels[0]?.rel === SPLASH_QWEN_ID
+    manifest.spec.engine === "splash" && isSplashQwen(manifest.spec.hostedModels[0]?.rel)
       ? probeQwenSplash(
           opts,
           manifest,

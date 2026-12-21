@@ -29,7 +29,7 @@ export {
   parseOmlxActivity,
   parseOmlxModelsStatus,
 } from "./omlx.js";
-export { SPLASH_MODEL_ID, SPLASH_QWEN_ID, SPLASH_READINESS } from "./splash.js";
+export { isSplashQwen, SPLASH_MODEL_ID, SPLASH_QWEN_ID, SPLASH_READINESS } from "./splash.js";
 export type {
   EngineAdapter,
   EngineBootEnv,

@@ -20,6 +20,12 @@ import {
 import { gracefulShutdown, pollUntilModelIds } from "./lifecycle.js";
 
 export const SPLASH_QWEN_ID = "mlx-community/Qwen4-35B-A3B-4bit";
+const MIXED_QWEN_ID = "local/Qwen4-35B-A3B-oQ4e-mtp";
+
+export function isSplashQwen(id: string | undefined): boolean {
+  return id === SPLASH_QWEN_ID || id === MIXED_QWEN_ID;
+}
+
 export const SPLASH_MODEL_ID = "thinkingmachines/Inkling-2-Mini";
 
 export const SPLASH_READINESS = {
@@ -77,12 +83,45 @@ function artifactPath(directory: string, label: string): string {
   }
 }
 
+function validateBase(model: string, modelId: string | undefined): void {
+  const baseConfig = JSON.parse(readFileSync(join(model, "config.json"), "utf8")) as {
+    model_type?: string;
+    quantization?: {
+      bits?: number;
+      group_size?: number;
+      "language_model.model.layers.0.linear_attn.in_proj_qkv"?: { bits?: number };
+      "language_model.model.layers.3.self_attn.q_proj"?: { bits?: number };
+    };
+    quantization_config?: { quant_algo?: string };
+  } | null;
+  if (isSplashQwen(modelId)) {
+    if (
+      baseConfig?.model_type !== "qwen4_moe" ||
+      baseConfig.quantization?.bits !== 4 ||
+      baseConfig.quantization.group_size !== 64
+    )
+      throw new Error("Expected Qwen4 MLX 4-bit checkpoint");
+    if (
+      modelId === MIXED_QWEN_ID &&
+      (baseConfig.quantization["language_model.model.layers.0.linear_attn.in_proj_qkv"]?.bits !==
+        8 ||
+        baseConfig.quantization["language_model.model.layers.3.self_attn.q_proj"]?.bits !== 8)
+    )
+      throw new Error("Expected mixed Qwen4 attention projections");
+  } else if (
+    baseConfig?.model_type !== "inkling2_loop" ||
+    baseConfig.quantization_config?.quant_algo !== "NVFP4"
+  ) {
+    throw new Error("Splash requires the Inkling-2-Mini NVFP4 base checkpoint");
+  }
+}
+
 function splashArtifacts(spec: ModelHostSpecForEngine): {
   release: string;
   model: string;
   draft: string;
 } {
-  const qwen = spec.hostedModels[0]?.rel === SPLASH_QWEN_ID;
+  const qwen = isSplashQwen(spec.hostedModels[0]?.rel);
   const version = qwen ? "1.9.0" : "1.7.2";
   let release: string;
   try {
@@ -97,24 +136,7 @@ function splashArtifacts(spec: ModelHostSpecForEngine): {
   const model = artifactPath(spec.splash.modelDir, "base model");
   const draft = artifactPath(spec.splash.draftModelDir, "draft model");
   if (model === draft) throw new Error("Splash requires distinct base and draft models");
-  const baseConfig = JSON.parse(readFileSync(join(model, "config.json"), "utf8")) as {
-    model_type?: string;
-    quantization?: { bits?: number; group_size?: number };
-    quantization_config?: { quant_algo?: string };
-  } | null;
-  if (qwen) {
-    if (
-      baseConfig?.model_type !== "qwen4_moe" ||
-      baseConfig.quantization?.bits !== 4 ||
-      baseConfig.quantization.group_size !== 64
-    )
-      throw new Error("Expected Qwen4 MLX 4-bit checkpoint");
-  } else if (
-    baseConfig?.model_type !== "inkling2_loop" ||
-    baseConfig.quantization_config?.quant_algo !== "NVFP4"
-  ) {
-    throw new Error("Splash requires the Inkling-2-Mini NVFP4 base checkpoint");
-  }
+  validateBase(model, spec.hostedModels[0]?.rel);
   const draftConfig = JSON.parse(readFileSync(join(draft, "config.json"), "utf8")) as {
     architectures?: unknown;
     hidden_size?: number;
@@ -149,7 +171,8 @@ export const splashEngine: EngineAdapter = {
       spec.endpoint.host !== "127.0.0.1" ||
       spec.extraArgs.length !== 0 ||
       spec.hostedModels.length !== 1 ||
-      (model?.rel !== SPLASH_MODEL_ID && model?.rel !== SPLASH_QWEN_ID) ||
+      model === undefined ||
+      (model.rel !== SPLASH_MODEL_ID && !isSplashQwen(model.rel)) ||
       model.lora_path !== undefined ||
       model.dflash !== undefined ||
       model.omlx !== undefined ||
@@ -178,7 +201,7 @@ export const splashEngine: EngineAdapter = {
     const modelId = spec.hostedModels[0]?.rel;
     if (modelId === undefined) throw new Error("Splash requires one hosted model");
     const state = splashStateDir(env);
-    if (modelId === SPLASH_QWEN_ID)
+    if (isSplashQwen(modelId))
       return {
         binary: join(release, "python", "bin", "python3"),
         args: [

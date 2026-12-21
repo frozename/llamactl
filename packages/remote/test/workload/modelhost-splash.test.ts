@@ -93,6 +93,7 @@ test("Splash declares only the model ID the engine actually accepts", () => {
   expect(entries.map((entry) => entry.id)).toEqual([model]);
 });
 
+const mixed = "local/Qwen4-35B-A3B-oQ4e-mtp";
 const qwen = "mlx-community/Qwen4-35B-A3B-4bit";
 
 function fixture(
@@ -108,7 +109,7 @@ function fixture(
   }
   writeFileSync(
     join(installation, "release.json"),
-    JSON.stringify({ version: modelId === qwen ? "1.9.0" : "1.7.2" }),
+    JSON.stringify({ version: modelId === qwen || modelId === mixed ? "1.9.0" : "1.7.2" }),
   );
   writeFileSync(join(installation, "install", "launcher.py"), "");
   writeFileSync(join(installation, "engine", "splash"), "", { mode: 0o755 });
@@ -118,8 +119,20 @@ function fixture(
       join(root, dir, "config.json"),
       JSON.stringify(
         dir === "base"
-          ? modelId === qwen
-            ? { model_type: "qwen4_moe", quantization: { bits: 4, group_size: 64 } }
+          ? modelId === qwen || modelId === mixed
+            ? {
+                model_type: "qwen4_moe",
+                quantization: {
+                  bits: 4,
+                  group_size: 64,
+                  ...(modelId === mixed
+                    ? {
+                        "language_model.model.layers.0.linear_attn.in_proj_qkv": { bits: 8 },
+                        "language_model.model.layers.3.self_attn.q_proj": { bits: 8 },
+                      }
+                    : {}),
+                },
+              }
             : { model_type: "inkling2_loop", quantization_config: { quant_algo: "NVFP4" } }
           : { hidden_size: 2048, vocab_size: 248320, architectures: ["DFlash2DraftModel"] },
       ),
@@ -131,7 +144,7 @@ function fixture(
     `#!${process.execPath}
 const args = process.argv;
 const value = (flag) => args[args.indexOf(flag) + 1];
-const valid = ${String(modelId === qwen)} ? value("--max-context")==="524288" && args.includes("--persistent-cache") && process.env.SPLASH_API_KEY==="fixture-test" && !process.env.LLAMA_API_KEY : value("--model") === ${JSON.stringify(model)}
+const valid = ${String(modelId === qwen || modelId === mixed)} ? value("--model") === ${JSON.stringify(modelId)} && !args.includes("--sampling-default") && value("--max-context")==="524288" && args.includes("--persistent-cache") && process.env.SPLASH_API_KEY==="fixture-test" && !process.env.LLAMA_API_KEY : value("--model") === ${JSON.stringify(model)}
   && value("--model-dir") === ${JSON.stringify(realpathSync(join(root, "base")))}
   && value("--draft-model") === ${JSON.stringify(realpathSync(join(root, "draft")))}
   && value("--max-context") === "8192"
@@ -147,7 +160,7 @@ else Bun.serve({
   fetch(request) {
     if (!valid) return new Response(null, { status: 500 });
     if (new URL(request.url).pathname === "/ready") return Response.json({status: ${JSON.stringify(readyStatus)}});
-    if (${String(modelId === qwen)} && request.headers.get("authorization") !== "Bearer fixture-test") return new Response(null,{status:401});
+    if (${String(modelId === qwen || modelId === mixed)} && request.headers.get("authorization") !== "Bearer fixture-test") return new Response(null,{status:401});
     return Response.json({data: [{max_model_len:524288,id: ${JSON.stringify(modelId)}}]});
   }
 });
@@ -169,8 +182,8 @@ async function withSplash(
   const opts = { key, runtimeDir, workloadsDir: join(root, "workloads") };
   try {
     const input = manifest(binary, root, port);
-    if (modelId === qwen) {
-      input.spec.hostedModels = [{ rel: qwen }];
+    if (modelId === qwen || modelId === mixed) {
+      input.spec.hostedModels = [{ rel: modelId }];
       expect(ModelHostManifestSchema.safeParse(input).success).toBe(false);
       input.spec.apiKeyRef = "env:SPLASH_FIXTURE_SECRET";
     }
@@ -304,5 +317,35 @@ splashTest("Qwen4 validates authenticated context metadata and reuses the listen
     const first = await startModelHost(start);
     expect(first.ok).toBe(true);
     expect((await startModelHost(start)).pid).toBe(first.pid);
+  });
+});
+
+splashTest("mixed Qwen4 requires authentication and advertises its own identity", async () => {
+  await withSplash("ready", mixed, async (opts) => {
+    const start = {
+      ...opts,
+      env: { ...process.env, SPLASH_FIXTURE_SECRET: "fixture-test" },
+      timeoutSeconds: 4,
+    };
+    const first = await startModelHost(start);
+    expect(first.ok).toBe(true);
+    expect((await startModelHost(start)).pid).toBe(first.pid);
+  });
+});
+
+splashTest("mixed Qwen4 refuses the uniform checkpoint", async () => {
+  await withSplash("ready", mixed, async (opts) => {
+    const base = opts.manifest.spec.splash?.modelDir;
+    if (!base) throw new Error("Missing fixture directory");
+    writeFileSync(
+      join(base, "config.json"),
+      JSON.stringify({ model_type: "qwen4_moe", quantization: { bits: 4, group_size: 64 } }),
+    );
+    const result = await startModelHost({
+      ...opts,
+      env: { ...process.env, SPLASH_FIXTURE_SECRET: "fixture-test" },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("mixed Qwen4");
   });
 });

@@ -178,10 +178,18 @@ describe("#522 adopting an unchanged engine", () => {
       "ADOPT_PROBE_TIMEOUT_MS",
       "if (!readiness.ready) return null;",
       "foldDeclaredAliases(manifest.spec.extraArgs, readiness, firstHostedModel.rel);",
-      "const aliases = new Set([firstHostedModel.rel, basename(firstHostedModel.rel)]);",
+      "if (!servesHostedModel(manifest, readiness.modelIds)) return null;",
+      "if (!(await splashListenerMatches(opts, manifest, priorState.pid))) return null;",
       "if (!isProcessAlive(priorState.pid)) return null;",
       "if (JSON.stringify(refreshed) !== JSON.stringify(priorState)) {",
       "writeModelHostStateSidecar(refreshed, opts.key, resolved)",
+    ]);
+    expectPins(enclosingBody(mhSrc, "function servesHostedModel("), "servesHostedModel", [
+      'if (manifest.spec.engine === "splash") return modelIds.includes(firstHostedModel.rel);',
+      "const aliases = new Set([",
+      "firstHostedModel.rel,",
+      "basename(firstHostedModel.rel),",
+      "aliases.has(id) || aliases.has(basename(id))",
     ]);
     expect(adopt).not.toContain("modelhostPidFile");
     const reap = enclosingBody(mhSrc, "async function reapOrAdoptPriorHost(");
