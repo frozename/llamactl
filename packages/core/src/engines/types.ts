@@ -2,7 +2,7 @@ import type { SignalIdentity } from "../pidIdentity.js";
 import type { ResolvedEnv } from "../types.js";
 import type { OmlxManagedModelSettings } from "./omlx-model-settings.js";
 
-export type EngineName = "llamacpp" | "omlx" | "strata" | "kapitsa" | "libosmos";
+export type EngineName = "llamacpp" | "omlx" | "strata" | "kapitsa" | "libosmos" | "splash";
 
 export interface EngineBootEnv {
   LLAMACTL_MODELS_DIR?: string;
@@ -53,6 +53,11 @@ export interface ModelHostReadiness {
   expectJson?: Record<string, string | number | boolean>;
 }
 
+export interface SplashLaunchPaths {
+  modelDir: string;
+  draftModelDir: string;
+}
+
 export interface ModelHostSpecForEngine {
   engine: EngineName;
   binary: string;
@@ -63,6 +68,7 @@ export interface ModelHostSpecForEngine {
   timeoutSeconds: number;
   readiness?: ModelHostReadiness;
   omlxCacheEpoch?: number;
+  splash?: SplashLaunchPaths;
 }
 
 export interface EngineAdapter {

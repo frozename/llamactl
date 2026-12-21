@@ -15,12 +15,12 @@
  * stat-ing it — no credentials, no kubeconfig.
  */
 import { routingCatalog } from "@llamactl/core";
-import { basename, isAbsolute, join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
-import type { ModelHostManifest } from "../workload/modelhost-schema.js";
 import type { ModelRun } from "../workload/schema.js";
 
 import { readdirSync, statSync } from "../safe-fs.js";
+import { modelHostAliases, type ModelHostManifest } from "../workload/modelhost-schema.js";
 import { listModelHosts } from "../workload/modelhost-store.js";
 import { defaultWorkloadsDir, listWorkloads } from "../workload/store.js";
 
@@ -57,16 +57,6 @@ function aliasIdsFromExtraArgs(extraArgs: readonly string[]): string[] {
   return out;
 }
 
-// Mirrors resolveModelAliases in server/modelhost.ts — the deduped
-// [rel, basename(rel)] of hostedModels[0]. Copied rather than imported:
-// server/modelhost.ts is the launch path, this module stays
-// manifest-pure.
-function hostClaimIds(host: ModelHostManifest): string[] {
-  const first = host.spec.hostedModels[0];
-  if (first === undefined) return [];
-  return [...new Set([first.rel, basename(first.rel)])];
-}
-
 // First route model per workload: the model a live route reports as the
 // served artifact (the first route per workload, matching listLocalRoutes
 // ordering). Returns undefined when there are no routes for that workload.
@@ -89,7 +79,7 @@ function hostClaims(
   if (host.spec.node !== nodeName) return [];
   const manifestModel = host.spec.hostedModels[0]?.rel;
   const artifact = firstRouteModelFor(host.metadata.name, liveRoutes);
-  return hostClaimIds(host)
+  return modelHostAliases(host.spec)
     .filter((id) => !isAbsolute(id))
     .map((id) => ({
       id,

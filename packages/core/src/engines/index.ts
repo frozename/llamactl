@@ -4,6 +4,7 @@ import { kapitsaEngine } from "./kapitsa.js";
 import { libosmosEngine } from "./libosmos.js";
 import { llamacppEngine } from "./llamacpp.js";
 import { omlxEngine } from "./omlx.js";
+import { splashEngine } from "./splash.js";
 import { strataEngine } from "./strata.js";
 
 export const ENGINES: Record<EngineName, EngineAdapter> = {
@@ -11,6 +12,7 @@ export const ENGINES: Record<EngineName, EngineAdapter> = {
   libosmos: libosmosEngine,
   llamacpp: llamacppEngine,
   omlx: omlxEngine,
+  splash: splashEngine,
   strata: strataEngine,
 };
 
@@ -27,6 +29,7 @@ export {
   parseOmlxActivity,
   parseOmlxModelsStatus,
 } from "./omlx.js";
+export { SPLASH_MODEL_ID, SPLASH_QWEN_ID, SPLASH_READINESS } from "./splash.js";
 export type {
   EngineAdapter,
   EngineBootEnv,

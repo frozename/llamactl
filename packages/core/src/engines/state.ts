@@ -3,7 +3,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 
 import type { ResolvedEnv } from "../types.js";
 import type { EngineName } from "./index.js";
-import type { ModelHostReadiness } from "./types.js";
+import type { ModelHostReadiness, SplashLaunchPaths } from "./types.js";
 
 import { resolveEnv } from "../env.js";
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "../safe-fs.js";
@@ -47,6 +47,7 @@ export interface ModelHostState {
    * diagnostics. Absent = unscoped launch.
    */
   scopeUnit?: string;
+  splashBirthId?: string;
 }
 
 /**
@@ -71,9 +72,11 @@ export function computeModelHostSpecHash(spec: {
   omlxNativeResidency?: "v0.8.4" | undefined;
   omlxReclaimCheckpointCache?: boolean | undefined;
   omlxReclaimPrefixCacheOnStop?: boolean | undefined;
+  splash?: SplashLaunchPaths | undefined;
 }): string {
   return JSON.stringify({
     engine: spec.engine,
+    ...(spec.splash !== undefined ? { splash: spec.splash } : {}),
     binary: spec.binary,
     endpoint: spec.endpoint,
     hostedModels: spec.hostedModels,
@@ -120,6 +123,7 @@ export interface ModelHostStartingState {
   // ModelHostState.scopeUnit. Written at spawn so a restarted agent can reap
   // the scope's processes before the ready sidecar exists.
   scopeUnit?: string;
+  splashBirthId?: string;
 }
 
 export function modelhostStartingFile(
@@ -165,8 +169,18 @@ function isModelHostEngine(engine: unknown): engine is EngineName {
     engine === "omlx" ||
     engine === "strata" ||
     engine === "kapitsa" ||
-    engine === "libosmos"
+    engine === "libosmos" ||
+    engine === "splash"
   );
+}
+
+function splashBirthField(parsed: { engine?: EngineName; splashBirthId?: string }): {
+  splashBirthId?: string;
+} {
+  const birth = parsed.splashBirthId;
+  return parsed.engine === "splash" && birth !== undefined && /^darwin:\d+:\d+$/.test(birth)
+    ? { splashBirthId: birth }
+    : {};
 }
 
 function validBinaryNames(v: unknown): v is string[] {
@@ -194,6 +208,7 @@ function validateModelHostStarting(
     startedAt,
     ...(typeof specHash === "string" ? { specHash } : {}),
     ...(validBinaryNames(binaryNames) ? { binaryNames: [...binaryNames] } : {}),
+    ...splashBirthField(parsed),
     ...(isScopeUnit(scopeUnit) ? { scopeUnit } : {}),
   };
 }
@@ -318,6 +333,7 @@ function validateModelHostState(parsed: Partial<ModelHostState>): ModelHostState
     ...(typeof parsed.specHash === "string" ? { specHash: parsed.specHash } : {}),
     ...(validBinaryNames(binaryNames) ? { binaryNames: [...binaryNames] } : {}),
     ...ownerTransportFields(parsed),
+    ...splashBirthField(parsed),
     ...(isScopeUnit(parsed.scopeUnit) ? { scopeUnit: parsed.scopeUnit } : {}),
   };
 }

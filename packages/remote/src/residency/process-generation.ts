@@ -2,7 +2,7 @@ import type {
   GenerationRecord,
   ProcessObservation,
 } from "@llamactl/core/residency/generation-evidence";
-import type { dlopen, ptr } from "bun:ffi";
+import type * as BunFfi from "bun:ffi";
 import type { ChildProcess } from "node:child_process";
 
 import { readFileSync, readlinkSync } from "../safe-fs.js";
@@ -95,11 +95,14 @@ const BSD_INFO_BYTES = 136;
 const DARWIN_PROCESS_INFO = {
   proc_pidinfo: { args: ["i32", "i32", "u64", "ptr", "i32"], returns: "i32" },
 } as const;
-type ProcessInfoLibrary = ReturnType<typeof dlopen<typeof DARWIN_PROCESS_INFO>>;
+type ProcessInfoLibrary = ReturnType<typeof BunFfi.dlopen<typeof DARWIN_PROCESS_INFO>>;
 
-let darwinHandle: Promise<ReadNativeIdentity> | undefined;
+let darwinReader: ReadNativeIdentity | undefined;
 
-function makeDarwinReader(library: ProcessInfoLibrary, pointer: typeof ptr): ReadNativeIdentity {
+function makeDarwinReader(
+  library: ProcessInfoLibrary,
+  pointer: typeof BunFfi.ptr,
+): ReadNativeIdentity {
   return (pid) => {
     // struct proc_bsdinfo from <sys/proc_info.h> on Darwin's 64-bit ABI.
     const bytes = new Uint8Array(BSD_INFO_BYTES);
@@ -126,14 +129,27 @@ function makeDarwinReader(library: ProcessInfoLibrary, pointer: typeof ptr): Rea
   };
 }
 
+function loadDarwinReader(ffi: typeof BunFfi): ReadNativeIdentity {
+  darwinReader ??= makeDarwinReader(
+    ffi.dlopen("/usr/lib/libSystem.B.dylib", DARWIN_PROCESS_INFO),
+    ffi.ptr,
+  );
+  return darwinReader;
+}
+
 async function nativeIdentityReader(): Promise<ReadNativeIdentity> {
   if (process.platform === "linux") return linuxReader();
   if (process.platform !== "darwin") return () => undefined;
-  darwinHandle ??= (async (): Promise<ReadNativeIdentity> => {
-    const ffi = await import("bun:ffi");
-    return makeDarwinReader(ffi.dlopen("/usr/lib/libSystem.B.dylib", DARWIN_PROCESS_INFO), ffi.ptr);
-  })();
-  return await darwinHandle;
+  return darwinReader ?? loadDarwinReader(await import("bun:ffi"));
+}
+
+export function observeDarwinProcessGeneration(
+  pid: number,
+  known?: GenerationRecord,
+): ProcessObservation | undefined {
+  if (process.platform !== "darwin" || typeof Bun === "undefined") return undefined;
+  const reader = darwinReader ?? loadDarwinReader(import.meta.require("bun:ffi") as typeof BunFfi);
+  return observeLocalGeneration(pid, reader, known);
 }
 
 function observeLocalGeneration(
