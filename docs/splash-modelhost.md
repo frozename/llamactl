@@ -60,3 +60,9 @@ The adapter checks representative 8-bit recurrent and attention projections
 to catch a uniform 4-bit checkpoint under the mixed model ID.
 Readiness requires the exact configured ID. Switching models requires
 stopping the old host and updating the gateway target as well.
+
+For Jundot/Qwen4-35B-A3B-oQ4h-mtp, point the model directory at the
+oQh v2 checkpoint. The adapter checks v2 metadata and representative t6
+attention projections. These checks do not authenticate the files. Verify
+the hashes against a pinned revision before serving. Use an independent
+prefix cache for each checkpoint. The draft remains DFlash2.

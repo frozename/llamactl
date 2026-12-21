@@ -20,10 +20,11 @@ import {
 import { gracefulShutdown, pollUntilModelIds } from "./lifecycle.js";
 
 export const SPLASH_QWEN_ID = "mlx-community/Qwen4-35B-A3B-4bit";
+const OQH_QWEN_ID = "Jundot/Qwen4-35B-A3B-oQ4h-mtp";
 const MIXED_QWEN_ID = "local/Qwen4-35B-A3B-oQ4e-mtp";
 
 export function isSplashQwen(id: string | undefined): boolean {
-  return id === SPLASH_QWEN_ID || id === MIXED_QWEN_ID;
+  return id === SPLASH_QWEN_ID || id === MIXED_QWEN_ID || id === OQH_QWEN_ID;
 }
 
 export const SPLASH_MODEL_ID = "thinkingmachines/Inkling-2-Mini";
@@ -92,6 +93,7 @@ function validateBase(model: string, modelId: string | undefined): void {
       "language_model.model.layers.0.linear_attn.in_proj_qkv"?: { bits?: number };
       "language_model.model.layers.3.self_attn.q_proj"?: { bits?: number };
     };
+    omlx_oqh?: { version?: number; tensors?: Record<string, { code?: string }> };
     quantization_config?: { quant_algo?: string };
   } | null;
   if (isSplashQwen(modelId)) {
@@ -108,6 +110,15 @@ function validateBase(model: string, modelId: string | undefined): void {
         baseConfig.quantization["language_model.model.layers.3.self_attn.q_proj"]?.bits !== 8)
     )
       throw new Error("Expected mixed Qwen4 attention projections");
+    if (
+      modelId === OQH_QWEN_ID &&
+      (baseConfig.omlx_oqh?.version !== 2 ||
+        baseConfig.omlx_oqh.tensors?.["language_model.model.layers.0.linear_attn.in_proj_qkv"]
+          ?.code !== "t6" ||
+        baseConfig.omlx_oqh.tensors?.["language_model.model.layers.3.self_attn.q_proj"]?.code !==
+          "t6")
+    )
+      throw new Error("Expected mixed Qwen4 oQh v2 attention projections");
   } else if (
     baseConfig?.model_type !== "inkling2_loop" ||
     baseConfig.quantization_config?.quant_algo !== "NVFP4"
