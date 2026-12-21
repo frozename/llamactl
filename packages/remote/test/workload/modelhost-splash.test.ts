@@ -97,6 +97,33 @@ const hybrid = "Jundot/Qwen4-35B-A3B-oQ4h-mtp";
 const mixed = "local/Qwen4-35B-A3B-oQ4e-mtp";
 const qwen = "mlx-community/Qwen4-35B-A3B-4bit";
 
+function qwenConfig(modelId: string): Record<string, unknown> {
+  return {
+    model_type: "qwen4_moe",
+    ...(modelId === hybrid
+      ? {
+          omlx_oqh: {
+            version: 2,
+            tensors: {
+              "language_model.model.layers.0.linear_attn.in_proj_qkv": { code: "t6" },
+              "language_model.model.layers.3.self_attn.q_proj": { code: "t6" },
+            },
+          },
+        }
+      : {}),
+    quantization: {
+      bits: 4,
+      group_size: 64,
+      ...(modelId === mixed
+        ? {
+            "language_model.model.layers.0.linear_attn.in_proj_qkv": { bits: 8 },
+            "language_model.model.layers.3.self_attn.q_proj": { bits: 8 },
+          }
+        : {}),
+    },
+  };
+}
+
 function fixture(
   readyStatus: string,
   modelId: string,
@@ -121,30 +148,7 @@ function fixture(
       JSON.stringify(
         dir === "base"
           ? [qwen, mixed, hybrid].includes(modelId)
-            ? {
-                model_type: "qwen4_moe",
-                ...(modelId === hybrid
-                  ? {
-                      omlx_oqh: {
-                        version: 2,
-                        tensors: {
-                          "language_model.model.layers.0.linear_attn.in_proj_qkv": { code: "t6" },
-                          "language_model.model.layers.3.self_attn.q_proj": { code: "t6" },
-                        },
-                      },
-                    }
-                  : {}),
-                quantization: {
-                  bits: 4,
-                  group_size: 64,
-                  ...(modelId === mixed
-                    ? {
-                        "language_model.model.layers.0.linear_attn.in_proj_qkv": { bits: 8 },
-                        "language_model.model.layers.3.self_attn.q_proj": { bits: 8 },
-                      }
-                    : {}),
-                },
-              }
+            ? qwenConfig(modelId)
             : { model_type: "inkling2_loop", quantization_config: { quant_algo: "NVFP4" } }
           : { hidden_size: 2048, vocab_size: 248320, architectures: ["DFlash2DraftModel"] },
       ),

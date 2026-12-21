@@ -115,7 +115,7 @@ function validateBase(model: string, modelId: string | undefined): void {
       (baseConfig.omlx_oqh?.version !== 2 ||
         baseConfig.omlx_oqh.tensors?.["language_model.model.layers.0.linear_attn.in_proj_qkv"]
           ?.code !== "t6" ||
-        baseConfig.omlx_oqh.tensors?.["language_model.model.layers.3.self_attn.q_proj"]?.code !==
+        baseConfig.omlx_oqh.tensors["language_model.model.layers.3.self_attn.q_proj"]?.code !==
           "t6")
     )
       throw new Error("Expected mixed Qwen4 oQh v2 attention projections");
