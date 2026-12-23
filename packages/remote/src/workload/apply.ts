@@ -72,6 +72,7 @@ import { saveModelHost } from "./modelhost-store.js";
 import { withNodeLock } from "./node-mutex.js";
 import { listInvalidNodeRuns, listNodeRuns } from "./noderun-store.js";
 import { ModelRunSchema } from "./schema.js";
+import { serverStatusQueryInput } from "./status-endpoint.js";
 import {
   defaultWorkloadsDir,
   listAnyWorkloadsForAdmission,
@@ -1578,18 +1579,6 @@ function resolveEvictSessionGate(opts: ApplyOneOpts | undefined): SessionUnloadG
 }
 
 type ServerStatusSnapshot = Awaited<ReturnType<WorkloadClient["serverStatus"]["query"]>>;
-type ServerStatusQueryInput = Parameters<WorkloadClient["serverStatus"]["query"]>[0];
-
-function serverStatusQueryInput(
-  workload: string,
-  endpoint: ModelRun["spec"]["endpoint"],
-): ServerStatusQueryInput {
-  if (endpoint === undefined) return { workload };
-  return {
-    workload,
-    endpoint: omitUndefined({ host: endpoint.host, port: endpoint.port }),
-  };
-}
 
 /**
  * The refused-stop ApplyResult shared by `disable` and the apply restart:

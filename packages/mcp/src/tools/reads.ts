@@ -9,12 +9,12 @@ import {
   server as serverMod,
   workloadRuntime,
 } from "@llamactl/core";
-import { omitUndefined } from "@llamactl/core/object";
 import {
   config as kubecfg,
   modelHostStore,
   resolveNodeKind,
   router,
+  workloadStatusEndpoint,
   workloadStore,
 } from "@llamactl/remote";
 import { toTextContent } from "@novaproto/mcp-shared";
@@ -111,21 +111,11 @@ export function registerReadTools(server: McpServer): void {
       },
     },
     async ({ workload }) => {
-      let endpoint;
-      try {
-        endpoint = workloadStore.loadWorkloadByName(workload).spec.endpoint;
-      } catch {
-        endpoint = undefined;
-      }
-      const endpointOverride =
-        endpoint === undefined
-          ? undefined
-          : omitUndefined({ host: endpoint.host, port: endpoint.port });
       const status = await serverMod.serverStatus(
         { name: workload },
         undefined,
         undefined,
-        endpointOverride,
+        workloadStatusEndpoint.storedServerEndpoint(workload),
       );
       const stage =
         status.rel === null

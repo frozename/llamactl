@@ -7,6 +7,7 @@ import {
   noderunStore,
   workloadApply,
   type workloadSchema,
+  workloadStatusEndpoint,
   workloadStore,
 } from "@llamactl/remote";
 
@@ -379,7 +380,7 @@ async function fetchAdvertisedEndpoint(
     // A version-skewed agent can omit the field over the wire despite the
     // non-optional static type; never clear the endpoint we already have.
     const status: { advertisedEndpoint?: string | null } = await getClient(node).serverStatus.query(
-      { workload: workloadName, ...(endpoint !== undefined ? { endpoint } : {}) },
+      workloadStatusEndpoint.serverStatusQueryInput(workloadName, endpoint),
     );
     return status.advertisedEndpoint ?? fallback;
   } catch {

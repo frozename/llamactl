@@ -255,6 +255,11 @@ import {
   ModelRunSpecSchema,
   type ModelRunStatus,
 } from "./workload/schema.js";
+import {
+  serverEndpointOverride,
+  serverStatusQueryInput,
+  storedServerEndpoint,
+} from "./workload/status-endpoint.js";
 import * as workloadStoreMod from "./workload/store.js";
 
 // #367: probe and models bodies are released and capped so the control
@@ -1765,7 +1770,10 @@ async function stopWorkloadForDelete(manifest: ModelRun, stops: string[]): Promi
   try {
     const client = clientForNode(cfg, manifest.spec.node);
     const status = await queryServerStatusWithTimeout(
-      () => client.serverStatus.query(serverStatusWireInput(manifest)),
+      () =>
+        client.serverStatus.query(
+          serverStatusQueryInput(manifest.metadata.name, manifest.spec.endpoint),
+        ),
       WORKLOAD_LIST_NODE_TIMEOUT_MS,
     );
     if (status.state === "up" && status.rel === manifest.spec.target.value) {
@@ -2875,34 +2883,6 @@ function readOwnedWorkloadToggle(
   return manifest;
 }
 
-function storedModelRunEndpoint(workload: string): ModelRun["spec"]["endpoint"] {
-  try {
-    return workloadStoreMod.loadWorkloadByName(workload).spec.endpoint;
-  } catch {
-    return undefined;
-  }
-}
-
-function coreServerEndpointOverride(
-  endpoint: ModelRun["spec"]["endpoint"],
-): serverMod.ServerEndpointOverride | undefined {
-  if (endpoint === undefined) return undefined;
-  return omitUndefined({ host: endpoint.host, port: endpoint.port });
-}
-
-function serverStatusWireInput(manifest: ModelRun): {
-  workload: string;
-  endpoint?: { host?: string; port?: number };
-} {
-  const endpoint = manifest.spec.endpoint;
-  return {
-    workload: manifest.metadata.name,
-    ...(endpoint !== undefined
-      ? { endpoint: omitUndefined({ host: endpoint.host, port: endpoint.port }) }
-      : {}),
-  };
-}
-
 export const router = t.router({
   env: t.procedure.query(() => envMod.resolveMachineEnv()),
   siriusCreditAudit: t.procedure.query(includedAudit),
@@ -3613,7 +3593,10 @@ export const router = t.router({
           // the catch below, so the slow node is marked Unreachable
           // alongside the other nodes' real data, not dropped.
           const status = await queryServerStatusWithTimeout(
-            () => client.serverStatus.query(serverStatusWireInput(manifest)),
+            () =>
+              client.serverStatus.query(
+                serverStatusQueryInput(manifest.metadata.name, manifest.spec.endpoint),
+              ),
             WORKLOAD_LIST_NODE_TIMEOUT_MS,
           );
           const desired = manifest.spec.target.value;
@@ -3717,7 +3700,9 @@ export const router = t.router({
           () =>
             manifest.kind === "ModelHost"
               ? client.modelHostStatus.query({ workload })
-              : client.serverStatus.query(serverStatusWireInput(manifest)),
+              : client.serverStatus.query(
+                  serverStatusQueryInput(manifest.metadata.name, manifest.spec.endpoint),
+                ),
           WORKLOAD_LIST_NODE_TIMEOUT_MS,
         );
       } catch (err) {
@@ -4848,7 +4833,7 @@ export const router = t.router({
           { name: input.workload },
           undefined,
           undefined,
-          coreServerEndpointOverride(input.endpoint ?? storedModelRunEndpoint(input.workload)),
+          serverEndpointOverride(input.endpoint) ?? storedServerEndpoint(input.workload),
         ),
     ),
 
