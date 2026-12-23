@@ -10,6 +10,7 @@ import {
   createDecodeProbe,
   createPassiveObserver,
   createSliceThrottle,
+  matchProbeRoute,
   runSliceQuota,
   sliceQuotaArgv,
 } from "../src/sandbox/guard-signals.js";
@@ -469,4 +470,19 @@ test("a probe 401 is surfaced in the offer, the history and a warning", async ()
   } finally {
     warn.mockRestore();
   }
+});
+
+test("a probe URL matches a route only on an address family the route answers", () => {
+  const matches = (url: string, host: string): boolean =>
+    matchProbeRoute(url, [{ host, port: 19001, model: "m" }]) !== undefined;
+  const v4 = "http://127.0.0.1:19001";
+  const v6 = "http://[::1]:19001";
+  expect([v4, v6].map((url) => matches(url, "127.0.0.1"))).toEqual([true, false]);
+  expect([v4, v6].map((url) => matches(url, "::1"))).toEqual([false, true]);
+  expect([v4, v6].map((url) => matches(url, "[::1]"))).toEqual([false, true]);
+  expect([v4, v6].map((url) => matches(url, "0.0.0.0"))).toEqual([true, false]);
+  // An IPv6 wildcard bind is dual-stack unless the engine sets IPV6_V6ONLY.
+  expect([v4, v6].map((url) => matches(url, "::"))).toEqual([true, true]);
+  expect([v4, v6].map((url) => matches(url, "localhost"))).toEqual([true, true]);
+  expect(matches("http://127.0.0.1:19002", "0.0.0.0")).toBe(false);
 });
