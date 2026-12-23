@@ -30,8 +30,13 @@ interface WorkflowStep {
   "working-directory"?: string;
 }
 
+interface WorkflowJob {
+  steps?: WorkflowStep[];
+  "timeout-minutes"?: number;
+}
+
 interface Workflow {
-  jobs: Record<string, { steps: WorkflowStep[] }>;
+  jobs: Record<string, WorkflowJob>;
 }
 
 const REPO_ROOT = join(import.meta.dir, "../../..");
@@ -41,14 +46,30 @@ const ROOT_RUN = "llamactl :: bun test ./packages/policy ./scripts ./tests ./too
 const SIBLINGS = ["frozename/nova", "frozename/sirius-gateway", "frozename/embersynth"];
 const NOVA_TIER = /^run_tier 'NOVA'\s+"\$NOVA_DIR"\s+1 bash -c 'bun run build && bun run test'$/m;
 
-function loadSteps(file: string, job: string): WorkflowStep[] {
+function loadJob(file: string, job: string): WorkflowJob {
   const text = readFileSync(join(REPO_ROOT, ".github/workflows", file), "utf8");
   const workflow = parseYaml(text) as Workflow;
-  const steps = workflow.jobs[job]?.steps;
+  const loaded = workflow.jobs[job];
+  if (loaded === undefined) {
+    throw new Error(`${file} has no jobs.${job}`);
+  }
+  return loaded;
+}
+
+function loadSteps(file: string, job: string): WorkflowStep[] {
+  const steps = loadJob(file, job).steps;
   if (steps === undefined) {
     throw new Error(`${file} has no jobs.${job}.steps`);
   }
   return steps;
+}
+
+function loadTimeout(file: string, job: string): number {
+  const minutes = loadJob(file, job)["timeout-minutes"];
+  if (typeof minutes !== "number") {
+    throw new Error(`${file} has no numeric jobs.${job}.timeout-minutes`);
+  }
+  return minutes;
 }
 
 function siblingTiersIndex(steps: WorkflowStep[]): number {
@@ -156,5 +177,16 @@ describe("cross-repo-smoke nova tier", () => {
   test("builds nova in its tier, then runs nova's own test script, not a bare bun test", () => {
     const script = readFileSync(join(REPO_ROOT, "scripts/smoke-cross-repo.sh"), "utf8");
     expect(script).toMatch(NOVA_TIER);
+  });
+});
+
+describe("cross-repo-smoke job", () => {
+  // The llamactl tier alone runs every package test command check.yml runs,
+  // and the sibling tiers run before it, so the smoke job needs at least the
+  // check job's time budget.
+  test("gives the smoke job at least check.yml's job timeout", () => {
+    expect(loadTimeout("cross-repo-smoke.yml", "smoke")).toBeGreaterThanOrEqual(
+      loadTimeout("check.yml", "check"),
+    );
   });
 });
