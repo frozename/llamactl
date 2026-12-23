@@ -640,6 +640,43 @@ test("a reader that drains while the handler runs is not cut by the post-exit de
   ).toBe(payload.length);
 }, 15000);
 
+test("the lifetime bound ends sessions whose handlers still run and frees their client slots", async () => {
+  // Output keeps flowing to a reader that keeps up, so neither the drain
+  // watchdog nor the post-exit deadline applies; only the lifetime bound
+  // can free the slots before the handlers return.
+  const lifetimeLimits = { ...fastLimits, maxConnectionMs: 300 };
+  const slots = fastLimits.maxConnectionsPerClient;
+  let calls = 0;
+  let stopped = false;
+  await listen(async ({ stdin, stdout }) => {
+    await new Response(stdin).arrayBuffer();
+    if (++calls > slots) {
+      return 0;
+    }
+    stdout(utf8.encode("tick"));
+    while (!stopped) {
+      await Bun.sleep(20);
+      stdout(utf8.encode("."));
+    }
+    return 0;
+  }, lifetimeLimits);
+  try {
+    const started = Date.now();
+    const held = await Promise.all(
+      Array.from({ length: slots }, () => requestBytes(header.clientId)),
+    );
+    expect(Date.now() - started).toBeLessThan(3000);
+    for (const reply of held) {
+      expect(reply.exit).toBe(69);
+      expect(reply.outBytes).toBeGreaterThan(4);
+    }
+    await Bun.sleep(50);
+    expect(await request()).toEqual({ exit: 0, output: [] });
+  } finally {
+    stopped = true;
+  }
+});
+
 test("uses a 0700 directory and 0600 socket and unlinks on idempotent close", async () => {
   const started = await listen();
   expect(lstatSync(dirname(socketPath)).mode & 0o777).toBe(0o700);
