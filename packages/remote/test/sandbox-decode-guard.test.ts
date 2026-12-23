@@ -475,6 +475,7 @@ test("ratio uses p90, window median, minimum source, and bounded samples", async
   ): Promise<string> {
     let now = 0;
     let samples = baseline;
+    let leases: GuardLease[] = [];
     const guard = createDecodeGuard({
       thresholds,
       cpuQuotaPct: 400,
@@ -483,10 +484,20 @@ test("ratio uses p90, window median, minimum source, and bounded samples", async
       probe: () => Promise.resolve(undefined),
       setQuota: () => Promise.resolve(true),
       nowMs: () => now,
+      schedule: () => (): void => {
+        return;
+      },
+    });
+    guard.start({
+      wake: (): void => {
+        return;
+      },
+      leases: { active: () => Promise.resolve(leases), preempt: () => Promise.resolve() },
     });
     await guard.tick();
     now = 61000;
     samples = window;
+    leases = [leaseA];
     await guard.tick();
     return guard.band();
   }
@@ -516,9 +527,9 @@ test("the zero-lease reference outlasts the reference window while leases run", 
   const f = fixture();
   await seed(f);
   f.setLeases([leaseA]);
-  for (let now = 60000; now <= 1_860_000; now += 60000) await sample(f, now, 100);
+  for (let now = 60000; now <= 1_860_000; now += 60000) await sample(f, now, 93);
   expect(f.guard.band()).toBe("open");
-  await sample(f, 1_900_000, 80);
+  await sample(f, 1_960_000, 80);
   expect(f.guard.band()).toBe("closed");
 });
 

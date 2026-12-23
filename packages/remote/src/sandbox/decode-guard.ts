@@ -20,10 +20,12 @@ export const GUARD_PROBE_SOURCE = "decode-probe";
 export const GUARD_HYSTERESIS = 0.02;
 // Tolerate floating point rounding at band boundaries.
 export const GUARD_RATIO_EPSILON = 1e-9;
-// Retain open measurements for thirty minutes.
+// Keep a source's zero-lease measurements for thirty minutes after its newest one.
 export const GUARD_BASELINE_WINDOW_MS = 1_800_000;
-// Compare against the upper decile of open measurements.
+// Compare against the upper decile of zero-lease measurements.
 export const GUARD_BASELINE_QUANTILE = 0.9;
+// Re-measure the probe reference this often while no lease is active.
+export const GUARD_REFERENCE_REFRESH_MS = GUARD_BASELINE_WINDOW_MS;
 // Avoid decisions from an isolated baseline observation.
 export const GUARD_MIN_BASELINE_SAMPLES = 3;
 // Bound memory used by measurements.
@@ -43,7 +45,7 @@ export type GuardBand = HostReport["guard"]["state"];
 export type GuardThresholds = Pick<
   Extract<SandboxSettings, { enabled: true }>["guard"],
   "windowS" | "openAtOrAbove" | "closedBelow" | "preemptAfterS"
->;
+> & { minDecodeTps?: Readonly<Record<string, number>> | undefined };
 export type PassiveReading = { samples: { source: string; decodeTps: number }[]; traffic: boolean };
 export type GuardLease = { leaseId: string; client: string; preemptible: boolean };
 export type GuardLeases = {
@@ -73,8 +75,10 @@ export function nextBand(
   return "open";
 }
 
+// A baseline sample was taken while no lease was active.
 type Sample = { at: number; source: string; decodeTps: number; baseline: boolean };
 type GuardState = { samples: Sample[]; probes: HostReport["guard"]["probes"] };
+type Measurement = { ratio: number | undefined; belowMinimum: number; hasReference: boolean };
 export type GuardHistorySample = {
   kind: "passive" | "probe";
   source: string;
@@ -146,22 +150,43 @@ function addSample(
     samples.push({ at, source, decodeTps, baseline });
 }
 
-function calculateRatio(
-  state: { samples: Sample[]; probes: HostReport["guard"]["probes"] },
-  band: GuardBand,
-  now: number,
-  thresholds: GuardThresholds,
-): number | undefined {
-  state.samples = state.samples.filter((s) =>
+function minimumFor(thresholds: GuardThresholds, source: string): number | undefined {
+  const minimums = thresholds.minDecodeTps;
+  return minimums !== undefined && Object.hasOwn(minimums, source) ? minimums[source] : undefined;
+}
+
+// Window samples age out after the window. Baseline samples age out only behind
+// a newer baseline sample of the same source, so a reference learned with no
+// lease active survives any length of sandbox use.
+function prune(samples: Sample[], now: number, thresholds: GuardThresholds): Sample[] {
+  const newest = new Map<string, number>();
+  for (const s of samples)
+    if (s.baseline) newest.set(s.source, Math.max(newest.get(s.source) ?? s.at, s.at));
+  const kept = samples.filter((s) =>
     s.baseline
-      ? band !== "open" || now - s.at <= GUARD_BASELINE_WINDOW_MS
+      ? (newest.get(s.source) ?? s.at) - s.at <= GUARD_BASELINE_WINDOW_MS
       : now - s.at <= thresholds.windowS * 1000,
   );
-  while (state.samples.length > GUARD_MAX_SAMPLES) {
-    const index = state.samples.findIndex((s) => !s.baseline);
-    state.samples.splice(index < 0 ? 0 : index, 1);
-  }
-  const results: number[] = [];
+  // Each kind keeps its newest half of the bound, so neither a busy reference
+  // period nor a busy leased period can evict the other.
+  const references = kept.filter((s) => s.baseline).length;
+  const excess = {
+    reference: references - GUARD_MAX_SAMPLES / 2,
+    window: kept.length - references - GUARD_MAX_SAMPLES / 2,
+  };
+  return kept.filter((s) => {
+    const kind = s.baseline ? "reference" : "window";
+    if (excess[kind] <= 0) return true;
+    excess[kind]--;
+    return false;
+  });
+}
+
+function measure(state: GuardState, now: number, thresholds: GuardThresholds): Measurement {
+  state.samples = prune(state.samples, now, thresholds);
+  const ratios: number[] = [];
+  let belowMinimum = 0;
+  let hasReference = false;
   state.probes = [];
   for (const source of new Set(state.samples.map((s) => s.source))) {
     const base = state.samples
@@ -170,18 +195,23 @@ function calculateRatio(
     const window = state.samples
       .filter((s) => s.source === source && now - s.at <= thresholds.windowS * 1000)
       .map((s) => s.decodeTps);
-    if (base.length < GUARD_MIN_BASELINE_SAMPLES || window.length === 0) continue;
+    const referenced = base.length >= GUARD_MIN_BASELINE_SAMPLES;
+    hasReference ||= referenced;
+    const minimum = minimumFor(thresholds, source);
+    if (window.length === 0 || (!referenced && minimum === undefined)) continue;
     const median = quantile(window, 0.5);
-    const value = median / quantile(base, GUARD_BASELINE_QUANTILE);
-    results.push(value);
+    const value = referenced ? median / quantile(base, GUARD_BASELINE_QUANTILE) : undefined;
+    const low = minimum !== undefined && median < minimum;
+    if (low) belowMinimum++;
+    if (value !== undefined) ratios.push(value);
     if (/^[A-Za-z0-9._-]{1,128}$/.test(source))
       state.probes.push({
         workload: source,
         value: Math.round(median * 1000) / 1000,
-        ok: value + GUARD_RATIO_EPSILON >= thresholds.closedBelow,
+        ok: !low && (value === undefined || value + GUARD_RATIO_EPSILON >= thresholds.closedBelow),
       });
   }
-  return results.length ? Math.min(...results) : undefined;
+  return { ratio: ratios.length ? Math.min(...ratios) : undefined, belowMinimum, hasReference };
 }
 
 function historyDelivery(recorder?: GuardHistoryRecorder): {
@@ -240,21 +270,25 @@ function recordSample(
 function createCollector(
   deps: Dependencies,
   getPorts: () => GuardPorts | undefined,
-  add: (now: number, source: string, value: number) => void,
+  add: (now: number, source: string, value: number, baseline: boolean) => void,
+  wantsReference: (now: number) => boolean,
 ): {
   readLeases(evidence?: GuardHistoryTick): Promise<readonly GuardLease[] | undefined>;
   collect(
     now: number,
     leases: readonly GuardLease[] | undefined,
     evidence?: GuardHistoryTick,
-  ): Promise<void>;
+  ): Promise<PassiveReading>;
 } {
   let lastProbeAt = -Infinity;
   async function readLeases(
     evidence?: GuardHistoryTick,
   ): Promise<readonly GuardLease[] | undefined> {
+    const ports = getPorts();
+    // Before start there is no sandbox service, so no lease can be active.
+    if (ports === undefined) return [];
     try {
-      return await getPorts()?.leases.active();
+      return await ports.leases.active();
     } catch {
       if (evidence) {
         evidence.gap = true;
@@ -267,18 +301,25 @@ function createCollector(
     now: number,
     leases: readonly GuardLease[] | undefined,
     evidence?: GuardHistoryTick,
-  ): Promise<void> {
+  ): Promise<PassiveReading> {
+    // Only a sample taken with no lease active may become part of the reference.
+    const baseline = leases?.length === 0;
     const reading = await deps.observe();
     for (const sample of reading.samples) {
-      add(now, sample.source, sample.decodeTps);
+      add(now, sample.source, sample.decodeTps, baseline);
       recordSample(evidence, "passive", sample.source, sample.decodeTps);
     }
-    if (leases?.length && !reading.traffic && now - lastProbeAt >= GUARD_PROBE_INTERVAL_MS) {
+    if (
+      !reading.traffic &&
+      now - lastProbeAt >= GUARD_PROBE_INTERVAL_MS &&
+      ((leases?.length ?? 0) > 0 || (baseline && wantsReference(now)))
+    ) {
       lastProbeAt = now;
       const value = await deps.probe();
       recordSample(evidence, "probe", GUARD_PROBE_SOURCE, value);
-      if (value !== undefined) add(now, GUARD_PROBE_SOURCE, value);
+      if (value !== undefined) add(now, GUARD_PROBE_SOURCE, value, baseline);
     }
+    return reading;
   }
   return { readLeases, collect };
 }
@@ -379,13 +420,25 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
   const history = historyDelivery(deps.history);
   const window = createWindowTracker(deps, () => ports);
   const state: GuardState = { samples: [], probes: [] };
-  const add = (now: number, source: string, decodeTps: number): void => {
-    addSample(state.samples, now, source, decodeTps, band === "open");
+  const add = (now: number, source: string, decodeTps: number, baseline: boolean): void => {
+    addSample(state.samples, now, source, decodeTps, baseline);
   };
-  const collector = createCollector(deps, () => ports, add);
-  function decide(now: number, currentRatio: number | undefined): void {
-    if (currentRatio === undefined) return;
-    const next = nextBand(band, currentRatio, deps.thresholds);
+  // With no lease active the probe runs only to learn or re-learn its reference.
+  function wantsReference(now: number): boolean {
+    if (band !== "open") return true;
+    const reference = state.samples.filter((s) => s.source === GUARD_PROBE_SOURCE && s.baseline);
+    return (
+      reference.length < GUARD_MIN_BASELINE_SAMPLES ||
+      now - Math.max(...reference.map((s) => s.at)) > GUARD_REFERENCE_REFRESH_MS
+    );
+  }
+  const collector = createCollector(deps, () => ports, add, wantsReference);
+  function decide(now: number, measurement: Measurement): void {
+    if (measurement.ratio === undefined && measurement.belowMinimum === 0) return;
+    const next =
+      measurement.ratio === undefined || measurement.belowMinimum > 0
+        ? "closed"
+        : nextBand(band, measurement.ratio, deps.thresholds);
     if (next === band) return;
     band = next;
     closedSince = next === "closed" ? now : undefined;
@@ -424,11 +477,11 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
       const leases = await collector.readLeases(evidence);
       await collector.collect(now, leases, evidence);
       await window.close(now, leases, evidence);
-      const currentRatio = calculateRatio(state, band, now, deps.thresholds);
-      decide(now, currentRatio);
+      const measurement = measure(state, now, deps.thresholds);
+      decide(now, measurement);
       await reconcile();
       if (
-        currentRatio !== undefined &&
+        (measurement.ratio !== undefined || measurement.belowMinimum > 0) &&
         band === "closed" &&
         closedSince !== undefined &&
         now - closedSince >= deps.thresholds.preemptAfterS * 1000
