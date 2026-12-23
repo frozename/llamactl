@@ -31,6 +31,7 @@ Some behaviour described here depends on fixes that are still under review. Each
 
 - A short `cellRoot`. The relay socket path `<cellRoot>/run/dp.sock` must fit in 100 bytes, so `cellRoot` can be at most 88 bytes long. `dependencyFetchControlRoot`, if set, can be at most 64 bytes.
 - A runtime image pinned by digest (`<name>@sha256:<64 hex digits>`) that rootless Podman can pull or already holds.
+- Inference engines the guard can read. For each llama-server workload, the guard reads `GET /slots` and `GET /metrics` on the workload's local port, without credentials. Start llama-server with `--metrics`, and not with `--no-slots`. Check both with `curl -fsS http://127.0.0.1:<engine port>/slots` and `curl -fsS http://127.0.0.1:<engine port>/metrics`. If a workload gives neither reading, for example because the engine requires an API key for those paths, the guard treats it as busy all the time. The probe then never runs, and the guard has no measurement (see [When the guard has no measurement](#when-the-guard-has-no-measurement)). Step 6 of [Verify](#verify-the-node-is-serving) checks this for every engine type.
 
 ## The data-plane account
 
@@ -203,6 +204,7 @@ To move back to a less restrictive band, the ratio must clear the threshold by a
 Without a usable measurement there is no ratio. That happens in these cases:
 
 - The host serves only ModelRun workloads and inference is busy. The probe waits for idle, and there are no passive samples.
+- A workload gives neither a slots reading nor a queue reading, for example a llama-server without `/slots` and `/metrics`. The guard counts it as busy all the time, so the probe never runs.
 - Reading the inference workloads fails. A failed read counts as traffic, so the probe does not run.
 - Every probe fails, for example because of a wrong port, an engine that needs an API key, or no model answering.
 
@@ -281,11 +283,20 @@ Plan an operator window. The agent restarts once. Run the agent commands as the 
 
    A `llamactl sandbox: DEFER <reason>` line names the refusal. `ClassUnknown` or `KindNotOffered` means that the client's class request does not match the node's catalogue. Stop and resolve that before going further.
 
-6. As the agent account, `systemctl --user show llsbx.slice -p CPUQuotaPerSecUSec` shows `pool.cpuQuotaPct` divided by 100, in seconds (`2s` for 200). The log has no `[sandbox] quota failed` line.
-7. The guard history gains one row every 5 seconds. Read a copy, as described in [the evidence procedure](#collect-the-signals).
-8. (after the serve fix lands) The agent's `/metrics` endpoint counts sandbox requests, acquisition outcomes and preemptions per client, and the agent log carries one audit line per authenticated sandbox request. Neither contains a token or its hash.
+6. Check that the guard can measure. With inference idle and no lease active for at least a minute, start an idle run:
 
-While the node runs, watch the offer's `guard` object, the `refuse` and `preempt` events in the lease database, and these agent log lines: `[sandbox] guard tick failed:`, `[sandbox] quota failed` and `[sandbox] sweep failed:`.
+   ```sh
+   llamactl sandbox run --worktree <enrolled worktree> --cwd . --class test --local defer --shadow never \
+     --tag enablement-guard -- bun -e 'await Bun.sleep(90000)'
+   ```
+
+   About 60 s into the run, `llamactl sandbox offer | jq -c .guard` from a second shell shows a per-source entry with `ok: true`, usually `decode-probe`. A per-source entry is one whose `workload` does not start with `guard:`. If there is none, the guard cannot measure on this host. Check `guard.probe.url` and the [host prerequisites](#host-prerequisites), and do not go further. (after the guard fix lands) A `guard:probe-failed:<reason>` entry names the probe's failure, and `guard:blind:no-reference` means that the guard sees inference as busy all the time.
+
+7. As the agent account, `systemctl --user show llsbx.slice -p CPUQuotaPerSecUSec` shows `pool.cpuQuotaPct` divided by 100, in seconds (`2s` for 200). The log has no `[sandbox] quota failed` line.
+8. The guard history gains one row every 5 seconds. Read a copy, as described in [the evidence procedure](#collect-the-signals).
+9. (after the serve fix lands) The agent's `/metrics` endpoint counts sandbox requests, acquisition outcomes and preemptions per client, and the agent log carries one audit line per authenticated sandbox request. Neither contains a token or its hash.
+
+While the node runs, watch the offer's `guard` object, the `refuse` and `preempt` events in the lease database, and these agent log lines: `[sandbox] guard tick failed:`, `[sandbox] quota failed` and `[sandbox] sweep failed:`. (after the guard fix lands) Also watch `[sandbox] guard probe failed:`.
 
 ## Build-class commands
 
