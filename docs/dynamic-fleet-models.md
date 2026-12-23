@@ -2190,11 +2190,13 @@ Text output has no identity line. When the recorded pid cannot be verified it re
 
 `--json` prints the status object indented two spaces. The object has `state`, `endpoint`, `advertisedEndpoint`, `pid`, `health` (`httpCode`, `reachable`), `listenerPid`, `foreign` and `identityUnknown`. It also has the state-file fields `rel`, `extraArgs`, `startedAt`, `host`, `port`, `binary` and `tunedProfile`, plus `qualificationStage` for a flagged rel.
 
+The probe asks one endpoint. A state file whose pid matches the tracked live pid names the endpoint of the running server. Otherwise the probe uses the ModelRun's `spec.endpoint`, and the node default `LLAMA_CPP_HOST`/`LLAMA_CPP_PORT` when the manifest sets none, so another engine on the default port does not answer for a workload bound elsewhere. A local dispatch reads `spec.endpoint` from this machine's manifest store. A remote call sends it as the optional `endpoint` input of the agent's `serverStatus`. An agent given no `endpoint` reads its own manifest store, and an agent older than the input drops the key and probes as before. The web console refuses an `endpoint` input, so a console read cannot aim the probe at another host or port.
+
 `state` is `up` when `/health` answers 200 or a verified pid is tracked, and `down` otherwise. The command exits 0 for `up` and 1 for `down`, in both forms. The `foreign` and `qualification` lines never change the exit code: the exit code follows `state` alone. A `foreign=` line can therefore appear with either exit code.
 
 `llamactl server` with no subcommand prints the usage on stdout and exits 1. `help`, `-h` and `--help` print it and exit 0. Any other subcommand prints `Unknown server subcommand: <subcommand>`, a blank line and the usage, all on stderr, and exits 1.
 
-Coverage: `packages/cli/test/server.test.ts` and `packages/cli/test/server-status-qualification.test.ts`.
+Coverage: `packages/cli/test/server.test.ts`, `packages/cli/test/server-status-qualification.test.ts`, `packages/core/test/server.endpoint-status.test.ts` and `packages/remote/test/server-status-endpoint.test.ts`.
 
 ### Reading the qualification flag in keep-alive status
 
@@ -3521,8 +3523,9 @@ manifest that fails schema parsing is refused with `delete: ` plus the parser
 message.
 
 Unless `--keep-running`, the ModelRun path queries serverStatus on the
-manifest's `spec.node`, bounded by a deadline: the node's `rpcTimeouts.queryMs`
-in the kubeconfig, else 10 s. When the node reports state up and the running rel
+manifest's `spec.node`, passing the manifest's `spec.endpoint` when it sets one,
+bounded by a deadline: the node's `rpcTimeouts.queryMs` in the kubeconfig, else
+10 s. When the node reports state up and the running rel
 equals the manifest's target, the CLI calls the agent's serverStop procedure
 (the one `server stop` uses) with a 5 s grace and prints
 `stopped server on node <node>`. Up with a different rel prints
