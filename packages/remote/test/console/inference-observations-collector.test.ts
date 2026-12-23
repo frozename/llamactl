@@ -1440,7 +1440,7 @@ test("the guard's engine reads carry the credential for the route it names", asy
   }
 });
 
-test("local inference routes expose only the probe-relevant address and model", () => {
+test("local inference routes expose only the workload, address and model the guard matches", () => {
   useTempRuntime();
   fixture.routes = [
     routeFor("chat-run", { kind: "ModelRun", port: 18101, model: "chat" }),
@@ -1448,7 +1448,7 @@ test("local inference routes expose only the probe-relevant address and model", 
   ];
 
   expect(localInferenceRoutes()).toEqual([
-    { host: "127.0.0.1", port: 18101, model: "chat" },
-    { host: "::1", port: 18102, model: "other" },
+    { workload: "chat-run", host: "127.0.0.1", port: 18101, model: "chat" },
+    { workload: "ipv6-host", host: "::1", port: 18102, model: "other" },
   ]);
 });
