@@ -460,6 +460,29 @@ test("revoke --disable keeps the other clients of a disabled sandbox", async () 
   });
 });
 
+// Kills: no CLI path that revokes a client of an enabled block with control keys, which plain
+// revoke refuses to save, and a write the running agent would ignore instead of reading as a
+// disable that ends leases.
+test("revoke --disable revokes a client of a block with control keys and keeps the keys", async () => {
+  fixture({ ...enabledSandbox(), controlKeys: controlKeys() });
+  const block = agentConfigMod.sandboxBlockReader(configPath);
+  const ignored = await captureProcessStreams(() => Promise.resolve(block()));
+  expect(ignored.result).toBeUndefined();
+  expect(ignored.stderr).toContain("controlKeys are not supported");
+  const { result, stdout, stderr } = await run(["revoke", "ops", "--disable"]);
+  expect(result).toBe(0);
+  expect(stdout).toBe("");
+  expect(stderr).toStartWith("revoked sandbox client and disabled the sandbox;");
+  expect(block()).toEqual({ enabled: false });
+  const { sandbox } = agentConfigMod.loadAgentConfig(configPath);
+  expect(SandboxConfigSchema.parse(sandbox)).toMatchObject({
+    enabled: false,
+    clients: [{ id: "ci" }],
+    controlKeys: [{ keyId: "test-key", clients: ["ci"] }],
+  });
+  expect(bearerBlock()).toContain(BEARER_COMMENT);
+});
+
 test("revoke removes the clients key for the last disabled client", async () => {
   fixture({ enabled: false, clients: [CI] });
   expect((await run(["revoke", "ci"])).result).toBe(0);
