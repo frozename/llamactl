@@ -26,6 +26,8 @@ export const GUARD_BASELINE_WINDOW_MS = 1_800_000;
 export const GUARD_BASELINE_QUANTILE = 0.9;
 // Re-measure the probe reference this often while no lease is active.
 export const GUARD_REFERENCE_REFRESH_MS = GUARD_BASELINE_WINDOW_MS;
+// Forget a source, reference included, once it has produced no sample for this long.
+export const GUARD_BASELINE_STALE_MS = 2 * GUARD_BASELINE_WINDOW_MS;
 // Avoid decisions from an isolated baseline observation.
 export const GUARD_MIN_BASELINE_SAMPLES = 3;
 // Bound memory used by measurements.
@@ -82,7 +84,11 @@ export function nextBand(
 
 // A baseline sample was taken while no lease was active.
 type Sample = { at: number; source: string; decodeTps: number; baseline: boolean };
-type GuardState = { samples: Sample[]; probes: HostReport["guard"]["probes"] };
+type GuardState = {
+  samples: Sample[];
+  probes: HostReport["guard"]["probes"];
+  lastSeen: Map<string, number>;
+};
 type Measurement = { ratio: number | undefined; belowMinimum: number; hasReference: boolean };
 export type GuardHistorySample = {
   kind: "passive" | "probe";
@@ -146,17 +152,6 @@ function defaultSchedule(run: () => void, ms: number): () => void {
   };
 }
 
-function addSample(
-  samples: Sample[],
-  at: number,
-  source: string,
-  decodeTps: number,
-  baseline: boolean,
-): void {
-  if (Number.isFinite(decodeTps) && decodeTps > 0)
-    samples.push({ at, source, decodeTps, baseline });
-}
-
 function minimumFor(thresholds: GuardThresholds, source: string): number | undefined {
   const minimums = thresholds.minDecodeTps;
   return minimums !== undefined && Object.hasOwn(minimums, source) ? minimums[source] : undefined;
@@ -165,14 +160,18 @@ function minimumFor(thresholds: GuardThresholds, source: string): number | undef
 // Window samples age out after the window. Baseline samples age out only behind
 // a newer baseline sample of the same source, so a reference learned with no
 // lease active survives any length of sandbox use.
-function prune(samples: Sample[], now: number, thresholds: GuardThresholds): Sample[] {
+function prune(state: GuardState, now: number, thresholds: GuardThresholds): Sample[] {
+  for (const [source, at] of state.lastSeen)
+    if (now - at > GUARD_BASELINE_STALE_MS) state.lastSeen.delete(source);
   const newest = new Map<string, number>();
-  for (const s of samples)
+  for (const s of state.samples)
     if (s.baseline) newest.set(s.source, Math.max(newest.get(s.source) ?? s.at, s.at));
-  const kept = samples.filter((s) =>
-    s.baseline
-      ? (newest.get(s.source) ?? s.at) - s.at <= GUARD_BASELINE_WINDOW_MS
-      : now - s.at <= thresholds.windowS * 1000,
+  const kept = state.samples.filter(
+    (s) =>
+      state.lastSeen.has(s.source) &&
+      (s.baseline
+        ? (newest.get(s.source) ?? s.at) - s.at <= GUARD_BASELINE_WINDOW_MS
+        : now - s.at <= thresholds.windowS * 1000),
   );
   // Each kind keeps its newest half of the bound, so neither a busy reference
   // period nor a busy leased period can evict the other.
@@ -190,7 +189,7 @@ function prune(samples: Sample[], now: number, thresholds: GuardThresholds): Sam
 }
 
 function measure(state: GuardState, now: number, thresholds: GuardThresholds): Measurement {
-  state.samples = prune(state.samples, now, thresholds);
+  state.samples = prune(state, now, thresholds);
   const ratios: number[] = [];
   let belowMinimum = 0;
   let hasReference = false;
@@ -432,9 +431,11 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
   let conditions: GuardCondition[] = [];
   const history = historyDelivery(deps.history);
   const window = createWindowTracker(deps, () => ports);
-  const state: GuardState = { samples: [], probes: [] };
+  const state: GuardState = { samples: [], probes: [], lastSeen: new Map() };
   const add = (now: number, source: string, decodeTps: number, baseline: boolean): void => {
-    addSample(state.samples, now, source, decodeTps, baseline);
+    if (!Number.isFinite(decodeTps) || decodeTps <= 0) return;
+    state.samples.push({ at: now, source, decodeTps, baseline });
+    state.lastSeen.set(source, now);
   };
   // With no lease active the probe runs only to learn or re-learn its reference.
   function wantsReference(now: number): boolean {
