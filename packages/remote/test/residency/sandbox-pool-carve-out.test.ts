@@ -198,6 +198,63 @@ test.each([
   },
 );
 
+const darwinBreakdown = {
+  mode: "reclaimable",
+  complete: true,
+  pageSizeBytes: 16_384,
+  observedPages: {
+    free: 3_276_800,
+    speculative: 1_024,
+    purgeable: 2_048,
+    inactive: 131_072,
+    fileBacked: 65_536,
+  },
+  countedPages: {
+    free: 3_276_800,
+    speculative: 1_024,
+    purgeable: 2_048,
+    fileBackedInactive: 65_536,
+  },
+} as const;
+
+test.each([
+  ["omitted", undefined, 48, undefined],
+  ["24 GiB", 24, 24, undefined],
+  ["48 GiB", 48, 0, "ManagedCapacity: NoMemoryHeadroom"],
+] as const)(
+  "a %s pool keeps the Darwin availability breakdown on the capacity audit",
+  async (_label, sandboxPoolGiB, ledgerCeilingGiB, refusal) => {
+    const audit: ManagedCapacityAudit[] = [];
+    await withOwner(
+      {
+        ...(sandboxPoolGiB === undefined ? {} : { sandboxPoolGiB }),
+        readCapacity: () => ({
+          ...localCapacity({ kind: "host-physical" }),
+          source: "darwin-vm",
+          darwinAvailability: darwinBreakdown,
+        }),
+        onCapacityAudit: (entry) => {
+          audit.push(entry);
+        },
+      },
+      undefined,
+      ({ verifyActivation }) => {
+        expect(verifyActivation()).toBe(refusal);
+        expect(audit).toEqual([
+          {
+            nodeName,
+            phase: "bootstrap",
+            ledgerCeilingGiB,
+            launchHeadroomGiB: 40,
+            ...(refusal === undefined ? {} : { refusal }),
+            darwinAvailability: darwinBreakdown,
+          },
+        ]);
+      },
+    );
+  },
+);
+
 test("the native wake limits expose the reduced ceiling and unchanged launch headroom", async () => {
   await withOwner(
     { sandboxPoolGiB: 24, readCapacity: () => localCapacity({ kind: "host-physical" }) },
