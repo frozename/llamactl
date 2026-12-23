@@ -60,6 +60,15 @@ function recordingClient(
     {},
     {
       get(_target, prop): unknown {
+        if (prop === "residencyResolveInferenceHoldPreview") {
+          return {
+            query: (input: unknown): Promise<unknown> => {
+              calls.push("residencyResolveInferenceHoldPreview.query");
+              inputs.push(input);
+              return Promise.resolve(payload);
+            },
+          };
+        }
         if (prop !== "residencyResolveInferenceHold") return undefined;
         return {
           mutate: (input: unknown): Promise<unknown> => {
@@ -185,33 +194,32 @@ test("residency resolve-inference-hold refuses locally without --yes", async () 
   expect(rec.nodes).toEqual([]);
 });
 
-test("residency resolve-inference-hold refuses --dry-run before contacting the node", async () => {
+test("residency resolve-inference-hold --dry-run sends only the preview query", async () => {
   const residency = await loadResidency();
   const calls: string[] = [];
   const inputs: unknown[] = [];
-  const rec = recordingClient(calls, inputs, { ok: true });
+  const rec = recordingClient(calls, inputs, {
+    ok: true,
+    outcome: "would_resolve",
+    workload: "gufo",
+    group: "metal",
+    wouldDeleteHoldIds: ["hold-1"],
+    wouldClearFence: true,
+  });
 
   const { result, stdout, stderr } = await withCapturedIo(() =>
     residency.runResidency(
-      [
-        "resolve-inference-hold",
-        "gufo",
-        "--reason",
-        "verified idle",
-        "--yes",
-        "--dry-run",
-        "--node",
-        "z13",
-      ],
+      ["resolve-inference-hold", "gufo", "--reason", "verified idle", "--dry-run", "--node", "z13"],
       rec.deps,
     ),
   );
 
-  expect(result).toBe(1);
-  expect(stdout).toBe("");
-  expect(stderr).toContain("--dry-run is not supported");
-  expect(calls).toEqual([]);
-  expect(rec.nodes).toEqual([]);
+  expect(result).toBe(0);
+  expect(stderr).toBe("");
+  expect(rec.nodes).toEqual(["z13"]);
+  expect(calls).toEqual(["residencyResolveInferenceHoldPreview.query"]);
+  expect(inputs).toEqual([{ workload: "gufo", reason: "verified idle" }]);
+  expect(stdout).toContain("Would delete: hold-1");
 });
 
 test("residency resolve-inference-hold requires one node target", async () => {
