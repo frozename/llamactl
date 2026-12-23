@@ -38,6 +38,11 @@ export interface BridgeCredential {
    * client itself fails earlier, at the sandbox bearer check.
    */
   releasing: Set<string>;
+  /**
+   * Clients this bridge minted a credential for since the reaper last took them, so the reaper
+   * also finds a client that was configured and revoked between two of its passes.
+   */
+  minted: Set<string>;
 }
 
 function decodePart(encoded: string): Buffer | undefined {
@@ -64,6 +69,7 @@ export function createBridgeCredential(
   const operator = randomBytes(32).toString("base64url");
   const operatorBytes = Buffer.from(operator);
   const releasing = new Set<string>();
+  const minted = new Set<string>();
   const controlKey = {
     issuer,
     keyId,
@@ -93,6 +99,7 @@ export function createBridgeCredential(
       return decoded === undefined ? undefined : { claimsBytes: decoded.claimsBytes, keyId };
     },
     clientBearer(clientId: string, procedure: SandboxClientProcedure): string {
+      minted.add(clientId);
       const now = epochSeconds();
       const claims = {
         v: 1,
@@ -102,7 +109,7 @@ export function createBridgeCredential(
         client: clientId,
         verbs: [procedure],
         iat: now,
-        // The router ends an open events stream sooner, once its client is revoked.
+        // The router ends an open events stream sooner, once its credential is revoked or replaced.
         exp: now + (procedure === "sandbox.events" ? 900 : 60),
       };
       const bytes = Buffer.from(JSON.stringify(claims));
@@ -114,5 +121,6 @@ export function createBridgeCredential(
       return bytes.length === operatorBytes.length && timingSafeEqual(bytes, operatorBytes);
     },
     releasing,
+    minted,
   };
 }
