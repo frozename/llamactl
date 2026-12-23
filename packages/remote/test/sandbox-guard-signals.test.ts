@@ -219,3 +219,67 @@ test("waiting and processing indicate traffic", async () => {
   );
   expect((await processing()).traffic).toBe(true);
 });
+
+function counterObservation(
+  predictedTokens: number,
+  predictedSeconds: number,
+  processing = 1,
+  runs: InferenceRun[] | null = null,
+): InferenceObservations {
+  const base = observation(runs);
+  const workload = base.workloads[0];
+  if (workload === undefined) throw new Error("missing fixture");
+  return {
+    ...base,
+    workloads: [{ ...workload, engineCounters: { predictedTokens, predictedSeconds, processing } }],
+  };
+}
+
+test("observer derives a busy-time decode rate from engine counters", async () => {
+  const readings = [
+    counterObservation(1000, 10),
+    counterObservation(1500, 15),
+    counterObservation(1520, 15.1),
+    counterObservation(1600, 16),
+  ];
+  const observe = createPassiveObserver(() => {
+    const next = readings.shift();
+    if (next === undefined) throw new Error("no reading");
+    return Promise.resolve(next);
+  });
+  expect(await observe()).toEqual({ samples: [], traffic: true });
+  expect((await observe()).samples).toEqual([{ source: "work", decodeTps: 100 }]);
+  expect((await observe()).samples).toEqual([]);
+  expect((await observe()).samples).toEqual([{ source: "work", decodeTps: 100 }]);
+});
+
+test("observer reseeds engine counters after an engine restart", async () => {
+  const readings = [
+    counterObservation(1000, 10),
+    counterObservation(100, 1),
+    counterObservation(300, 3),
+  ];
+  const observe = createPassiveObserver(() =>
+    Promise.resolve(readings.shift() ?? observation(null)),
+  );
+  await observe();
+  expect((await observe()).samples).toEqual([]);
+  expect((await observe()).samples).toEqual([{ source: "work", decodeTps: 100 }]);
+});
+
+test("run records take precedence over engine counters", async () => {
+  let reading = counterObservation(1000, 10, 1, [run("a")]);
+  const observe = createPassiveObserver(() => Promise.resolve(reading));
+  await observe();
+  reading = counterObservation(2000, 20, 1, [run("a"), run("b", "completed", 40)]);
+  expect((await observe()).samples).toEqual([{ source: "work", decodeTps: 40 }]);
+});
+
+test("processing requests count as traffic when slots are unavailable", async () => {
+  expect(
+    (await createPassiveObserver(() => Promise.resolve(counterObservation(1, 1, 2)))()).traffic,
+  ).toBe(true);
+  expect(
+    (await createPassiveObserver(() => Promise.resolve(counterObservation(1, 1, 0)))()).traffic,
+  ).toBe(false);
+});
