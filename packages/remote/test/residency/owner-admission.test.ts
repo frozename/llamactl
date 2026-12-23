@@ -2032,6 +2032,45 @@ test("inference-hold recovery refuses an engine without verifiable slot state", 
   }
 });
 
+test("inference-hold recovery refuses a workload whose engine port no group serves", async () => {
+  const holds = recoveryHolds();
+  const owner = createOwnerAdmission([group(18200, 18210)]);
+  let reads = 0;
+  const recovery = createInferenceHoldRecovery(
+    holds,
+    owner,
+    {
+      inspectInferenceHoldGeneration: () => "unchanged",
+      readManagedEndpoint: () => ({ host: "127.0.0.1", port: 18300, engine: "llamacpp" }),
+    },
+    {
+      readSlots: () => {
+        reads++;
+        return Promise.resolve([{ id: 0, isProcessing: false }]);
+      },
+      sleep: () => Promise.resolve(),
+    },
+  );
+  try {
+    await fenceOwner(owner);
+    const resolved = await recovery.resolve({
+      workload: "unrelated",
+      reason: "operator verified idle",
+    });
+    expect(resolved).toMatchObject({
+      ok: false,
+      outcome: "refused",
+      refusal: { reason: "verification_failed" },
+    });
+    expect(await recovery.verify({ workload: "unrelated" })).toBe(false);
+    expect(reads).toBe(0);
+    expect(holds.resolveCalls).toEqual([]);
+    expect(owner.snapshot()).toMatchObject([{ fenced: true }]);
+  } finally {
+    owner.stop();
+  }
+});
+
 for (const policy of ["baseline", "cutoff"] as const) {
   test(`paired ${policy} arrivals through warm HTTP and Worker RPC keep accepted work until settlement`, () =>
     exerciseOwnerIngress(policy));

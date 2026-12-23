@@ -167,6 +167,8 @@ function refusal(
   };
 }
 
+// Only a group that is running the workload or serves its engine port can be
+// the one it fenced; a node's only group is not evidence of either.
 function selectGroup(
   groups: readonly OwnerAdmissionRecoveryGroup[],
   workload: string,
@@ -182,8 +184,7 @@ function selectGroup(
             group.foregroundPorts.includes(endpointPort) ||
             group.backgroundPorts.includes(endpointPort),
         );
-  if (byPort.length === 1) return byPort[0];
-  return groups.length === 1 ? groups[0] : undefined;
+  return byPort.length === 1 ? byPort[0] : undefined;
 }
 
 type RecoveryHolds = Pick<
