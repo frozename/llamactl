@@ -71,7 +71,7 @@ Nova changes reach llamactl after Nova releases `@novaproto/*` to npm;
 bump the exact pins in `packages/*/package.json`, then:
 
 ```bash
-(cd ../nova && bun test)
+(cd ../nova && bun run build && bun run test)
 bun install && bun test
 (cd ../sirius-gateway && bun install && bun test)
 (cd ../embersynth && bun install && bun test)
