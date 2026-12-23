@@ -42,8 +42,11 @@ const USAGE = `Usage: llamactl agent sandbox-credential <subcommand> [--dir <pat
 
   issue <client-id> [--priority-cap <0..3>] [--maintenance] [--json]
       Show a new token once on stdout and store its hash in an existing sandbox block.
-  revoke <client-id>
-      Remove a client. A running agent reloads client changes on the next request.
+  revoke <client-id> [--disable]
+      Remove a client. A running agent refuses it from the next request, ends its
+      event streams within about a second and releases its leases within two
+      sweeps. --disable also sets enabled: false in the same write; the last
+      client of an enabled sandbox needs it.
   list [--json]
       List client IDs, priority caps and maintenance access. Report enabled status on stderr.
   init-exec-key
@@ -60,7 +63,7 @@ Comments survive only inside other opaque blocks. Sandbox comments are lost.
 
 const COMMAND_FLAGS = {
   issue: ["--priority-cap", "--maintenance", "--json"],
-  revoke: [],
+  revoke: ["--disable"],
   list: ["--json"],
   "init-exec-key": [],
   "authorized-keys-line": ["--pubkey", "--from", "--agent-bin", "--client"],
@@ -91,6 +94,7 @@ export interface SandboxCredentialDeps {
 type SandboxBlock = z.output<typeof SandboxConfigSchema>;
 
 interface RawSandboxBlock {
+  enabled?: unknown;
   clients?: unknown[];
 }
 
@@ -147,7 +151,7 @@ function readFlag(arg: string, rest: ArrayIterator<string>, parsed: ParsedComman
   if (flag !== "--dir" && !allowed.includes(flag)) {
     throw new CredentialError("unknown flag for this subcommand");
   }
-  if (flag === "--maintenance" || flag === "--json") {
+  if (flag === "--maintenance" || flag === "--json" || flag === "--disable") {
     if (equals !== -1) throw new CredentialError(`${flag} does not take a value`);
     parsed.switches.add(flag);
     return;
@@ -329,10 +333,19 @@ async function editConfig<T>(
   }
 }
 
-function verifyClient(path: string, id: string, tokenHash: string | undefined): void {
+function verifyClient(
+  path: string,
+  id: string,
+  tokenHash: string | undefined,
+  disabled: boolean,
+): void {
   try {
     const block = requireBlock(readConfig(path).sandbox);
-    if (block.clients?.find((client) => client.id === id)?.tokenHash === tokenHash) return;
+    if (
+      block.clients?.find((client) => client.id === id)?.tokenHash === tokenHash &&
+      (!disabled || !block.enabled)
+    )
+      return;
   } catch {
     // A read or parse failure also prevents confirmation.
   }
@@ -363,7 +376,7 @@ function saveBlock(
     throw new CredentialError("could not save agent.yaml");
   }
   onSave?.("after");
-  verifyClient(path, id, tokenHash);
+  verifyClient(path, id, tokenHash, edited.enabled === false);
 }
 
 function issue(
@@ -390,7 +403,7 @@ function issue(
   return token;
 }
 
-function revoke(snapshot: ConfigEdit, id: string): void {
+function revoke(snapshot: ConfigEdit, id: string, disable: boolean): void {
   const { config } = snapshot;
   const block = requireBlock(config.sandbox);
   const index = block.clients?.findIndex((client) => client.id === id) ?? -1;
@@ -399,10 +412,13 @@ function revoke(snapshot: ConfigEdit, id: string): void {
     throw new CredentialError("sandbox client is still referenced by controlKeys");
   }
   const edited = structuredClone(config.sandbox as RawSandboxBlock);
+  if (disable) edited.enabled = false;
   const remaining = edited.clients?.filter((_, i) => i !== index) ?? [];
   if (remaining.length > 0) edited.clients = remaining;
-  else if (block.enabled)
-    throw new CredentialError("cannot revoke the last client while sandbox is enabled");
+  else if (block.enabled && !disable)
+    throw new CredentialError(
+      `cannot revoke the last client while sandbox is enabled; 'revoke ${id} --disable' revokes it and disables the sandbox`,
+    );
   else delete edited.clients;
   saveBlock(snapshot, edited, id);
 }
@@ -631,10 +647,15 @@ async function execute(parsed: ParsedCommand, deps: SandboxCredentialDeps): Prom
     }
     case "revoke": {
       const id = requireClientId(positionals[0]);
+      const disable = switches.has("--disable");
       await editConfig(path, deps.onSave, (snapshot) => {
-        revoke(snapshot, id);
+        revoke(snapshot, id, disable);
       });
-      process.stderr.write("revoked sandbox client\n");
+      process.stderr.write(
+        disable
+          ? "revoked sandbox client and disabled the sandbox; a running agent stops sandbox use without a restart, but enabling it again needs one\n"
+          : "revoked sandbox client\n",
+      );
       return;
     }
     case "list": {
