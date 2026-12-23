@@ -372,6 +372,9 @@ test.each([
   { args: ["issue", "first", "second"], reason: "unexpected positional" },
   { args: ["revoke", "unknown"], reason: "unknown sandbox client" },
   { args: ["revoke", "ci"], reason: "still referenced by controlKeys" },
+  { args: ["revoke", "ci", "--disable"], reason: "still referenced by controlKeys" },
+  { args: ["revoke", "ops", "--disable=yes"], reason: "does not take a value" },
+  { args: ["issue", "build", "--disable"], reason: "unknown flag" },
 ])("refuses $args without changing agent.yaml", async ({ args, reason }) => {
   await refuses(args, reason);
 });
@@ -406,6 +409,39 @@ test.each(["issue", "revoke"])(
 test("revoke refuses the last enabled client even without a control key", async () => {
   fixture({ ...enabledSandbox(), clients: [OPS], controlKeys: [] });
   await refuses(["revoke", "ops"], "last client while sandbox is enabled");
+  await refuses(["revoke", "ops"], "revoke ops --disable");
+});
+
+// Kills: leaving no single command that revokes a lone client and stops sandbox use.
+test("revoke --disable revokes the last client and disables the sandbox in one write", async () => {
+  fixture({ ...enabledSandbox(), clients: [OPS], controlKeys: [] });
+  const read = agentConfigMod.sandboxConfigReader(configPath);
+  expect(read()).toMatchObject({ enabled: true });
+  const phases: string[] = [];
+  const { result, stdout, stderr } = await run(["revoke", "ops", "--disable"], {
+    onSave: (phase) => phases.push(phase),
+  });
+  expect(result).toBe(0);
+  expect(stdout).toBe("");
+  expect(stderr).toBe(
+    "revoked sandbox client and disabled the sandbox; a running agent stops sandbox use without a restart, but enabling it again needs one\n",
+  );
+  expect(phases).toEqual(["before", "after"]);
+  expect(read()).toEqual({ enabled: false });
+  const { sandbox } = agentConfigMod.loadAgentConfig(configPath);
+  const block = SandboxConfigSchema.parse(sandbox);
+  expect(block).toMatchObject({ enabled: false, cellRoot: join(dir, "cell") });
+  expect(block.clients).toBeUndefined();
+  expect(bearerBlock()).toContain(BEARER_COMMENT);
+});
+
+test("revoke --disable keeps the other clients of a disabled sandbox", async () => {
+  expect((await run(["revoke", "ops", "--disable"])).result).toBe(0);
+  const { sandbox } = agentConfigMod.loadAgentConfig(configPath);
+  expect(SandboxConfigSchema.parse(sandbox)).toMatchObject({
+    enabled: false,
+    clients: [{ id: "ci" }],
+  });
 });
 
 test("revoke removes the clients key for the last disabled client", async () => {
