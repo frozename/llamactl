@@ -212,6 +212,8 @@ const MCP_ONLY_EXCLUDED = new Set([
   "llamactl.residency.forceUnload",
   // operator per-session release (#520 / #284 DF-11); deliberately not in Ops Chat dispatch
   "llamactl.residency.releaseSession",
+  // operator inference-hold resolution, a destructive override; deliberately not in Ops Chat dispatch
+  "llamactl.residency.resolveInferenceHold",
   "llamactl.supervisor.execute",
   "llamactl_admit_measure",
   "llamactl_fleet_audit",
@@ -308,6 +310,7 @@ describe("@llamactl/mcp read surface", () => {
       "llamactl.residency.plan",
       "llamactl.residency.profiles",
       "llamactl.residency.releaseSession",
+      "llamactl.residency.resolveInferenceHold",
       "llamactl.residency.status",
       "llamactl.server.status",
       "llamactl.server.stop",
@@ -1306,13 +1309,14 @@ describe("@llamactl/mcp M.1 pipeline-tool pickup", () => {
     // + 1 from the #284 (DF-11) llamactl.residency.releaseSession operator tool;
     // + 1 from the #519 llamactl.residency.evictIdle preview tool
     // + 1 from the #284 (DF-11) llamactl.residency.profiles read tool
+    // + 1 from the llamactl.residency.resolveInferenceHold operator tool
     // the retained underscore aliases use the `llamactl_` prefix and are not counted here).
     const { client } = await connected();
     const list = await client.listTools();
     const llamactlTools = list.tools
       .map((t) => t.name)
       .filter((n) => n.startsWith("llamactl.") && !n.startsWith("llamactl.pipeline."));
-    expect(llamactlTools.length).toBe(65);
+    expect(llamactlTools.length).toBe(66);
   });
 });
 

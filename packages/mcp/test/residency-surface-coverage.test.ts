@@ -93,6 +93,8 @@ const CLI_INVOCATIONS: readonly (readonly string[])[] = [
   ["cancel-operation", "op-1", "--dry-run", "--node", "gpu1"],
   ["force-unload", "wl-1", "--reason", "coverage", "--yes", "--node", "gpu1"],
   ["force-unload", "wl-1", "--reason", "coverage", "--dry-run", "--node", "gpu1"],
+  ["resolve-inference-hold", "wl-1", "--reason", "coverage", "--yes", "--node", "gpu1"],
+  ["resolve-inference-hold", "wl-1", "--reason", "coverage", "--dry-run", "--node", "gpu1"],
   ["evict-idle", "--node", "gpu1"],
   ["release-session", "sess-1", "--yes", "--node", "gpu1"],
   ["release-session", "sess-1", "--dry-run", "--node", "gpu1"],
