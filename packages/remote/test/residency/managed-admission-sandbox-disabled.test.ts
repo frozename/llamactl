@@ -14,7 +14,10 @@ import type {
 
 import { openNodeManagedAdmission } from "../../src/residency/target-admission-policy.js";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "../../src/safe-fs.js";
-import { sandboxPoolCarveOutGiB } from "../../src/sandbox/pool-carve-out.js";
+import {
+  readStartupSandboxSettings,
+  sandboxPoolCarveOutGiB,
+} from "../../src/sandbox/pool-carve-out.js";
 import { pinModelHostStartup } from "../../src/server/modelhost.js";
 import { modelRunStartInvocation } from "../../src/workload/apply.js";
 import { parseModelHost, saveModelHost } from "../../src/workload/modelhost-store.js";
@@ -289,8 +292,8 @@ const baseTable: DecisionTable = {
   ],
 };
 
-function poolOptions(read: Parameters<typeof sandboxPoolCarveOutGiB>[0]): PoolOptions {
-  const sandboxPoolGiB = sandboxPoolCarveOutGiB(read);
+function poolOptions(read: Parameters<typeof readStartupSandboxSettings>[0]): PoolOptions {
+  const sandboxPoolGiB = sandboxPoolCarveOutGiB(readStartupSandboxSettings(read));
   return { ...(sandboxPoolGiB === undefined ? {} : { sandboxPoolGiB }) };
 }
 

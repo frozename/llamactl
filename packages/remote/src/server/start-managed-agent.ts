@@ -19,7 +19,7 @@ import {
   openNodeManagedAdmission,
 } from "../residency/target-admission-policy.js";
 import { existsSync } from "../safe-fs.js";
-import { sandboxPoolCarveOutGiB } from "../sandbox/pool-carve-out.js";
+import { readStartupSandboxSettings, sandboxPoolCarveOutGiB } from "../sandbox/pool-carve-out.js";
 import { liveLockHolder } from "../workload/lock.js";
 import { listModelHosts } from "../workload/modelhost-store.js";
 import { defaultWorkloadsDir } from "../workload/store.js";
@@ -224,7 +224,8 @@ export async function startManagedAgentServer(
     };
     checkOtherWorkloads();
     const nativeOwner = stageNativeOmlxOwner(opts, deps, resolved);
-    const sandboxPoolGiB = sandboxPoolCarveOutGiB(opts.sandbox);
+    const sandboxStartupSettings = readStartupSandboxSettings(opts.sandbox);
+    const sandboxPoolGiB = sandboxPoolCarveOutGiB(sandboxStartupSettings);
     const runtime = await openNodeManagedAdmission({
       nodeName,
       aliases: ["local"],
@@ -281,6 +282,7 @@ export async function startManagedAgentServer(
       ...opts,
       ...cold,
       nodeName,
+      sandboxStartupSettings,
       residencyLeases: true,
       managedLaunchAdmission: withNativeOmlxOperators(runtime.admission, nativeOwner, resolved),
       managedInferenceHolds: inferenceHolds,

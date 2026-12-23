@@ -1,5 +1,6 @@
 import type { IsolationBackend } from "@cell/executor";
 
+import { AcquireResponseSchema } from "@cell/contract";
 import { resolveSandboxBlock } from "@llamactl/core/config/agent-sandbox-config";
 import { afterEach, beforeEach, expect, jest, mock, spyOn, test } from "bun:test";
 import { randomBytes } from "node:crypto";
@@ -142,6 +143,41 @@ test("default host facts refuse a valid acquire before backend allocation", asyn
     reason: "HostMemoryHeadroomLow",
   });
   expect(await client.list(undefined)).toEqual([]);
+});
+
+test("a repository allowlist refuses other and missing repositories before admission", async () => {
+  settings = { ...settings, repoAllowlist: ["github.example/team/allowed"] };
+  await start();
+  const requirements = { bun: "1.4.3" };
+  const refusal = {
+    ok: false,
+    reason: "KindNotOffered",
+    detail: "The repository is not in the sandbox repository allowlist",
+  } as const;
+  const other = { ...acquire, requirements: { ...requirements, repoKey: "github.example/other" } };
+  expect(await client.acquire(other)).toEqual(refusal);
+  expect(await client.acquire({ ...acquire, requirements })).toEqual(refusal);
+  expect(AcquireResponseSchema.safeParse(refusal).success).toBe(true);
+  const allowed = {
+    ...acquire,
+    requirements: { ...requirements, repoKey: "github.example/team/allowed" },
+  };
+  expect(await client.acquire(allowed)).toMatchObject({
+    ok: false,
+    reason: "HostMemoryHeadroomLow",
+  });
+  const invalid = await client.acquire({ ...other, extra: true }).catch((error: unknown) => error);
+  expect(invalid).toMatchObject({ code: "BAD_REQUEST" });
+  expect(await client.list(undefined)).toEqual([]);
+});
+
+test("an empty repository allowlist admits any repository to admission", async () => {
+  await start();
+  expect(settings.repoAllowlist).toEqual([]);
+  const repoKey = "github.example/any/repository";
+  expect(
+    await client.acquire({ ...acquire, requirements: { bun: "1.4.3", repoKey } }),
+  ).toMatchObject({ ok: false, reason: "HostMemoryHeadroomLow" });
 });
 
 test("renew and repeated release of an absent lease are ordinary replies", async () => {

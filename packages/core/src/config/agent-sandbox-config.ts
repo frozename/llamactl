@@ -371,5 +371,13 @@ export function resolveSandboxBlock(
     };
   }
   if (!parsed.data.enabled) return { settings: { enabled: false } };
+  // The node verifies only its in-memory bridge key, so a configured external issuer would be
+  // silently ignored. Fail closed until external issuers are wired into the verifier.
+  if (parsed.data.controlKeys.length > 0) {
+    return {
+      settings: { enabled: false },
+      warning: "controlKeys are not supported; remove them to enable the sandbox",
+    };
+  }
   return { settings: { ...parsed.data, ...resolvePaths(parsed.data.cellRoot, parsed.data) } };
 }
