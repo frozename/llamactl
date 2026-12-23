@@ -3,7 +3,11 @@ import { expect, mock, test } from "bun:test";
 import type { SandboxService } from "../src/sandbox/service.js";
 
 import { createBridgeCredential } from "../src/sandbox/bridge-credential.js";
-import { createRevokedClientReaper, whileClientLive } from "../src/sandbox/revoked-clients.js";
+import {
+  createRevokedClientReaper,
+  sweepThenReap,
+  whileClientLive,
+} from "../src/sandbox/revoked-clients.js";
 
 type Control = Pick<SandboxService["control"], "list" | "release">;
 type Lease = Extract<Awaited<ReturnType<Control["list"]>>, { ok: true }>["data"][number];
@@ -73,6 +77,14 @@ function fixture(initial: Configured): {
   };
   const reaper = createRevokedClientReaper(control, bridge, () => live.clients);
   return { live, leases, bridge, control, reaper };
+}
+
+async function until(condition: () => boolean): Promise<void> {
+  const deadline = Date.now() + 3000;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error("condition not reached");
+    await Bun.sleep(1);
+  }
 }
 
 function released(control: ReturnType<typeof fixture>["control"]): unknown[] {
@@ -320,6 +332,65 @@ test("a confirmed revocation or replacement ends only that client's open event s
     ops.stop();
     qa.stop();
   }
+});
+
+// Kills: container stops for a revoked client running one after another.
+test("a pass releases every lease of every revoked client at once", async () => {
+  const { live, leases, control, reaper } = fixture(clients("ci", "ops", "qa"));
+  leases.set("ci", [lease("ci", "lease-1"), lease("ci", "lease-2")]);
+  leases.set("ops", [lease("ops", "lease-3")]);
+  live.clients = clients("qa");
+  await reaper.reap();
+  const stopped = Promise.withResolvers<undefined>();
+  control.release.mockImplementation(async () => {
+    await stopped.promise;
+    return { ok: true, data: { released: true } };
+  });
+  const pass = reaper.reap();
+  await until(() => control.release.mock.calls.length === 3);
+  stopped.resolve(undefined);
+  await pass;
+});
+
+test("a pass whose lease list throws resolves and warns", async () => {
+  const { live, control, reaper } = fixture(clients("ci", "ops"));
+  live.clients = clients("ops");
+  await reaper.reap();
+  control.list.mockImplementationOnce(() => Promise.reject(new Error("store closed")));
+  const warn = mock(() => undefined);
+  const original = console.warn;
+  console.warn = warn;
+  try {
+    expect(await reaper.reap()).toBeUndefined();
+  } finally {
+    console.warn = original;
+  }
+  expect(warn).toHaveBeenCalledTimes(1);
+});
+
+// Kills: Cell's lease expiry waiting behind a revoked client's container stops, or skipped.
+test("a sweep pass runs Cell's sweep before the reap and despite its failure", async () => {
+  const order: string[] = [];
+  const reaped = Promise.withResolvers<undefined>();
+  const reaper = {
+    reap: async (): Promise<void> => {
+      order.push("reap");
+      await reaped.promise;
+    },
+  };
+  const swept = { sweep: mock(() => Promise.resolve(order.push("sweep")).then(() => undefined)) };
+  const pass = sweepThenReap(swept, reaper);
+  await until(() => order.length === 2);
+  expect(order).toEqual(["sweep", "reap"]);
+  reaped.resolve(undefined);
+  await pass;
+
+  const failing = { sweep: (): Promise<void> => Promise.reject(new Error("sweep failed")) };
+  order.length = 0;
+  expect(await sweepThenReap(failing, reaper).catch((error: unknown) => error)).toMatchObject({
+    message: "sweep failed",
+  });
+  expect(order).toEqual(["reap"]);
 });
 
 test("the bridge keeps accepting in-process credentials for clients it is releasing", () => {
