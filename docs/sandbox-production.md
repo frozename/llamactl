@@ -321,9 +321,9 @@ The edit does not take the credential lock, so it works even when a stale lock b
 
 What the edit does not do:
 
-- A data-plane command that is already running continues until it ends or reaches the class timeout (900 s for `check-standard`). (after the relay fix lands) Its relay connection also closes within a bounded time after the command ends, even when the client reads its output slowly, and no relay connection outlives the longest lease the catalogue offers.
-- Active leases stay until they expire and are reaped, at most 900 s after they were granted. Renewals now fail. The leases hold their pool slots until then.
-- An open `sandbox.events` stream continues until its credential expires, which takes up to 900 s (after the cli fix lands, a shorter bound).
+- A data-plane command that is already running continues until it ends or reaches the class timeout (900 s for `check-standard`). (after the cli fix lands) It also ends when the agent releases its lease, as described in the next item. (after the relay fix lands) Its relay connection also closes within a bounded time after the command ends, even when the client reads its output slowly, and no relay connection outlives the longest lease the catalogue offers.
+- Active leases stay until they expire and are reaped, at most 900 s after they were granted. Renewals now fail. The leases hold their pool slots until then. (after the cli fix lands) While the block is disabled, the agent counts every client as revoked (see [Revoking one client](#revoking-one-client)). It releases every active lease within two sweeps, about 30 s. Releasing a lease ends any command still running in it, stops its container and frees its pool slot.
+- An open `sandbox.events` stream continues until its credential expires, which takes up to 900 s. (after the cli fix lands) The agent ends it within about 1 s.
 - The sandbox service, the guard and the pool carve-out keep running until the agent restarts.
 
 A restart with the block disabled stops the relay and the sandbox service, but nothing then reaps the lease containers or anything still running in them. Remove them as described under [Rollback](#rollback).
@@ -340,10 +340,10 @@ llamactl agent sandbox-credential revoke <client id> --dir <agent dir>
 
 `revoke` removes the client from `agent.yaml`. Also delete the client's authorized keys lines. Without a restart, the client's next HTTP request is refused with 401, and its next SSH session is refused by the forced command. Revocation does not end everything at once:
 
-- The client's active leases keep their pool slots until they expire, at most 900 s after they were granted. Nothing releases them early.
-- Its open event stream continues until its credential expires, which takes up to 900 s (after the cli fix lands, a shorter bound).
+- The client's active leases keep their pool slots until they expire, at most 900 s after they were granted. Nothing releases them early. (after the cli fix lands) The agent sweeps every 15 s. A client that is missing from `agent.yaml` on two sweeps in a row counts as revoked, so a single unreadable read of the file does not end its leases. The agent then releases the client's active leases, within about 30 s of the revoke. It repeats this on every later sweep until the client is listed again, which also catches a lease granted to an acquisition that was already waiting.
+- Its open event stream continues until its credential expires, which takes up to 900 s. (after the cli fix lands) The agent ends the client's event streams within about 1 s of the revoke.
 
-`revoke` refuses to remove the last client while the block is enabled. To cut off the only client, use `enabled: false`.
+`revoke` refuses to remove the last client while the block is enabled. To cut off the only client, use `enabled: false`. (after the cli fix lands) `revoke <client id> --disable` removes the client and sets `enabled: false` in the same write, and it is allowed for the last client. Like every `revoke`, it takes the [credential lock](#credential-lock). Enabling the block again needs a restart.
 
 ## Credential lock
 
@@ -362,7 +362,14 @@ To clear a stale lock:
 ## Rollback
 
 1. Set `enabled: false`. It takes effect at once, as described above.
-2. Wait until active leases have expired (`llamactl sandbox list` on each client prints `[]`, or 900 s have passed). Then, in a window, restart the agent. With the block disabled at startup, the sandbox service, guard, relay and carve-out do not start, and residency gets its full memory budget back. Removing the `sandbox` block has the same effect. Keeping it with `enabled: false` keeps the configuration for a later re-enable.
+2. Wait until no lease is active and no cleanup is pending, at most 900 s after step 1 (after the cli fix lands: about 30 s). Clients cannot list leases once the block is disabled, so check on the host, as the agent account. The lease database uses WAL, so a read-only query is safe while the agent runs. The count reaches 0:
+
+   ```sh
+   sqlite3 -readonly <leaseDatabasePath> "SELECT COUNT(*) FROM leases WHERE state = 'active' OR cleanupPending = 1"
+   ```
+
+   Then, in a window, restart the agent. With the block disabled at startup, the sandbox service, guard, relay and carve-out do not start, and residency gets its full memory budget back. Removing the `sandbox` block has the same effect. Keeping it with `enabled: false` keeps the configuration for a later re-enable.
+
 3. Remove the clients' authorized keys lines, and revoke the clients if the block stays.
 4. As the agent account, look for lease containers left from before the restart. `HOME`, `XDG_CONFIG_HOME` and `CONTAINERS_CONF` below are the defaults; use the configured `podman.*` values if they are set:
 
