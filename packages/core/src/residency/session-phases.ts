@@ -111,12 +111,9 @@ export function reusablePrefixTokens(session: SessionPrefixSnapshot, effort: str
   if (session.phase === "WAITING_FOR_TOOL") {
     return prefixTokens;
   }
-  if (
-    session.restoreCompleted === true &&
-    session.phase !== "SUSPENDED" &&
-    session.phase !== "RESTORING" &&
-    session.phase !== "CLOSED"
-  ) {
+  // RESTORING -> PREFILL is the only edge a completed restore takes, so the
+  // flag counts only there; elsewhere it is stale.
+  if (session.phase === "PREFILL" && session.restoreCompleted === true) {
     return prefixTokens;
   }
   return 0;

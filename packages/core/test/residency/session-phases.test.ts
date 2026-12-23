@@ -119,6 +119,24 @@ test("reusable prefix is positive after restore has completed into prefill", () 
   ).toBe(512);
 });
 
+test("a completed restore only grants prefix reuse in prefill", () => {
+  for (const phase of ["QUEUED", "DECODING", "SUSPENDED", "RESTORING", "CLOSED"] as const) {
+    expect({
+      phase,
+      tokens: reusablePrefixTokens(
+        { phase, effort: "high", prefixTokens: 512, restoreCompleted: true },
+        "high",
+      ),
+    }).toEqual({ phase, tokens: 0 });
+  }
+  expect(
+    reusablePrefixTokens(
+      { phase: "WAITING_FOR_TOOL", effort: "high", prefixTokens: 512, restoreCompleted: true },
+      "high",
+    ),
+  ).toBe(512);
+});
+
 test("reusable prefix never returns non-positive or unknown token counts", () => {
   for (const prefixTokens of [0, -1, 1.5, Number.NaN]) {
     expect(
