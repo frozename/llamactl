@@ -600,7 +600,7 @@ test("a finished session whose backlog outlives the post-exit deadline is droppe
     drainTimeoutMs: 60000,
     postExitDrainMs: 300,
     maxPendingOutputBytes: 64 * MAX_FRAME_BYTES,
-  };
+  } satisfies Partial<RelayLimits>;
   await listen(({ stdout }) => {
     stdout(new Uint8Array(4 * 1024 * 1024));
     return Promise.resolve(0);
@@ -621,7 +621,7 @@ test("a reader that drains while the handler runs is not cut by the post-exit de
     drainTimeoutMs: 60000,
     postExitDrainMs: 200,
     maxPendingOutputBytes: 64 * MAX_FRAME_BYTES,
-  };
+  } satisfies Partial<RelayLimits>;
   await listen(async ({ stdout }) => {
     stdout(payload);
     await Bun.sleep(2500);

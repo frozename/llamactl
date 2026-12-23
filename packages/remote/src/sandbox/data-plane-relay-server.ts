@@ -42,6 +42,7 @@ export interface RelayLimits {
   firstInputTimeoutMs: number;
   drainTimeoutMs: number;
   endGraceMs: number;
+  postExitDrainMs: number;
   maxPendingOutputBytes: number;
   maxConnectionsPerClient: number;
 }
@@ -52,6 +53,11 @@ const defaultLimits: RelayLimits = {
   firstInputTimeoutMs: headerTimeoutMs,
   drainTimeoutMs: 30000,
   endGraceMs: 5000,
+  // Once the handler has returned the session produces nothing more, so its
+  // backlog (at most maxPendingOutputBytes) must drain inside this window
+  // however steadily the peer reads; a full 18 MiB outbox needs about
+  // 300 KiB/s.
+  postExitDrainMs: 60000,
   // Sits above the largest sandbox output limit (16 MiB) plus framing;
   // liveness is enforced by the drain deadline, not by this cap.
   maxPendingOutputBytes: 18 * 1024 * 1024,
@@ -146,6 +152,7 @@ class RelayConnection {
   private readonly deadline: ReturnType<typeof setTimeout>;
   private firstInputDeadline: ReturnType<typeof setTimeout> | undefined;
   private drainWatchdog: ReturnType<typeof setTimeout> | undefined;
+  private postExitDeadline: ReturnType<typeof setTimeout> | undefined;
   private endGrace: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
@@ -213,6 +220,7 @@ class RelayConnection {
     clearTimeout(this.deadline);
     clearTimeout(this.firstInputDeadline);
     clearTimeout(this.drainWatchdog);
+    clearTimeout(this.postExitDeadline);
     clearTimeout(this.endGrace);
     if (this.admittedClientId !== undefined) {
       const clientId = this.admittedClientId;
@@ -375,6 +383,7 @@ class RelayConnection {
       return;
     }
     this.endSent = true;
+    clearTimeout(this.postExitDeadline);
     try {
       // shutdown(SHUT_WR), not socket.end(): end() tears the socket down
       // immediately, which can discard data still queued for a peer that
@@ -430,6 +439,13 @@ class RelayConnection {
         this.outbox.push(frame);
         this.outboxBytes += frame.length;
         this.endRequested = true;
+        // The drain watchdog only needs some progress per window, so on its
+        // own a slowly read backlog could hold the slot long after the
+        // handler is done. Armed before the flush so an outbox that empties
+        // at once hands straight over to endGrace.
+        this.postExitDeadline = setTimeout(() => {
+          this.terminate();
+        }, this.limits.postExitDrainMs);
         this.flushOutbox();
         this.trackPendingOutput();
       }
