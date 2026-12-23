@@ -10,7 +10,13 @@ import type {
 
 import { catalog } from "@llamactl/core";
 import { resolveSecret } from "@llamactl/core/config/secret";
-import { type EngineName, ENGINES, formatHostForUrl } from "@llamactl/core/engines";
+import {
+  type EngineName,
+  ENGINES,
+  formatHostForUrl,
+  isSplashQwen,
+  SPLASH_READINESS,
+} from "@llamactl/core/engines";
 import {
   type ModelHostRuntimeStatus,
   readModelHostRuntimeStatus,
@@ -84,6 +90,10 @@ import {
 } from "../residency/managed-launch-admission.js";
 import { connectOmlxOwnerSocket } from "../residency/omlx-owner-socket.js";
 import {
+  observeDarwinProcessGeneration,
+  observeLocalDetachedGroup,
+} from "../residency/process-generation.js";
+import {
   closeSync,
   existsSync,
   fstatSync,
@@ -96,6 +106,7 @@ import {
 import {
   externalManagerOf,
   MANAGED_BY_LABEL,
+  modelHostAliases,
   modelHostBindRefusal,
   modelHostExternalBindHost,
   type ModelHostManifest,
@@ -295,16 +306,51 @@ const ENGINE_BINARY_BASENAMES: Record<EngineName, readonly string[]> = {
   omlx: ["omlx", "omlx-server"],
   strata: ["strata-server"],
   kapitsa: ["kapitsa"],
+  // Splash verifies the server birth and group through the native process table.
+  splash: [],
 };
 
+type HostIdentityRecord = { engine: EngineName; pid: number; splashBirthId?: string };
+
+function splashGenerationVerifier(
+  record: HostIdentityRecord,
+): NonNullable<PidIdentityDeps["verifyGeneration"]> {
+  return (pid) => {
+    if (record.pid !== pid || record.splashBirthId === undefined) return "unknown";
+    const known = {
+      pid,
+      birthId: record.splashBirthId,
+      processGroupId: pid,
+      processGroupScope: "darwin:global",
+    };
+    const live = observeDarwinProcessGeneration(pid, known);
+    if (live === undefined) return "unknown";
+    if (live.alive && live.birthId === known.birthId) {
+      return live.processGroupId === pid ? "alive" : "unknown";
+    }
+    return observeLocalDetachedGroup(known) === "absent" ? "dead" : "unknown";
+  };
+}
+
 function hostIdentityDeps(
-  engine: EngineName,
+  record: HostIdentityRecord,
   deps?: PidIdentityDeps,
   binaryNames?: readonly string[],
 ): PidIdentityDeps {
+  if (record.engine === "splash") {
+    const verify = splashGenerationVerifier(record);
+    return {
+      ...deps,
+      verifyGeneration(pid): "alive" | "dead" | "unknown" {
+        const verdict = verify(pid);
+        if (deps?.verifyGeneration === undefined) return verdict;
+        return deps.verifyGeneration(pid) === verdict ? verdict : "unknown";
+      },
+    };
+  }
   return {
     ...deps,
-    expectCommand: { binaries: binaryNames ?? ENGINE_BINARY_BASENAMES[engine] },
+    expectCommand: { binaries: binaryNames ?? ENGINE_BINARY_BASENAMES[record.engine] },
   };
 }
 
@@ -313,11 +359,11 @@ function hostIdentityDeps(
 // accept the wrapper argv. State-sidecar sites keep engine-only identity, so a
 // wrapper pid can never be promoted into modelhost.state.
 function startingIdentityDeps(
-  record: { engine: EngineName; scopeUnit?: string },
+  record: HostIdentityRecord & { scopeUnit?: string },
   deps: PidIdentityDeps | undefined,
   binaryNames: readonly string[] | undefined,
 ): PidIdentityDeps {
-  const identity = hostIdentityDeps(record.engine, deps, binaryNames);
+  const identity = hostIdentityDeps(record, deps, binaryNames);
   if (record.scopeUnit === undefined) return identity;
   return {
     ...identity,
@@ -427,6 +473,95 @@ function sanitizeChildEnv(
 function withRuntimeDir(env: NodeJS.ProcessEnv, runtimeDir?: string): NodeJS.ProcessEnv {
   if (!runtimeDir) return env;
   return { ...env, LOCAL_AI_RUNTIME_DIR: runtimeDir };
+}
+
+function modelHostReadiness(manifest: ModelHostManifest): ModelHostReadiness | undefined {
+  return manifest.spec.engine === "splash"
+    ? SPLASH_READINESS
+    : normalizeReadiness(manifest.spec.readiness);
+}
+
+async function splashListenerMatches(
+  opts: StartModelHostOptions,
+  manifest: ModelHostManifest,
+  pid: number,
+): Promise<boolean> {
+  if (manifest.spec.engine !== "splash") return true;
+  const endpoint = manifest.spec.endpoint;
+  const observed = await (opts.findListenerPid?.(endpoint) ??
+    defaultFindListenerPid(endpoint, opts.signal, true));
+  return observed === pid && opts.signal?.aborted !== true;
+}
+
+type HostProbe = ReturnType<NonNullable<StartModelHostOptions["probeReady"]>>;
+
+async function verifyQwenListing(
+  expectedId: string,
+  url: string,
+  apiKey: string,
+  signal: AbortSignal,
+): HostProbe {
+  const response = await fetch(url + "/v1/models", {
+    redirect: "error",
+    signal,
+    headers: { Authorization: "Bearer " + apiKey },
+  });
+  const data = response.ok
+    ? ((await response.json()) as { data?: { id: string; max_model_len: number }[] }).data
+    : undefined;
+  return data?.length === 1 && data[0]?.id === expectedId && data[0].max_model_len === 524288
+    ? { ready: true, modelIds: [expectedId] }
+    : { ready: false, modelIds: [] };
+}
+
+async function qwenReady(url: string, signal: AbortSignal): Promise<boolean> {
+  try {
+    const response = await fetch(url + "/ready", { redirect: "error", signal });
+    return response.ok && ((await response.json()) as { status?: string }).status === "ready";
+  } catch {
+    return false;
+  }
+}
+
+async function probeQwenSplash(
+  opts: StartModelHostOptions,
+  manifest: ModelHostManifest,
+  pid: number,
+  timeoutMs: number,
+): HostProbe {
+  const key = resolveModelHostApiKey(manifest.spec.apiKeyRef, toRuntimeEnv(opts.env));
+  const failed = { ready: false, modelIds: [] as string[] };
+  if (!key.ok || !key.apiKey) return failed;
+  const url = "http://127.0.0.1:" + String(manifest.spec.endpoint.port);
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const signal = opts.signal ? AbortSignal.any([deadline, opts.signal]) : deadline;
+  while (!signal.aborted) {
+    if (await qwenReady(url, signal)) {
+      if (!(await splashListenerMatches(opts, manifest, pid))) return failed;
+      const expectedId = manifest.spec.hostedModels[0]?.rel;
+      if (!expectedId) return failed;
+      return await verifyQwenListing(expectedId, url, key.apiKey, signal).catch(() => failed);
+    }
+    await Bun.sleep(150);
+  }
+  return failed;
+}
+
+function adoptionProbe(
+  opts: StartModelHostOptions,
+  manifest: ModelHostManifest,
+  engine: (typeof ENGINES)[keyof typeof ENGINES],
+  pid: number,
+  timeoutMs: number,
+): HostProbe {
+  if (manifest.spec.engine === "splash" && isSplashQwen(manifest.spec.hostedModels[0]?.rel)) {
+    return probeQwenSplash(opts, manifest, pid, timeoutMs);
+  }
+  const endpoint = manifest.spec.endpoint;
+  const readiness = modelHostReadiness(manifest);
+  return opts.probeReady
+    ? opts.probeReady(endpoint, timeoutMs, readiness)
+    : engine.probeReady(endpoint, timeoutMs, readiness);
 }
 
 function buildModelHostSpec(manifest: ModelHostManifest): ModelHostSpecForEngine {
@@ -623,9 +758,9 @@ async function tryAdoptLiveHost(
   priorSpecHash: string | undefined,
   prepareArtifacts?: () => Promise<unknown>,
 ): Promise<StartModelHostResult | "relaunch" | null> {
-  if (manifest.spec.omlxCacheEpoch !== undefined) return null;
+  if (manifest.spec.omlxCacheEpoch !== undefined || manifest.spec.engine === "splash") return null;
   const endpoint = manifest.spec.endpoint;
-  const declaredReadiness = normalizeReadiness(manifest.spec.readiness);
+  const declaredReadiness = modelHostReadiness(manifest);
   const readiness = await probeReady(endpoint, ADOPT_PROBE_TIMEOUT_MS, declaredReadiness).catch(
     () => ({
       ready: false,
@@ -756,6 +891,7 @@ async function confirmRecordedTeardown(
 function servesHostedModel(manifest: ModelHostManifest, modelIds: readonly string[]): boolean {
   const firstHostedModel = manifest.spec.hostedModels[0];
   if (!firstHostedModel) return false;
+  if (manifest.spec.engine === "splash") return modelIds.includes(firstHostedModel.rel);
   const aliases = new Set([
     firstHostedModel.rel,
     basename(firstHostedModel.rel),
@@ -789,19 +925,23 @@ async function adoptOrDeferStartingHost(
   if (opts.restart === true) return null;
   const currentHash = computeModelHostSpecHash(specForHash(manifest.spec));
   if (starting.specHash === undefined || starting.specHash !== currentHash) return null;
-  const endpoint = manifest.spec.endpoint;
-  const declaredReadiness = normalizeReadiness(manifest.spec.readiness);
-  const readiness = await (
-    opts.probeReady !== undefined
-      ? opts.probeReady(endpoint, ADOPT_PROBE_TIMEOUT_MS, declaredReadiness)
-      : engine.probeReady(endpoint, ADOPT_PROBE_TIMEOUT_MS, declaredReadiness)
-  ).catch(() => ({ ready: false, modelIds: [] as string[] }));
+  const declaredReadiness = modelHostReadiness(manifest);
+  const readiness = await adoptionProbe(
+    opts,
+    manifest,
+    engine,
+    starting.pid,
+    ADOPT_PROBE_TIMEOUT_MS,
+  ).catch(() => ({
+    ready: false,
+    modelIds: [] as string[],
+  }));
   // #806 phase 3: the caller's verify accepted the wrapper argv for a scoped
   // record, but the promote requires ENGINE-only identity — a systemd-run
   // wrapper that has not exec'd yet defers within the budget and is reaped
   // after it; it is never promoted into modelhost.state.
   const engineIdentity = hostIdentityDeps(
-    starting.engine,
+    starting,
     opts.identity,
     reapBinaryNames(starting.engine, starting.binaryNames, manifest.spec.binaryNames),
   );
@@ -809,7 +949,12 @@ async function adoptOrDeferStartingHost(
     starting.scopeUnit === undefined ||
     verifyPidFile(modelhostStartingFile(resolved, opts.key), starting.pid, engineIdentity) ===
       "alive";
-  if (engineVerified && readiness.ready && servesHostedModel(manifest, readiness.modelIds)) {
+  if (
+    engineVerified &&
+    readiness.ready &&
+    servesHostedModel(manifest, readiness.modelIds) &&
+    (await splashListenerMatches(opts, manifest, starting.pid))
+  ) {
     // writeModelHostState refreshes the modelhost.pid anchor to now, which is
     // after the promoted process started — a valid anchor for later identity
     // checks; the starting record's own mtime must not leak into the state.
@@ -818,9 +963,9 @@ async function adoptOrDeferStartingHost(
         kind: "ModelHost",
         engine: starting.engine,
         pid: starting.pid,
-        host: endpoint.host,
-        port: endpoint.port,
-        modelAliases: resolveModelAliases(manifest),
+        host: manifest.spec.endpoint.host,
+        port: manifest.spec.endpoint.port,
+        modelAliases: modelHostAliases(manifest.spec),
         startedAt: starting.startedAt,
         slotSavePath:
           manifest.spec.omlxCacheEpoch !== undefined
@@ -831,6 +976,7 @@ async function adoptOrDeferStartingHost(
                 opts.key.name,
               ).slotSavePath,
         specHash: currentHash,
+        ...omitUndefined({ splashBirthId: starting.splashBirthId }),
         ...binaryNamesField(starting.binaryNames),
         ...readinessField(declaredReadiness),
         ...scopeUnitField(starting.scopeUnit),
@@ -895,7 +1041,7 @@ async function reapStartingOrphan(
       () =>
         engine.teardown(
           starting.pid,
-          teardownIdentity(recordPath, opts.identity, identity.expectCommand),
+          teardownIdentity(recordPath, identity, identity.expectCommand),
         ),
       recordPath,
       starting.pid,
@@ -964,24 +1110,23 @@ async function adoptUnchangedHost(
   if (opts.restart === true) return null;
   const currentHash = computeModelHostSpecHash(specForHash(manifest.spec));
   if (priorState.specHash === undefined || priorState.specHash !== currentHash) return null;
-  const endpoint = manifest.spec.endpoint;
-  const declaredReadiness = normalizeReadiness(manifest.spec.readiness);
-  const readiness = await (
-    opts.probeReady !== undefined
-      ? opts.probeReady(endpoint, ADOPT_PROBE_TIMEOUT_MS, declaredReadiness)
-      : engine.probeReady(endpoint, ADOPT_PROBE_TIMEOUT_MS, declaredReadiness)
-  ).catch(() => ({ ready: false, modelIds: [] as string[] }));
+  const declaredReadiness = modelHostReadiness(manifest);
+  const readiness = await adoptionProbe(
+    opts,
+    manifest,
+    engine,
+    priorState.pid,
+    ADOPT_PROBE_TIMEOUT_MS,
+  ).catch(() => ({
+    ready: false,
+    modelIds: [] as string[],
+  }));
   if (!readiness.ready) return null;
   const firstHostedModel = manifest.spec.hostedModels[0];
   if (!firstHostedModel) return null;
   foldDeclaredAliases(manifest.spec.extraArgs, readiness, firstHostedModel.rel);
-  const aliases = new Set([firstHostedModel.rel, basename(firstHostedModel.rel)]);
-  if (
-    readiness.modelIds.length === 0 ||
-    !readiness.modelIds.some((id) => aliases.has(id) || aliases.has(basename(id)))
-  ) {
-    return null;
-  }
+  if (!servesHostedModel(manifest, readiness.modelIds)) return null;
+  if (!(await splashListenerMatches(opts, manifest, priorState.pid))) return null;
   if (!isProcessAlive(priorState.pid)) return null;
   const refreshed: ModelHostState = {
     kind: "ModelHost",
@@ -993,6 +1138,7 @@ async function adoptUnchangedHost(
     startedAt: priorState.startedAt,
     slotSavePath: priorState.slotSavePath ?? null,
     specHash: priorState.specHash,
+    ...omitUndefined({ splashBirthId: priorState.splashBirthId }),
     // Legacy records predate binaryNames; an adopt must fold the manifest's
     // declared names in, or status/stop re-derive engine defaults and the
     // real argv0 fails identity (#806).
@@ -1037,7 +1183,7 @@ async function reapOrAdoptPriorHost(
   // reconcile.
   const recordPath = modelhostPidFile(resolved, opts.key);
   const identity = hostIdentityDeps(
-    priorState.engine,
+    priorState,
     opts.identity,
     reapBinaryNames(priorState.engine, priorState.binaryNames, manifest.spec.binaryNames),
   );
@@ -1062,7 +1208,7 @@ async function reapOrAdoptPriorHost(
         () =>
           engine.teardown(
             priorState.pid,
-            teardownIdentity(recordPath, opts.identity, identity.expectCommand),
+            teardownIdentity(recordPath, identity, identity.expectCommand),
           ),
         recordPath,
         priorState.pid,
@@ -1139,14 +1285,6 @@ function ensureSpawnedChildStillRunning(
       `modelhost child pid ${String(pid)} exited before readiness (endpoint ${endpoint.host}:${String(endpoint.port)} likely served by another process); refusing to record a stale pid`,
     );
   }
-}
-
-function resolveModelAliases(manifest: ModelHostManifest): string[] {
-  const firstHostedModel = manifest.spec.hostedModels[0];
-  if (!firstHostedModel) {
-    throw new Error(`ModelHost ${manifest.metadata.name} has no hosted models`);
-  }
-  return Array.from(new Set([firstHostedModel.rel, basename(firstHostedModel.rel)]));
 }
 
 /**
@@ -1658,6 +1796,8 @@ function spawnDirectModelHostChild(
   }
   detachChild(child);
   onSpawned?.(child, pid);
+  const splash =
+    manifest.spec.engine === "splash" ? observeDarwinProcessGeneration(pid) : undefined;
 
   // #317: track the child at spawn, before readiness. An agent that dies
   // during the wait below must leave a record a restarted agent can reap.
@@ -1668,6 +1808,7 @@ function spawnDirectModelHostChild(
       pid,
       startedAt: new Date().toISOString(),
       specHash: startSpecHash,
+      ...omitUndefined({ splashBirthId: splash?.birthId }),
       ...(manifest.spec.omlxCacheEpoch !== undefined
         ? omitUndefined({ slotSavePath: launch.slotSavePath })
         : {}),
@@ -1676,6 +1817,9 @@ function spawnDirectModelHostChild(
     opts.key,
     resolved,
   );
+  if (manifest.spec.engine === "splash" && splash?.processGroupId !== pid) {
+    throw new Error("Splash process generation could not be verified");
+  }
   return { child, pid };
 }
 
@@ -1698,11 +1842,19 @@ async function awaitModelHostReadiness(
   const watchExit =
     scoped !== null || (opts.commitReadiness !== undefined && opts.spawn === undefined);
   const exitWatch = watchExit ? watchChildExit(child) : null;
-  const readinessWork = (opts.probeReady ?? engine.probeReady)(
-    endpoint,
-    (opts.timeoutSeconds ?? manifest.spec.timeoutSeconds) * 1000,
-    spec.readiness,
-  );
+  const readinessWork =
+    manifest.spec.engine === "splash" && isSplashQwen(manifest.spec.hostedModels[0]?.rel)
+      ? probeQwenSplash(
+          opts,
+          manifest,
+          pid,
+          (opts.timeoutSeconds ?? manifest.spec.timeoutSeconds) * 1000,
+        )
+      : (opts.probeReady ?? engine.probeReady)(
+          endpoint,
+          (opts.timeoutSeconds ?? manifest.spec.timeoutSeconds) * 1000,
+          modelHostReadiness(manifest),
+        );
   const readiness = await raceModelHostAbort(
     exitWatch === null ? readinessWork : Promise.race([readinessWork, exitWatch]),
     opts.signal,
@@ -1719,6 +1871,12 @@ async function awaitModelHostReadiness(
   if (!readiness.ready) {
     throw new Error("modelhost failed readiness probe");
   }
+  if (
+    manifest.spec.engine === "splash" &&
+    (!servesHostedModel(manifest, readiness.modelIds) ||
+      !(await splashListenerMatches(opts, manifest, pid)))
+  )
+    throw new Error("Splash ready endpoint does not match the launched process and model");
 }
 
 // The single direct-spawn fallback gate (#806 phase 3): allowed only for a
@@ -1757,8 +1915,8 @@ function scopedLaunchFallback(
   );
 }
 
-// Kapitsa keeps KAPITSA_HOME and libosmos its .osmos/osmos.json beside the
-// workload's pid/state/boot log, so their boot envs always see the resolved
+// Kapitsa, libosmos and Splash keep engine state beside the workload's
+// pid/state/boot log, so their boot envs always see the resolved
 // launch root. Other engines keep an operator-set LLAMACTL_RUNTIME_DIR (it
 // still redirects e.g. oMLX's .omlx) and otherwise fall back to the resolved
 // runtime dir, never to a bare resolveEnv() inside the engine: an injected
@@ -1781,7 +1939,7 @@ function modelHostBootEnv(
       LLAMA_CPP_MODELS:
         spec.engine === "libosmos" ? resolved.LLAMA_CPP_MODELS : env["LLAMA_CPP_MODELS"],
       LLAMACTL_RUNTIME_DIR:
-        spec.engine === "kapitsa" || spec.engine === "libosmos"
+        spec.engine === "kapitsa" || spec.engine === "libosmos" || spec.engine === "splash"
           ? resolved.LOCAL_AI_RUNTIME_DIR
           : (env["LLAMACTL_RUNTIME_DIR"] ?? resolved.LOCAL_AI_RUNTIME_DIR),
     }),
@@ -1797,9 +1955,19 @@ function publishReadyModelHost(
   runtime: { child: ChildProcess; pid: number; scoped: ModelHostScopeLaunch | null },
   launch: { specHash: string; slotSavePath: string | null; publish(): void },
 ): void {
-  const { resolved, spec } = ctx;
+  const { resolved } = ctx;
   const { child, pid, scoped } = runtime;
   ensureSpawnedChildStillRunning(child, pid, manifest.spec.endpoint);
+  const starting =
+    manifest.spec.engine === "splash" ? readModelHostStarting(opts.key, resolved) : null;
+  if (
+    manifest.spec.engine === "splash" &&
+    (starting?.pid !== pid ||
+      typeof child.signalCode === "string" ||
+      splashGenerationVerifier(starting)(pid) !== "alive")
+  ) {
+    throw new Error("Splash process generation changed before readiness publication");
+  }
   const refusal = opts.commitReadiness?.(pid);
   if (refusal !== undefined) throw new Error(refusal);
   if (opts.commitReadiness !== undefined && opts.manifest !== undefined) {
@@ -1815,13 +1983,14 @@ function publishReadyModelHost(
       pid,
       host: endpoint.host,
       port: endpoint.port,
-      modelAliases: resolveModelAliases(manifest),
+      modelAliases: modelHostAliases(manifest.spec),
       startedAt: new Date().toISOString(),
       slotSavePath: launch.slotSavePath,
       specHash: launch.specHash,
+      ...omitUndefined({ splashBirthId: starting?.splashBirthId }),
       ...binaryNamesField(manifest.spec.binaryNames),
       ...(manifest.spec.omlxNativeResidency === undefined
-        ? readinessField(spec.readiness)
+        ? readinessField(modelHostReadiness(manifest))
         : { requiresOwnerTransport: true, readiness: ownedOmlxReadiness(manifest) }),
       ...scopeUnitField(scoped?.scopeUnit),
     },
@@ -1859,8 +2028,23 @@ async function teardownFailedNativeModelHostLaunch(
   if (exited()) clearStartingRecordIfOwned(opts.key, resolved, startingPid);
 }
 
-// Keep the starting record when later cleanup may need to find the process
-// generation, including a directly managed group with incomplete exit proof.
+async function teardownFailedSplashLaunch(
+  startingPid: number | null,
+  opts: StartModelHostOptions,
+  resolved: ReturnType<typeof resolveEnv>,
+): Promise<void> {
+  if (startingPid === null) return;
+  const starting = readModelHostStarting(opts.key, resolved);
+  if (starting?.pid !== startingPid) return;
+  const recordPath = modelhostStartingFile(resolved, opts.key);
+  const identity = startingIdentityDeps(starting, opts.identity, undefined);
+  await ENGINES.splash.teardown(startingPid, { recordPath, deps: identity }).catch(() => undefined);
+  if (isRecordedPidGone(verifyPidFile(recordPath, startingPid, identity))) {
+    clearStartingRecordIfOwned(opts.key, resolved, startingPid);
+  }
+}
+
+// Keep the starting record when a process group lacks exit proof.
 async function teardownFailedModelHostLaunch(
   child: ChildProcess | null,
   engine: (typeof ENGINES)[keyof typeof ENGINES],
@@ -1871,6 +2055,10 @@ async function teardownFailedModelHostLaunch(
   nativeBoot: OwnedOmlxBoot | undefined,
   failure: { error: unknown; scopedDispatch: boolean; specHash: string },
 ): Promise<void> {
+  if (engine.name === "splash") {
+    await teardownFailedSplashLaunch(startingPid, opts, resolved);
+    return;
+  }
   if (nativeBoot !== undefined) {
     await teardownFailedNativeModelHostLaunch(
       child,
@@ -2127,7 +2315,7 @@ export function prepareOmlxOwnerReattachment(
     env: sanitizeChildEnv(pinned.env, command.envOverrides, manifest.spec.env),
     specHash: computeModelHostSpecHash(specForHash(manifest.spec)),
     readiness: ownedOmlxReadiness(manifest),
-    modelAliases: resolveModelAliases(manifest),
+    modelAliases: modelHostAliases(manifest.spec),
     effectiveSpecDigest: pinned.effectiveSpecDigest,
     readState: () => readModelHostState(key, resolved),
     readPid: () => {
@@ -2162,6 +2350,10 @@ async function prepareModelHostCommand(
   await engine.prepareLaunch?.(spec, boot);
   const command = engine.buildBootCommand(spec, boot);
   const childEnv = sanitizeChildEnv(runtimeEnv, command.envOverrides, manifest.spec.env, apiKey);
+  if (manifest.spec.engine === "splash" && apiKey !== undefined) {
+    delete childEnv["LLAMA_API_KEY"];
+    childEnv["SPLASH_API_KEY"] = apiKey;
+  }
   const cacheEpoch = spec.omlxCacheEpoch;
   const launch =
     cacheEpoch === undefined
@@ -2655,6 +2847,7 @@ export function pinModelHostStartup(input: ModelHostManifest): PinnedModelHostSt
     endpoint: manifest.spec.endpoint,
     hostedModels: manifest.spec.hostedModels,
     extraArgs: manifest.spec.extraArgs,
+    ...omitUndefined({ splash: manifest.spec.splash }),
     modelsDir: resolved.LLAMA_CPP_MODELS,
     runtimeDir: resolved.LOCAL_AI_RUNTIME_DIR,
   });
@@ -2895,7 +3088,7 @@ async function teardownStoppedHost(
     ((pid: number): Promise<void> =>
       ENGINES[host.engine].teardown(
         pid,
-        teardownIdentity(recordPath, opts.identity, identity.expectCommand),
+        teardownIdentity(recordPath, identity, identity.expectCommand),
       ));
   try {
     await teardown(host.pid, opts.graceSeconds);
@@ -2916,8 +3109,8 @@ async function teardownStoppedHost(
     : "pid identity unknown after teardown";
 }
 
-function modelHostStopIdentityError(identity: PidIdentityDeps): string {
-  return identity.verifyGeneration === undefined
+function modelHostStopIdentityError(identity: PidIdentityDeps | undefined): string {
+  return identity?.verifyGeneration === undefined
     ? "pid identity unknown"
     : "ManagedStopGenerationUnverified";
 }
@@ -2954,7 +3147,7 @@ async function stopStartingRecord(
     return {
       ok: false,
       pid: starting.pid,
-      error: modelHostStopIdentityError(identity),
+      error: modelHostStopIdentityError(opts.identity),
     };
   }
   if (verdict === "alive") {
@@ -2981,13 +3174,13 @@ export async function stopModelHost(opts: StopModelHostOptions): Promise<StopMod
   const identity =
     state.requiresOwnerTransport === true && opts.identity?.verifyGeneration !== undefined
       ? opts.identity
-      : hostIdentityDeps(state.engine, opts.identity, state.binaryNames);
+      : hostIdentityDeps(state, opts.identity, state.binaryNames);
   const verdict = verifyPidFile(recordPath, state.pid, identity);
   if (verdict === "unknown") {
     return {
       ok: false,
       pid: state.pid,
-      error: modelHostStopIdentityError(identity),
+      error: modelHostStopIdentityError(opts.identity),
     };
   }
   if (verdict === "alive") {
@@ -3048,7 +3241,7 @@ export function statusModelHost(opts: StatusModelHostOptions): StatusModelHostRe
   const verdict = verifyPidFile(
     modelhostPidFile(resolved, opts.key),
     state.pid,
-    hostIdentityDeps(state.engine, opts.identity, state.binaryNames),
+    hostIdentityDeps(state, opts.identity, state.binaryNames),
   );
   if (verdict !== "alive") {
     return {
@@ -3089,11 +3282,7 @@ export function isModelHostProvenDown(key: WorkloadKey, resolved = resolveEnv())
     const state = readModelHostState(key, resolved);
     if (state?.pid !== pidRecord.pid) return false;
     return isRecordedPidGone(
-      verifyPidFile(
-        pidPath,
-        state.pid,
-        hostIdentityDeps(state.engine, undefined, state.binaryNames),
-      ),
+      verifyPidFile(pidPath, state.pid, hostIdentityDeps(state, undefined, state.binaryNames)),
     );
   } catch {
     return false;

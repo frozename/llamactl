@@ -876,7 +876,7 @@ describe("spec.apiKeyRef (#214)", () => {
     }
   });
 
-  test("rejects apiKeyRef on a non-llamacpp engine", () => {
+  test("rejects apiKeyRef on oMLX", () => {
     // Kills: dropping the engine refinement.
     const result = ModelHostManifestSchema.safeParse({
       ...valid,
@@ -884,7 +884,11 @@ describe("spec.apiKeyRef (#214)", () => {
     });
     expect(result.success).toBe(false);
     expect(
-      issueAt(result, ["spec", "apiKeyRef"], "apiKeyRef is only supported for engine llamacpp"),
+      issueAt(
+        result,
+        ["spec", "apiKeyRef"],
+        "apiKeyRef is only supported for engine llamacpp or Qwen4 Splash",
+      ),
     ).toBe(true);
   });
 

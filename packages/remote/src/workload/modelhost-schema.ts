@@ -4,8 +4,10 @@ import type {
   ModelHostSpecForEngine,
 } from "@llamactl/core/engines/types";
 
+import { isSplashQwen, SPLASH_MODEL_ID } from "@llamactl/core/engines";
 import { omitUndefined } from "@llamactl/core/object";
 import { isIP } from "node:net";
+import { basename, isAbsolute, normalize } from "node:path";
 import { z } from "zod";
 
 export const LOCAL_NODE_ID = "local" as const;
@@ -187,7 +189,7 @@ function isApiKeyFlag(token: string): boolean {
   );
 }
 
-// #214: the conflicts a set spec.apiKeyRef refuses — a non-llamacpp engine, a
+// #214: the conflicts a set spec.apiKeyRef refuses — an unsupported engine, a
 // second LLAMA_API_KEY source, and a readiness probe llama-server would 401.
 function apiKeyRefIssues(spec: {
   apiKeyRef?: string | undefined;
@@ -198,10 +200,10 @@ function apiKeyRefIssues(spec: {
 }): { path: string[]; message: string }[] {
   const issues: { path: string[]; message: string }[] = [];
   if (spec.apiKeyRef === undefined) return issues;
-  if (spec.engine !== "llamacpp") {
+  if (spec.engine !== "llamacpp" && spec.engine !== "splash") {
     issues.push({
       path: ["apiKeyRef"],
-      message: "apiKeyRef is only supported for engine llamacpp",
+      message: "apiKeyRef is only supported for engine llamacpp or Qwen4 Splash",
     });
   }
   if (spec.env?.["LLAMA_API_KEY"] !== undefined) {
@@ -447,12 +449,31 @@ function libosmosBudgetIssues(spec: {
   ];
 }
 
+const SplashArtifactPath = z
+  .string()
+  .refine(
+    (path) =>
+      isAbsolute(path) &&
+      normalize(path) === path &&
+      !path.includes("\0") &&
+      !path.includes("\n") &&
+      !path.includes("\r"),
+    "Splash artifacts require normalized absolute paths",
+  );
+
+const SplashLaunchPathsSchema = z
+  .object({
+    modelDir: SplashArtifactPath,
+    draftModelDir: SplashArtifactPath,
+  })
+  .strict();
+
 export const ModelHostSpecSchema = z
   .object({
     // Engine selection. The registry in packages/core/src/engines/ holds
     // the canonical list; this enum mirrors it. New engines land here when
     // their adapter is wired into ENGINES.
-    engine: z.enum(["llamacpp", "omlx", "strata", "kapitsa", "libosmos"]),
+    engine: z.enum(["llamacpp", "omlx", "strata", "kapitsa", "libosmos", "splash"]),
     node: z.string().min(1),
     enabled: z.boolean().default(true),
     binary: z.string().min(1),
@@ -502,7 +523,7 @@ export const ModelHostSpecSchema = z
     // #214: a secret ref (env:VAR, $VAR, file:, keychain:svc/acct)
     // resolved on the node at start; the value reaches llama-server only
     // as LLAMA_API_KEY in the child env — never argv, the manifest or
-    // the spec hash. llamacpp-only for now and does NOT replace
+    // the spec hash. Qwen4 Splash uses SPLASH_API_KEY. Neither replaces
     // allowExternalBind. Deliberately NOT defaulted: absent keys are
     // never serialized to older strict remote agents. The hash tracks
     // the REF, so rotating the secret behind an unchanged ref needs an
@@ -518,6 +539,7 @@ export const ModelHostSpecSchema = z
     omlxNativeResidency: z.literal("v0.8.4").optional(),
     omlxReclaimCheckpointCache: z.boolean().optional(),
     omlxReclaimPrefixCacheOnStop: z.boolean().optional(),
+    splash: SplashLaunchPathsSchema.optional(),
   })
   .strict()
   .superRefine((spec, ctx) => {
@@ -560,6 +582,7 @@ export const ModelHostSpecSchema = z
     // #557: osmos 934b51b9 tools/serve/main.c — "--budget: GiB of experts and
     // dense weights in GPU memory"; residentGiB is the admission charge.
     const issues = [
+      ...splashIssues(spec),
       ...apiKeyRefIssues(spec),
       ...hostedModelOmlxIssues(spec.engine, spec.hostedModels),
       ...(cacheIssue === undefined ? [] : [cacheIssue]),
@@ -570,6 +593,38 @@ export const ModelHostSpecSchema = z
       ctx.addIssue({ code: "custom", ...issue });
     }
   });
+
+function splashIssues(
+  spec: z.infer<typeof ModelHostSpecSchema>,
+): { path: string[]; message: string }[] {
+  const issues: { path: string[]; message: string }[] = [];
+  if (spec.engine === "splash") {
+    const model = spec.hostedModels[0];
+    const invalid = {
+      apiKeyRef: isSplashQwen(model?.rel) !== (spec.apiKeyRef !== undefined),
+      splash: spec.splash === undefined,
+      endpoint: spec.endpoint.host !== "127.0.0.1" || spec.allowExternalBind === true,
+      extraArgs: spec.extraArgs.length > 0,
+      env: spec.env !== undefined && Object.keys(spec.env).length > 0,
+      readiness: spec.readiness !== undefined,
+      hostedModels:
+        model === undefined ||
+        (model.rel !== SPLASH_MODEL_ID && !isSplashQwen(model.rel)) ||
+        model.lora_path !== undefined ||
+        model.dflash !== undefined,
+    };
+    for (const [field, refused] of Object.entries(invalid)) {
+      if (refused)
+        issues.push({
+          path: [field],
+          message: `Invalid ${field} for the fixed offline Splash launch profile`,
+        });
+    }
+  } else if (spec.splash !== undefined) {
+    issues.push({ path: ["splash"], message: "splash requires engine splash" });
+  }
+  return issues;
+}
 
 export const ModelHostManifestSchema = z
   .object({
@@ -624,6 +679,12 @@ export const ModelHostManifestSchema = z
 
 export type ModelHostManifest = z.infer<typeof ModelHostManifestSchema>;
 export type ModelHostSpec = z.infer<typeof ModelHostSpecSchema>;
+
+export function modelHostAliases(spec: Pick<ModelHostSpec, "engine" | "hostedModels">): string[] {
+  const model = spec.hostedModels[0];
+  if (model === undefined) return [];
+  return spec.engine === "splash" ? [model.rel] : [...new Set([model.rel, basename(model.rel)])];
+}
 
 // Mirrors LOOPBACK_HOSTS in packages/core/src/server.ts: hosts in this set
 // are unreachable from outside the machine, so they need no opt-in.
@@ -765,7 +826,7 @@ export function specForEngine(spec: ModelHostSpec): ModelHostSpecForEngine {
     hostedModels: spec.hostedModels.map(normalizeHostedModel),
     extraArgs: spec.extraArgs,
     timeoutSeconds: spec.timeoutSeconds,
-    ...omitUndefined({ omlxCacheEpoch: spec.omlxCacheEpoch }),
+    ...omitUndefined({ omlxCacheEpoch: spec.omlxCacheEpoch, splash: spec.splash }),
     ...(readiness !== undefined ? { readiness } : {}),
     ...(spec.resources !== undefined
       ? {
