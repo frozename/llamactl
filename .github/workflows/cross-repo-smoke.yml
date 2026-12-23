@@ -1,10 +1,12 @@
 name: cross-repo-smoke
 
-# Cross-repo integration smoke. Checks out llamactl and its three
-# runtime siblings (nova, sirius-gateway, embersynth) at main and runs
-# each repo's suite on macOS: scripts/smoke-cross-repo.sh runs the
-# nova, sirius-gateway and embersynth tiers, then the steps below run
-# the llamactl tier package by package.
+# Cross-repo integration smoke. Checks out llamactl at the triggering
+# ref (main on the schedule, the dispatched branch on
+# workflow_dispatch) and its three runtime siblings (nova,
+# sirius-gateway, embersynth) at main, and runs each repo's suite on
+# macOS: scripts/smoke-cross-repo.sh runs the nova, sirius-gateway and
+# embersynth tiers, then the steps below run the llamactl tier package
+# by package.
 #
 # llamactl, sirius-gateway and embersynth all resolve nova from the
 # published @novaproto/* packages on npm (exact pins) and never read
