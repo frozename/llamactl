@@ -282,10 +282,13 @@ function managedExecutionWait(group: ManagedExecutionRender): string {
     : "";
 }
 
+// An agent that predates fence classification sends no reason; keep the bare
+// marker it always printed rather than inventing one.
 function managedExecutionFence(group: ManagedExecutionRender): string {
   if (!group.fenced) return "";
   return (
-    `  fenced ${group.fenceReason ?? "unknown"}` +
+    "  fenced" +
+    (group.fenceReason === undefined ? "" : ` ${group.fenceReason}`) +
     (group.fenceWorkload === undefined ? "" : `  workload ${group.fenceWorkload}`) +
     (group.fenceDurationMs === undefined ? "" : `  duration ${String(group.fenceDurationMs)} ms`) +
     (group.fenceBytesReceived === undefined ? "" : `  bytes ${String(group.fenceBytesReceived)}`)
