@@ -384,7 +384,7 @@ test("probe sends nothing to an address no local inference route serves", async 
     bodies.push(JSON.parse(typeof init.body === "string" ? init.body : "null"));
     return timings();
   };
-  let routes = [{ host: "127.0.0.1", port: 19002, model: "other" }];
+  let routes = [{ workload: "other", host: "127.0.0.1", port: 19002, model: "other" }];
   const probe = createDecodeProbe({
     url: "http://127.0.0.1:19001",
     tokens: 32,
@@ -393,16 +393,16 @@ test("probe sends nothing to an address no local inference route serves", async 
   });
   expect(await probe()).toEqual({ failure: "no-route" });
   expect(bodies).toEqual([]);
-  routes = [{ host: "127.0.0.1", port: 19001, model: "chat-model" }];
+  routes = [{ workload: "chat", host: "127.0.0.1", port: 19001, model: "chat-model" }];
   expect(await probe()).toBe(42);
-  routes = [{ host: "0.0.0.0", port: 19001, model: "wide-model" }];
+  routes = [{ workload: "wide", host: "0.0.0.0", port: 19001, model: "wide-model" }];
   expect(await probe()).toBe(42);
   expect(bodies).toMatchObject([{ model: "chat-model" }, { model: "wide-model" }]);
   const ipv6 = createDecodeProbe({
     url: "http://[::1]:19001",
     tokens: 32,
     fetch: fetcher,
-    routes: () => [{ host: "::1", port: 19001, model: "six" }],
+    routes: () => [{ workload: "six", host: "::1", port: 19001, model: "six" }],
   });
   expect(await ipv6()).toBe(42);
 });
@@ -474,7 +474,7 @@ test("a probe 401 is surfaced in the offer, the history and a warning", async ()
 
 test("a probe URL matches a route only on an address family the route answers", () => {
   const matches = (url: string, host: string): boolean =>
-    matchProbeRoute(url, [{ host, port: 19001, model: "m" }]) !== undefined;
+    matchProbeRoute(url, [{ workload: "w", host, port: 19001, model: "m" }]) !== undefined;
   const v4 = "http://127.0.0.1:19001";
   const v6 = "http://[::1]:19001";
   expect([v4, v6].map((url) => matches(url, "127.0.0.1"))).toEqual([true, false]);
