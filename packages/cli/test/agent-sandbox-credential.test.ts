@@ -62,17 +62,20 @@ function enabledSandbox(): Record<string, unknown> {
         hostKeyFingerprint: `SHA256:${"A".repeat(43)}`,
       },
     ],
-    controlKeys: [
-      {
-        issuer: "controller.example",
-        keyId: "test-key",
-        algorithm: "EdDSA",
-        publicKeyFile: join(dir, "keys", "control.pub"),
-        clients: [CI.id],
-        nodes: ["worker-1"],
-      },
-    ],
   };
+}
+
+function controlKeys(): Record<string, unknown>[] {
+  return [
+    {
+      issuer: "controller.example",
+      keyId: "test-key",
+      algorithm: "EdDSA",
+      publicKeyFile: join(dir, "keys", "control.pub"),
+      clients: [CI.id],
+      nodes: ["worker-1"],
+    },
+  ];
 }
 
 function fixture(sandbox: unknown): void {
@@ -371,12 +374,24 @@ test.each([
   { args: ["issue"], reason: "valid sandbox client id" },
   { args: ["issue", "first", "second"], reason: "unexpected positional" },
   { args: ["revoke", "unknown"], reason: "unknown sandbox client" },
-  { args: ["revoke", "ci"], reason: "still referenced by controlKeys" },
-  { args: ["revoke", "ci", "--disable"], reason: "still referenced by controlKeys" },
   { args: ["revoke", "ops", "--disable=yes"], reason: "does not take a value" },
   { args: ["issue", "build", "--disable"], reason: "unknown flag" },
 ])("refuses $args without changing agent.yaml", async ({ args, reason }) => {
   await refuses(args, reason);
+});
+
+test("revoke refuses a client that controlKeys still reference", async () => {
+  fixture({ ...enabledSandbox(), controlKeys: controlKeys() });
+  await refuses(["revoke", "ci"], "still referenced by controlKeys");
+  await refuses(["revoke", "ci", "--disable"], "still referenced by controlKeys");
+});
+
+test.each([
+  ["issue", "build"],
+  ["revoke", "ops"],
+])("%s refuses to save an enabled block with control keys", async (command, id) => {
+  fixture({ ...enabledSandbox(), controlKeys: controlKeys() });
+  await refuses([command, id], "controlKeys are not supported");
 });
 
 test("issue refuses an absent sandbox block", async () => {

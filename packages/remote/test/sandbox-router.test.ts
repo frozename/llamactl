@@ -439,7 +439,9 @@ afterAll(() => {
 async function sandboxHttp(path: string, init: RequestInit): Promise<Response> {
   const url = new URL(`https://fixture.example/trpc/sandbox.${path}`);
   const req = new Request(url.href, init);
-  return await handleSandboxRequest(req, url, "/trpc", httpToken, httpOptions);
+  return await handleSandboxRequest(req, url, "/trpc", httpToken, httpOptions, {
+    address: "127.0.0.1",
+  });
 }
 
 // Kills: default tRPC error formatting exposes the sandbox error stack.
