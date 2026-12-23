@@ -115,6 +115,39 @@ function connect(): Socket {
   return socket;
 }
 
+async function openPaused(): Promise<Socket> {
+  const socket = connect();
+  socket.on("error", () => undefined);
+  await once(socket, "connect");
+  socket.write(frameHeader());
+  socket.write(encodeFrame(STDIN_EOF, new Uint8Array()));
+  socket.pause();
+  return socket;
+}
+
+// Reads at most `bytes` every `everyMs` until the socket ends or `forMs`
+// passes, so the relay sees a reader that keeps making slow progress.
+async function readSlowly(
+  socket: Socket,
+  bytes: number,
+  everyMs: number,
+  forMs: number,
+): Promise<{ ended: boolean; frames: { type: number; payload: Uint8Array }[] }> {
+  const received: Buffer[] = [];
+  const until = Date.now() + forMs;
+  while (!socket.destroyed && !socket.readableEnded && Date.now() < until) {
+    const chunk = (socket.read(bytes) ?? socket.read()) as Buffer | null;
+    if (chunk !== null) {
+      received.push(chunk);
+    }
+    await Bun.sleep(everyMs);
+  }
+  return {
+    ended: socket.destroyed || socket.readableEnded,
+    frames: [...new FrameDecoder().read(Buffer.concat(received))],
+  };
+}
+
 async function listenRaw(onConnect: (socket: Socket) => void): Promise<Server> {
   mkdirSync(dirname(socketPath), { mode: 0o700 });
   const server = createServer(onConnect);
@@ -557,6 +590,55 @@ test("the exit frame lands after output queued behind backpressure", async () =>
       .reduce((sum, frame) => sum + frame.payload.length, 0),
   ).toBe(payload.length);
 });
+
+test("a finished session whose backlog outlives the post-exit deadline is dropped", async () => {
+  // 16 KiB every 50 ms would take about 13 s to drain 4 MiB, so the reader
+  // makes progress throughout and the drain watchdog never fires; only the
+  // post-exit deadline can end the connection inside the bound.
+  const exitLimits = {
+    ...fastLimits,
+    drainTimeoutMs: 60000,
+    postExitDrainMs: 300,
+    maxPendingOutputBytes: 64 * MAX_FRAME_BYTES,
+  };
+  await listen(({ stdout }) => {
+    stdout(new Uint8Array(4 * 1024 * 1024));
+    return Promise.resolve(0);
+  }, exitLimits);
+  const socket = await openPaused();
+  const { ended, frames } = await readSlowly(socket, 16 * 1024, 50, 6000);
+  expect(ended).toBe(true);
+  expect(frames.some((frame) => frame.type === EXIT)).toBe(false);
+}, 15000);
+
+test("a reader that drains while the handler runs is not cut by the post-exit deadline", async () => {
+  // The reader needs several times the post-exit deadline to drain 2 MiB,
+  // but finishes well before the handler returns: the deadline starts at
+  // the exit frame, not at the first backlog.
+  const payload = new Uint8Array(2 * 1024 * 1024);
+  const exitLimits = {
+    ...fastLimits,
+    drainTimeoutMs: 60000,
+    postExitDrainMs: 200,
+    maxPendingOutputBytes: 64 * MAX_FRAME_BYTES,
+  };
+  await listen(async ({ stdout }) => {
+    stdout(payload);
+    await Bun.sleep(2500);
+    return 3;
+  }, exitLimits);
+  const socket = await openPaused();
+  const { ended, frames } = await readSlowly(socket, 64 * 1024, 20, 10000);
+  expect(ended).toBe(true);
+  const exit = frames.at(-1);
+  expect(exit?.type).toBe(EXIT);
+  expect(exit?.payload).toEqual(Uint8Array.of(3));
+  expect(
+    frames
+      .filter((frame) => frame.type === STDOUT)
+      .reduce((sum, frame) => sum + frame.payload.length, 0),
+  ).toBe(payload.length);
+}, 15000);
 
 test("uses a 0700 directory and 0600 socket and unlinks on idempotent close", async () => {
   const started = await listen();
