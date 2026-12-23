@@ -21,7 +21,7 @@ import {
 import { auth } from "@llamactl/remote";
 import { randomBytes } from "node:crypto";
 import { isIP } from "node:net";
-import { basename, dirname, isAbsolute, join, normalize } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, resolve } from "node:path";
 
 import fs, {
   closeSync,
@@ -49,7 +49,8 @@ const USAGE = `Usage: llamactl agent sandbox-credential <subcommand> [--dir <pat
   init-exec-key
       Create the configured exec token key if absent. The agent loads it on startup.
   authorized-keys-line --client <id> --pubkey <file|-> --from <ip> [--agent-bin <abs path>]
-      Print an ed25519 forced-command line for a declared client.
+      Print an ed25519 forced-command line for a declared client. The line names
+      this agent directory, which must be a clean absolute path.
       Use --agent-bin when running from source.
 
 Issue and revoke re-emit all recognized non-opaque top-level keys, write
@@ -553,15 +554,14 @@ export function parseEd25519PublicKey(text: string): string {
   return `${KEY_TYPE} ${blob}`;
 }
 
-function validateBinary(path: string): string {
+/** A path written into the forced command, which sshd runs through the account's shell. */
+function commandPath(path: string, flag: "--agent-bin" | "--dir"): string {
   if (
     !/^\/[A-Za-z0-9._/+-]+$/.test(path) ||
     normalize(path) !== path ||
     path.split("/").includes("..")
   ) {
-    throw new CredentialError(
-      "--agent-bin must be a clean absolute path without shell metacharacters",
-    );
+    throw new CredentialError(`${flag} must be a clean absolute path without shell metacharacters`);
   }
   return path;
 }
@@ -570,23 +570,27 @@ export function resolveAgentBinary(runtime: AgentRuntime, override?: string): st
   const path = override ?? (runtime.main.startsWith("/$bunfs/") ? runtime.execPath : undefined);
   if (path === undefined)
     throw new CredentialError("--agent-bin is required when running from source");
-  return validateBinary(path);
+  return commandPath(path, "--agent-bin");
 }
 
 export function authorizedKeysLine(options: {
   from: string;
   agentBin: string;
+  agentDir: string;
   clientId: string;
   publicKey: string;
 }): string {
-  const { from, agentBin, clientId, publicKey } = options;
+  const { from, agentBin, agentDir, clientId, publicKey } = options;
   if (isIP(from) === 0 || from.includes("%")) {
     throw new CredentialError("--from must be a single literal IPv4 or IPv6 address");
   }
-  return `restrict,from="${from}",command="${validateBinary(agentBin)} agent sandbox-exec --client ${requireClientId(clientId)}" ${parseEd25519PublicKey(publicKey)}\n`;
+  // The agent directory is pinned here so the forced command never consults the session environment.
+  const command = `${commandPath(agentBin, "--agent-bin")} agent sandbox-exec --dir ${commandPath(agentDir, "--dir")} --client ${requireClientId(clientId)}`;
+  return `restrict,from="${from}",command="${command}" ${parseEd25519PublicKey(publicKey)}\n`;
 }
 
 function printAuthorizedKey(
+  agentDir: string,
   path: string,
   flags: Map<string, string>,
   deps: SandboxCredentialDeps,
@@ -604,12 +608,13 @@ function printAuthorizedKey(
   const runtime = deps.runtime ?? { main: Bun.main, execPath: process.execPath };
   const agentBin = resolveAgentBinary(runtime, flags.get("--agent-bin"));
   const publicKey = readPublicKey(pubkey, deps.readStdin);
-  process.stdout.write(authorizedKeysLine({ from, agentBin, clientId, publicKey }));
+  process.stdout.write(authorizedKeysLine({ from, agentBin, agentDir, clientId, publicKey }));
 }
 
 async function execute(parsed: ParsedCommand, deps: SandboxCredentialDeps): Promise<void> {
   const { command, positionals, values, switches } = parsed;
-  const path = join(values.get("--dir") ?? defaultAgentDir(), "agent.yaml");
+  const agentDir = resolve(values.get("--dir") ?? defaultAgentDir());
+  const path = join(agentDir, "agent.yaml");
   switch (command) {
     case "issue": {
       const id = requireClientId(positionals[0]);
@@ -641,7 +646,7 @@ async function execute(parsed: ParsedCommand, deps: SandboxCredentialDeps): Prom
       return;
     }
     case "authorized-keys-line": {
-      printAuthorizedKey(path, values, deps);
+      printAuthorizedKey(agentDir, path, values, deps);
       return;
     }
   }

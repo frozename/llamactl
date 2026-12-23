@@ -170,7 +170,9 @@ Subcommands:
   sandbox-credential <subcommand>
       Manage sandbox client credentials: issue, revoke, list, init-exec-key,
       authorized-keys-line. See 'llamactl agent sandbox-credential --help'.
-  sandbox-exec --client <id>   SSH forced command (data plane); reads SSH_ORIGINAL_COMMAND
+  sandbox-exec --dir <abs path> --client <id>
+      SSH forced command (data plane); reads SSH_ORIGINAL_COMMAND and no other
+      environment variable. 'sandbox-credential authorized-keys-line' writes it.
   rpc-doctor [--node=<name>] [--json]
       Verify $LLAMA_CPP_BIN/rpc-server is available for tensor-parallel
       workloads. Checks the local node by default; pass --node=<name>
