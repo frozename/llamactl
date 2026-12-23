@@ -191,7 +191,9 @@ type DurableInferenceHoldOptions = {
   verifyJournal: () => string | undefined;
 };
 
-type JournalState = { initialized: boolean };
+// columnsReady caches the column migration for this journal: journal
+// identity is verified on every access, so a replaced file never reuses it.
+type JournalState = { initialized: boolean; columnsReady: boolean };
 type JournalAccess = <T>(use: (db: Database) => T) => T | undefined;
 
 function createJournalAccess(
@@ -209,6 +211,10 @@ function createJournalAccess(
       if (!state.initialized && schemaVersion(db) === 1) upgradeSchema(db);
       if (schemaVersion(db) !== RESIDENCY_INFERENCE_HOLD_SCHEMA_VERSION) return undefined;
       state.initialized = true;
+      if (!state.columnsReady) {
+        ensureHoldColumns(db);
+        state.columnsReady = true;
+      }
       const result = use(db);
       return opts.verifyJournal() === undefined ? result : undefined;
     } catch {
@@ -223,7 +229,6 @@ function initializeDurableHolds(withJournal: JournalAccess): boolean {
   return (
     withJournal((db) => {
       db.query("SELECT hold_id FROM inference_holds LIMIT 0").all();
-      ensureHoldColumns(db);
       ensureAuditTable(db);
       return true;
     }) === true
@@ -241,7 +246,6 @@ function beginDurableHold(
   const id = randomUUID();
   const createdAtMs = Date.now();
   const inserted = withJournal((db) => {
-    ensureHoldColumns(db);
     return (
       db.run(
         `INSERT INTO inference_holds (
@@ -290,7 +294,6 @@ function recordedDurableGenerations(
 ): readonly GenerationRecord[] | undefined {
   if (workload.trim().length === 0) return undefined;
   return withJournal((db) => {
-    ensureHoldColumns(db);
     const records = holdRecords(readHoldRows(db, workload));
     if (records.length === 0 || records.some((row) => row.generation === undefined)) {
       return undefined;
@@ -307,7 +310,6 @@ function recordedDurableHolds(
 ): readonly InferenceHoldRecord[] | undefined {
   if (workload.trim().length === 0) return undefined;
   return withJournal((db) => {
-    ensureHoldColumns(db);
     const rows = readHoldRows(db, workload);
     return rows.length === 0 ? undefined : holdRecords(rows);
   });
@@ -325,7 +327,6 @@ function resolvePriorDurableHold(
     (input?.currentIncarnationHoldIds ?? []).filter((id) => id.length > 0),
   );
   return withJournal((db) => {
-    ensureHoldColumns(db);
     ensureAuditTable(db);
     let resolution: InferenceHoldResolution | undefined;
     db.transaction(() => {
@@ -409,7 +410,7 @@ export function createDurableInferenceHolds(opts: DurableInferenceHoldOptions): 
   initialize(): boolean;
 } {
   const incarnation = randomUUID();
-  const withJournal = createJournalAccess(opts, { initialized: false });
+  const withJournal = createJournalAccess(opts, { initialized: false, columnsReady: false });
   return {
     initialize: () => initializeDurableHolds(withJournal),
     begin: (workload, group, engineGeneration) =>

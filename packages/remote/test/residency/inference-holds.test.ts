@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -332,6 +332,29 @@ test("resolution upgrades a pre-group legacy hold table without discarding its e
     expect(holds.state("victim")).toBe("clear");
     expect(holds.allClear?.("metal")).toBe(true);
   } finally {
+    cleanup();
+  }
+});
+
+test("hold columns are migrated once per journal, not on every hold access", () => {
+  const { path, cleanup } = fixture();
+  const query = spyOn(Database.prototype, "query");
+  const tableInfoReads = (): number =>
+    query.mock.calls.filter(([sql]) => sql.includes("table_info(inference_holds)")).length;
+  try {
+    const holds = createDurableInferenceHolds({ path, verifyJournal: () => undefined });
+    expect(holds.initialize()).toBe(true);
+    const afterInitialize = tableInfoReads();
+    const receipt = holds.begin("victim", "metal", { pid: 4242, birthId: "darwin:1:0" });
+    expect(receipt).toBeDefined();
+    expect(holds.recordedGenerations?.("victim")).toEqual([{ pid: 4242, birthId: "darwin:1:0" }]);
+    expect(holds.recordedHolds?.("victim")).toHaveLength(1);
+    expect(receipt?.confirmCompletion()).toBe(true);
+    expect(holds.resolvePrior?.("victim", "operator verified idle")).toMatchObject({ deleted: 0 });
+    expect(afterInitialize).toBe(1);
+    expect(tableInfoReads()).toBe(afterInitialize);
+  } finally {
+    query.mockRestore();
     cleanup();
   }
 });
