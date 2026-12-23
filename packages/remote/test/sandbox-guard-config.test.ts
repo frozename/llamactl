@@ -82,7 +82,7 @@ test("CPU throttling is reported off unless leases run in the slice the guard ad
 test("disabled CPU throttling warns at startup and is reported in the offer and history", async () => {
   const { value: signals, warnings } = quietly(() =>
     createGuardSignals(settingsWith({ cgroupParent: "other.slice" }), {
-      routes: () => [{ host: "127.0.0.1", port: 8080, model: "chat" }],
+      routes: () => [{ workload: "chat", host: "127.0.0.1", port: 8080, model: "chat" }],
       resolveCredential: () => "",
     }),
   );
@@ -120,7 +120,7 @@ test("disabled CPU throttling warns at startup and is reported in the offer and 
 test("startup warns when the probe URL matches no local inference route", () => {
   const { warnings } = quietly(() =>
     createGuardSignals(settingsWith({ cgroupParent: "llsbx.slice" }), {
-      routes: () => [{ host: "127.0.0.1", port: 18100, model: "chat" }],
+      routes: () => [{ workload: "chat", host: "127.0.0.1", port: 18100, model: "chat" }],
       resolveCredential: () => "",
     }),
   );
@@ -148,7 +148,7 @@ test("the probe sends the resolved engine credential to the configured route", a
           guard: { probe: { url: `http://127.0.0.1:${String(port)}`, apiKeyRef: "env:KEY" } },
         }),
         {
-          routes: () => [{ host: "127.0.0.1", port, model: "chat" }],
+          routes: () => [{ workload: "chat", host: "127.0.0.1", port, model: "chat" }],
           resolveCredential: (ref) => {
             refs.push(ref);
             return "fixture-engine-key";
@@ -170,7 +170,7 @@ test("an unresolvable probe credential warns and the probe runs without it", () 
     createGuardSignals(
       settingsWith({ cgroupParent: "llsbx.slice", guard: { probe: { apiKeyRef: "env:MISSING" } } }),
       {
-        routes: () => [{ host: "127.0.0.1", port: 8080, model: "chat" }],
+        routes: () => [{ workload: "chat", host: "127.0.0.1", port: 8080, model: "chat" }],
         resolveCredential: () => {
           throw new Error("env var MISSING is not set");
         },
@@ -186,7 +186,9 @@ test("an unresolvable probe credential warns and the probe runs without it", () 
 test("the guard's engine reads send the resolved credential only to the probed route", async () => {
   const requested: InferenceObservationOptions[] = [];
   const io = {
-    routes: (): LocalInferenceRoute[] => [{ host: "127.0.0.1", port: 8080, model: "chat" }],
+    routes: (): LocalInferenceRoute[] => [
+      { workload: "chat", host: "127.0.0.1", port: 8080, model: "chat" },
+    ],
     observations: (options: InferenceObservationOptions): Promise<InferenceObservations> => {
       requested.push(options);
       return Promise.resolve({
@@ -211,11 +213,83 @@ test("the guard's engine reads send the resolved credential only to the probed r
   await keyed.observe();
   await plain.observe();
   const [withKey, withoutKey] = requested;
-  const route = (host: string, port: number): LocalInferenceRoute => ({ host, port, model: "m" });
+  const route = (host: string, port: number): LocalInferenceRoute => ({
+    workload: "chat",
+    host,
+    port,
+    model: "m",
+  });
   expect(withKey?.engineCounters).toBe(true);
   expect(withKey?.credentialFor?.(route("127.0.0.1", 8080))).toBe("fixture-engine-key");
   expect(withKey?.credentialFor?.(route("127.0.0.1", 8081))).toBeUndefined();
   expect(withKey?.credentialFor?.(route("::1", 8080))).toBeUndefined();
   expect(withoutKey?.engineCounters).toBe(true);
   expect(withoutKey?.credentialFor?.(route("127.0.0.1", 8080))).toBeUndefined();
+});
+
+const twoEngines = (): LocalInferenceRoute[] => [
+  { workload: "chat", host: "127.0.0.1", port: 8080, model: "chat" },
+  { workload: "embed", host: "127.0.0.1", port: 8081, model: "embed" },
+];
+
+// The warnings one guard read logs when the named workloads' engines refuse it.
+async function refusalWarnings(
+  guard: Record<string, unknown>,
+  refused: readonly string[],
+  routes: () => readonly LocalInferenceRoute[] = twoEngines,
+): Promise<string[]> {
+  const signals = quietly(() =>
+    createGuardSignals(settingsWith({ cgroupParent: "llsbx.slice", guard }), {
+      routes,
+      resolveCredential: () => "fixture-engine-key",
+      observations: () =>
+        Promise.resolve({
+          sampledAt: "",
+          nodeMemory: {} as InferenceObservations["nodeMemory"],
+          workloads: refused.map((workload) => ({
+            workload,
+            slots: null,
+            capacity: null,
+            queued: null,
+            runs: null,
+            unauthorized: true as const,
+          })),
+        }),
+    }),
+  ).value;
+  const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    await signals.observe();
+    return warn.mock.calls.map((call) => call.join(" "));
+  } finally {
+    warn.mockRestore();
+  }
+}
+
+test("a refused read of the probed workload says to set the probe credential and address", async () => {
+  for (const guard of [{ probe: { apiKeyRef: "env:KEY" } }, {}])
+    expect(await refusalWarnings(guard, ["chat"])).toEqual([
+      "[sandbox] guard reads of workload chat were refused as unauthorized; set guard.probe.apiKeyRef to its API key and guard.probe.url to its address",
+    ]);
+});
+
+test("a refused read of any other workload says that its engine must answer without a key", async () => {
+  for (const guard of [{ probe: { apiKeyRef: "env:KEY" } }, {}])
+    expect(await refusalWarnings(guard, ["embed"])).toEqual([
+      "[sandbox] guard reads of workload embed were refused as unauthorized; the guard reads this workload without credentials, so its engine must answer /slots and /metrics without a key",
+    ]);
+});
+
+test("a refused read while no route holds the probe says to set the probe credential and address", async () => {
+  const elsewhere = (): LocalInferenceRoute[] => [
+    { workload: "chat", host: "127.0.0.1", port: 8081, model: "chat" },
+  ];
+  const unreadable = (): LocalInferenceRoute[] => {
+    throw new Error("routes unreadable");
+  };
+  for (const routes of [elsewhere, unreadable])
+    for (const guard of [{ probe: { apiKeyRef: "env:KEY" } }, {}])
+      expect(await refusalWarnings(guard, ["chat"], routes)).toEqual([
+        "[sandbox] guard reads of workload chat were refused as unauthorized; set guard.probe.apiKeyRef to its API key and guard.probe.url to its address",
+      ]);
 });

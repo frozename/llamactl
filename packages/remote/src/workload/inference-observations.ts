@@ -65,6 +65,7 @@ interface WorkloadObservation {
 }
 
 export interface LocalInferenceRoute {
+  workload: string;
   host: string;
   port: number;
   model: string;
@@ -353,6 +354,7 @@ async function observeHttpWorkload(
     route.host.includes(":") && !route.host.startsWith("[") ? `[${route.host}]` : route.host;
   const endpoint = new URL(`http://${host}:${String(route.port)}`);
   const credential = observation.credentialFor?.({
+    workload: route.workload,
     host: route.host,
     port: route.port,
     model: route.model,
@@ -434,5 +436,10 @@ export async function inferenceObservations(
 }
 
 export function localInferenceRoutes(): LocalInferenceRoute[] {
-  return listLocalRoutes(resolveEnv()).map(({ host, port, model }) => ({ host, port, model }));
+  return listLocalRoutes(resolveEnv()).map(({ workload, host, port, model }) => ({
+    workload,
+    host,
+    port,
+    model,
+  }));
 }
