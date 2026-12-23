@@ -536,7 +536,7 @@ test("authorized-keys-line prints the exact restricted line for a declared clien
   expect(result).toBe(0);
   expect(stderr).toBe("");
   expect(stdout).toBe(
-    `restrict,from="192.0.2.10",command="${BIN} agent sandbox-exec --client ci" ${key}\n`,
+    `restrict,from="192.0.2.10",command="${BIN} agent sandbox-exec --dir ${dir} --client ci" ${key}\n`,
   );
   expect(readdirSync(dir, { recursive: true })).not.toContain("authorized_keys");
 });
@@ -561,7 +561,7 @@ test("authorized-keys-line accepts IPv6 and reads a key from injected stdin", as
   expect(result).toBe(0);
   expect(stderr).toBe("");
   expect(stdout).toBe(
-    `restrict,from="2001:db8::10",command="${BIN} agent sandbox-exec --client ops" ${key}\n`,
+    `restrict,from="2001:db8::10",command="${BIN} agent sandbox-exec --dir ${dir} --client ops" ${key}\n`,
   );
 });
 
@@ -632,6 +632,19 @@ test.each([
   "",
 ])("authorized-keys-line refuses invalid --from %p", async (from) => {
   await refuses(sshArgs(from), "literal IPv4 or IPv6", { readStdin: pubkey });
+});
+
+// Kills: a forced command that falls back to the session environment for its agent.yaml.
+test("authorized-keys-line refuses an agent directory it cannot pin in the forced command", async () => {
+  const spaced = join(dir, "agent dir");
+  mkdirSync(spaced);
+  writeFileSync(join(spaced, "agent.yaml"), configText());
+  const { result, stdout, stderr } = await captureProcessStreams(() =>
+    runAgentSandboxCredential([...sshArgs(), "--dir", spaced], { readStdin: pubkey }),
+  );
+  expect(result).toBe(1);
+  expect(stdout).toBe("");
+  expect(stderr).toContain("--dir must be a clean absolute path");
 });
 
 test.each(["relative/agent", "/opt/agent binary", "/opt/../agent", '/opt/agent"', "/opt//agent"])(
