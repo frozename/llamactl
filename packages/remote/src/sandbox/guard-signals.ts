@@ -173,11 +173,26 @@ export function createPassiveObserver(
   };
 }
 
-// A wildcard bind also answers on loopback.
-const WILDCARD_HOSTS = new Set(["0.0.0.0", "::"]);
-
 function bare(host: string): string {
   return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+}
+
+// A wildcard bind answers on the loopback address of its own family. An IPv6
+// wildcard is dual-stack unless the engine sets IPV6_V6ONLY, which llama-server's
+// HTTP library leaves off by default. "localhost" may resolve to either family;
+// a wrong guess there shows as an unreachable probe, not a silent mismatch.
+const ANSWERS_ON: Readonly<Record<string, readonly string[]>> = {
+  "0.0.0.0": ["127.0.0.1"],
+  "::": ["127.0.0.1", "::1"],
+  localhost: ["127.0.0.1", "::1"],
+};
+
+function answersOn(routeHost: string, target: string): boolean {
+  const host = bare(routeHost);
+  return (
+    host === target ||
+    (Object.hasOwn(ANSWERS_ON, host) && ANSWERS_ON[host]?.includes(target) === true)
+  );
 }
 
 export function matchProbeRoute(
@@ -188,13 +203,7 @@ export function matchProbeRoute(
   if (target === null) return undefined;
   const host = bare(target.hostname);
   const port = Number(target.port || "80");
-  return routes.find(
-    (route) =>
-      route.port === port &&
-      (bare(route.host) === host ||
-        WILDCARD_HOSTS.has(bare(route.host)) ||
-        route.host === "localhost"),
-  );
+  return routes.find((route) => route.port === port && answersOn(route.host, host));
 }
 
 function failed(failure: string): GuardProbeFailure {
