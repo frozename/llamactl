@@ -77,7 +77,8 @@ const defaultLimits: RelayLimits = {
   postExitDrainMs,
   maxConnectionMs: longestLeaseMs + postExitDrainMs + endGraceMs,
   // Sits above the largest sandbox output limit (16 MiB) plus framing;
-  // liveness is enforced by the drain deadline, not by this cap.
+  // liveness is enforced by the drain, post-exit and lifetime deadlines,
+  // not by this cap.
   maxPendingOutputBytes: 18 * 1024 * 1024,
   // 32 connections at the per-connection cap would hold 576 MiB of agent
   // heap; the shared budget keeps the total to a fraction of that.
