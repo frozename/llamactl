@@ -12,6 +12,7 @@ import type { HelperEntryRuntime } from "./helper-entry.js";
 import type { HostFacts, HostReport } from "./host-facts.js";
 import type { RunningSandboxService, SandboxServiceOptions } from "./service.js";
 
+import { recordSandboxPreemption } from "../server/metrics.js";
 import { createBridgeCredential } from "./bridge-credential.js";
 import { sandboxClasses, sandboxFlavours } from "./catalogue.js";
 import { dataPlaneSocketPath } from "./data-plane-relay-frames.js";
@@ -288,7 +289,12 @@ export async function createSandboxService(
       wake: () => {
         service.control.wake();
       },
-      leases: createGuardLeases(service.control, bridge.clientBearer, clientIds),
+      leases: createGuardLeases(
+        service.control,
+        bridge.clientBearer,
+        clientIds,
+        recordSandboxPreemption,
+      ),
     });
     const closeSweep = startSandboxSweep(
       service.control,

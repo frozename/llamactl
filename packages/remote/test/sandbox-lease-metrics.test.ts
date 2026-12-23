@@ -122,7 +122,7 @@ test("node and transport errors are counted with their error code", async () => 
   await expectCounted({ client: clientId, outcome: "error", reason: "BAD_REQUEST" }, () =>
     client.acquire({}),
   );
-  reply = () => Promise.reject(new Error("fixture store unavailable"));
+  reply = (): Promise<never> => Promise.reject(new Error("fixture store unavailable"));
   await expectCounted({ client: clientId, outcome: "error", reason: "INTERNAL_SERVER_ERROR" }, () =>
     client.acquire({}),
   );
@@ -137,7 +137,7 @@ test("an acquire while no service is published is counted as PRECONDITION_FAILED
 
 test("an acquire over the in-flight cap is counted as TOO_MANY_REQUESTS", async () => {
   const barrier = Promise.withResolvers<undefined>();
-  reply = async () => {
+  reply = async (): Promise<ControlResult<AcquireResponse>> => {
     await barrier.promise;
     return { ok: true, data: granted };
   };
@@ -201,6 +201,8 @@ test("a preemption is counted under the lease's client only when the call commit
     () => ["preempt-ci"],
     recordSandboxPreemption,
   );
-  await expect(failed.preempt(lease)).rejects.toThrow("Unable to preempt lease");
+  expect(await failed.preempt(lease).catch((error: unknown) => error)).toMatchObject({
+    message: "Unable to preempt lease",
+  });
   expect((await value(PREEMPTIONS, { client: "preempt-ci" })) - before).toBe(1);
 });

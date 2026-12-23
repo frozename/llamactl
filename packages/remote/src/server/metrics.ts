@@ -169,6 +169,33 @@ export const sandboxClientRequestsTotal = new Counter({
   registers: [registry],
 });
 
+// Refusal reasons come from the node's closed enum; error reasons are tRPC codes.
+const sandboxAcquireTotal = new Counter({
+  name: "llamactl_sandbox_acquire_total",
+  help: "sandbox.acquire calls by client id and outcome (granted, refused or error), with the node's refusal reason or the error code.",
+  labelNames: ["client", "outcome", "reason"] as const,
+  registers: [registry],
+});
+
+export function recordSandboxAcquire(
+  client: string,
+  outcome: "granted" | "refused" | "error",
+  reason?: string,
+): void {
+  sandboxAcquireTotal.inc(reason === undefined ? { client, outcome } : { client, outcome, reason });
+}
+
+const sandboxPreemptionsTotal = new Counter({
+  name: "llamactl_sandbox_preemptions_total",
+  help: "Sandbox leases the decode guard preempted, by client id.",
+  labelNames: ["client"] as const,
+  registers: [registry],
+});
+
+export function recordSandboxPreemption(client: string): void {
+  sandboxPreemptionsTotal.inc({ client });
+}
+
 export const llamaServerUp = new Gauge({
   name: "llamactl_llama_server_up",
   help: "1 when this agent tracks a running llama-server, 0 when down or absent.",
