@@ -35,7 +35,8 @@ consumers rather than by adding capacity anywhere.
 
 Auth mechanism (CONFIRMED, source): the fleet kubeconfig lives at
 `$DEV_STORAGE/config` (resolved via `llamactlHome()` → `$DEV_STORAGE` or
-`~/.llamactl`; here `/Volumes/WorkSSD/config`). The `mac-mini` node entry
+`~/.llamactl`; here `$DEV_STORAGE` is set, on the control plane's data
+volume). The `mac-mini` node entry
 carries an inline `certificate` + `certificateFingerprint` (pinned TLS), and
 the context's user (`me`) carries a literal `token` — `resolveToken()` also
 supports `tokenRef` via `resolveSecret` (`env:` / `keychain:` / `file:`) for
@@ -72,8 +73,8 @@ Budget (CONFIRMED, source): `defaultNodeBudgetGiB` =
 
 **CONFIRMED — 9.0 GiB of 12.0 GiB reserved; headroom 3.0 GiB.**
 
-Control-plane manifest store (`/Volumes/WorkSSD/workloads/`, =
-`$DEV_STORAGE/workloads` per `packages/remote/src/workload/store.ts:13-17`),
+Control-plane manifest store (`$DEV_STORAGE/workloads/`, resolved
+per `packages/remote/src/workload/store.ts:13-17`),
 entries with `spec.node: mac-mini` and `enabled: true`:
 
 | Workload | Kind | Reserved | Phase |
@@ -140,7 +141,7 @@ effectively absent today.
   (36 GiB here) — `apply.ts:401`.
 - The reconcile path does wire `getNodeBudgetGiB`, but only from NodeRun
   manifests (`reconciler.ts:107-112,158,271`). CONFIRMED: no `kind: NodeRun`
-  manifest exists in `/Volumes/WorkSSD/workloads/`, so every node falls back
+  manifest exists in `$DEV_STORAGE/workloads/`, so every node falls back
   to local `totalmem` — the control-plane `nodeBudget` query even reported
   `budget:36` *for mac-mini* for this reason.
 
@@ -293,8 +294,8 @@ What can be done instead, in increasing order of effort:
 If a remote move is ever attempted anyway, the prerequisites are: judge GGUFs
 present under mac-mini's model root (unverified — CONFIRMED only that the
 granite Q8_0 and bge-m3 rels exist there), per-node `binary` paths in each
-manifest (the local manifests point at `/Users/acordeiro/DevStorage/…`; the
-mac-mini manifest uses `/Volumes/AI-DATA/…`), and awareness that control-plane
+manifest (the local manifests point at `~/DevStorage/…`; the mac-mini
+manifest uses a path on its own data volume), and awareness that control-plane
 admission will not protect the destination (Q3 gap). Reversal is trivial —
 re-enable the local manifests — provided they are kept and the fallback
 failure mode above is understood.
@@ -332,5 +333,5 @@ failure mode above is understood.
   `/v1/models`, `/v1/fleet/snapshot` on `https://192.168.68.76:7843`;
   `/trpc/nodeBudget` on `https://127.0.0.1:7843` (local 36/36 confirmed);
   `http://127.0.0.1:7944/v1/models` (peer routes live); TLS timing to mac-mini.
-- Manifests: `/Volumes/WorkSSD/workloads/{gemma-e4b,granite41-3b,qwen35-4b}-judge-local.yaml`,
+- Manifests: `$DEV_STORAGE/workloads/{gemma-e4b,granite41-3b,qwen35-4b}-judge-local.yaml`,
   `granite41-3b-judge-mac-mini.yaml`, `bge-m3-embed-mac-mini.yaml`.

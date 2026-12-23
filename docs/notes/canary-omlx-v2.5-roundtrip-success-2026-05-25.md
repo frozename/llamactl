@@ -75,4 +75,4 @@ oMLX feat/slot-api-phase-a (not pushed):
 
 ## Canary teardown
 
-Workload `mlx-granite-3b-slot-canary-mac-mini` still running on mac-mini (manual pid 76781, port 8197). Slot file `longprompt1.kvslot` preserved at `/Volumes/AI-DATA/cache/omlx-slot-canary-slots/`. Keep up for v2.6a fix-then-retest cycles.
+Workload `mlx-granite-3b-slot-canary-mac-mini` still running on mac-mini (manual pid 76781, port 8197). Slot file `longprompt1.kvslot` preserved at `$DEV_STORAGE/cache/omlx-slot-canary-slots/`. Keep up for v2.6a fix-then-retest cycles.

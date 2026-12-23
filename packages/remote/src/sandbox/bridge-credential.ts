@@ -19,7 +19,7 @@ interface VerifyInput {
   claimsBytes: Uint8Array;
 }
 
-interface BridgeCredential {
+export interface BridgeCredential {
   controlKeys: readonly {
     issuer: string;
     keyId: string;
@@ -32,6 +32,17 @@ interface BridgeCredential {
   clientBearer: (clientId: string, procedure: SandboxClientProcedure) => string;
   operatorBearer: () => string;
   isOperator(bearer: string): boolean;
+  /**
+   * Revoked clients whose leases the agent is still releasing. Their credentials keep
+   * verifying so in-process callers can list and release those leases; a request from the
+   * client itself fails earlier, at the sandbox bearer check.
+   */
+  releasing: Set<string>;
+  /**
+   * Clients this bridge minted a credential for since the reaper last took them, so the reaper
+   * also finds a client that was configured and revoked between two of its passes.
+   */
+  minted: Set<string>;
 }
 
 function decodePart(encoded: string): Buffer | undefined {
@@ -57,13 +68,16 @@ export function createBridgeCredential(
   const keyId = randomUUID();
   const operator = randomBytes(32).toString("base64url");
   const operatorBytes = Buffer.from(operator);
+  const releasing = new Set<string>();
+  const minted = new Set<string>();
   const controlKey = {
     issuer,
     keyId,
     algorithm: "EdDSA" as const,
     nodes: [nodeId],
     get clients(): readonly string[] {
-      return clientIds();
+      const live = clientIds();
+      return releasing.size === 0 ? live : [...new Set([...live, ...releasing])];
     },
   };
   const verifier = {
@@ -85,6 +99,7 @@ export function createBridgeCredential(
       return decoded === undefined ? undefined : { claimsBytes: decoded.claimsBytes, keyId };
     },
     clientBearer(clientId: string, procedure: SandboxClientProcedure): string {
+      minted.add(clientId);
       const now = epochSeconds();
       const claims = {
         v: 1,
@@ -94,7 +109,7 @@ export function createBridgeCredential(
         client: clientId,
         verbs: [procedure],
         iat: now,
-        // Revoking the client bearer ends an open events stream within 900 seconds.
+        // The router ends an open events stream sooner, once its credential is revoked or replaced.
         exp: now + (procedure === "sandbox.events" ? 900 : 60),
       };
       const bytes = Buffer.from(JSON.stringify(claims));
@@ -105,5 +120,7 @@ export function createBridgeCredential(
       const bytes = Buffer.from(bearer);
       return bytes.length === operatorBytes.length && timingSafeEqual(bytes, operatorBytes);
     },
+    releasing,
+    minted,
   };
 }

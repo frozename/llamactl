@@ -233,20 +233,25 @@ async function invoke(
     body = new Uint8Array(),
     clientId = "ci",
     configHome = home,
+    agentDir = join(configHome, ".llamactl"),
+    session = {},
   }: {
     verb?: string;
     args?: Record<string, unknown>;
     body?: Uint8Array;
     clientId?: string;
     configHome?: string;
+    agentDir?: string | null;
+    session?: NodeJS.ProcessEnv;
   } = {},
 ): Promise<Result> {
-  const env: NodeJS.ProcessEnv = { HOME: configHome, PATH: emptyPath };
+  const env: NodeJS.ProcessEnv = { HOME: configHome, PATH: emptyPath, ...session };
   if (command !== undefined) {
     env["SSH_ORIGINAL_COMMAND"] = command;
   }
   const header = Buffer.from(`${JSON.stringify({ verb, execToken, args })}\n`);
-  const child = Bun.spawn([binary, "agent", "sandbox-exec", "--client", clientId], {
+  const dirArgs = agentDir === null ? [] : ["--dir", agentDir];
+  const child = Bun.spawn([binary, "agent", "sandbox-exec", ...dirArgs, "--client", clientId], {
     cwd: configHome,
     env,
     stdin: Buffer.concat([header, body]),
@@ -347,6 +352,23 @@ test.each([undefined, "hello extra", "hello;id"])(
     expectError(await invoke(command), 65, "reject", "Invalid request header");
   },
 );
+
+// Kills: the compiled forced command reading its agent.yaml location from the session.
+test("compiled forced command takes its agent directory from argv only", async () => {
+  const disabledDir = join(disabledHome, ".llamactl");
+  const session = { HOME: disabledHome, LLAMACTL_AGENT_DIR: disabledDir };
+  const result = await invoke("hello", { session });
+  expect(result.exit, result.stderr).toBe(0);
+  expect(HelloResponseSchema.parse(JSON.parse(result.stdout))).toMatchObject({
+    root: "/workspace",
+  });
+  expectError(
+    await invoke("hello", { agentDir: null }),
+    69,
+    "unavailable",
+    "Forced command has no agent directory; re-issue its authorized_keys line",
+  );
+});
 
 function databaseState(): ({ sha256: string; size: number; mtimeMs: number } | undefined)[] {
   return [database, `${database}-wal`, `${database}-shm`].map((path) => {

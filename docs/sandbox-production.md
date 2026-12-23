@@ -4,12 +4,12 @@ This guide covers the node side of the sandbox: enabling the agent's `sandbox` b
 
 The `sandbox` block is optional and disabled by default. Nothing in this guide changes a default. Values in angle brackets, such as `<agent dir>` or `<agent account>`, are host-specific placeholders. Keep the real values in the operator's private record, not in issues or pull requests.
 
-Some behaviour described here depends on fixes that have not landed yet. Each such place names the fix, for example "(after the cli fix lands)". Enable the node only on an agent revision that includes all of them.
+Some behaviour described here depends on a fix that has not landed yet, the class-id fix. Each place it affects says "(after the class-id fix lands)". Enable the node only on an agent revision that includes it.
 
 ## What the agent runs when the block is enabled
 
 - The Cell node service, inside the agent process. It is published on the agent's tRPC endpoint as the `sandbox.*` procedures for `ll_sbx_` bearers. Operator bearers reach only `sandbox.list` and `sandbox.drain`.
-- The data-plane relay, a unix socket at `<cellRoot>/run/dp.sock`. Client SSH sessions reach it through the forced command `agent sandbox-exec --client <client id>`.
+- The data-plane relay, a unix socket at `<cellRoot>/run/dp.sock`. Client SSH sessions reach it through the forced command `agent sandbox-exec --dir <agent dir> --client <client id>`.
 - Rootless Podman containers, one per lease, named `cell-<lease id>`, placed under `cgroupParent` when it is set.
 - The decode guard. It ticks every 5 seconds and records each tick in `guard-history.sqlite`, next to the lease database. Seven days of ticks are kept.
 - The pool carve-out. At startup, `pool.memGiB` is subtracted from managed residency's memory budget.
@@ -45,7 +45,7 @@ What that means: one uid holds `agent.yaml` (credential hashes and worker creden
 
 Rules for the account:
 
-1. Its authorized keys hold only lines printed by `llamactl agent sandbox-credential authorized-keys-line`, one per client key, of the form `restrict,from="<client address>",command="<agent binary> agent sandbox-exec --client <client id>" ssh-ed25519 <key>`. (after the cli fix lands) The command also carries the agent directory: `agent sandbox-exec --dir <agent dir> --client <client id>`. Remove every other key. Any other key, or a line that lacks `restrict`, `from=` or `command=`, gives more than the forced command, up to a full login as the agent.
+1. Its authorized keys hold only lines printed by `llamactl agent sandbox-credential authorized-keys-line`, one per client key, of the form `restrict,from="<client address>",command="<agent binary> agent sandbox-exec --dir <agent dir> --client <client id>" ssh-ed25519 <key>`. Remove every other key. Any other key, or a line that lacks `restrict`, `from=` or `command=`, gives more than the forced command, up to a full login as the agent.
 2. Keep the authorized keys out of the account's own reach. Point `AuthorizedKeysFile` for the account at a root-owned file, for example `/etc/ssh/authorized_keys/%u` (owner root, mode `0644`), so that nothing running as the agent account can add a login key for itself.
 3. Nothing else runs as this uid: no other services, scheduled jobs or user workloads. Operators do not log in as the account. They run agent commands from their own accounts with `sudo -u <agent account>`.
 4. The account has no usable password. Lock it, and allow only public-key logins for it in sshd.
@@ -93,14 +93,14 @@ Place the account's SSH sessions in `llsbx.slice`, so that their CPU counts agai
 One way is to start the forced command in a transient scope in the slice. Prefix the command in each authorized keys line:
 
 ```text
-restrict,from="<client address>",command="/usr/bin/systemd-run --user --scope --quiet --slice=llsbx.slice <agent binary> agent sandbox-exec --client <client id>" ssh-ed25519 <key>
+restrict,from="<client address>",command="/usr/bin/systemd-run --user --scope --quiet --slice=llsbx.slice <agent binary> agent sandbox-exec --dir <agent dir> --client <client id>" ssh-ed25519 <key>
 ```
 
-This needs `UsePAM yes` with `pam_systemd`, so that the session can reach the account's user manager. `--quiet` keeps systemd-run's own message out of the data-plane stream. Test one session before rollout: while a client run is active, `systemctl --user status llsbx.slice`, run as the agent account, lists a `run-*.scope` next to the lease container. Keep the prefix when you regenerate the lines (after the cli fix lands), because the generated line changes.
+This needs `UsePAM yes` with `pam_systemd`, so that the session can reach the account's user manager. `--quiet` keeps systemd-run's own message out of the data-plane stream. Test one session before rollout: while a client run is active, `systemctl --user status llsbx.slice`, run as the agent account, lists a `run-*.scope` next to the lease container. `authorized-keys-line` prints the line without the prefix, so add the prefix again to every line you generate or regenerate.
 
 ### The session environment
 
-The forced command must not take settings from the client. An SSH client can ask sshd to set environment variables, and whether sshd accepts them depends on `AcceptEnv` and `PermitUserEnvironment`. The agent CLI and the Bun runtime both read environment variables: `LLAMACTL_AGENT_DIR` and `DEV_STORAGE` choose the agent directory, and `BUN_*` variables change runtime behaviour.
+The forced command must not take settings from the client. An SSH client can ask sshd to set environment variables, and whether sshd accepts them depends on `AcceptEnv` and `PermitUserEnvironment`. The forced command clears its environment, keeping only `SSH_ORIGINAL_COMMAND`, before it reads `agent.yaml` or connects to the relay. The Bun runtime and the agent CLI start before that, with the session environment, and `BUN_*` variables change runtime behaviour.
 
 - Keep `PermitUserEnvironment no`, the default.
 - No `AcceptEnv` pattern that applies to this account may match `LLAMACTL_*`, `DEV_STORAGE`, `BUN_*` or `NODE_*`, and no wildcard may cover them. A global `AcceptEnv` also applies to this account. Many distributions ship `AcceptEnv LANG LC_*`. Locale variables are harmless here, but anything broader is not. The sandbox client sends no environment.
@@ -111,7 +111,7 @@ The forced command must not take settings from the client. An SSH client can ask
     | grep -E '^(acceptenv|permituserenvironment|maxsessions|maxstartups|persourcepenalties|persourcepenaltyexemptlist|permittty|disableforwarding|authorizedkeysfile) '
   ```
 
-Today the forced command finds `agent.yaml` in the account's default agent directory, which it resolves from the session environment: `LLAMACTL_AGENT_DIR`, then `DEV_STORAGE`, then `~/.llamactl`. Run the agent with that directory, or set it on the server side with `SetEnv LLAMACTL_AGENT_DIR=<agent dir>` in the `Match` block. (after the cli fix lands) The generated line names the agent directory with `--dir`, and the forced command clears its environment before it reads `agent.yaml`. A line without `--dir` is then refused with a data-plane error that asks for the line to be issued again, so regenerate every line when that fix is deployed.
+The forced command takes the agent directory only from its `--dir` argument. `LLAMACTL_AGENT_DIR`, `DEV_STORAGE` and `HOME` in the session environment do not choose the `agent.yaml` it reads or the relay socket it connects to, and `SetEnv` in the `Match` block does not either. `authorized-keys-line` writes the directory it is given with `--dir`, or the default agent directory, as an absolute path. Run it with the directory the agent serves from. It refuses a directory that is not a clean absolute path made of letters, digits and `._/+-`. A line without `--dir`, written by an earlier agent revision, is refused with `@@SANDBOX-ERR unavailable Forced command has no agent directory; re-issue its authorized_keys line@@` and exit status 69. Regenerate every such line when you upgrade from such a revision.
 
 ## Configuration
 
@@ -147,11 +147,13 @@ sandbox:
       hostKeyFingerprint: SHA256:<host key fingerprint>
 ```
 
-`issue` and `revoke` rewrite `agent.yaml`. They drop comments inside the sandbox block and unknown top-level keys, and they write the default `bindHost` and `port` if those are missing. Back up `agent.yaml` first and keep notes elsewhere. A block that fails validation, or a client token hash that equals another credential's hash, reads as disabled. The agent log then shows `[agent] <path>: ignoring the sandbox block (<reason>)`.
+`issue` and `revoke` rewrite `agent.yaml`. They drop comments inside the sandbox block and unknown top-level keys, and they write the default `bindHost` and `port` if those are missing. Back up `agent.yaml` first and keep notes elsewhere.
+
+The agent ignores a block that fails validation, a block with a client token hash that equals another credential's hash, and an enabled block that sets `controlKeys`. The agent log then shows `[agent] <path>: ignoring the sandbox block (<reason>)`. An ignored block is not the same as `enabled: false`. When the agent starts with an ignored block, it does not start the sandbox service. When a running agent reads one, it refuses sandbox requests and data-plane sessions and ends event streams, as `enabled: false` does, but it releases no lease (see [Kill path](#kill-path-enabled-false)).
 
 | Key                                                              | Default                                          | Applied                                 | Notes                                                                                     |
 | ---------------------------------------------------------------- | ------------------------------------------------ | --------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `enabled`                                                        | `false`                                          | `true` to `false` live; otherwise start | Setting `false` is the kill path. Enabling needs a restart.                               |
+| `enabled`                                                        | `false`                                          | live, if the sandbox service is running | Setting `false` is the kill path. See [Re-enabling](#re-enabling).                        |
 | `nodeId`                                                         | the agent's node name                            | start                                   |                                                                                           |
 | `cellRoot`                                                       | required                                         | start                                   | At most 88 bytes. Owned by the agent account.                                             |
 | `workspaceRoot`, `dependencyCacheRoot`, `dependencyRoot`         | under `cellRoot`                                 | start                                   | Must not overlap each other.                                                              |
@@ -170,13 +172,13 @@ sandbox:
 | `guard.minDecodeTps`                                             | unset                                            | start                                   | Per-source decode-rate floors. See below.                                                 |
 | `workspaceRetention`                                             | `retainS` 86400, `minRetainS` 600                | start                                   |                                                                                           |
 | `repoAllowlist`                                                  | `[]`                                             | start                                   | Repository keys clients may run. Empty admits every repository. See below.                |
-| `controlKeys`                                                    | `[]`                                             | like `enabled: false`                   | Not supported. Any entry makes an enabled block read as disabled. See below.              |
+| `controlKeys`                                                    | `[]`                                             | live                                    | Not supported. An enabled block with an entry is ignored, ending no lease. See below.     |
 
 Notes on individual keys:
 
 - **`priorityCap`.** A lease's effective priority is the lower of the client's cap and the priority it requests. `llamactl sandbox run` requests priority 3 for check classes and 2 for `build`. While the guard is `throttled`, it refuses effective priorities below 2. While it is `closed`, it refuses every lease. Keep the cap at 0 (the default) for CI-style clients, so that a throttled guard refuses them. A cap of 2 or 3 lets that client's leases through while the guard is throttled.
 - **`repoAllowlist`.** A non-empty list refuses, with `KindNotOffered`, an acquisition whose repository key is not listed or that has none. Entries match a repository key exactly, and the agent reads the list at startup. An empty list, the default, admits every repository, so every client can run any code within its lease limits.
-- **`controlKeys`.** The agent does not support external issuers. An enabled block that sets `controlKeys` reads as disabled, and the agent log shows `ignoring the sandbox block (controlKeys are not supported; remove them to enable the sandbox)`. Leave it unset.
+- **`controlKeys`.** The agent does not support external issuers. It ignores an enabled block that sets `controlKeys`, and the agent log shows `ignoring the sandbox block (controlKeys are not supported; remove them to enable the sandbox)`. On a running agent, adding an entry refuses sandbox requests and data-plane sessions and ends event streams, as `enabled: false` does, but it releases no lease. An agent that starts with such a block does not start the sandbox service. Leave it unset. `issue` and a plain `revoke` refuse to save an enabled block that sets it. `revoke <client id> --disable` still revokes a client that no control key lists, and writes a disabled block that keeps the keys.
 - **`cgroupParent`.** CPU throttling needs `cgroupParent` set to the slice the throttle drives, `llsbx.slice`, and `pool.cpuQuotaPct` above 0. The agent then runs `systemctl --user set-property --runtime llsbx.slice CPUQuota=<n>%`. It sets `pool.cpuQuotaPct` while the guard is open, half of it while the guard is throttled or closed, and the full value again at shutdown. The setting does not survive a reboot, and the agent applies it again on its first tick. With no `cgroupParent`, or with any other slice name, nothing throttles running leases. A throttled guard then only refuses new low-priority leases, and running leases keep their CPU until the guard closes and preempts them. The agent logs `[sandbox] guard CPU throttling is off: <reason>` at startup when throttling is off, and the offer carries a `guard:throttle-disabled:<why>` entry (see [Reading the guard in the offer](#reading-the-guard-in-the-offer)).
 - **`guard.probe.url`.** Point it at the loopback port of the engine the guard protects. The default port, 8080, is llama-server's default and may not be yours. The probe sends `POST /v1/chat/completions` to that address with a fixed short prompt and `max_tokens` set to `guard.probe.tokens`, and reads llama.cpp's `timings.predicted_per_second`. It sends an `Authorization` header only when `guard.probe.apiKeyRef` is set. It names the model of the served local inference route whose port is the URL's port and whose host answers on the URL's address: that address itself, `localhost`, or a wildcard address that answers there. `0.0.0.0` answers on `127.0.0.1` only, and `::` on both `127.0.0.1` and `::1`. When no served route matches, the probe sends nothing and fails with `no-route`, and the agent warns at startup that the probe URL matches no local inference route. A probe that gets an error, times out after 10 seconds or finds no timings gives no sample. Each failure has a reason, for example `no-route`, `unauthorized` (HTTP 401 or 403), `timeout`, `unreachable`, `http-<status>` or `no-timings`. The agent logs `[sandbox] guard probe failed: <reason>` when the reason changes, and the offer carries a `guard:probe-failed:<reason>` entry until a probe succeeds.
 - **`guard.probe.apiKeyRef`.** For an engine started with an API key, set a secret reference such as `env:<variable>` or `file:<path>`. The agent resolves it once, at startup. The key is sent as `Authorization: Bearer <key>` on the probe, and on the guard's `GET /slots` and `GET /metrics` reads of the workload whose route matches `guard.probe.url` by the rule above. The guard's reads of every other workload carry no credentials, and neither the probe nor the reads follow redirects. If the reference does not resolve, or resolves to an empty value, the agent warns at startup, and the probe and the reads run without it. When an engine refuses the guard's `/slots` or `/metrics` read with 401 or 403, the agent logs a line when the engine starts refusing them, and the offer carries a `guard:engine-unauthorized` entry. For the workload whose route matches `guard.probe.url`, and for any workload while no served route matches it, the line is `[sandbox] guard reads of workload <name> were refused as unauthorized; set guard.probe.apiKeyRef to its API key and guard.probe.url to its address`. While another workload's route matches `guard.probe.url`, the line is `[sandbox] guard reads of workload <name> were refused as unauthorized; the guard reads this workload without credentials, so its engine must answer /slots and /metrics without a key`. Repointing `guard.probe.url` at the refusing workload would then move the probe off the engine it protects (see [Host prerequisites](#host-prerequisites)). An engine that refuses both reads gives the guard no reading, so the guard counts that workload as busy all the time.
@@ -319,16 +321,18 @@ Set `sandbox.enabled` to `false` in `<agent dir>/agent.yaml`. No restart is need
 - Every sandbox HTTP request is refused with 401, for every client.
 - Every new SSH data-plane session is refused by the forced command, with `@@SANDBOX-ERR unavailable Sandbox disabled@@` and exit status 69.
 - Acquisitions already queued on the node are refused with `SandboxDisabled`.
+- Every open `sandbox.events` stream ends within about 1 s.
+- The agent counts every client as revoked (see [Revoking one client](#revoking-one-client)) and releases every active lease within two sweeps, about 30 s. Releasing a lease ends any command still running in it, stops its container and frees its pool slot. Until then the leases hold their pool slots, and their renewals fail.
 
-The edit does not take the credential lock, so it works even when a stale lock blocks the credential CLI. Keep the file valid YAML: the agent re-reads other credential blocks from the same file.
+The edit does not take the credential lock, so it works even when a stale lock blocks the credential CLI. `revoke <client id> --disable` makes the same change under the lock (see [Revoking one client](#revoking-one-client)).
+
+Keep the file valid YAML, and set `enabled: false` rather than removing the block. The agent re-reads other credential blocks from the same file. It also releases leases early only after a read that parses the file and accepts its sandbox block. A file that does not parse, a missing block, or a block the agent ignores with a warning also refuses sandbox requests and data-plane sessions and ends the event streams, but it ends no lease, because a partly written file can read that way. Those leases end when they expire, at most 900 s after they were granted.
 
 What the edit does not do:
 
-- A data-plane command that is already running continues until it ends or reaches the class timeout (900 s for `check-standard`). (after the cli fix lands) It also ends when the agent releases its lease, as described in the next item.
+- A data-plane command that is already running continues until its lease is released, it ends, or it reaches the class timeout (900 s for `check-standard`), whichever comes first.
 - The command's relay connection stays open after the command ends until its output drains, at most about 65 s, even when the client reads slowly: the output must drain within 60 s, and the client then has 5 s to finish reading and close. Output still held when a deadline passes is dropped. No relay connection lasts longer than 965 s, the longest lease the catalogue offers (900 s) plus that tail.
-- Active leases stay until they expire and are reaped, at most 900 s after they were granted. Renewals now fail. The leases hold their pool slots until then. (after the cli fix lands) While the block is disabled, the agent counts every client as revoked (see [Revoking one client](#revoking-one-client)). It releases every active lease within two sweeps, about 30 s. Releasing a lease ends any command still running in it, stops its container and frees its pool slot.
-- An open `sandbox.events` stream continues until its credential expires, which takes up to 900 s. (after the cli fix lands) The agent ends it within about 1 s.
-- The sandbox service, the guard and the pool carve-out keep running until the agent restarts.
+- The sandbox service, the guard and the pool carve-out keep running until the agent restarts. See [Re-enabling](#re-enabling).
 
 A restart with the block disabled stops the relay and the sandbox service, but nothing then reaps the lease containers or anything still running in them. Remove them as described under [Rollback](#rollback).
 
@@ -342,31 +346,41 @@ A restart with the block disabled stops the relay and the sandbox service, but n
 llamactl agent sandbox-credential revoke <client id> --dir <agent dir>
 ```
 
-`revoke` removes the client from `agent.yaml`. Also delete the client's authorized keys lines. Without a restart, the client's next HTTP request is refused with 401, and its next SSH session is refused by the forced command. Revocation does not end everything at once:
+`revoke` removes the client from `agent.yaml`. Also delete the client's authorized keys lines. No restart is needed:
 
-- The client's active leases keep their pool slots until they expire, at most 900 s after they were granted. Nothing releases them early. (after the cli fix lands) The agent sweeps every 15 s. A client that is missing from `agent.yaml` on two sweeps in a row counts as revoked, so a single unreadable read of the file does not end its leases. The agent then releases the client's active leases, within about 30 s of the revoke. It repeats this on every later sweep until the client is listed again, which also catches a lease granted to an acquisition that was already waiting.
-- Its open event stream continues until its credential expires, which takes up to 900 s. (after the cli fix lands) The agent ends the client's event streams within about 1 s of the revoke.
+- The client's next HTTP request is refused with 401, and its next SSH session is refused by the forced command.
+- Its open event streams end within about 1 s of the revoke.
+- The agent sweeps every 15 s. A client that is missing from `agent.yaml` on two sweeps in a row counts as revoked. While the block sets `enabled: false`, every client does. Only a read that parses the file and accepts its sandbox block counts. Any other read neither counts towards a revocation nor resets one already started, so a single unreadable read of the file ends no leases. The agent then releases the client's active leases, within about 30 s of the revoke. It repeats this on every later sweep until the client is listed again, which also catches a lease granted to an acquisition that was already waiting, and a client that was issued and revoked between two sweeps.
 
-`revoke` refuses to remove the last client while the block is enabled. To cut off the only client, use `enabled: false`. (after the cli fix lands) `revoke <client id> --disable` removes the client and sets `enabled: false` in the same write, and it is allowed for the last client. Like every `revoke`, it takes the [credential lock](#credential-lock). Enabling the block again needs a restart.
+Issuing a revoked id again also ends the old holder's use. When the agent reads the new token hash before it has counted the old one as revoked, it treats the credential as replaced, by the same two-sweep rule. It then releases that id's active leases once and ends its event streams. Leases carry the client id, not the token, so this can include the new holder's first leases. To rotate a credential, issue it under a new id and revoke the old one.
+
+`revoke` refuses to remove the last client while the block is enabled, and its error names the form that does: `revoke <client id> --disable` removes the client and sets `enabled: false` in the same write. It also works with other clients left, which stay listed in the disabled block. A running agent then stops all sandbox use, as on the [kill path](#kill-path-enabled-false). Like every `revoke`, it takes the [credential lock](#credential-lock). Neither form revokes a client that `controlKeys` still lists.
+
+### Re-enabling
+
+Set `enabled: true` again. An enabled block needs at least one client, so first issue one if `revoke --disable` removed the last.
+
+Whether that needs a restart depends on whether the sandbox service started at the agent's last startup. The agent starts the service only from the block it reads at startup, and only when that read accepts an enabled block. Step 1 of [Verify](#verify-the-node-is-serving) checks this.
+
+- If the service started, no restart is needed. The agent's startup read accepted an enabled block, and its log has no `[sandbox] startup failed:` line and no "ignoring the sandbox block" line from that startup. From the agent's next read of `agent.yaml`, the listed clients' requests and data-plane sessions are accepted again, and the next sweep stops releasing their leases. The service keeps the settings it read at startup for every key that the [settings table](#configuration) applies at start.
+- Otherwise nothing serves the sandbox until the agent restarts. That covers an agent that started with the block disabled or missing, with a block it ignored (an invalid block, a colliding client token hash, or `controlKeys`), or whose service failed to start. Fixing the block, for example by removing `controlKeys`, does not start the service. Restart the agent's service unit, then [verify](#verify-the-node-is-serving).
 
 ## Credential lock
 
-`issue` and `revoke` take an exclusive lock file, `<agent dir>/agent.yaml.sandbox-credential.lock`, for the few milliseconds of their edit, and remove it when they finish. They replace `agent.yaml` atomically, so an interrupted edit leaves either the old file or the new one.
+`issue` and `revoke` take an exclusive lock file, `<agent dir>/agent.yaml.sandbox-credential.lock`, for the few milliseconds of their edit, and remove it when they finish. The lock records its owner's process ID and a random value. Before it saves, a command checks that the lock still holds its own value, and it removes only its own lock. They replace `agent.yaml` atomically, so an interrupted edit leaves either the old file or the new one.
 
-If one of these commands is killed, or the host loses power during the edit, the lock file stays behind. Every later `issue` and `revoke` then fails after 250 ms with `timed out waiting for agent.yaml.sandbox-credential.lock`. The agent itself never takes this lock, and hand edits, including the `enabled: false` kill path, do not need it.
+If one of these commands is killed, or the host loses power during the edit, the lock file stays behind. The next `issue` or `revoke` removes a lock whose owner process has exited, and a lock with no owner record, such as one left by an earlier agent revision, once it is more than 10 s old. It then goes ahead. The agent itself never takes this lock, and hand edits, including the `enabled: false` kill path, do not need it.
 
-To clear a stale lock:
+A lock still blocks while its owner process is running, and after a reboot when another process has the recorded ID. Every later `issue` and `revoke` then fails after 250 ms with `timed out waiting for the credential lock <agent dir>/agent.yaml.sandbox-credential.lock held by pid <pid>; if no credential command is running, remove the lock file and retry`. For a lock with no owner record that is less than 10 s old, the error names no pid. To clear a lock that blocks:
 
 1. Check that no credential command is running: `pgrep -af 'sandbox-credential'` prints nothing.
 2. Remove the file: `rm <agent dir>/agent.yaml.sandbox-credential.lock`.
 3. Run `llamactl agent sandbox-credential list --dir <agent dir>`, confirm that the client list is what you expect, then retry the command.
 
-(after the cli fix lands) The lock records its owner's process ID. A lock left by a process that has exited no longer blocks `issue` and `revoke`, and the timeout error names the lock's full path and its owner.
-
 ## Rollback
 
 1. Set `enabled: false`. It takes effect at once, as described above.
-2. Wait until no lease is active and no cleanup is pending, at most 900 s after step 1 (after the cli fix lands: about 30 s). Clients cannot list leases once the block is disabled, so check on the host, as the agent account. The lease database uses WAL, so a read-only query is safe while the agent runs. The count reaches 0:
+2. Wait until no lease is active and no cleanup is pending. The agent releases every active lease within about 30 s of step 1, and every lease expires at most 900 s after it was granted. Clients cannot list leases once the block is disabled, so check on the host, as the agent account. The lease database uses WAL, so a read-only query is safe while the agent runs. The count reaches 0:
 
    ```sh
    sqlite3 -readonly <leaseDatabasePath> "SELECT COUNT(*) FROM leases WHERE state = 'active' OR cleanupPending = 1"

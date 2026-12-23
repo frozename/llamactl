@@ -34,12 +34,12 @@ describe("draftPipeline", () => {
   });
 
   test("absolute path → filesystem source + inferred name", () => {
-    const r = draftPipeline("ingest /Users/alex/docs daily");
+    const r = draftPipeline("ingest /Users/me/docs daily");
     expect(r.manifest.spec.sources).toHaveLength(1);
     const src = r.manifest.spec.sources[0]!;
     expect(src.kind).toBe("filesystem");
     if (src.kind === "filesystem") {
-      expect(src.root).toBe("/Users/alex/docs");
+      expect(src.root).toBe("/Users/me/docs");
       expect(src.glob).toBe("**/*.md");
     }
     expect(r.manifest.metadata.name).toBe("docs");

@@ -32,6 +32,7 @@ import { createGuardSignals } from "./guard-signals.js";
 import { resolveHelperEntry } from "./helper-entry.js";
 import { createMeasuredHostFacts, unmeasuredHostFacts } from "./host-facts.js";
 import { liveLeaseIds } from "./inventory.js";
+import { configuredClients, createRevokedClientReaper, sweepThenReap } from "./revoked-clients.js";
 
 interface SandboxServiceInput extends SandboxServiceOptions {
   platform?: string;
@@ -326,8 +327,9 @@ export async function createSandboxService(
         recordSandboxPreemption,
       ),
     });
+    const revoked = createRevokedClientReaper(service.control, bridge, configuredClients(input));
     const closeSweep = startSandboxSweep(
-      service.control,
+      { sweep: () => sweepThenReap(service.control, revoked) },
       input.sweepIntervalMs ?? 15000,
       async () => {
         try {
