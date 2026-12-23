@@ -24,17 +24,16 @@ describe("#522 concurrency empty-stream evidence", () => {
   });
 
   test("S2 source pin: readEventStream counts deltas when usage is absent", () => {
-    const body = enclosingBody(
-      readOrEmpty(join(REPO, "packages/eval/src/perf/client.ts")),
-      "async function readEventStream(",
-    );
+    const src = readOrEmpty(join(REPO, "packages/eval/src/perf/client.ts"));
+    const body = enclosingBody(src, "async function readEventStream(");
 
     for (const needle of [
-      'finiteNumber(usage?.["completion_tokens"]) ?? acc.deltaCount',
+      'wholeCount(usage?.["completion_tokens"]) ?? acc.deltaCount',
       "completionTokens: 0",
     ]) {
       expect(body, needle).toContain(needle);
     }
+    expect(src, "function wholeCount(").toContain("function wholeCount(");
   });
 
   test("S3 path pin: empty-stream regression coverage exists", () => {
@@ -72,7 +71,8 @@ describe("#522 concurrency empty-stream evidence", () => {
       "`usage.completion_tokens`",
       "count of content deltas",
       "when the engine sends no usage",
-      "no finite `completion_tokens`",
+      "no `completion_tokens` in it that is a non-negative safe integer",
+      "a fractional, negative, non-finite or too-large count is ignored",
       "0 for a response with no body",
       "`readEventStream`",
       "`packages/eval/src/perf/client.ts`",
@@ -85,6 +85,7 @@ describe("#522 concurrency empty-stream evidence", () => {
     for (const needle of [
       "`no measurable throughput`",
       "`packages/eval/test/perf/runner-concurrency-empty-stream.test.ts`",
+      "`packages/eval/test/perf/client-stream-completion-count.test.ts`",
     ]) {
       expect(C, needle).toContain(needle);
     }

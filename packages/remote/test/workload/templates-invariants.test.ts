@@ -204,24 +204,26 @@ describe("mainline llama-server templates never pass --served-model-name (#593)"
 });
 
 describe("machine-profile thresholds (G-1, #285)", () => {
-  test("16 GiB boundary is inclusive on mac-mini-16g", () => {
-    expect(profile.profileFromMemory(17_179_869_184)).toBe("mac-mini-16g");
-    expect(profile.profileFromMemory(17_179_869_185)).toBe("balanced");
+  test("16 GiB boundary is inclusive on the Mac mini", () => {
+    expect(profile.profileFromMemory(17_179_869_184, "darwin")).toBe("mac-mini-16g");
+    expect(profile.profileFromMemory(17_179_869_185, "darwin")).toBe("balanced");
   });
 
   test("32 GiB boundary is inclusive on balanced", () => {
-    expect(profile.profileFromMemory(34_359_738_368)).toBe("balanced");
-    expect(profile.profileFromMemory(34_359_738_369)).toBe("macbook-pro-48g");
+    expect(profile.profileFromMemory(34_359_738_368, "linux")).toBe("balanced");
+    expect(profile.profileFromMemory(34_359_738_369, "linux")).toBe("standard-48g");
   });
 
-  test("64 GiB boundary is inclusive on macbook-pro-48g", () => {
-    expect(profile.profileFromMemory(68_719_476_736)).toBe("macbook-pro-48g");
-    expect(profile.profileFromMemory(68_719_476_737)).toBe("large-128g");
+  test("64 and 96 GiB boundaries are inclusive on large profiles", () => {
+    expect(profile.profileFromMemory(68_719_476_736)).toBe("large-64g");
+    expect(profile.profileFromMemory(68_719_476_737)).toBe("large-96g");
+    expect(profile.profileFromMemory(96 * 1024 ** 3)).toBe("large-96g");
+    expect(profile.profileFromMemory(96 * 1024 ** 3 + 1)).toBe("large-128g");
   });
 
   test("zero and unknown memory", () => {
-    expect(profile.profileFromMemory(0)).toBe("mac-mini-16g");
-    expect(profile.profileFromMemory(null)).toBe("macbook-pro-48g");
+    expect(profile.profileFromMemory(0, "linux")).toBe("small-16g");
+    expect(profile.profileFromMemory(null)).toBe("balanced");
   });
 });
 

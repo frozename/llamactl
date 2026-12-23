@@ -10,7 +10,8 @@ import type { GuardianDecision } from "@llamactl/policy";
  * The fetcher is injectable so tests can assert the payload shape
  * and retry behaviour without hitting the network. Defaults to
  * globalThis.fetch — the Bun native fetch handles timeouts via
- * AbortSignal.timeout().
+ * AbortSignal.timeout(). The default fetcher releases an unread
+ * success body and reads at most a bounded prefix of an error body (#367).
  */
 
 export type WebhookFetcher = (
@@ -31,6 +32,46 @@ export type WebhookOutcome =
   | { ok: true; status: number }
   | { ok: false; status: number; error: string };
 
+// #367: 4 KiB covers 300 UTF-8 characters of up to 4 bytes each.
+const WEBHOOK_ERROR_MAX_BODY_BYTES = 4 * 1024;
+
+async function readBoundedText(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) {
+    return "";
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (totalBytes < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value.byteLength === 0) {
+        continue;
+      }
+      const remainingBytes = maxBytes - totalBytes;
+      const chunk = value.byteLength > remainingBytes ? value.slice(0, remainingBytes) : value;
+      chunks.push(chunk);
+      totalBytes += chunk.byteLength;
+    }
+    if (totalBytes >= maxBytes) {
+      await reader.cancel().catch(() => undefined);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const bytes = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+}
+
 function defaultFetcher(
   url: string,
   init: { method: "POST"; headers: Record<string, string>; body: string; signal?: AbortSignal },
@@ -41,11 +82,16 @@ function defaultFetcher(
     body: init.body,
     ...(init.signal ? { signal: init.signal } : {}),
   };
-  return fetch(url, fetchInit).then((res) => ({
-    ok: res.ok,
-    status: res.status,
-    text: () => res.text(),
-  }));
+  return fetch(url, fetchInit).then((res) => {
+    const ok = res.ok;
+    const status = res.status;
+    if (ok) {
+      // Fire-and-forget: a cancel that never settles must not delay the ok outcome.
+      void res.body?.cancel().catch(() => undefined);
+      return { ok, status };
+    }
+    return { ok, status, text: () => readBoundedText(res, WEBHOOK_ERROR_MAX_BODY_BYTES) };
+  });
 }
 
 export async function postGuardianWebhook(

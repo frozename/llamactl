@@ -91,6 +91,8 @@ export type SpawnFn = (
 ) => Promise<SpawnResult>;
 
 export interface SpawnResult {
+  /** The child's full stdout. Bounded at `CLI_STDOUT_MAX_BYTES`; a
+   *  larger stream rejects the spawn instead of buffering it. */
   stdout: string;
   /** The child's stderr, capped at `CLI_STDERR_MAX_BYTES` — every
    *  consumer reads only the head. */
@@ -104,7 +106,9 @@ export interface SpawnResult {
 
 /**
  * Streaming spawn contract. `stdout` yields lines as they arrive
- * (without the trailing newline); `stderrPromise` resolves to the
+ * (without the trailing newline); each line is bounded at
+ * `CLI_STDOUT_MAX_BYTES` UTF-8 bytes — a longer line rejects the
+ * iteration and the spawner kills the child; `stderrPromise` resolves to the
  * first `CLI_STDERR_MAX_BYTES` bytes of the child's stderr once it
  * has drained to EOF; `exitedPromise`
  * resolves to the child's final state. Adapters consuming this
@@ -1014,6 +1018,63 @@ export const CLI_KILL_GRACE_MS = 250;
  *  nothing but resident memory on the agent. */
 export const CLI_STDERR_MAX_BYTES = 64 * 1024;
 
+/** Upper bound on the unary subscription-CLI reply the agent
+ *  buffers per request — the same 32 MiB the chat body caps use.
+ *  A child that floods past this is killed and the spawn rejects,
+ *  so one runaway CLI can't grow the agent's resident set without
+ *  bound. Also bounds one streamed line from
+ *  `defaultBunSpawnStream`: a newline-terminated segment or pending
+ *  fragment over the cap cancels the reader, kills the child and
+ *  rejects the iteration. Part of #367. */
+export const CLI_STDOUT_MAX_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Read a child's stdout to EOF, retaining at most `maxBytes`.
+ * Retains chunks only while the running total stays within the
+ * cap; a chunk that pushes the total past the cap stops retention,
+ * cancels the reader, and the caller reaps the child. Exactly the
+ * cap succeeds. Decoding happens once at the end, non-fatally,
+ * matching `Response.text()` semantics.
+ */
+async function readStdoutCapped(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number,
+): Promise<string> {
+  const reader = stream.getReader();
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > maxBytes) {
+        parts.length = 0;
+        try {
+          await reader.cancel();
+        } catch {
+          /* the child is about to be killed anyway */
+        }
+        throw new Error(`stdout exceeded CLI_STDOUT_MAX_BYTES (${String(maxBytes)} bytes)`);
+      }
+      parts.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* ignore */
+    }
+  }
+  const buf = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    buf.set(part, offset);
+    offset += part.length;
+  }
+  return new TextDecoder().decode(buf);
+}
+
 /**
  * Read a child's stderr to EOF while retaining at most `maxBytes`.
  * The stream must be consumed all the way out or a chatty child
@@ -1123,10 +1184,40 @@ export const defaultBunSpawnStream: SpawnStreamFn = (argv, opts) => {
     const reader = proc.stdout.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    // Raw UTF-8 byte count of the current unterminated line, counted
+    // before decoding so one line can't grow past the cap.
+    let pendingBytes = 0;
+    const overflow = async (): Promise<void> => {
+      buffer = "";
+      try {
+        await reader.cancel();
+      } catch {
+        /* the child is about to be killed anyway */
+      }
+      killWithEscalation(proc, opts.killGraceMs ?? CLI_KILL_GRACE_MS);
+      throw new Error(
+        `stdout line exceeded CLI_STDOUT_MAX_BYTES (${String(CLI_STDOUT_MAX_BYTES)} bytes)`,
+      );
+    };
+    const chunkOverCap = (value: Uint8Array): boolean => {
+      let prev = -1;
+      for (let i = value.indexOf(0x0a); i !== -1; i = value.indexOf(0x0a, i + 1)) {
+        const seg = prev === -1 ? pendingBytes + i : i - prev - 1;
+        if (seg > CLI_STDOUT_MAX_BYTES) {
+          return true;
+        }
+        prev = i;
+      }
+      pendingBytes = prev === -1 ? pendingBytes + value.length : value.length - prev - 1;
+      return pendingBytes > CLI_STDOUT_MAX_BYTES;
+    };
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
+        if (chunkOverCap(value)) {
+          await overflow();
+        }
         buffer += decoder.decode(value, { stream: true });
         let nl = buffer.indexOf("\n");
         while (nl >= 0) {
@@ -1194,12 +1285,27 @@ export const defaultBunSpawn: SpawnFn = async (argv, opts) => {
   // child must not outlive an already-fired cancellation.
   if (opts.signal.aborted) onAbort();
   try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      readStderrHead(proc.stderr, CLI_STDERR_MAX_BYTES),
-      proc.exited,
-    ]);
-    return { stdout, stderr, exitCode, aborted };
+    const stdoutPromise = readStdoutCapped(proc.stdout, CLI_STDOUT_MAX_BYTES);
+    const stderrPromise = readStderrHead(proc.stderr, CLI_STDERR_MAX_BYTES);
+    // A stdout-cap rejection settles the spawn before stderr
+    // finishes; keep that late settlement from going unhandled.
+    void stderrPromise.catch(() => {
+      /* overflow path discards the stderr head */
+    });
+    try {
+      const [stdout, stderr, exitCode] = await Promise.all([
+        stdoutPromise,
+        stderrPromise,
+        proc.exited,
+      ]);
+      return { stdout, stderr, exitCode, aborted };
+    } catch (err) {
+      // The cap tripped: the child may still hold stdout open, so
+      // kill + reap it before the rejection surfaces to callers.
+      killWithEscalation(proc, opts.killGraceMs ?? CLI_KILL_GRACE_MS);
+      await proc.exited;
+      throw err;
+    }
   } finally {
     opts.signal.removeEventListener("abort", onAbort);
   }

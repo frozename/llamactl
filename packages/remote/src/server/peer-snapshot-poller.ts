@@ -168,7 +168,8 @@ async function readPeerSnapshotDirectWithTimeout(
   peer: PeerNode,
   timeoutMs: number,
 ): Promise<RawFleetSnapshot | null> {
-  const headers: Record<string, string> = {};
+  // These small periodic reads must not depend on a connection surviving an idle interval.
+  const headers: Record<string, string> = { connection: "close" };
   if (peer.token) headers["authorization"] = `Bearer ${peer.token}`;
   const negotiatedProof = admitsPeerDeclarationEvidence(peer);
   if (negotiatedProof) {
@@ -234,7 +235,10 @@ async function readPeerSnapshotDirect(peer: PeerNode): Promise<RawFleetSnapshot 
   return await readPeerSnapshotDirectWithTimeout(peer, DEFAULT_PEER_FETCH_TIMEOUT_MS);
 }
 
-async function readPeerSnapshotViaTunnel(peer: PeerNode): Promise<RawFleetSnapshot | null> {
+async function readPeerSnapshotViaTunnel(
+  peer: PeerNode,
+  timeoutMs: number,
+): Promise<RawFleetSnapshot | null> {
   if (!peer.tunnelCentralUrl) {
     throw new Error(
       `peer ${peer.id} has tunnelPreferred=true but no tunnelCentralUrl set; cannot route via reverse tunnel`,
@@ -248,6 +252,7 @@ async function readPeerSnapshotViaTunnel(peer: PeerNode): Promise<RawFleetSnapsh
     input: { include: ["local-routes"] },
     bearer: resolveTunnelRelayToken(peer),
     type: "query",
+    timeoutMs,
     ...(peer.tunnelCentralCertificate ? { pinnedCa: peer.tunnelCentralCertificate } : {}),
     ...(peer.tunnelCentralFingerprint
       ? { expectedFingerprint: peer.tunnelCentralFingerprint }
@@ -263,7 +268,7 @@ async function fetchPeerSnapshot(
 ): Promise<PeerSnapshot | null> {
   const snap =
     peer.tunnelPreferred === true
-      ? await readPeerSnapshotViaTunnel(peer).catch(() => null)
+      ? await readPeerSnapshotViaTunnel(peer, timeoutMs).catch(() => null)
       : await readPeerSnapshotDirectWithTimeout(peer, timeoutMs).catch(() => null);
   if (!snap || !Array.isArray(snap.workloads)) return null;
 
@@ -336,13 +341,37 @@ export interface PeerSnapshotPollerOptions {
   listPeersFn?: () => PeerNode[];
   /** Override the per-peer fetch (tests). */
   fetchFn?: (peer: PeerNode, nowMs: number) => Promise<PeerSnapshot | null>;
-  /** Timeout for direct per-peer snapshot fetch + JSON body read. */
+  /** Deadline for one peer fetch and body read, independent of transport. */
   peerSnapshotFetchTimeoutMs?: number;
   /** Override the publish sink (tests). Defaults to setPeerSnapshots. */
   publish?: (snapshots: Map<string, PeerSnapshot>) => void;
 }
 
-export type PeerSnapshotPoller = (() => void) & { refresh: () => Promise<boolean> };
+export type PeerSnapshotPoller = (() => void) & {
+  refresh: () => Promise<boolean>;
+  recover: () => Promise<boolean>;
+};
+
+const CATALOG_RECOVERY_COOLDOWN_MS = 2_000;
+
+async function boundedPeerSnapshot(
+  read: () => Promise<PeerSnapshot | null>,
+  timeoutMs: number,
+): Promise<PeerSnapshot | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      read(),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => {
+          resolve(null);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * Runs one tick immediately, then every intervalMs. A no-peer cluster
@@ -363,6 +392,7 @@ export function startPeerSnapshotPoller(opts: PeerSnapshotPollerOptions = {}): P
   let stopped = false;
   let inflight: Promise<boolean> | undefined;
   let requested: Promise<boolean> | undefined;
+  let lastCatalogRecovery = Number.NEGATIVE_INFINITY;
   let lastPublished = new Map<string, PeerSnapshot>();
   const declarationHistory: PeerDeclarationHistory = new Map();
   const isStopped = (): boolean => stopped;
@@ -403,7 +433,10 @@ export function startPeerSnapshotPoller(opts: PeerSnapshotPollerOptions = {}): P
       await Promise.all(
         peers.map(async (peer) => {
           try {
-            const snap = await fetchOne(peer, nowMs);
+            const snap = await boundedPeerSnapshot(
+              () => fetchOne(peer, nowMs),
+              peerSnapshotFetchTimeoutMs,
+            );
             if (snap) {
               next.set(
                 peer.id,
@@ -456,6 +489,15 @@ export function startPeerSnapshotPoller(opts: PeerSnapshotPollerOptions = {}): P
       requested = undefined;
     }));
 
+  const recover = (): Promise<boolean> => {
+    if (stopped) return Promise.resolve(false);
+    if (inflight !== undefined) return inflight;
+    const now = nowFn();
+    if (now - lastCatalogRecovery < CATALOG_RECOVERY_COOLDOWN_MS) return Promise.resolve(false);
+    lastCatalogRecovery = now;
+    return poll();
+  };
+
   void poll();
   const handle = setInterval(() => void poll(), intervalMs);
   if (typeof (handle as { unref?: () => void }).unref === "function") {
@@ -466,7 +508,7 @@ export function startPeerSnapshotPoller(opts: PeerSnapshotPollerOptions = {}): P
       stopped = true;
       clearInterval(handle);
     },
-    { refresh },
+    { refresh, recover },
   );
 }
 

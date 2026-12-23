@@ -18,6 +18,7 @@ import {
 } from "./bench/index.js";
 import {
   type BenchEvent,
+  type BenchLaunchGate,
   benchPreset,
   type BenchPresetResult,
   benchVision,
@@ -52,11 +53,11 @@ export interface CandidateTestOptions {
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
   /**
-   * Read-only exclusive-group launch gate (#517), injected by callers because
+   * Exclusive-group launch gate (#517), injected by callers because
    * core cannot read the residency store. Returns a refusal string when the
    * rel's declared-exclusive residency group is occupied, or null to launch.
    */
-  launchRefusal?: (rel: string) => string | null;
+  launchRefusal?: BenchLaunchGate;
 }
 
 export interface CandidateTestStep<T> {
@@ -185,6 +186,7 @@ async function runVisionStep(
   if (refusal !== null) return { ran: false, reason: refusal };
 
   const out = await benchVision({
+    ...(opts.launchRefusal !== undefined ? { launchRefusal: opts.launchRefusal } : {}),
     target: ctx.rel,
     ...(opts.onEvent !== undefined ? { onEvent: opts.onEvent } : {}),
     ...(opts.runCli !== undefined ? { runCli: opts.runCli } : {}),

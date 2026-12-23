@@ -239,6 +239,8 @@ for (const arm of ARMS) {
       mkdirSync(dirname(join(models, arm.picks)), { recursive: true });
       writeFileSync(join(models, arm.picks), "");
       mkdirSync(join(models, DRAFTER), { recursive: true });
+      writeFileSync(join(models, DRAFTER, "dspark.json"), "");
+      writeFileSync(join(models, DRAFTER, "dspark.bin"), "");
       const spec = { ...specForEngine(manifest.spec), binary: stub };
       expect(ENGINES.libosmos.validateSpec(spec)).toEqual({ ok: true });
       await ENGINES.libosmos.prepareLaunch!(spec, {

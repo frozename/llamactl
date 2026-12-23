@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "description": "A scoped included client reads the upstream capacity projection; only allowlisted headers cross back.",
+  "request": { "method": "GET", "path": "/included/v1/capacity", "credential": "included-client" },
+  "response": {
+    "status": 200,
+    "headers": { "content-type": "application/json", "cache-control": "no-store" },
+    "absentHeaders": ["set-cookie"],
+    "body": {
+      "kind": "json",
+      "fields": {
+        "schemaVersion": 1,
+        "validUntil": "<number>",
+        "resources": "<array>",
+        "resources.0.resource": "synthetic-pool",
+        "resources.0.protocol": "responses",
+        "resources.0.availability": "available",
+        "resources.0.maxConcurrency": "<number>",
+        "resources.0.freeSlots": "<number>",
+        "resources.0.eligibleForBackgroundWork": "<boolean>"
+      }
+    }
+  }
+}

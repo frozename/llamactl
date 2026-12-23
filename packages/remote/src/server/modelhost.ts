@@ -49,6 +49,7 @@ import {
   removeModelHostState,
   writeModelHostStarting,
   writeModelHostState,
+  writeModelHostStateSidecar,
 } from "@llamactl/core/engines/state";
 import { resolveEnv } from "@llamactl/core/env";
 import {
@@ -95,7 +96,8 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  writeFileSync,
+  realpathSync,
+  writeSync,
 } from "../safe-fs.js";
 import {
   externalManagerOf,
@@ -109,6 +111,7 @@ import {
   specForHash,
 } from "../workload/modelhost-schema.js";
 import { listModelHosts, loadModelHostByName, saveModelHost } from "../workload/modelhost-store.js";
+import { modelHostArtifactPreparation } from "./modelhost-artifacts.js";
 import {
   loadInitiallyOwnedOmlx,
   type OmlxCacheLaunch,
@@ -610,6 +613,7 @@ async function tryAdoptLiveHost(
   livePid: number,
   engine: (typeof ENGINES)[keyof typeof ENGINES],
   priorSpecHash: string | undefined,
+  prepareArtifacts?: () => Promise<unknown>,
 ): Promise<StartModelHostResult | "relaunch" | null> {
   if (manifest.spec.omlxCacheEpoch !== undefined) return null;
   const endpoint = manifest.spec.endpoint;
@@ -649,6 +653,11 @@ async function tryAdoptLiveHost(
     return await fencePriorHostTeardown(
       opts.key.name,
       async (): Promise<StartModelHostResult | "relaunch"> => {
+        if (prepareArtifacts !== undefined) {
+          await prepareArtifacts();
+          checkPrefetchLaunchCancellation(manifest, opts);
+          enforceManagedHostSpawn(opts, resolved);
+        }
         try {
           await engine.teardown(livePid);
         } catch {
@@ -846,6 +855,7 @@ async function reapStartingOrphan(
   opts: StartModelHostOptions,
   resolved: ReturnType<typeof resolveEnv>,
   engine: (typeof ENGINES)[keyof typeof ENGINES],
+  prepareArtifacts?: () => Promise<unknown>,
 ): Promise<StartModelHostResult | null> {
   const starting = readModelHostStarting(opts.key, resolved);
   if (!starting) return null;
@@ -862,6 +872,11 @@ async function reapStartingOrphan(
   if (verdict === "alive") {
     const adopted = await adoptOrDeferStartingHost(manifest, opts, resolved, engine, starting);
     if (adopted !== null) return adopted;
+    if (prepareArtifacts !== undefined) {
+      await prepareArtifacts();
+      checkPrefetchLaunchCancellation(manifest, opts);
+      enforceManagedHostSpawn(opts, resolved);
+    }
     // #806 phase 3: tombstone the scope unit before teardown so an in-flight
     // scoped launch whose wrapper exits here can never fall back to a direct
     // spawn behind this reap's back.
@@ -982,7 +997,7 @@ async function adoptUnchangedHost(
   // Only rewrite the sidecar when an out-of-hash field actually changed, so a
   // same-spec adopt leaves the state file byte-for-byte untouched.
   if (JSON.stringify(refreshed) !== JSON.stringify(priorState)) {
-    writeFileSync(modelhostStateFile(resolved, opts.key), JSON.stringify(refreshed, null, 2));
+    writeModelHostStateSidecar(refreshed, opts.key, resolved);
   }
   return { ok: true, pid: priorState.pid, adopted: true };
 }
@@ -999,11 +1014,12 @@ async function reapOrAdoptPriorHost(
   opts: StartModelHostOptions,
   resolved: ReturnType<typeof resolveEnv>,
   engine: (typeof ENGINES)[keyof typeof ENGINES],
+  prepareArtifacts?: () => Promise<unknown>,
 ): Promise<StartModelHostResult | null> {
   if (opts.commitReadiness !== undefined) return null;
   const priorState = readModelHostState(opts.key, resolved);
   if (!priorState) {
-    return await reapStartingOrphan(manifest, opts, resolved, engine);
+    return await reapStartingOrphan(manifest, opts, resolved, engine, prepareArtifacts);
   }
   // The recorded pid is verified against the pid file it was recorded in
   // (written before the sidecar, so its mtime is the right identity anchor)
@@ -1028,8 +1044,13 @@ async function reapOrAdoptPriorHost(
     // A resolved teardown is not proof the prior host released the port; only
     // a confirmed-gone re-check lets the replacement spawn. On failure the
     // state sidecar and recorded pid are left intact for a later reconcile.
-    return await fencePriorHostTeardown(opts.key.name, () =>
-      confirmRecordedTeardown(
+    return await fencePriorHostTeardown(opts.key.name, async () => {
+      if (prepareArtifacts !== undefined) {
+        await prepareArtifacts();
+        checkPrefetchLaunchCancellation(manifest, opts);
+        enforceManagedHostSpawn(opts, resolved);
+      }
+      return await confirmRecordedTeardown(
         () =>
           engine.teardown(
             priorState.pid,
@@ -1038,8 +1059,8 @@ async function reapOrAdoptPriorHost(
         recordPath,
         priorState.pid,
         identity,
-      ),
-    );
+      );
+    });
   }
   if (priorVerdict === "unknown") {
     return { ok: false, pid: null, error: "pid identity unknown; deferring restart" };
@@ -1064,6 +1085,7 @@ async function reapOrAdoptPriorHost(
       livePid,
       engine,
       priorState.specHash,
+      prepareArtifacts,
     );
     if (adopted === "relaunch") return null;
     if (adopted) return adopted;
@@ -1078,7 +1100,7 @@ async function reapOrAdoptPriorHost(
   }
   // No live listener — the port is free; fall through to a normal spawn,
   // after reaping any starting orphan a crashed agent left for this workload.
-  return await reapStartingOrphan(manifest, opts, resolved, engine);
+  return await reapStartingOrphan(manifest, opts, resolved, engine, prepareArtifacts);
 }
 
 /**
@@ -1175,6 +1197,28 @@ function openBootLogFd(
   } catch {
     // never let logging break a launch
     return "ignore";
+  }
+}
+
+function appendBootLogReceipt(bootStdio: "ignore" | number, receipt: unknown): void {
+  if (bootStdio === "ignore") return;
+  try {
+    writeSync(
+      bootStdio,
+      `${JSON.stringify(receipt)}
+`,
+    );
+  } catch {
+    // Match the boot log's best-effort contract.
+  }
+}
+
+function savePrefetchedHostOnSuccess(
+  manifest: ModelHostManifest,
+  opts: StartModelHostOptions,
+): void {
+  if (opts.manifest !== undefined && manifest.spec.artifactPrefetch !== undefined) {
+    saveModelHost(mergeDiskManagedByLabel(manifest, opts.workloadsDir), opts.workloadsDir);
   }
 }
 
@@ -1519,6 +1563,7 @@ async function attemptScopedModelHostSpawn(
     bootStdio,
   );
   if (scoped === null) return { kind: "none" };
+  checkPrefetchLaunchCancellation(manifest, opts);
   const offset = fstatSync(scoped.plan.bootFd).size;
   enforceManagedHostSpawn(opts, resolved);
   launch.beforeDispatch?.();
@@ -1750,6 +1795,8 @@ function publishReadyModelHost(
   if (refusal !== undefined) throw new Error(refusal);
   if (opts.commitReadiness !== undefined && opts.manifest !== undefined) {
     saveModelHost(mergeDiskManagedByLabel(manifest, opts.workloadsDir), opts.workloadsDir);
+  } else {
+    savePrefetchedHostOnSuccess(manifest, opts);
   }
   const endpoint = manifest.spec.endpoint;
   writeModelHostState(
@@ -2213,6 +2260,65 @@ function modelHostScopeOptions(
   return { ...opts, engineScope: null };
 }
 
+function checkPrefetchLaunchCancellation(
+  manifest: ModelHostManifest,
+  opts: StartModelHostOptions,
+): void {
+  if (manifest.spec.artifactPrefetch !== undefined && opts.signal?.aborted) {
+    throw new Error(MODEL_HOST_ABORT_MESSAGE);
+  }
+}
+
+async function spawnPreparedModelHost(
+  opts: StartModelHostOptions,
+  manifest: ModelHostManifest,
+  launch: ModelHostCommand,
+  childEnv: NodeJS.ProcessEnv,
+  runtimeEnv: NodeJS.ProcessEnv,
+  bootStdio: "ignore" | number,
+  resolved: ReturnType<typeof resolveEnv>,
+  specHash: string,
+  track: (
+    child: ChildProcess | null,
+    pid: number | null,
+    scope: ModelHostScopeLaunch | null,
+  ) => void,
+): Promise<{ child: ChildProcess; pid: number; scoped: ModelHostScopeLaunch | null }> {
+  const attempt = await attemptScopedModelHostSpawn(
+    opts,
+    manifest,
+    launch,
+    childEnv,
+    runtimeEnv,
+    bootStdio,
+    resolved,
+    specHash,
+    track,
+  );
+  if (attempt.kind === "established") {
+    return { child: attempt.child, pid: attempt.pid, scoped: attempt.scope };
+  }
+  if (attempt.kind === "aborted") throw new Error(MODEL_HOST_ABORT_MESSAGE);
+  if (attempt.kind === "pre-exec") {
+    scopedLaunchFallback(opts, resolved, attempt.scope, attempt.outcome, attempt.pid);
+    track(null, null, null);
+  }
+  checkPrefetchLaunchCancellation(manifest, opts);
+  const direct = spawnDirectModelHostChild(
+    launch,
+    childEnv,
+    bootStdio,
+    opts,
+    manifest,
+    resolved,
+    specHash,
+    (child, pid) => {
+      track(child, pid, null);
+    },
+  );
+  return { ...direct, scoped: null };
+}
+
 async function launchModelHostWithBootLog(
   manifest: ModelHostManifest,
   opts: StartModelHostOptions,
@@ -2224,28 +2330,55 @@ async function launchModelHostWithBootLog(
     opts.onEvent?.({ type: "done", result });
     return result;
   }
-  const early = await reapOrAdoptPriorHost(manifest, opts, resolved, engine);
-  if (early) {
-    opts.onEvent?.({ type: "done", result: early });
-    return early;
-  }
-
-  warnExternalBind(manifest, opts);
-
-  let child: ChildProcess | null = null;
-  let startingPid: number | null = null;
-  let scoped: ModelHostScopeLaunch | null = null;
+  const tracked: {
+    child: ChildProcess | null;
+    pid: number | null;
+    scope: ModelHostScopeLaunch | null;
+  } = {
+    child: null,
+    pid: null,
+    scope: null,
+  };
   const dispatch = { attempted: false, scoped: false };
   let nativeBoot: OwnedOmlxBoot | undefined;
   const startSpecHash = computeModelHostSpecHash(specForHash(manifest.spec));
+  const artifactPrefetch = manifest.spec.artifactPrefetch;
+  const buildCommand = (): ReturnType<typeof prepareModelHostCommand> =>
+    prepareModelHostCommand(manifest, opts.key.name, ctx, dispatch);
+  const prepareArtifacts =
+    artifactPrefetch === undefined
+      ? undefined
+      : modelHostArtifactPreparation(
+          artifactPrefetch,
+          async (): ReturnType<typeof prepareModelHostCommand> => {
+            enforceManagedHostSpawn(opts, resolved);
+            return await buildCommand();
+          },
+          runtimeEnv,
+          opts.signal,
+          opts.onEvent,
+        );
+  const reap = (): Promise<StartModelHostResult | null> =>
+    reapOrAdoptPriorHost(manifest, opts, resolved, engine, prepareArtifacts);
+  const early = prepareArtifacts === undefined ? await reap() : undefined;
   try {
+    const adopted = early === undefined ? await reap() : early;
+    if (adopted) {
+      if (adopted.ok && opts.commitReadiness === undefined)
+        savePrefetchedHostOnSuccess(manifest, opts);
+      opts.onEvent?.({ type: "done", result: adopted });
+      return adopted;
+    }
+    warnExternalBind(manifest, opts);
     const scopeOptions = modelHostScopeOptions(opts, manifest.spec);
-    const prepared = await prepareModelHostCommand(manifest, opts.key.name, ctx, dispatch);
+    const prefetch = prepareArtifacts === undefined ? undefined : await prepareArtifacts();
+    checkPrefetchLaunchCancellation(manifest, opts);
+    const prepared = prefetch?.command ?? (await buildCommand());
     const { launch, childEnv } = prepared;
     nativeBoot = prepared.nativeBoot;
     const bootStdio = openBootLogFd(opts.key.name, resolved.LOCAL_AI_RUNTIME_DIR, bootLog);
-    // Optional scope failures preserve the direct path; required scope failures refuse it.
-    const attempt = await attemptScopedModelHostSpawn(
+    if (prefetch !== undefined) appendBootLogReceipt(bootStdio, prefetch.receipt);
+    const runtime = await spawnPreparedModelHost(
       scopeOptions,
       manifest,
       launch,
@@ -2254,74 +2387,28 @@ async function launchModelHostWithBootLog(
       bootStdio,
       resolved,
       startSpecHash,
-      (spawnedChild, spawnedPid, scope) => {
-        dispatch.scoped = true;
-        child = spawnedChild;
-        startingPid = spawnedPid;
-        scoped = scope;
+      (child, pid, scope) => {
+        if (scope !== null) dispatch.scoped = true;
+        tracked.child = child;
+        tracked.pid = pid;
+        tracked.scope = scope;
       },
     );
-    if (attempt.kind === "established") {
-      child = attempt.child;
-      startingPid = attempt.pid;
-      scoped = attempt.scope;
-    } else if (attempt.kind === "aborted") {
-      child = attempt.child;
-      startingPid = attempt.pid;
-      scoped = attempt.scope;
-      throw new Error(MODEL_HOST_ABORT_MESSAGE);
-    } else if (attempt.kind === "pre-exec") {
-      child = attempt.child;
-      startingPid = attempt.pid;
-      scoped = attempt.scope;
-      scopedLaunchFallback(opts, resolved, scoped, attempt.outcome, attempt.pid);
-      child = null;
-      scoped = null;
-      startingPid = null;
-    }
-    if (child === null) {
-      const direct = spawnDirectModelHostChild(
-        launch,
-        childEnv,
-        bootStdio,
-        opts,
-        manifest,
-        resolved,
-        startSpecHash,
-        (spawnedChild, spawnedPid) => {
-          child = spawnedChild;
-          startingPid = spawnedPid;
-        },
-      );
-      child = direct.child;
-      startingPid = direct.pid;
-    }
-
-    const pid = startingPid;
-    if (pid === null) {
-      throw new Error("failed to spawn modelhost process");
-    }
-    await finishModelHostLaunch(
-      opts,
-      manifest,
-      ctx,
-      { child, pid, scoped },
-      {
-        specHash: startSpecHash,
-        slotSavePath: launch.slotSavePath,
-        nativeBoot,
-      },
-    );
-    const result = { ok: true, pid };
+    await finishModelHostLaunch(opts, manifest, ctx, runtime, {
+      specHash: startSpecHash,
+      slotSavePath: launch.slotSavePath,
+      nativeBoot,
+    });
+    const result = { ok: true, pid: runtime.pid };
     opts.onEvent?.({ type: "done", result });
     return result;
   } catch (error) {
-    const spawnedPid = child?.pid;
+    const spawnedPid = tracked.child?.pid;
     await teardownFailedModelHostLaunch(
-      child,
+      tracked.child,
       engine,
-      scoped,
-      startingPid,
+      tracked.scope,
+      tracked.pid,
       opts,
       resolved,
       nativeBoot,
@@ -2331,7 +2418,9 @@ async function launchModelHostWithBootLog(
       error,
       spawnedPid,
       !dispatch.attempted &&
-        (spec.omlxCacheEpoch !== undefined || error instanceof ModelHostPreDispatchRefusal),
+        (spec.omlxCacheEpoch !== undefined ||
+          artifactPrefetch !== undefined ||
+          error instanceof ModelHostPreDispatchRefusal),
     );
     opts.onEvent?.({ type: "done", result });
     return result;
@@ -2357,13 +2446,14 @@ async function launchModelHost(
 }
 
 // #517: canonical spelling of a hosted rel under the models root, mirroring
-// `agentBenchGateRel` in the router and the CLI's `keepAliveGateRel`. It is
-// deliberately lexical with no realpath: `./`, `//` and interior `..` spellings
-// that stay inside the root collapse to the canonical rel, because that is the
-// file the engine opens. A spelling that escapes the root (or normalizes to
-// nothing) keeps its raw form — for a libosmos candidate validateSpec has
-// already refused an escaping rel by here, so that fallback only bites for
-// stored peers and for engines without that validation.
+// `agentBenchGateRel` in the router and the CLI's `keepAliveGateRel`. Lexical:
+// `./`, `//` and interior `..` spellings that stay inside the root collapse to
+// the canonical rel, because that is the file the engine opens. A spelling that
+// escapes the root (or normalizes to nothing) keeps its raw form — for a
+// libosmos candidate validateSpec has already refused an escaping rel by here,
+// so that fallback only bites for stored peers and for engines without that
+// validation. When both lexical spellings miss the catalog, the real path under
+// the real models root (`residencyGateRealRel`) is consulted instead.
 function residencyGateRel(rel: string, modelsRoot: string | undefined): string {
   if (!modelsRoot) return rel;
   const canon = relative(resolve(modelsRoot), resolve(join(modelsRoot, rel)));
@@ -2372,13 +2462,47 @@ function residencyGateRel(rel: string, modelsRoot: string | undefined): string {
     : rel;
 }
 
+// #517: the hosted rel with symlinks resolved on both sides, relative to the
+// real models root, or null when either side fails to resolve or the real path
+// escapes the root. This is the path the engine actually opens, so a directory-
+// or file-symlink alias still matches the catalog row it names. Mirrors the
+// router's `agentLaunchRealRel` (#1458) and the CLI's `keepAliveRealRel`
+// (#1425).
+function residencyGateRealRel(rel: string, modelsRoot: string | undefined): string | null {
+  if (!modelsRoot) return null;
+  try {
+    const realRoot = realpathSync(resolve(modelsRoot));
+    const real = realpathSync(resolve(join(modelsRoot, rel)));
+    const out = relative(realRoot, real);
+    return out !== "" && out !== ".." && !out.startsWith(`..${sep}`) && !isAbsolute(out)
+      ? out
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+// #517: the trimmed catalog group for one rel spelling, or undefined when the
+// row is absent or blank. Shared by the lexical-candidate loop and the realpath
+// fallback below so both trim identically.
+function residencyGroupLookupFor(
+  rel: string,
+  lookup: (rel: string) => string | undefined,
+): string | undefined {
+  const result = lookup(rel);
+  const trimmed = typeof result === "string" ? result.trim() : "";
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 // #517: derive the residency group for a ModelHost: the trimmed label wins
 // when present (including a label naming an undeclared group), otherwise the
 // catalog `residencyGroup` of the first hosted model's rel, looked up by its
 // canonical spelling under the models root first and by the raw spelling as a
-// fallback for custom rows keyed on it (#517). A missing rel,
-// an undefined or blank catalog value, or a throwing lookup returns undefined,
-// so the guard never aborts a start on the catalog.
+// fallback for custom rows keyed on it (#517); after both lexical spellings
+// miss, the real path under the real models root is consulted, so a symlinked
+// alias still matches the row it names. A missing rel, an undefined or blank
+// catalog value, or a throwing lookup returns undefined, so the guard never
+// aborts a start on the catalog.
 function modelHostResidencyGroup(
   manifest: ModelHostManifest,
   lookup: (rel: string) => string | undefined,
@@ -2391,10 +2515,14 @@ function modelHostResidencyGroup(
   const rel = firstHostedModel.rel;
   const canon = residencyGateRel(rel, modelsRoot);
   try {
-    for (const candidate of canon === rel ? [rel] : [canon, rel]) {
-      const result = lookup(candidate);
-      const trimmed = typeof result === "string" ? result.trim() : "";
-      if (trimmed.length > 0) return trimmed;
+    const candidates = canon === rel ? [rel] : [canon, rel];
+    for (const candidate of candidates) {
+      const group = residencyGroupLookupFor(candidate, lookup);
+      if (group !== undefined) return group;
+    }
+    const real = residencyGateRealRel(rel, modelsRoot);
+    if (real !== null && !candidates.includes(real)) {
+      return residencyGroupLookupFor(real, lookup);
     }
     return undefined;
   } catch {
@@ -2449,8 +2577,10 @@ function residencyPeerState(
 // limit; a per-group lock file under the runtime dir is out of scope.
 // Membership is the trimmed label, else the catalog residencyGroup of the
 // first hosted rel, canonicalized under `LLAMA_CPP_MODELS` with a raw-spelling
-// fallback (#517); a label wins, and an uncatalogued, unlabelled host has
-// no group.
+// fallback; after both lexical spellings miss, the real path under the real
+// models root is looked up, and a real path escaping the root, equal to the
+// root, or dangling stays unmapped (#517); a label wins, and an uncatalogued,
+// unlabelled host has no group.
 function residencyGroupConflict(
   manifest: ModelHostManifest,
   opts: StartModelHostOptions,
@@ -2683,7 +2813,11 @@ export async function startModelHost(opts: StartModelHostOptions): Promise<Start
   // Persist the accepted inline manifest only once validation and the bind
   // gate have passed: a refused start must not replace the previously saved
   // desired state with a manifest the controller will always refuse.
-  if (opts.manifest !== undefined && opts.commitReadiness === undefined) {
+  if (
+    opts.manifest !== undefined &&
+    opts.commitReadiness === undefined &&
+    manifest.spec.artifactPrefetch === undefined
+  ) {
     saveModelHost(mergeDiskManagedByLabel(manifest, opts.workloadsDir), opts.workloadsDir);
   }
 

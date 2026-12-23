@@ -236,3 +236,22 @@ describe("context retrieval exclusive-group refusal (#517)", () => {
     expect(proc.stderr).not.toContain("ExclusiveGroupOccupied");
   }, 30_000);
 });
+
+test("#517 retrieval and CLI stub release the same group after failed startup", async () => {
+  await assertPortFree(PORT);
+  await assertPortFree(18181);
+  const fixture = launchFixture();
+  const storePath = useMissingStore(fixture.dir);
+  const store = openResidencyOperationStore({ path: storePath });
+  try {
+    await expect(
+      runContextRetrievalWithServer(fixture.binary, join(fixture.models, GLM_REL), PORT),
+    ).rejects.toThrow(/server died during startup/);
+    expect(store.listResidencyStates()).toMatchObject([{ state: "downloaded", version: 4 }]);
+    const proc = spawnCliStub(fixture, storePath);
+    expect(proc.exitCode).not.toBe(0);
+    expect(store.listResidencyStates()).toMatchObject([{ state: "downloaded", version: 7 }]);
+  } finally {
+    store.close();
+  }
+}, 30_000);

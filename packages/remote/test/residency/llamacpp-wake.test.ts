@@ -511,6 +511,74 @@ describe("llama.cpp wake driver (DF-10 #283)", () => {
     });
   });
 
+  test("the readiness deadline fires even when a timeout signal's timer dies with its last listener", async () => {
+    // Kills driving the readiness deadline with AbortSignal.timeout. Under
+    // Bun 1.3.14 removing the last abort listener from a timeout signal
+    // cancels its timer; the poll sleep adds and removes one per
+    // iteration, so a timeout-signal deadline never fires and the wake
+    // polls forever. The factory below emulates that behaviour on any Bun.
+    const original = AbortSignal.timeout.bind(AbortSignal);
+    AbortSignal.timeout = (ms: number): AbortSignal => {
+      const controller = new AbortController();
+      const signal = controller.signal;
+      let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+        controller.abort(new DOMException("The operation timed out.", "TimeoutError"));
+      }, ms);
+      let listeners = 0;
+      const add = signal.addEventListener.bind(signal);
+      const remove = signal.removeEventListener.bind(signal);
+      signal.addEventListener = ((...args: Parameters<AbortSignal["addEventListener"]>) => {
+        listeners += 1;
+        add(...args);
+      }) as AbortSignal["addEventListener"];
+      signal.removeEventListener = ((...args: Parameters<AbortSignal["removeEventListener"]>) => {
+        remove(...args);
+        listeners = Math.max(0, listeners - 1);
+        if (listeners === 0 && timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+      }) as AbortSignal["removeEventListener"];
+      return signal;
+    };
+    // Aborted after the bounded wait so an unsettled loop stops polling.
+    const external = new AbortController();
+    try {
+      const fake = startFakeLlama();
+      fake.state.propsQueue = [503];
+      const controller = makeController();
+      const driver = await makeWakeDriver({
+        controller,
+        fake,
+        readinessPollMs: 5,
+        readinessTimeoutMs: 100,
+      });
+
+      const started = Date.now();
+      const settled = await Promise.race([
+        driver.wake({ signal: external.signal }),
+        new Promise<"unsettled">((resolve) =>
+          setTimeout(() => {
+            resolve("unsettled");
+          }, 1500),
+        ),
+      ]);
+      const elapsed = Date.now() - started;
+
+      expect(settled).toEqual({ kind: "wake-failed", outcome: "readiness-failed" });
+      expect(elapsed).toBeLessThan(1500);
+      expect(fake.counts.propsGets).toBeGreaterThan(1);
+      expect(fake.counts.slotPosts).toBe(0);
+      expect(snapshotMember(controller, "b")).toEqual({
+        state: "unknown",
+        reservation: "uncertain",
+      });
+    } finally {
+      AbortSignal.timeout = original;
+      external.abort();
+    }
+  });
+
   test("abort mid-wake settles cancelled", async () => {
     // Kills mapping an abort that rejects an in-flight probe fetch to
     // readiness-failed: the abort fires inside the second GET handler. A

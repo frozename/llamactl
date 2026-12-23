@@ -245,7 +245,7 @@ function reportAdd(
  * revoked token that once held this name, and crediting a fresh token with
  * its predecessor's activity would hide the fact that nobody has used it.
  */
-function lastUsedFor(
+export function lastUsedFor(
   entry: agentConfigMod.AgentBearerToken,
   lastUsed: agentConfigMod.BearerLastUsed,
 ): string | undefined {

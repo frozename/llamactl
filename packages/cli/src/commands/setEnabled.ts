@@ -6,6 +6,7 @@ import { catalogQualificationStages } from "@llamactl/core/workloadRuntime";
 import {
   config as kubecfg,
   nodeRunKnobScopeWarnings,
+  noderunSchema,
   noderunStore,
   workloadApply,
   type workloadSchema,
@@ -16,6 +17,7 @@ import {
   admissionRefusalReason,
   applyOneModelHost,
 } from "@llamactl/remote/workload/apply";
+import { ModelHostManifestSchema } from "@llamactl/remote/workload/modelhost-schema";
 import { loadModelHostByName, saveModelHost } from "@llamactl/remote/workload/modelhost-store";
 
 import {
@@ -31,8 +33,9 @@ export interface SetEnabledResult {
   /** #274: set when the apply failed on an admission refusal. */
   reason?: AdmissionRefusalReason;
   /**
-   * Part of #519: the advisory `nodeRunKnobScopeMismatch` texts for the
-   * manifest's `spec.node`. Advisory only — admission, the exit code and the
+   * Part of #519: the advisory knob texts for the manifest's `spec.node`: the
+   * `nodeRunKnobScopeMismatch` texts first, then the `nodeRunInertKnobWarnings`
+   * text for the NodeRun selected by `metadata.name` equal to `spec.node`. Advisory only — admission, the exit code and the
    * message are untouched. Computed on first read of the key (or an `in` check
    * or key enumeration), so a caller that never reads it (the supervisor
    * executor) costs no NodeRun listing, and absent as a key entirely when
@@ -49,9 +52,34 @@ export interface SetEnabledResult {
   qualificationStage?: "experimental" | "degraded";
 }
 
+// Part of #519: the reasons checkEvictMinResidency / checkEvictSwitchCooldown
+// in packages/remote/src/workload/apply.ts stamp when the NodeRun residency
+// policy refuses an eviction victim; mirrors the MCP and Ops Chat
+// apply_refused mapping.
+const ENABLE_RESIDENCY_POLICY_EVICT_REASONS: ReadonlySet<string> = new Set([
+  "EvictMinResidency",
+  "EvictMinResidencyUnknown",
+  "EvictCooldown",
+  "EvictCooldownUnknown",
+]);
+
 interface ApplyFailure {
   error: string;
   reason?: AdmissionRefusalReason;
+  policyReason?: string;
+}
+
+// Part of #519: the first 'False' condition carrying one of the residency
+// policy evict reasons, of any type: Applied when the server was not
+// matching, EvictRefused when it already was — both shapes come from
+// evictRefusalResult.
+function residencyPolicyEvictReason(result: workloadApply.ApplyResult): string | undefined {
+  for (const condition of result.statusSection.conditions) {
+    if (condition.status !== "False") continue;
+    if (condition.reason === undefined) continue;
+    if (ENABLE_RESIDENCY_POLICY_EVICT_REASONS.has(condition.reason)) return condition.reason;
+  }
+  return undefined;
 }
 
 export interface SetEnabledDeps {
@@ -86,11 +114,14 @@ function loadManifest(
 }
 
 // Part of #519: an enabled ModelRun (not a `spec.gateway` manifest) or an
-// enabled ModelHost is the only shape that can carry a mis-scoped NodeRun knob,
-// and it reports the knob-scope projection over the NodeRuns on disk for
-// `spec.node`. The projection is advisory, so it is handed over as a thunk that
-// reads nothing until something asks: the budget and residency lookups stay the
-// only listings an enable performs. A listing failure warns about nothing.
+// enabled ModelHost is the only shape that can carry a mis-scoped or inert
+// NodeRun knob pair, and it reports the knob-scope projection over the
+// NodeRuns on disk for `spec.node`, followed by the `nodeRunInertKnobWarnings`
+// text of the NodeRun selected by `metadata.name` equal to `spec.node` (the
+// same selection the admission lookups read). The list is advisory, so it is
+// handed over as a thunk that reads nothing until something asks: the budget
+// and residency lookups stay the only listings an enable performs. A listing
+// failure warns about nothing.
 function knobScopeWarnings(
   manifest: workloadSchema.ModelRun | ModelHostManifest,
   enabled: boolean,
@@ -100,7 +131,12 @@ function knobScopeWarnings(
   return (): string[] => {
     try {
       const listNodeRuns = deps.listNodeRuns ?? noderunStore.listNodeRuns;
-      return nodeRunKnobScopeWarnings(manifest.spec.node, listNodeRuns());
+      const nodeRuns = listNodeRuns();
+      const selected = nodeRuns.find((run) => run.metadata.name === manifest.spec.node);
+      return [
+        ...nodeRunKnobScopeWarnings(manifest.spec.node, nodeRuns),
+        ...(selected === undefined ? [] : noderunSchema.nodeRunInertKnobWarnings(selected)),
+      ];
     } catch {
       return [];
     }
@@ -132,7 +168,12 @@ async function applyModelRunManifest(
   if (manifest.spec.enabled && !result.error) save(manifest);
   if (!result.error) return null;
   const reason = admissionRefusalReason(result);
-  return { error: result.error, ...(reason !== undefined ? { reason } : {}) };
+  const policyReason = residencyPolicyEvictReason(result);
+  return {
+    error: result.error,
+    ...(reason !== undefined ? { reason } : {}),
+    ...(policyReason !== undefined ? { policyReason } : {}),
+  };
 }
 
 async function applyModelHostManifest(
@@ -142,6 +183,20 @@ async function applyModelHostManifest(
   const getClient = deps.getNodeClientByName ?? getNodeClientByName;
   const save = deps.saveModelHost ?? saveModelHost;
   if (!manifest.spec.enabled) save(manifest);
+  // #557: a disabled manifest is exempt from enabled-only schema rules (the
+  // libosmos --budget vs memory-charge check), and applyOneModelHost's
+  // admission never re-parses the schema. Validate the enabled manifest the
+  // way saveModelHost will before anything starts, so an invalid enable is
+  // refused with no apply and the on-disk manifest left untouched.
+  if (manifest.spec.enabled) {
+    const { status: _status, ...desired } = manifest as ModelHostManifest & { status?: unknown };
+    const parsed = ModelHostManifestSchema.safeParse(desired);
+    if (!parsed.success) {
+      return {
+        error: `invalid manifest: ${parsed.error.issues.map((issue) => issue.message).join("; ")}`,
+      };
+    }
+  }
   const outcome = await (deps.applyOneModelHost ?? applyOneModelHost)(
     manifest,
     (n) => getClient(n),
@@ -221,7 +276,17 @@ function enabledQualificationFlag(
 }
 
 function failureResult(verb: string, failure: ApplyFailure): SetEnabledResult {
-  if (failure.reason === undefined) return { code: 1, message: `${verb}: ${failure.error}\n` };
+  if (failure.reason === undefined) {
+    // Part of #519: a residency policy refusal names its reason; no typed
+    // AdmissionRefusalReason rides along, so `reason` stays unset.
+    if (failure.policyReason !== undefined) {
+      return {
+        code: 1,
+        message: `${verb}: ${failure.error}\n${verb}: residency policy refused: ${failure.policyReason}\n`,
+      };
+    }
+    return { code: 1, message: `${verb}: ${failure.error}\n` };
+  }
   return {
     code: 1,
     message: `${verb}: ${failure.error}\n${verb}: admission refused: ${failure.reason}\n`,

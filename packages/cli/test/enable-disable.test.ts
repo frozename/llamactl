@@ -156,7 +156,49 @@ function nodeRunFixture(
   };
 }
 
+function makeOverBudgetLibosmosHost(): string {
+  return [
+    "apiVersion: llamactl/v1",
+    "kind: ModelHost",
+    "metadata:",
+    "  name: osmos-host",
+    "spec:",
+    "  enabled: false",
+    "  node: local",
+    "  engine: libosmos",
+    "  binary: /opt/osmos/bin/osmos-api",
+    "  endpoint:",
+    "    host: 127.0.0.1",
+    "    port: 8092",
+    "  hostedModels:",
+    "    - rel: DS/UD-IQ1_M/DS-UD-IQ1_M-00001-of-00005.gguf",
+    "  resources:",
+    "    residentGiB: 100",
+    "  extraArgs:",
+    "    - --budget",
+    '    - "120"',
+    "  timeoutSeconds: 60",
+    "",
+  ].join("\n");
+}
+
 describe("llamactl enable/disable", () => {
+  test("enable refuses a disabled libosmos host whose --budget exceeds its charge, before apply", async () => {
+    // Kills: setEnabled.ts applying a ModelHost before validating the enabled manifest
+    const path = join(workloadsDir, "osmos-host.yaml");
+    await Bun.write(path, makeOverBudgetLibosmosHost());
+    const before = readFileSync(path, "utf8");
+
+    const result = await setWorkloadEnabledWithDeps("osmos-host", true, deps());
+
+    expect(result.code).toBe(1);
+    expect(result.message).toContain("enable: invalid manifest:");
+    expect(result.message).toContain("libosmos --budget 120 GiB exceeds");
+    expect(applyCalls).toBe(0);
+    expect(readFileSync(path, "utf8")).toBe(before);
+    expect(parseModelHost(readFileSync(path, "utf8")).spec.enabled).toBe(false);
+  });
+
   test("enable passes the NodeRun budget lookup to a ModelHost apply", async () => {
     await Bun.write(join(workloadsDir, "mlx-host.yaml"), makeModelHostManifest(false));
     const seen: { opts?: RecordedApplyOpts | undefined } = {};

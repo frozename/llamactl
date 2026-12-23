@@ -11,6 +11,8 @@ import {
 import { LOCAL_NODE_ENDPOINT, resolveNodeKind, siriusProviders } from "@llamactl/remote";
 import { stringify as stringifyYaml } from "yaml";
 
+import { getNodeClient } from "../dispatcher.js";
+
 function mutateConfigLocked(path: string, fn: (cfg: Config) => Config): Config {
   return mutateConfig(path, fn);
 }
@@ -24,6 +26,18 @@ USAGE:
                                        [--base-url <url>]
   llamactl sirius list-providers    [--format json|yaml]
   llamactl sirius remove-provider <name>
+  llamactl sirius providers add <openai|anthropic> <name> <pool> <model>=<alias>[,<alias>] ...
+  llamactl sirius credits audit
+  llamactl sirius credits costs
+  llamactl sirius credits status
+  llamactl sirius credits forecast [<scenario-json>]
+  llamactl sirius capacity
+  llamactl sirius providers list
+  llamactl sirius providers disable <name>
+
+providers — manage included inference in the target's explicit
+  LLAMACTL_SIRIUS_PROVIDERS file. Add always stages a disabled provider.
+  Check Sirius status separately after operator activation.
 
 export — read the current kubeconfig and emit an entry suitable for
   the sirius gateway's \`LLAMACTL_NODES\` env var (or config file).
@@ -377,11 +391,72 @@ function runExport(argv: string[]): number {
   return 0;
 }
 
+function modelBinding(binding: string): { upstreamModelId: string; publicModelIds: string[] } {
+  const [upstreamModelId, ids, ...extra] = binding.split("=");
+  if (!upstreamModelId || !ids || extra.length) throw new Error("Expected model=alias");
+  return { upstreamModelId, publicModelIds: ids.split(",") };
+}
+async function managedCommand(argv: string[]): Promise<unknown> {
+  const [sub, verb, scenario] = argv;
+  if (sub === "providers") return await providerCommand(argv.slice(1));
+  const client = getNodeClient();
+  if (sub === "capacity" && argv.length === 1) return await client.siriusCapacity.query();
+  if (sub !== "credits") throw new Error("Invalid managed command");
+  if (argv.length === 2 && verb !== undefined) {
+    switch (verb) {
+      case "audit":
+        return await client.siriusCreditAudit.query();
+      case "costs":
+        return await client.siriusCreditCosts.query();
+      case "status":
+        return await client.siriusCostStatus.query();
+    }
+  }
+  if (verb === "forecast" && argv.length <= 3)
+    return await client.siriusForecast.query(
+      scenario === undefined
+        ? undefined
+        : siriusProviders.forecastInput.parse(JSON.parse(scenario)),
+    );
+  throw new Error("Invalid managed command");
+}
+
+async function providerCommand(argv: string[]): Promise<unknown> {
+  const [verb, kind, name, poolId, ...bindings] = argv;
+  const client = getNodeClient();
+  if (verb === "list" && argv.length === 1) return await client.siriusProviders.query();
+  if (verb === "disable" && kind && argv.length === 2)
+    return await client.siriusProviderDisable.mutate({ name: kind });
+  if (
+    verb === "add" &&
+    (kind === "openai" || kind === "anthropic") &&
+    name &&
+    poolId &&
+    bindings.length
+  ) {
+    const models = bindings.map(modelBinding);
+    return await client.siriusProviderAdd.mutate({ kind, name, poolId, models });
+  }
+  throw new Error("Invalid Sirius provider command");
+}
+
 export async function runSirius(argv: string[]): Promise<number> {
   const sub = argv[0];
   if (!sub || sub === "--help" || sub === "-h") {
     process.stdout.write(USAGE);
     return 0;
+  }
+  if (sub === "providers" || sub === "credits" || sub === "capacity") {
+    try {
+      const result = await managedCommand(argv);
+      process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+      return 0;
+    } catch {
+      process.stderr.write(
+        "Managed provider command failed. Check the explicit LLAMACTL_SIRIUS_PROVIDERS path, provider pins, command arguments and Sirius status configuration.\n",
+      );
+      return 1;
+    }
   }
   if (sub === "connect") return await runConnect(argv.slice(1));
   if (sub === "add-provider") return await runAddProvider(argv.slice(1));

@@ -64,6 +64,11 @@ function finiteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+/** A token count the engine reported, or null unless it is a non-negative safe integer (#521). */
+function wholeCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
 function parseJsonRecord(text: string): Record<string, unknown> | null {
   try {
     const parsed: unknown = JSON.parse(text);
@@ -129,21 +134,38 @@ async function httpListModels(ctx: HttpPerfEngineContext): Promise<unknown> {
   return data;
 }
 
-function parseTokenizePayload(data: unknown): PerfToken[] {
+/** Renders a malformed payload value for diagnostics (#521). */
+function shown(value: unknown): string {
+  if (value === undefined || value === null) return "absent";
+  if (typeof value === "number") return String(value);
+  return JSON.stringify(value);
+}
+
+function parseTokenizePayload(data: unknown, path: string): PerfToken[] {
   const tokens = asRecord(data)?.["tokens"];
   if (!Array.isArray(tokens)) {
-    throw new Error("tokenize returned non-string pieces");
+    throw new Error(`tokenize at ${path} returned no tokens array`);
   }
   const list: readonly unknown[] = tokens as unknown[];
   const out: PerfToken[] = [];
+  let index = 0;
   for (const item of list) {
     const record = asRecord(item);
-    const id = record?.["id"];
-    const piece = record?.["piece"];
+    if (record === null) {
+      // #521: name the cause so a recorded prefill reason says why the token-exact prompt could not be built.
+      throw new Error(
+        `tokenize at ${path} returned token ${String(index)} as ${shown(item)}, not an {id, piece} record; the engine must honour with_pieces`,
+      );
+    }
+    const id = record["id"];
+    const piece = record["piece"];
     if (typeof id !== "number" || typeof piece !== "string") {
-      throw new Error("tokenize returned non-string pieces");
+      throw new Error(
+        `tokenize at ${path} returned token ${String(index)} with id ${shown(id)} and piece ${shown(piece)}; each token needs a numeric id and a string piece`,
+      );
     }
     out.push({ id, piece });
+    index += 1;
   }
   return out;
 }
@@ -156,8 +178,15 @@ async function httpTokenize(ctx: HttpPerfEngineContext, content: string): Promis
   if (!resp.ok) {
     throw new Error(`tokenize HTTP ${String(resp.status)} at ${ctx.tokenizePath}`);
   }
-  const data: unknown = await resp.json();
-  return parseTokenizePayload(data);
+  let data: unknown;
+  try {
+    data = await resp.json();
+  } catch (err) {
+    throw new Error(
+      `tokenize at ${ctx.tokenizePath} returned a non-JSON body: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  return parseTokenizePayload(data, ctx.tokenizePath);
 }
 
 interface StreamAccumulator {
@@ -323,7 +352,7 @@ async function readEventStream(
   const timings = asRecord(final["timings"]);
   const promptTokens =
     finiteNumber(usage?.["prompt_tokens"]) ?? finiteNumber(timings?.["prompt_n"]);
-  const completionTokens = finiteNumber(usage?.["completion_tokens"]) ?? acc.deltaCount;
+  const completionTokens = wholeCount(usage?.["completion_tokens"]) ?? acc.deltaCount;
   return { ttftMs: acc.ttftMs, completionTokens, promptTokens, final };
 }
 
@@ -415,17 +444,28 @@ export async function probeEngineSlots(
       reason: `GET ${url} returned HTTP ${String(resp.status)}; engine slot count unknown`,
     };
   }
-  let slots: number | null = null;
+  let parsed: unknown;
   try {
-    const parsed: unknown = await resp.json();
-    slots = positiveSafeInteger(asRecord(parsed)?.["total_slots"]);
-  } catch {
-    slots = null;
+    parsed = await resp.json();
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      slots: null,
+      reason: `GET ${url} returned a non-JSON body: ${message}; engine slot count unknown`,
+    };
   }
+  const raw: unknown = asRecord(parsed)?.["total_slots"];
+  if (raw === undefined) {
+    return {
+      slots: null,
+      reason: `GET ${url} carried no total_slots; engine slot count unknown`,
+    };
+  }
+  const slots = positiveSafeInteger(raw);
   if (slots === null) {
     return {
       slots: null,
-      reason: `GET ${url} carried no positive integer total_slots; engine slot count unknown`,
+      reason: `GET ${url} carried total_slots ${JSON.stringify(raw)}, not a positive integer; engine slot count unknown`,
     };
   }
   return { slots, reason: null };

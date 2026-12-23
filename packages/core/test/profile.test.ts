@@ -18,9 +18,9 @@ describe("profile.normalizeProfile", () => {
 
   test("accepts friendly aliases", () => {
     expect(normalizeProfile("mini")).toBe("mac-mini-16g");
-    expect(normalizeProfile("16g")).toBe("mac-mini-16g");
+    expect(normalizeProfile("16g", "darwin")).toBe("mac-mini-16g");
     expect(normalizeProfile("mbp")).toBe("macbook-pro-48g");
-    expect(normalizeProfile("48g")).toBe("macbook-pro-48g");
+    expect(normalizeProfile("48g", "darwin")).toBe("macbook-pro-48g");
     expect(normalizeProfile("best")).toBe("macbook-pro-48g");
     expect(normalizeProfile("large")).toBe("large-128g");
     expect(normalizeProfile("128g")).toBe("large-128g");
@@ -35,26 +35,19 @@ describe("profile.normalizeProfile", () => {
 });
 
 describe("profile.profileFromMemory", () => {
-  test("<= 16 GiB -> mac-mini-16g", () => {
-    expect(profileFromMemory(8 * 1024 ** 3)).toBe("mac-mini-16g");
-    expect(profileFromMemory(16 * 1024 ** 3)).toBe("mac-mini-16g");
+  test.each([
+    [16, "small-16g"],
+    [32, "balanced"],
+    [48, "standard-48g"],
+    [64, "large-64g"],
+    [96, "large-96g"],
+    [124, "large-128g"],
+    [128, "large-128g"],
+  ] as const)("Linux with %i GiB detects %s", (gib, profile) => {
+    expect(profileFromMemory(gib * 1024 ** 3, "linux")).toBe(profile);
   });
-  test("<= 32 GiB -> balanced", () => {
-    expect(profileFromMemory(24 * 1024 ** 3)).toBe("balanced");
-    expect(profileFromMemory(32 * 1024 ** 3)).toBe("balanced");
-  });
-  test("> 32 GiB up to 64 GiB -> macbook-pro-48g", () => {
-    expect(profileFromMemory(48 * 1024 ** 3)).toBe("macbook-pro-48g");
-    expect(profileFromMemory(64 * 1024 ** 3)).toBe("macbook-pro-48g");
-  });
-  test("> 64 GiB -> large-128g", () => {
-    expect(profileFromMemory(64 * 1024 ** 3 + 1)).toBe("large-128g");
-    expect(profileFromMemory(96 * 1024 ** 3)).toBe("large-128g");
-    expect(profileFromMemory(124 * 1024 ** 3)).toBe("large-128g");
-    expect(profileFromMemory(128 * 1024 ** 3)).toBe("large-128g");
-  });
-  test("null memory keeps macbook-pro-48g", () => {
-    expect(profileFromMemory(null)).toBe("macbook-pro-48g");
+  test("unknown memory selects balanced", () => {
+    expect(profileFromMemory(null)).toBe("balanced");
   });
 });
 
@@ -79,11 +72,15 @@ describe("profile.resolveTarget", () => {
 });
 
 describe("profile.defaultOmlxMemoryGiBForProfile", () => {
-  test("maps the four primary profiles to explicit oMLX caps", () => {
+  test("maps the machine profiles to explicit oMLX caps", () => {
     expect(defaultOmlxMemoryGiBForProfile("mac-mini-16g")).toBe(12);
     expect(defaultOmlxMemoryGiBForProfile("balanced")).toBe(24);
     expect(defaultOmlxMemoryGiBForProfile("macbook-pro-48g")).toBe(32);
     expect(defaultOmlxMemoryGiBForProfile("large-128g")).toBe(96);
+    expect(defaultOmlxMemoryGiBForProfile("small-16g")).toBe(12);
+    expect(defaultOmlxMemoryGiBForProfile("standard-48g")).toBe(32);
+    expect(defaultOmlxMemoryGiBForProfile("large-64g")).toBe(48);
+    expect(defaultOmlxMemoryGiBForProfile("large-96g")).toBe(72);
   });
 });
 
@@ -128,23 +125,23 @@ describe("profile.describeMachine (#213)", () => {
       profileSource: "detected",
     });
   });
-  test("64 GiB mac -> tier 64g, profile stays macbook-pro-48g", () => {
+  test("64 GiB mac -> tier 64g, profile large-64g", () => {
     const describeMachine = exported<DescribeFn>("describeMachine");
     expect(describeMachine({}, { platform: "darwin", memoryBytes: 64 * G })).toEqual({
       platform: "darwin",
       memoryBytes: 64 * G,
       memoryTier: "64g",
-      profile: "macbook-pro-48g",
+      profile: "large-64g",
       profileSource: "detected",
     });
   });
-  test("48 GiB linux keeps profile macbook-pro-48g but reports platform linux and tier 48g", () => {
+  test("48 GiB linux detects standard-48g", () => {
     const describeMachine = exported<DescribeFn>("describeMachine");
     expect(describeMachine({}, { platform: "linux", memoryBytes: 48 * G })).toEqual({
       platform: "linux",
       memoryBytes: 48 * G,
       memoryTier: "48g",
-      profile: "macbook-pro-48g",
+      profile: "standard-48g",
       profileSource: "detected",
     });
   });
@@ -152,7 +149,7 @@ describe("profile.describeMachine (#213)", () => {
     const describeMachine = exported<DescribeFn>("describeMachine");
     const at = describeMachine({}, { platform: "linux", memoryBytes: 96 * G });
     expect(at.memoryTier).toBe("96g");
-    expect(at.profile).toBe("large-128g");
+    expect(at.profile).toBe("large-96g");
     const above = describeMachine({}, { platform: "linux", memoryBytes: 96 * G + 1 });
     expect(above.memoryTier).toBe("128g+");
     expect(above.profile).toBe("large-128g");
@@ -175,7 +172,7 @@ describe("profile.describeMachine (#213)", () => {
       platform: "linux",
       memoryBytes: null,
       memoryTier: "unknown",
-      profile: "macbook-pro-48g",
+      profile: "balanced",
       profileSource: "detected",
     });
   });
@@ -211,7 +208,7 @@ describe("profile.describeMachine (#213)", () => {
     ).toBe("platform=linux memory=128.0GiB tier=128g+ profile=large-128g source=detected");
     expect(
       formatMachineSummary(describeMachine({}, { platform: "linux", memoryBytes: null })),
-    ).toBe("platform=linux memory=unknown tier=unknown profile=macbook-pro-48g source=detected");
+    ).toBe("platform=linux memory=unknown tier=unknown profile=balanced source=detected");
   });
 });
 
@@ -300,15 +297,17 @@ describe("profile tier-name aliases (#213)", () => {
 
   test("tier names normalise to profiles", () => {
     expect(normalizeProfile("32g")).toBe("balanced");
-    expect(normalizeProfile("64g")).toBe("macbook-pro-48g");
-    expect(normalizeProfile("96g")).toBe("large-128g");
+    expect(normalizeProfile("64g")).toBe("large-64g");
+    expect(normalizeProfile("96g")).toBe("large-96g");
     expect(normalizeProfile("128g+")).toBe("large-128g");
   });
 
   test("tier names round-trip through detection buckets", () => {
     const memoryTierFromBytes = exported<(b: number | null) => string>("memoryTierFromBytes");
     for (const b of [16 * G, 32 * G, 32 * G + 1, 48 * G, 64 * G, 64 * G + 1, 96 * G, 128 * G]) {
-      expect(normalizeProfile(memoryTierFromBytes(b))).toBe(profileFromMemory(b));
+      for (const os of ["darwin", "linux"] as const) {
+        expect(normalizeProfile(memoryTierFromBytes(b), os)).toBe(profileFromMemory(b, os));
+      }
     }
   });
 
@@ -323,9 +322,9 @@ describe("profile tier-name aliases (#213)", () => {
       platform: "linux",
       memoryBytes: 16 * G,
       memoryTier: "16g",
-      profile: "large-128g",
+      profile: "large-96g",
       profileSource: "env",
     });
-    expect(resolveProfile({ LLAMA_CPP_MACHINE_PROFILE: "64g" })).toBe("macbook-pro-48g");
+    expect(resolveProfile({ LLAMA_CPP_MACHINE_PROFILE: "64g" })).toBe("large-64g");
   });
 });

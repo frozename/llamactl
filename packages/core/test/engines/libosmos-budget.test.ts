@@ -42,6 +42,8 @@ mkdirSync(dirname(join(modelsDir, REL)), { recursive: true });
 writeFileSync(join(modelsDir, REL), "");
 mkdirSync(join(modelsDir, "dspark"), { recursive: true });
 mkdirSync(join(modelsDir, "dspark", "drafter.gguf"), { recursive: true });
+writeFileSync(join(modelsDir, "dspark", "drafter.gguf", "dspark.json"), "");
+writeFileSync(join(modelsDir, "dspark", "drafter.gguf", "dspark.bin"), "");
 
 const LIBOSMOS = "libosmos" as EngineName;
 const BASE_ARGS = ["--max-context", "65536"];
