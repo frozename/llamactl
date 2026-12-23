@@ -1374,4 +1374,33 @@ describe("docs/dynamic-residency.md (#285)", () => {
     expect(mcpSrc).toContain("caller.residencyReleaseSession(");
     expect(mcpSrc).toContain("llamactl.residency.forceUnload");
   });
+
+  // Kills: calling min(Pages inactive, File-backed pages) conservative,
+  // claiming the reclaimable mode never counts anonymous pages, or dropping
+  // the gates the optimistic mode relies on.
+  test("case 24: Darwin reclaimable availability reads as an optimistic upper bound", () => {
+    const knobRow =
+      (sectionBody(SECTIONS.knobs) ?? "")
+        .split("\n")
+        .find((line) => line.startsWith("| `darwinAvailability`")) ?? "";
+    const paragraph =
+      doc
+        .split("\n")
+        .find((line) => line.startsWith("Darwin availability accounting is a separate opt-in.")) ??
+      "";
+    for (const [label, text] of [
+      ["knob row", knobRow],
+      ["Darwin availability paragraph", paragraph],
+    ] as const) {
+      expectPins(text, label, ["upper-bound estimate", "optimistic", "pressure", "launch"]);
+      expect(text, label).not.toContain("conservative");
+      expect(text, label).not.toMatch(/never counts? anonymous|anonymous[^.]*never counted/i);
+    }
+    expectPins(paragraph, "Darwin availability paragraph", [
+      "counted twice",
+      "anonymous inactive",
+      "occupied-swap",
+      "swap-I/O",
+    ]);
+  });
 });
