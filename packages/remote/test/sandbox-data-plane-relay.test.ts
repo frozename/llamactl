@@ -644,7 +644,7 @@ test("the lifetime bound ends sessions whose handlers still run and frees their 
   // Output keeps flowing to a reader that keeps up, so neither the drain
   // watchdog nor the post-exit deadline applies; only the lifetime bound
   // can free the slots before the handlers return.
-  const lifetimeLimits = { ...fastLimits, maxConnectionMs: 300 };
+  const lifetimeLimits = { ...fastLimits, maxConnectionMs: 300 } satisfies Partial<RelayLimits>;
   const slots = fastLimits.maxConnectionsPerClient;
   let calls = 0;
   let stopped = false;

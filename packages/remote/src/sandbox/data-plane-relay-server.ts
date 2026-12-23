@@ -12,6 +12,7 @@ import { createConnection } from "node:net";
 import { dirname } from "node:path";
 
 import { chmodSync, lstatSync, mkdirSync, unlinkSync } from "../safe-fs.js";
+import { sandboxClasses } from "./catalogue.js";
 import {
   encodeFrame,
   EXIT,
@@ -43,21 +44,30 @@ export interface RelayLimits {
   drainTimeoutMs: number;
   endGraceMs: number;
   postExitDrainMs: number;
+  maxConnectionMs: number;
   maxPendingOutputBytes: number;
   maxConnectionsPerClient: number;
 }
 
 const maxConnections = 32;
 const headerTimeoutMs = 5000;
+const endGraceMs = 5000;
+// Once the handler has returned the session produces nothing more, so its
+// backlog (at most maxPendingOutputBytes) must drain inside this window
+// however steadily the peer reads; a full 18 MiB outbox needs about
+// 300 KiB/s.
+const postExitDrainMs = 60000;
+// A connection only serves a lease that already exists, and no lease
+// outlives its class's maxTtlS, so a connection never has a reason to run
+// longer than the longest lease plus the post-exit tail. Lease expiry aborts
+// the handler; this bound covers whatever keeps the connection open anyway.
+const longestLeaseMs = Math.max(...sandboxClasses.map(({ maxTtlS }) => maxTtlS)) * 1000;
 const defaultLimits: RelayLimits = {
   firstInputTimeoutMs: headerTimeoutMs,
   drainTimeoutMs: 30000,
-  endGraceMs: 5000,
-  // Once the handler has returned the session produces nothing more, so its
-  // backlog (at most maxPendingOutputBytes) must drain inside this window
-  // however steadily the peer reads; a full 18 MiB outbox needs about
-  // 300 KiB/s.
-  postExitDrainMs: 60000,
+  endGraceMs,
+  postExitDrainMs,
+  maxConnectionMs: longestLeaseMs + postExitDrainMs + endGraceMs,
   // Sits above the largest sandbox output limit (16 MiB) plus framing;
   // liveness is enforced by the drain deadline, not by this cap.
   maxPendingOutputBytes: 18 * 1024 * 1024,
@@ -150,6 +160,7 @@ class RelayConnection {
   private acceptedBytes = 0;
   private progressBaseline = 0;
   private readonly deadline: ReturnType<typeof setTimeout>;
+  private readonly lifetime: ReturnType<typeof setTimeout>;
   private firstInputDeadline: ReturnType<typeof setTimeout> | undefined;
   private drainWatchdog: ReturnType<typeof setTimeout> | undefined;
   private postExitDeadline: ReturnType<typeof setTimeout> | undefined;
@@ -180,6 +191,9 @@ class RelayConnection {
     this.deadline = setTimeout(() => {
       this.terminate();
     }, headerTimeoutMs);
+    this.lifetime = setTimeout(() => {
+      this.terminate();
+    }, limits.maxConnectionMs);
   }
 
   onData(chunk: Uint8Array): void {
@@ -218,6 +232,7 @@ class RelayConnection {
     }
     this.cleanedUp = true;
     clearTimeout(this.deadline);
+    clearTimeout(this.lifetime);
     clearTimeout(this.firstInputDeadline);
     clearTimeout(this.drainWatchdog);
     clearTimeout(this.postExitDeadline);
