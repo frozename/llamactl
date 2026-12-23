@@ -55,6 +55,7 @@ export type GuardThresholds = Pick<
 export type PassiveReading = { samples: { source: string; decodeTps: number }[]; traffic: boolean };
 export type GuardCondition = { name: string; value: number };
 export type GuardProbeFailure = { failure: string };
+export type GuardThrottleDisabled = "no-cgroup-parent" | "slice-mismatch" | "no-cpu-quota";
 export type GuardLease = { leaseId: string; client: string; preemptible: boolean };
 export type GuardLeases = {
   active(): Promise<readonly GuardLease[]>;
@@ -127,11 +128,12 @@ export type GuardHistoryTick = {
 };
 export type GuardHistoryRecorder = { record(tick: GuardHistoryTick): void | Promise<void> };
 
-type Dependencies = {
+export type DecodeGuardDependencies = {
   thresholds: GuardThresholds;
   history?: GuardHistoryRecorder;
   cpuQuotaPct: number;
   throttleEnabled: boolean;
+  throttleDisabled?: GuardThrottleDisabled | undefined;
   observe(): Promise<PassiveReading>;
   probe(): Promise<number | GuardProbeFailure | undefined>;
   setQuota(pct: number): Promise<boolean>;
@@ -191,6 +193,39 @@ function prune(state: GuardState, now: number, thresholds: GuardThresholds): Sam
   });
 }
 
+interface SourceMeasurement {
+  median: number;
+  ratio: number | undefined;
+  low: boolean;
+}
+
+function measureSource(
+  samples: readonly Sample[],
+  source: string,
+  now: number,
+  thresholds: GuardThresholds,
+): SourceMeasurement | undefined {
+  const base = samples.filter((s) => s.source === source && s.baseline).map((s) => s.decodeTps);
+  const window = samples
+    .filter((s) => s.source === source && now - s.at <= thresholds.windowS * 1000)
+    .map((s) => s.decodeTps);
+  const referenced = base.length >= GUARD_MIN_BASELINE_SAMPLES;
+  const minimum = minimumFor(thresholds, source);
+  if (window.length === 0 || (!referenced && minimum === undefined)) return undefined;
+  const median = quantile(window, 0.5);
+  return {
+    median,
+    ratio: referenced ? median / quantile(base, GUARD_BASELINE_QUANTILE) : undefined,
+    low: minimum !== undefined && median < minimum,
+  };
+}
+
+function hasReferenceFor(samples: readonly Sample[], source: string): boolean {
+  return (
+    samples.filter((s) => s.source === source && s.baseline).length >= GUARD_MIN_BASELINE_SAMPLES
+  );
+}
+
 function measure(state: GuardState, now: number, thresholds: GuardThresholds): Measurement {
   state.samples = prune(state, now, thresholds);
   const ratios: number[] = [];
@@ -198,26 +233,19 @@ function measure(state: GuardState, now: number, thresholds: GuardThresholds): M
   let hasReference = false;
   state.probes = [];
   for (const source of new Set(state.samples.map((s) => s.source))) {
-    const base = state.samples
-      .filter((s) => s.source === source && s.baseline)
-      .map((s) => s.decodeTps);
-    const window = state.samples
-      .filter((s) => s.source === source && now - s.at <= thresholds.windowS * 1000)
-      .map((s) => s.decodeTps);
-    const referenced = base.length >= GUARD_MIN_BASELINE_SAMPLES;
-    hasReference ||= referenced;
-    const minimum = minimumFor(thresholds, source);
-    if (window.length === 0 || (!referenced && minimum === undefined)) continue;
-    const median = quantile(window, 0.5);
-    const value = referenced ? median / quantile(base, GUARD_BASELINE_QUANTILE) : undefined;
-    const low = minimum !== undefined && median < minimum;
-    if (low) belowMinimum++;
-    if (value !== undefined) ratios.push(value);
+    hasReference ||= hasReferenceFor(state.samples, source);
+    const result = measureSource(state.samples, source, now, thresholds);
+    if (result === undefined) continue;
+    if (result.low) belowMinimum++;
+    if (result.ratio !== undefined) ratios.push(result.ratio);
     if (/^[A-Za-z0-9._-]{1,128}$/.test(source))
       state.probes.push({
         workload: source,
-        value: Math.round(median * 1000) / 1000,
-        ok: !low && (value === undefined || value + GUARD_RATIO_EPSILON >= thresholds.closedBelow),
+        value: Math.round(result.median * 1000) / 1000,
+        ok:
+          !result.low &&
+          (result.ratio === undefined ||
+            result.ratio + GUARD_RATIO_EPSILON >= thresholds.closedBelow),
       });
   }
   return { ratio: ratios.length ? Math.min(...ratios) : undefined, belowMinimum, hasReference };
@@ -277,7 +305,7 @@ function recordSample(
 }
 
 function createCollector(
-  deps: Dependencies,
+  deps: DecodeGuardDependencies,
   getPorts: () => GuardPorts | undefined,
   add: (now: number, source: string, value: number, baseline: boolean) => void,
   wantsReference: (now: number) => boolean,
@@ -390,7 +418,7 @@ function attributeWindow(
 }
 
 function createWindowTracker(
-  deps: Dependencies,
+  deps: DecodeGuardDependencies,
   ports: () => GuardPorts | undefined,
 ): {
   close(
@@ -422,54 +450,60 @@ function createWindowTracker(
   };
 }
 
-export function createDecodeGuard(deps: Dependencies): DecodeGuard {
+function createProbeTracker(): {
+  probed(result: number | GuardProbeFailure | undefined): number | undefined;
+  failures(): number;
+  failure(): string | undefined;
+} {
+  let failures = 0;
+  let failure: string | undefined;
+  return {
+    failures: () => failures,
+    failure: () => failure,
+    probed(result): number | undefined {
+      if (typeof result === "number" && Number.isFinite(result) && result > 0) {
+        failure = undefined;
+        return result;
+      }
+      const reason =
+        typeof result === "object" && /^[a-z0-9-]{1,64}$/.test(result.failure)
+          ? result.failure
+          : typeof result === "number"
+            ? "invalid-reading"
+            : "no-reading";
+      failures++;
+      if (reason !== failure) console.warn(`[sandbox] guard probe failed: ${reason}`);
+      failure = reason;
+      return undefined;
+    },
+  };
+}
+
+function isMeasured(measurement: Measurement): boolean {
+  return measurement.ratio !== undefined || measurement.belowMinimum > 0;
+}
+
+function createBandController(
+  deps: DecodeGuardDependencies,
+  probes: ReturnType<typeof createProbeTracker>,
+): {
+  band(): GuardBand;
+  conditions(): readonly GuardCondition[];
+  begin(now: number): void;
+  decide(
+    now: number,
+    measurement: Measurement,
+    leases: readonly GuardLease[] | undefined,
+    traffic: boolean,
+  ): boolean;
+  preemptDue(now: number, measurement: Measurement): boolean;
+} {
   let band: GuardBand = GUARD_INITIAL_BAND;
-  let ports: GuardPorts | undefined;
-  let cancel: (() => void) | undefined;
-  let inFlight: Promise<void> | undefined;
-  let stopping: Promise<void> | undefined;
   let closedSince: number | undefined;
-  let appliedQuota: number | undefined;
   let blindTicks = 0;
   let firstTickAt: number | undefined;
   let measuredAt: number | undefined;
   let conditions: GuardCondition[] = [];
-  let probeFailures = 0;
-  let probeFailure: string | undefined;
-  const history = historyDelivery(deps.history);
-  const window = createWindowTracker(deps, () => ports);
-  const state: GuardState = { samples: [], probes: [], lastSeen: new Map() };
-  const add = (now: number, source: string, decodeTps: number, baseline: boolean): void => {
-    if (!Number.isFinite(decodeTps) || decodeTps <= 0) return;
-    state.samples.push({ at: now, source, decodeTps, baseline });
-    state.lastSeen.set(source, now);
-  };
-  // With no lease active the probe runs only to learn or re-learn its reference.
-  function wantsReference(now: number): boolean {
-    if (band !== "open") return true;
-    const reference = state.samples.filter((s) => s.source === GUARD_PROBE_SOURCE && s.baseline);
-    return (
-      reference.length < GUARD_MIN_BASELINE_SAMPLES ||
-      now - Math.max(...reference.map((s) => s.at)) > GUARD_REFERENCE_REFRESH_MS
-    );
-  }
-  function probed(result: number | GuardProbeFailure | undefined): number | undefined {
-    if (typeof result === "number" && Number.isFinite(result) && result > 0) {
-      probeFailure = undefined;
-      return result;
-    }
-    const reason =
-      typeof result === "object" && /^[a-z0-9-]{1,64}$/.test(result.failure)
-        ? result.failure
-        : typeof result === "number"
-          ? "invalid-reading"
-          : "no-reading";
-    probeFailures++;
-    if (reason !== probeFailure) console.warn(`[sandbox] guard probe failed: ${reason}`);
-    probeFailure = reason;
-    return undefined;
-  }
-  const collector = createCollector(deps, () => ports, add, wantsReference, probed);
   function unmeasuredBand(hasReference: boolean): GuardBand {
     // Leased load that cannot be measured fails toward protecting inference.
     if (band === "open") return blindTicks >= GUARD_BLIND_TICKS ? "throttled" : "open";
@@ -478,12 +512,8 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
     // Nothing is left to justify the band, so fall back to the unmeasured state.
     return blindTicks > 0 ? "throttled" : GUARD_INITIAL_BAND;
   }
-  function describe(
-    now: number,
-    measured: boolean,
-    measurement: Measurement,
-    leased: boolean,
-  ): void {
+  function describe(now: number, measurement: Measurement, leased: boolean): void {
+    const measured = isMeasured(measurement);
     conditions = [];
     if (!measured && leased && blindTicks > 0)
       conditions.push({
@@ -497,69 +527,152 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
       });
     if (measurement.belowMinimum > 0)
       conditions.push({ name: "below-minimum", value: measurement.belowMinimum });
-    if (probeFailure !== undefined)
-      conditions.push({ name: `probe-failed:${probeFailure}`, value: probeFailures });
+    const failure = probes.failure();
+    if (failure !== undefined)
+      conditions.push({ name: `probe-failed:${failure}`, value: probes.failures() });
+    if (!deps.throttleEnabled && deps.throttleDisabled !== undefined)
+      conditions.push({ name: `throttle-disabled:${deps.throttleDisabled}`, value: 0 });
   }
-  function decide(
+  function nextFor(
     now: number,
     measurement: Measurement,
-    leases: readonly GuardLease[] | undefined,
+    leased: boolean,
     traffic: boolean,
-  ): void {
-    const measured = measurement.ratio !== undefined || measurement.belowMinimum > 0;
-    const leased = leases === undefined || leases.length > 0;
-    let next: GuardBand;
-    if (measured) {
+  ): GuardBand {
+    if (isMeasured(measurement)) {
       blindTicks = 0;
       measuredAt = now;
-      next =
-        measurement.ratio === undefined || measurement.belowMinimum > 0
-          ? "closed"
-          : nextBand(band, measurement.ratio, deps.thresholds);
-    } else {
-      if (!leased) blindTicks = 0;
-      else if (traffic) blindTicks++;
-      next = unmeasuredBand(measurement.hasReference);
+      return measurement.ratio === undefined || measurement.belowMinimum > 0
+        ? "closed"
+        : nextBand(band, measurement.ratio, deps.thresholds);
     }
-    const changed = next !== band;
-    if (changed) {
-      band = next;
-      closedSince = next === "closed" ? now : undefined;
-    }
-    describe(now, measured, measurement, leased);
-    if (!changed) return;
-    try {
-      ports?.wake();
-    } catch {
-      /* Wake is advisory. */
-    }
+    if (!leased) blindTicks = 0;
+    else if (traffic) blindTicks++;
+    return unmeasuredBand(measurement.hasReference);
   }
+  return {
+    band: () => band,
+    conditions: () => conditions,
+    begin(now): void {
+      firstTickAt ??= now;
+    },
+    decide(now, measurement, leases, traffic): boolean {
+      const leased = leases === undefined || leases.length > 0;
+      const next = nextFor(now, measurement, leased, traffic);
+      const changed = next !== band;
+      if (changed) {
+        band = next;
+        closedSince = next === "closed" ? now : undefined;
+      }
+      describe(now, measurement, leased);
+      return changed;
+    },
+    preemptDue(now, measurement): boolean {
+      return (
+        isMeasured(measurement) &&
+        band === "closed" &&
+        closedSince !== undefined &&
+        now - closedSince >= deps.thresholds.preemptAfterS * 1000
+      );
+    },
+  };
+}
+
+function createQuotaControl(deps: DecodeGuardDependencies): {
+  quotaFor(band: GuardBand): number;
+  applied(): number | undefined;
+  reconcile(band: GuardBand): Promise<void>;
+  restore(): Promise<void>;
+} {
+  let appliedQuota: number | undefined;
   function quotaFor(value: GuardBand): number {
     return value === "open"
       ? deps.cpuQuotaPct
       : Math.max(1, Math.floor(deps.cpuQuotaPct * GUARD_THROTTLE_FACTOR));
   }
-  async function reconcile(): Promise<void> {
-    const desired = quotaFor(band);
-    if (deps.throttleEnabled && desired !== appliedQuota && (await deps.setQuota(desired)))
-      appliedQuota = desired;
-  }
-  async function preempt(leases: readonly GuardLease[]): Promise<void> {
-    for (const lease of leases) {
-      if (!lease.preemptible) continue;
+  return {
+    quotaFor,
+    applied: () => appliedQuota,
+    async reconcile(band): Promise<void> {
+      const desired = quotaFor(band);
+      if (deps.throttleEnabled && desired !== appliedQuota && (await deps.setQuota(desired)))
+        appliedQuota = desired;
+    },
+    async restore(): Promise<void> {
+      if (!deps.throttleEnabled || appliedQuota === deps.cpuQuotaPct) return;
       try {
-        await ports?.leases.preempt(lease);
+        await deps.setQuota(deps.cpuQuotaPct);
       } catch {
-        /* Continue with other leases. */
+        /* Shutdown remains best effort. */
       }
+    },
+  };
+}
+
+async function preemptLeases(
+  ports: GuardPorts | undefined,
+  leases: readonly GuardLease[],
+): Promise<void> {
+  for (const lease of leases) {
+    if (!lease.preemptible) continue;
+    try {
+      await ports?.leases.preempt(lease);
+    } catch {
+      /* Continue with other leases. */
     }
+  }
+}
+
+export function createDecodeGuard(deps: DecodeGuardDependencies): DecodeGuard {
+  let ports: GuardPorts | undefined;
+  let cancel: (() => void) | undefined;
+  let inFlight: Promise<void> | undefined;
+  let stopping: Promise<void> | undefined;
+  const history = historyDelivery(deps.history);
+  const window = createWindowTracker(deps, () => ports);
+  const probes = createProbeTracker();
+  const bands = createBandController(deps, probes);
+  const quota = createQuotaControl(deps);
+  const state: GuardState = { samples: [], probes: [], lastSeen: new Map() };
+  const add = (now: number, source: string, decodeTps: number, baseline: boolean): void => {
+    if (!Number.isFinite(decodeTps) || decodeTps <= 0) return;
+    state.samples.push({ at: now, source, decodeTps, baseline });
+    state.lastSeen.set(source, now);
+  };
+  // With no lease active the probe runs only to learn or re-learn its reference.
+  function wantsReference(now: number): boolean {
+    if (bands.band() !== "open") return true;
+    const reference = state.samples.filter((s) => s.source === GUARD_PROBE_SOURCE && s.baseline);
+    return (
+      reference.length < GUARD_MIN_BASELINE_SAMPLES ||
+      now - Math.max(...reference.map((s) => s.at)) > GUARD_REFERENCE_REFRESH_MS
+    );
+  }
+  const collector = createCollector(
+    deps,
+    () => ports,
+    add,
+    wantsReference,
+    (result) => probes.probed(result),
+  );
+  function finish(evidence: GuardHistoryTick | undefined, ratio: number | null): void {
+    if (!evidence) return;
+    const band = bands.band();
+    evidence.postBand = band;
+    evidence.ratio = ratio;
+    evidence.conditions = [...bands.conditions()];
+    evidence.probeFailures = probes.failures();
+    evidence.desiredQuota = quota.quotaFor(band);
+    evidence.lastAppliedQuota = quota.applied() ?? null;
+    evidence.gap ||= evidence.samples.length === 0;
+    history.send(evidence);
   }
   async function run(): Promise<void> {
     const now = deps.nowMs();
     const evidence = deps.history
-      ? newEvidence(now, band, deps.cpuQuotaPct, appliedQuota)
+      ? newEvidence(now, bands.band(), deps.cpuQuotaPct, quota.applied())
       : undefined;
-    firstTickAt ??= now;
+    bands.begin(now);
     let ratio: number | null = null;
     try {
       const leases = await collector.readLeases(evidence);
@@ -567,15 +680,15 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
       await window.close(now, leases, evidence);
       const measurement = measure(state, now, deps.thresholds);
       ratio = measurement.ratio ?? null;
-      decide(now, measurement, leases, reading.traffic);
-      await reconcile();
-      if (
-        (measurement.ratio !== undefined || measurement.belowMinimum > 0) &&
-        band === "closed" &&
-        closedSince !== undefined &&
-        now - closedSince >= deps.thresholds.preemptAfterS * 1000
-      )
-        await preempt(leases ?? []);
+      if (bands.decide(now, measurement, leases, reading.traffic)) {
+        try {
+          ports?.wake();
+        } catch {
+          /* Wake is advisory. */
+        }
+      }
+      await quota.reconcile(bands.band());
+      if (bands.preemptDue(now, measurement)) await preemptLeases(ports, leases ?? []);
     } catch (error) {
       window.clear();
       if (evidence) {
@@ -584,16 +697,7 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
       }
       throw error;
     } finally {
-      if (evidence) {
-        evidence.postBand = band;
-        evidence.ratio = ratio;
-        evidence.conditions = [...conditions];
-        evidence.probeFailures = probeFailures;
-        evidence.desiredQuota = quotaFor(band);
-        evidence.lastAppliedQuota = appliedQuota ?? null;
-        evidence.gap ||= evidence.samples.length === 0;
-        history.send(evidence);
-      }
+      finish(evidence, ratio);
     }
   }
   function tick(): Promise<void> {
@@ -602,10 +706,10 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
     }));
   }
   return {
-    band: () => band,
+    band: () => bands.band(),
     probes: () => [
       ...state.probes,
-      ...conditions.map(({ name, value }) => ({
+      ...bands.conditions().map(({ name, value }) => ({
         workload: `${GUARD_CONDITION_PREFIX}${name}`,
         value,
         ok: false,
@@ -614,7 +718,7 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
     tick,
     historyLoss: () => history.loss(),
     historyPending: () => history.pending(),
-    probeFailures: () => probeFailures,
+    probeFailures: () => probes.failures(),
     start(value): void {
       if (cancel) return;
       ports = value;
@@ -631,13 +735,7 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
       return (stopping ??= (async (): Promise<void> => {
         cancel?.();
         await inFlight;
-        if (deps.throttleEnabled && appliedQuota !== deps.cpuQuotaPct) {
-          try {
-            await deps.setQuota(deps.cpuQuotaPct);
-          } catch {
-            /* Shutdown remains best effort. */
-          }
-        }
+        await quota.restore();
       })());
     },
   };

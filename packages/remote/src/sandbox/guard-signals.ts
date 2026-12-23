@@ -1,3 +1,5 @@
+import type { SandboxSettings } from "@llamactl/core/config/agent-sandbox-config";
+
 import { parseCompletionTimings } from "@llamactl/fleet-supervisor";
 
 import { readBoundedJson } from "../workload/bounded-json.js";
@@ -7,6 +9,7 @@ import {
   type LocalInferenceRoute,
 } from "../workload/inference-observations.js";
 import {
+  type DecodeGuardDependencies,
   GUARD_COUNTER_MIN_SECONDS,
   GUARD_PROBE_MAX_BYTES,
   GUARD_PROBE_PATH,
@@ -15,6 +18,7 @@ import {
   GUARD_SLICE,
   GUARD_SYSTEMCTL_TIMEOUT_MS,
   type GuardProbeFailure,
+  type GuardThrottleDisabled,
   type PassiveReading,
 } from "./decode-guard.js";
 
@@ -142,72 +146,87 @@ function failed(failure: string): GuardProbeFailure {
   return { failure };
 }
 
-export function createDecodeProbe(options: {
+type DecodeProbeOptions = {
   url: string;
   tokens: number;
   fetch?: (url: URL, init: RequestInit) => Promise<Response>;
   credential?: string | undefined;
   routes?: () => readonly LocalInferenceRoute[];
-}): () => Promise<number | GuardProbeFailure> {
+};
+
+// Probe only an address a local inference workload serves, naming its model.
+function probeModel(options: DecodeProbeOptions): string | GuardProbeFailure {
+  if (options.routes === undefined) return "default";
+  try {
+    return matchProbeRoute(options.url, options.routes())?.model ?? failed("no-route");
+  } catch {
+    return failed("no-route");
+  }
+}
+
+async function sendProbe(
+  url: URL,
+  model: string,
+  options: DecodeProbeOptions,
+): Promise<Response | GuardProbeFailure> {
+  try {
+    return await (options.fetch ?? globalThis.fetch)(new URL(GUARD_PROBE_PATH, url), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(options.credential === undefined
+          ? {}
+          : { authorization: `Bearer ${options.credential}` }),
+      },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: "user", content: GUARD_PROBE_PROMPT }],
+        max_tokens: options.tokens,
+        temperature: 0,
+        stream: false,
+      }),
+      redirect: "error",
+      signal: AbortSignal.timeout(GUARD_PROBE_TIMEOUT_MS),
+    });
+  } catch (error) {
+    return failed(
+      error instanceof Error && error.name === "TimeoutError" ? "timeout" : "unreachable",
+    );
+  }
+}
+
+async function readProbeResponse(response: Response): Promise<number | GuardProbeFailure> {
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    return failed(
+      response.status === 401 || response.status === 403
+        ? "unauthorized"
+        : `http-${String(response.status)}`,
+    );
+  }
+  try {
+    const body = await readBoundedJson(response, GUARD_PROBE_MAX_BYTES);
+    if (!body.ok) return failed("invalid-body");
+    const value = parseCompletionTimings(body.value)?.predictedPerSecond;
+    return value !== null && value !== undefined && Number.isFinite(value) && value > 0
+      ? value
+      : failed("no-timings");
+  } catch {
+    return failed("unreachable");
+  }
+}
+
+export function createDecodeProbe(
+  options: DecodeProbeOptions,
+): () => Promise<number | GuardProbeFailure> {
   return async () => {
     const url = URL.parse(options.url);
     if (url === null) return failed("invalid-url");
     if (url.hostname !== "127.0.0.1" && url.hostname !== "[::1]") return failed("not-loopback");
-    let model = "default";
-    if (options.routes !== undefined) {
-      // Probe only an address a local inference workload serves.
-      let route: LocalInferenceRoute | undefined;
-      try {
-        route = matchProbeRoute(options.url, options.routes());
-      } catch {
-        return failed("no-route");
-      }
-      if (route === undefined) return failed("no-route");
-      model = route.model;
-    }
-    let response: Response;
-    try {
-      response = await (options.fetch ?? globalThis.fetch)(new URL(GUARD_PROBE_PATH, url), {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          ...(options.credential === undefined
-            ? {}
-            : { authorization: `Bearer ${options.credential}` }),
-        },
-        body: JSON.stringify({
-          model,
-          messages: [{ role: "user", content: GUARD_PROBE_PROMPT }],
-          max_tokens: options.tokens,
-          temperature: 0,
-          stream: false,
-        }),
-        redirect: "error",
-        signal: AbortSignal.timeout(GUARD_PROBE_TIMEOUT_MS),
-      });
-    } catch (error) {
-      return failed(
-        error instanceof Error && error.name === "TimeoutError" ? "timeout" : "unreachable",
-      );
-    }
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
-      return failed(
-        response.status === 401 || response.status === 403
-          ? "unauthorized"
-          : `http-${String(response.status)}`,
-      );
-    }
-    try {
-      const body = await readBoundedJson(response, GUARD_PROBE_MAX_BYTES);
-      if (!body.ok) return failed("invalid-body");
-      const value = parseCompletionTimings(body.value)?.predictedPerSecond;
-      return value !== null && value !== undefined && Number.isFinite(value) && value > 0
-        ? value
-        : failed("no-timings");
-    } catch {
-      return failed("unreachable");
-    }
+    const model = probeModel(options);
+    if (typeof model !== "string") return model;
+    const response = await sendProbe(url, model, options);
+    return "failure" in response ? response : await readProbeResponse(response);
   };
 }
 
@@ -253,5 +272,74 @@ export function createSliceThrottle(
     }
     console.warn("[sandbox] quota failed");
     return false;
+  };
+}
+
+export function guardThrottleState(
+  cgroupParent: string | undefined,
+  cpuQuotaPct: number,
+): { enabled: true } | { enabled: false; reason: GuardThrottleDisabled } {
+  if (cpuQuotaPct <= 0) return { enabled: false, reason: "no-cpu-quota" };
+  if (cgroupParent === undefined) return { enabled: false, reason: "no-cgroup-parent" };
+  // Quota changes stay on the dedicated sandbox slice; any other slice may hold inference.
+  if (cgroupParent !== GUARD_SLICE) return { enabled: false, reason: "slice-mismatch" };
+  return { enabled: true };
+}
+
+const THROTTLE_DISABLED: Record<GuardThrottleDisabled, string> = {
+  "no-cpu-quota": "pool.cpuQuotaPct is 0",
+  "no-cgroup-parent": `cgroupParent is not set, so leases do not run in ${GUARD_SLICE}`,
+  "slice-mismatch": `cgroupParent is not ${GUARD_SLICE}, the only slice the guard adjusts`,
+};
+
+type GuardSignals = Pick<
+  DecodeGuardDependencies,
+  "throttleEnabled" | "throttleDisabled" | "observe" | "probe" | "setQuota"
+>;
+
+// Resolves the guard's signals from the sandbox settings and warns at startup
+// about anything that keeps the guard from measuring or throttling.
+export function createGuardSignals(
+  settings: Pick<Extract<SandboxSettings, { enabled: true }>, "cgroupParent" | "pool" | "guard">,
+  io: {
+    routes(): readonly LocalInferenceRoute[];
+    resolveCredential(ref: string): string;
+  },
+): GuardSignals {
+  const { url, tokens, apiKeyRef } = settings.guard.probe;
+  const throttle = guardThrottleState(settings.cgroupParent, settings.pool.cpuQuotaPct);
+  if (!throttle.enabled)
+    console.warn(
+      `[sandbox] guard CPU throttling is off: ${THROTTLE_DISABLED[throttle.reason]}; the throttled band only refuses new leases below priority 2`,
+    );
+  let credential: string | undefined;
+  if (apiKeyRef !== undefined) {
+    try {
+      const value = io.resolveCredential(apiKeyRef);
+      credential = value === "" ? undefined : value;
+    } catch {
+      credential = undefined;
+    }
+    if (credential === undefined)
+      console.warn(
+        "[sandbox] guard probe credential could not be resolved; the probe runs without it",
+      );
+  }
+  let routes: readonly LocalInferenceRoute[] = [];
+  try {
+    routes = io.routes();
+  } catch {
+    routes = [];
+  }
+  if (matchProbeRoute(url, routes) === undefined)
+    console.warn(
+      "[sandbox] guard probe URL matches no local inference route; the probe sends nothing until one serves it",
+    );
+  return {
+    throttleEnabled: throttle.enabled,
+    ...(throttle.enabled ? {} : { throttleDisabled: throttle.reason }),
+    observe: createPassiveObserver(),
+    probe: createDecodeProbe({ url, tokens, credential, routes: () => io.routes() }),
+    setQuota: createSliceThrottle(),
   };
 }

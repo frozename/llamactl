@@ -3,6 +3,7 @@ import type { DataPlaneVerb } from "@cell/contract";
 import type { IsolationBackend } from "@cell/executor";
 import type { AdmissionPriority, ControlPlane, NodeServiceDependencies } from "@cell/node";
 
+import { resolveSecret } from "@llamactl/core/config/secret";
 import { resolveEnv } from "@llamactl/core/env";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
@@ -12,11 +13,12 @@ import type { HelperEntryRuntime } from "./helper-entry.js";
 import type { HostFacts, HostReport } from "./host-facts.js";
 import type { RunningSandboxService, SandboxServiceOptions } from "./service.js";
 
+import { localInferenceRoutes } from "../workload/inference-observations.js";
 import { createBridgeCredential } from "./bridge-credential.js";
 import { sandboxClasses, sandboxFlavours } from "./catalogue.js";
 import { dataPlaneSocketPath } from "./data-plane-relay-frames.js";
 import { startDataPlaneRelay } from "./data-plane-relay-server.js";
-import { createDecodeGuard, GUARD_SLICE } from "./decode-guard.js";
+import { createDecodeGuard } from "./decode-guard.js";
 import {
   createGuardHistory,
   GUARD_HISTORY_MAX_ROWS,
@@ -25,7 +27,7 @@ import {
 } from "./decode-history.js";
 import { readExecTokenKey } from "./exec-token-key.js";
 import { createGuardLeases } from "./guard-leases.js";
-import { createDecodeProbe, createPassiveObserver, createSliceThrottle } from "./guard-signals.js";
+import { createGuardSignals } from "./guard-signals.js";
 import { resolveHelperEntry } from "./helper-entry.js";
 import { createMeasuredHostFacts, unmeasuredHostFacts } from "./host-facts.js";
 import { liveLeaseIds } from "./inventory.js";
@@ -182,14 +184,10 @@ export async function createMeasuredSandboxService(
           thresholds: input.settings.guard,
           ...(history === undefined ? {} : { history }),
           cpuQuotaPct: input.settings.pool.cpuQuotaPct,
-          throttleEnabled:
-            input.settings.cgroupParent === GUARD_SLICE && input.settings.pool.cpuQuotaPct > 0,
-          observe: createPassiveObserver(),
-          probe: createDecodeProbe({
-            url: input.settings.guard.probe.url,
-            tokens: input.settings.guard.probe.tokens,
+          ...createGuardSignals(input.settings, {
+            routes: localInferenceRoutes,
+            resolveCredential: (ref) => resolveSecret(ref),
           }),
-          setQuota: createSliceThrottle(),
           nowMs: Date.now,
         });
   let running: RunningSandboxService;
