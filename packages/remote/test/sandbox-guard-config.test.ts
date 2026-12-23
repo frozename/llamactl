@@ -186,7 +186,7 @@ test("an unresolvable probe credential warns and the probe runs without it", () 
 test("the guard's engine reads send the resolved credential only to the probed route", async () => {
   const requested: InferenceObservationOptions[] = [];
   const io = {
-    routes: () => [{ host: "127.0.0.1", port: 8080, model: "chat" }],
+    routes: (): LocalInferenceRoute[] => [{ host: "127.0.0.1", port: 8080, model: "chat" }],
     observations: (options: InferenceObservationOptions): Promise<InferenceObservations> => {
       requested.push(options);
       return Promise.resolve({

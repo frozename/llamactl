@@ -4,6 +4,7 @@ import { parseCompletionTimings } from "@llamactl/fleet-supervisor";
 
 import { readBoundedJson } from "../workload/bounded-json.js";
 import {
+  type InferenceObservationOptions,
   inferenceObservations,
   type InferenceObservations,
   type InferenceRun,
@@ -127,7 +128,22 @@ type ObserverState = {
   seen: Map<string, Set<string>>;
   counters: Map<string, Counters>;
   quietAt: Map<string, number>;
+  refused: Set<string>;
 };
+
+// Warns once per workload when its engine starts refusing the guard's reads.
+function noteRefusal(workload: Workload, refused: Set<string>): boolean {
+  if (workload.unauthorized !== true) {
+    refused.delete(workload.workload);
+    return false;
+  }
+  if (!refused.has(workload.workload))
+    console.warn(
+      `[sandbox] guard reads of workload ${workload.workload} were refused as unauthorized; set guard.probe.apiKeyRef to its API key and guard.probe.url to its address`,
+    );
+  refused.add(workload.workload);
+  return true;
+}
 
 // Returns whether the workload had anything in flight.
 function observeWorkload(
@@ -151,7 +167,12 @@ export function createPassiveObserver(
   load: () => Promise<InferenceObservations> = () =>
     inferenceObservations({ engineCounters: true }),
 ): () => Promise<PassiveReading> {
-  const state: ObserverState = { seen: new Map(), counters: new Map(), quietAt: new Map() };
+  const state: ObserverState = {
+    seen: new Map(),
+    counters: new Map(),
+    quietAt: new Map(),
+    refused: new Set(),
+  };
   let reads = 0;
   return async () => {
     const read = reads++;
@@ -159,14 +180,16 @@ export function createPassiveObserver(
       const observation = await load();
       const samples: Sample[] = [];
       let traffic = observation.workloads.length === 0;
+      let unauthorized = 0;
       const present = new Set<string>();
       for (const workload of observation.workloads) {
         present.add(workload.workload);
         traffic = observeWorkload(workload, state, read, samples) || traffic;
+        if (noteRefusal(workload, state.refused)) unauthorized++;
       }
-      for (const map of [state.counters, state.quietAt])
+      for (const map of [state.counters, state.quietAt, state.refused])
         for (const name of map.keys()) if (!present.has(name)) map.delete(name);
-      return { samples, traffic };
+      return { samples, traffic, ...(unauthorized > 0 ? { unauthorized } : {}) };
     } catch {
       return { samples: [], traffic: true };
     }
@@ -368,6 +391,7 @@ export function createGuardSignals(
   io: {
     routes(): readonly LocalInferenceRoute[];
     resolveCredential(ref: string): string;
+    observations?: (options: InferenceObservationOptions) => Promise<InferenceObservations>;
   },
 ): GuardSignals {
   const { url, tokens, apiKeyRef } = settings.guard.probe;
@@ -402,7 +426,16 @@ export function createGuardSignals(
   return {
     throttleEnabled: throttle.enabled,
     ...(throttle.enabled ? {} : { throttleDisabled: throttle.reason }),
-    observe: createPassiveObserver(),
+    // An engine started with an API key wants it on /slots and /metrics as well.
+    observe: createPassiveObserver(() =>
+      (io.observations ?? inferenceObservations)({
+        engineCounters: true,
+        credentialFor: (route) =>
+          credential !== undefined && matchProbeRoute(url, [route]) !== undefined
+            ? credential
+            : undefined,
+      }),
+    ),
     probe: createDecodeProbe({ url, tokens, credential, routes: () => io.routes() }),
     setQuota: createSliceThrottle(),
   };

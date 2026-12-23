@@ -56,10 +56,12 @@ export type GuardThresholds = Pick<
   "windowS" | "openAtOrAbove" | "closedBelow" | "preemptAfterS"
 > & { minDecodeTps?: Readonly<Record<string, number>> | undefined };
 // spanTicks is how many ticks back the measured interval may reach; absent means one,
-// the interval since the previous tick's observation.
+// the interval since the previous tick's observation. unauthorized counts workloads
+// whose engine refused the guard's reads.
 export type PassiveReading = {
   samples: { source: string; decodeTps: number; spanTicks?: number }[];
   traffic: boolean;
+  unauthorized?: number;
 };
 export type GuardCondition = { name: string; value: number };
 export type GuardProbeFailure = { failure: string };
@@ -546,7 +548,7 @@ function createBandController(
     now: number,
     measurement: Measurement,
     leases: readonly GuardLease[] | undefined,
-    traffic: boolean,
+    reading: PassiveReading,
   ): boolean;
   preemptDue(now: number, measurement: Measurement): boolean;
 } {
@@ -564,7 +566,12 @@ function createBandController(
     // Nothing is left to justify the band, so fall back to the unmeasured state.
     return blindTicks > 0 ? "throttled" : GUARD_INITIAL_BAND;
   }
-  function describe(now: number, measurement: Measurement, leased: boolean): void {
+  function describe(
+    now: number,
+    measurement: Measurement,
+    leased: boolean,
+    reading: PassiveReading,
+  ): void {
     const measured = isMeasured(measurement);
     conditions = [];
     if (!measured && leased && blindTicks > 0)
@@ -579,6 +586,8 @@ function createBandController(
       });
     if (measurement.belowMinimum > 0)
       conditions.push({ name: "below-minimum", value: measurement.belowMinimum });
+    if ((reading.unauthorized ?? 0) > 0)
+      conditions.push({ name: "engine-unauthorized", value: reading.unauthorized ?? 0 });
     const failure = probes.failure();
     if (failure !== undefined)
       conditions.push({ name: `probe-failed:${failure}`, value: probes.failures() });
@@ -608,15 +617,15 @@ function createBandController(
     begin(now): void {
       firstTickAt ??= now;
     },
-    decide(now, measurement, leases, traffic): boolean {
+    decide(now, measurement, leases, reading): boolean {
       const leased = leases === undefined || leases.length > 0;
-      const next = nextFor(now, measurement, leased, traffic);
+      const next = nextFor(now, measurement, leased, reading.traffic);
       const changed = next !== band;
       if (changed) {
         band = next;
         closedSince = next === "closed" ? now : undefined;
       }
-      describe(now, measurement, leased);
+      describe(now, measurement, leased, reading);
       return changed;
     },
     preemptDue(now, measurement): boolean {
@@ -733,7 +742,7 @@ export function createDecodeGuard(deps: DecodeGuardDependencies): DecodeGuard {
       for (const s of pending) add(now, s.source, s.decodeTps, s.spanTicks < zeroLeaseTicks);
       const measurement = measure(state, now, deps.thresholds);
       ratio = measurement.ratio ?? null;
-      if (bands.decide(now, measurement, leases, reading.traffic)) {
+      if (bands.decide(now, measurement, leases, reading)) {
         try {
           ports?.wake();
         } catch {

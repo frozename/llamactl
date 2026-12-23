@@ -60,17 +60,21 @@ interface WorkloadObservation {
   source?: "kapitsa-control";
   runs: InferenceRun[] | null;
   engineCounters?: EngineCounters;
-}
-
-export interface InferenceObservationOptions {
-  /** Attach engine counters for the decode guard; the console view never asks for them. */
-  engineCounters?: boolean;
+  /** The engine refused the decode guard's /slots or /metrics read as unauthorized. */
+  unauthorized?: true;
 }
 
 export interface LocalInferenceRoute {
   host: string;
   port: number;
   model: string;
+}
+
+export interface InferenceObservationOptions {
+  /** Attach engine counters for the decode guard; the console view never asks for them. */
+  engineCounters?: boolean;
+  /** A bearer credential for a route's /slots and /metrics reads, for an engine started with an API key. */
+  credentialFor?: (route: LocalInferenceRoute) => string | undefined;
 }
 
 export interface InferenceObservations {
@@ -305,6 +309,40 @@ async function readLibosmosCapacity(
 const probeFetch = ((input, init) =>
   fetch(input, { ...init, redirect: "error" })) as typeof globalThis.fetch;
 
+function credentialFetch(credential: string | undefined): typeof globalThis.fetch {
+  if (credential === undefined) return probeFetch;
+  return ((input, init) => {
+    const headers = new Headers(init?.headers);
+    headers.set("authorization", `Bearer ${credential}`);
+    return fetch(input, { ...init, headers, redirect: "error" });
+  }) as typeof globalThis.fetch;
+}
+
+function refusedRead(reading: { available: boolean; reason?: string }): boolean {
+  return !reading.available && (reading.reason === "HTTP 401" || reading.reason === "HTTP 403");
+}
+
+// Only the decode guard asks for these fields; the console view stays as it was.
+function guardFields(
+  observation: InferenceObservationOptions,
+  slots: Awaited<ReturnType<typeof readSlotProgress>>,
+  metrics: Awaited<ReturnType<typeof readEngineMetrics>>,
+): Pick<WorkloadObservation, "engineCounters" | "unauthorized"> {
+  if (observation.engineCounters !== true) return {};
+  return {
+    ...(metrics.available
+      ? {
+          engineCounters: {
+            predictedTokens: metrics.metrics.predictedTokensTotal,
+            predictedSeconds: metrics.metrics.predictedSecondsTotal ?? null,
+            processing: metrics.metrics.requestsProcessing,
+          },
+        }
+      : {}),
+    ...(refusedRead(slots) || refusedRead(metrics) ? { unauthorized: true as const } : {}),
+  };
+}
+
 async function observeHttpWorkload(
   env: ResolvedEnv,
   route: LocalRoute,
@@ -314,7 +352,12 @@ async function observeHttpWorkload(
   const host =
     route.host.includes(":") && !route.host.startsWith("[") ? `[${route.host}]` : route.host;
   const endpoint = new URL(`http://${host}:${String(route.port)}`);
-  const options = { timeoutMs: 1200, fetch: probeFetch };
+  const credential = observation.credentialFor?.({
+    host: route.host,
+    port: route.port,
+    model: route.model,
+  });
+  const options = { timeoutMs: 1200, fetch: credentialFetch(credential) };
   const [slots, metrics, runs, kapitsaCapacity, libosmosCapacity] = await Promise.all([
     readSlotProgress(endpoint.origin, options),
     readEngineMetrics(endpoint.origin, options),
@@ -338,15 +381,7 @@ async function observeHttpWorkload(
     capacity,
     queued: metrics.metrics.requestsDeferred,
     runs,
-    ...(observation.engineCounters === true && metrics.available
-      ? {
-          engineCounters: {
-            predictedTokens: metrics.metrics.predictedTokensTotal,
-            predictedSeconds: metrics.metrics.predictedSecondsTotal ?? null,
-            processing: metrics.metrics.requestsProcessing,
-          },
-        }
-      : {}),
+    ...guardFields(observation, slots, metrics),
   };
 }
 
