@@ -285,6 +285,21 @@ test("the zero-lease reference survives a long closed period", async () => {
   await sample(f, 1961000, 100);
   expect(f.guard.band()).toBe("open");
 });
+test("a sparse zero-lease sample keeps the newest reference samples", async () => {
+  const f = fixture();
+  await seed(f);
+  f.setLeases([leaseA]);
+  await sample(f, 61000, 50);
+  expect(f.guard.band()).toBe("closed");
+  // Two zero-lease ticks more than thirty minutes after the seed; only the second is a reference.
+  f.setLeases([]);
+  await sample(f, 1900000, 100);
+  await sample(f, 1905000, 100);
+  f.setLeases([leaseA]);
+  await sample(f, 1970000, 50);
+  expect(f.guard.band()).toBe("closed");
+  expect(f.guard.probes().filter((p) => p.workload.startsWith("guard:"))).toEqual([]);
+});
 test("closed recovery and reentry reset preemption clock", async () => {
   const f = fixture();
   await seed(f);
