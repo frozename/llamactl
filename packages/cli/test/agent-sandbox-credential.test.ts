@@ -25,6 +25,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "../src/safe-fs.js";
 import { captureProcessStreams, parseJsonRecord } from "./helpers.js";
@@ -268,10 +269,82 @@ test.each([
   writeFileSync(lockPath, lockContents, { mode: 0o600 });
   const lockIno = statSync(lockPath).ino;
   const started = performance.now();
-  await refuses([command, id], "timed out waiting for agent.yaml.sandbox-credential.lock");
+  await refuses([command, id], `timed out waiting for the credential lock ${lockPath}`);
   expect(performance.now() - started).toBeGreaterThanOrEqual(200);
   expect(statSync(lockPath).ino).toBe(lockIno);
   expect(readFileSync(lockPath, "utf8")).toBe(lockContents);
+});
+
+function exitedPid(): number {
+  const { pid, exitCode } = Bun.spawnSync(["true"]);
+  expect(exitCode).toBe(0);
+  return pid;
+}
+
+test("the credential lock records the owner pid while it is held", async () => {
+  const lockPath = `${configPath}.sandbox-credential.lock`;
+  let held = "";
+  const { result } = await run(["revoke", "ops"], {
+    onSave: (phase) => {
+      if (phase === "before") held = readFileSync(lockPath, "utf8");
+    },
+  });
+  expect(result).toBe(0);
+  expect(held).toMatch(/^\d+ [0-9a-f]{32}\n$/);
+  expect(held.split(" ")[0]).toBe(String(process.pid));
+  expect(existsSync(lockPath)).toBe(false);
+});
+
+// Kills: a crashed command blocking every later issue and revoke.
+test.each([
+  ["issue", "build"],
+  ["revoke", "ops"],
+])("%s replaces a lock whose owner process has exited", async (command, id) => {
+  const lockPath = `${configPath}.sandbox-credential.lock`;
+  writeFileSync(lockPath, `${String(exitedPid())} ${"0".repeat(32)}\n`, { mode: 0o600 });
+  const { result, stderr } = await run([command, id]);
+  expect(stderr).not.toContain("timed out");
+  expect(result).toBe(0);
+  expect(existsSync(lockPath)).toBe(false);
+  expect(readdirSync(dir).filter((name) => name.includes(".lock"))).toEqual([]);
+});
+
+test("a lock without an owner record is replaced once it is old", async () => {
+  const lockPath = `${configPath}.sandbox-credential.lock`;
+  writeFileSync(lockPath, "", { mode: 0o600 });
+  const past = new Date(Date.now() - 60_000);
+  utimesSync(lockPath, past, past);
+  const { result } = await run(["revoke", "ops"]);
+  expect(result).toBe(0);
+  expect(existsSync(lockPath)).toBe(false);
+});
+
+test("the timeout names the lock path and its running owner", async () => {
+  const lockPath = `${configPath}.sandbox-credential.lock`;
+  const contents = `${String(process.pid)} ${"1".repeat(32)}\n`;
+  writeFileSync(lockPath, contents, { mode: 0o600 });
+  await refuses(
+    ["revoke", "ops"],
+    `credential lock ${lockPath} held by pid ${String(process.pid)}`,
+  );
+  expect(readFileSync(lockPath, "utf8")).toBe(contents);
+});
+
+// Kills: saving, or unlinking another command's lock, after the lock changed hands.
+test("a command whose lock was replaced neither saves nor removes the new lock", async () => {
+  const lockPath = `${configPath}.sandbox-credential.lock`;
+  const replacement = `${String(process.pid)} ${"2".repeat(32)}\n`;
+  const before = configText();
+  const { result, stdout, stderr } = await run(["revoke", "ops"], {
+    onSave: (phase) => {
+      if (phase === "before") writeFileSync(lockPath, replacement);
+    },
+  });
+  expect(result).toBe(1);
+  expect(stdout).toBe("");
+  expect(stderr).toContain("credential lock was taken over");
+  expect(configText()).toBe(before);
+  expect(readFileSync(lockPath, "utf8")).toBe(replacement);
 });
 
 // Kills: reporting successful revocation without persisting the removal.
