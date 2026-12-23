@@ -26,8 +26,14 @@ function lease(client: string, leaseId: string, state: Lease["state"] = "active"
   };
 }
 
-function fixture(initial: readonly string[]): {
-  live: { ids: readonly string[] };
+type Configured = readonly { id: string; tokenHash: string }[] | undefined;
+
+function clients(...ids: string[]): Configured {
+  return ids.map((id) => ({ id, tokenHash: `hash-${id}` }));
+}
+
+function fixture(initial: Configured): {
+  live: { clients: Configured };
   leases: Map<string, Lease[]>;
   bridge: { clientBearer: (id: string, procedure: string) => string; releasing: Set<string> };
   control: {
@@ -36,7 +42,7 @@ function fixture(initial: readonly string[]): {
   };
   reaper: ReturnType<typeof createRevokedClientReaper>;
 } {
-  const live = { ids: initial };
+  const live = { clients: initial };
   const leases = new Map<string, Lease[]>();
   const bridge = {
     clientBearer: (id: string, procedure: string): string => `${id}:${procedure}`,
@@ -56,7 +62,7 @@ function fixture(initial: readonly string[]): {
       return Promise.resolve({ ok: true, data: { released: true } });
     }),
   };
-  const reaper = createRevokedClientReaper(control, bridge, () => live.ids);
+  const reaper = createRevokedClientReaper(control, bridge, () => live.clients);
   return { live, leases, bridge, control, reaper };
 }
 
@@ -65,10 +71,10 @@ function released(control: ReturnType<typeof fixture>["control"]): unknown[] {
 }
 
 test("a client that stays out of the live list on two passes has its active leases released", async () => {
-  const { live, leases, bridge, control, reaper } = fixture(["ci", "ops"]);
+  const { live, leases, bridge, control, reaper } = fixture(clients("ci", "ops"));
   leases.set("ci", [lease("ci", "lease-active"), lease("ci", "lease-done", "expired")]);
   await reaper.reap();
-  live.ids = ["ops"];
+  live.clients = clients("ops");
   await reaper.reap();
   expect(control.list).not.toHaveBeenCalled();
   expect(bridge.releasing).toEqual(new Set());
@@ -82,13 +88,13 @@ test("a client that stays out of the live list on two passes has its active leas
   ]);
 });
 
-// Kills: ending leases on one unreadable agent.yaml read, such as an in-place edit.
+// Kills: ending leases on one read that omits a client, such as a partly written agent.yaml.
 test("a client that is back before the second pass keeps its leases", async () => {
-  const { live, leases, bridge, control, reaper } = fixture(["ci"]);
+  const { live, leases, bridge, control, reaper } = fixture(clients("ci", "ops"));
   leases.set("ci", [lease("ci", "lease-active")]);
-  live.ids = [];
+  live.clients = clients("ops");
   await reaper.reap();
-  live.ids = ["ci"];
+  live.clients = clients("ci", "ops");
   await reaper.reap();
   await reaper.reap();
   expect(control.list).not.toHaveBeenCalled();
@@ -97,8 +103,8 @@ test("a client that is back before the second pass keeps its leases", async () =
 
 // Kills: a grant that a revoked client's queued acquire receives after the first release pass.
 test("later passes release leases a revoked client gains, until it is live again", async () => {
-  const { live, leases, bridge, control, reaper } = fixture(["ci"]);
-  live.ids = [];
+  const { live, leases, bridge, control, reaper } = fixture(clients("ci", "ops"));
+  live.clients = clients("ops");
   await reaper.reap();
   await reaper.reap();
   expect(released(control)).toEqual([]);
@@ -107,16 +113,16 @@ test("later passes release leases a revoked client gains, until it is live again
   expect(released(control)).toEqual([
     { bearer: "ci:sandbox.release", input: { leaseId: "lease-late" } },
   ]);
-  live.ids = ["ci"];
+  live.clients = clients("ci", "ops");
   await reaper.reap();
   expect(bridge.releasing).toEqual(new Set());
   expect(control.list).toHaveBeenCalledTimes(2);
 });
 
 test("a failed lease list is retried on the next pass", async () => {
-  const { live, leases, control, reaper } = fixture(["ci"]);
+  const { live, leases, control, reaper } = fixture(clients("ci", "ops"));
   leases.set("ci", [lease("ci", "lease-active")]);
-  live.ids = [];
+  live.clients = clients("ops");
   await reaper.reap();
   const warn = mock(() => undefined);
   const original = console.warn;
@@ -134,6 +140,68 @@ test("a failed lease list is retried on the next pass", async () => {
   }
   expect(released(control)).toEqual([]);
   expect(warn).toHaveBeenCalledTimes(1);
+  await reaper.reap();
+  expect(released(control)).toEqual([
+    { bearer: "ci:sandbox.release", input: { leaseId: "lease-active" } },
+  ]);
+});
+
+// Kills: a YAML typo anywhere in agent.yaml ending every client's leases.
+test("passes whose read of agent.yaml fails release nothing", async () => {
+  const { live, leases, bridge, control, reaper } = fixture(clients("ci", "ops"));
+  leases.set("ci", [lease("ci", "lease-ci")]);
+  leases.set("ops", [lease("ops", "lease-ops")]);
+  live.clients = undefined;
+  for (let pass = 0; pass < 5; pass += 1) await reaper.reap();
+  expect(control.list).not.toHaveBeenCalled();
+  expect(bridge.releasing).toEqual(new Set());
+  live.clients = clients("ci", "ops");
+  await reaper.reap();
+  await reaper.reap();
+  expect(released(control)).toEqual([]);
+});
+
+test("a failed read between two reads that omit a client does not reset its count", async () => {
+  const { live, leases, control, reaper } = fixture(clients("ci", "ops"));
+  leases.set("ci", [lease("ci", "lease-active")]);
+  live.clients = clients("ops");
+  await reaper.reap();
+  live.clients = undefined;
+  await reaper.reap();
+  await reaper.reap();
+  expect(released(control)).toEqual([]);
+  live.clients = clients("ops");
+  await reaper.reap();
+  expect(released(control)).toEqual([
+    { bearer: "ci:sandbox.release", input: { leaseId: "lease-active" } },
+  ]);
+});
+
+// Kills: `enabled: false`, the live kill path, leaving leases to run until they expire.
+test("a disabled block releases every client's leases on its second pass", async () => {
+  const { live, leases, bridge, control, reaper } = fixture(clients("ci", "ops"));
+  leases.set("ci", [lease("ci", "lease-ci")]);
+  leases.set("ops", [lease("ops", "lease-ops")]);
+  live.clients = [];
+  await reaper.reap();
+  expect(control.list).not.toHaveBeenCalled();
+  await reaper.reap();
+  expect(bridge.releasing).toEqual(new Set(["ci", "ops"]));
+  expect(new Set(released(control))).toEqual(
+    new Set([
+      { bearer: "ci:sandbox.release", input: { leaseId: "lease-ci" } },
+      { bearer: "ops:sandbox.release", input: { leaseId: "lease-ops" } },
+    ]),
+  );
+});
+
+test("a reaper created while agent.yaml cannot be read learns clients from the next read", async () => {
+  const { live, leases, control, reaper } = fixture(undefined);
+  leases.set("ci", [lease("ci", "lease-active")]);
+  live.clients = clients("ci", "ops");
+  await reaper.reap();
+  live.clients = clients("ops");
+  await reaper.reap();
   await reaper.reap();
   expect(released(control)).toEqual([
     { bearer: "ci:sandbox.release", input: { leaseId: "lease-active" } },
