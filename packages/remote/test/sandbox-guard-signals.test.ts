@@ -393,10 +393,12 @@ test("a probe 401 is surfaced in the offer, the history and a warning", async ()
         preempt: () => Promise.resolve(),
       },
     });
+    const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 10));
     await guard.tick();
+    await flush();
     now = 15000;
     await guard.tick();
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await flush();
     expect(guard.probeFailures()).toBe(2);
     expect(guard.probes()).toContainEqual({
       workload: "guard:probe-failed:unauthorized",

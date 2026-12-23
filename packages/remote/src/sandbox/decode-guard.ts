@@ -54,6 +54,7 @@ export type GuardThresholds = Pick<
 > & { minDecodeTps?: Readonly<Record<string, number>> | undefined };
 export type PassiveReading = { samples: { source: string; decodeTps: number }[]; traffic: boolean };
 export type GuardCondition = { name: string; value: number };
+export type GuardProbeFailure = { failure: string };
 export type GuardLease = { leaseId: string; client: string; preemptible: boolean };
 export type GuardLeases = {
   active(): Promise<readonly GuardLease[]>;
@@ -67,6 +68,7 @@ export type DecodeGuard = SandboxGuardHandle & {
   tick(): Promise<void>;
   historyLoss(): number;
   historyPending(): boolean;
+  probeFailures(): number;
 };
 
 export function nextBand(
@@ -104,6 +106,7 @@ export type GuardHistoryTick = {
   postBand: GuardBand;
   ratio: number | null;
   conditions: GuardCondition[];
+  probeFailures: number;
   configuredQuota: number;
   desiredQuota: number | null;
   lastAppliedQuota: number | null;
@@ -130,7 +133,7 @@ type Dependencies = {
   cpuQuotaPct: number;
   throttleEnabled: boolean;
   observe(): Promise<PassiveReading>;
-  probe(): Promise<number | undefined>;
+  probe(): Promise<number | GuardProbeFailure | undefined>;
   setQuota(pct: number): Promise<boolean>;
   nowMs(): number;
   schedule?: (run: () => void, ms: number) => () => void;
@@ -278,6 +281,7 @@ function createCollector(
   getPorts: () => GuardPorts | undefined,
   add: (now: number, source: string, value: number, baseline: boolean) => void,
   wantsReference: (now: number) => boolean,
+  probed: (result: number | GuardProbeFailure | undefined) => number | undefined,
 ): {
   readLeases(evidence?: GuardHistoryTick): Promise<readonly GuardLease[] | undefined>;
   collect(
@@ -321,7 +325,7 @@ function createCollector(
       ((leases?.length ?? 0) > 0 || (baseline && wantsReference(now)))
     ) {
       lastProbeAt = now;
-      const value = await deps.probe();
+      const value = probed(await deps.probe());
       recordSample(evidence, "probe", GUARD_PROBE_SOURCE, value);
       if (value !== undefined) add(now, GUARD_PROBE_SOURCE, value, baseline);
     }
@@ -343,6 +347,7 @@ function newEvidence(
     postBand: band,
     ratio: null,
     conditions: [],
+    probeFailures: 0,
     configuredQuota: quota,
     desiredQuota: null,
     lastAppliedQuota: applied ?? null,
@@ -429,6 +434,8 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
   let firstTickAt: number | undefined;
   let measuredAt: number | undefined;
   let conditions: GuardCondition[] = [];
+  let probeFailures = 0;
+  let probeFailure: string | undefined;
   const history = historyDelivery(deps.history);
   const window = createWindowTracker(deps, () => ports);
   const state: GuardState = { samples: [], probes: [], lastSeen: new Map() };
@@ -446,7 +453,23 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
       now - Math.max(...reference.map((s) => s.at)) > GUARD_REFERENCE_REFRESH_MS
     );
   }
-  const collector = createCollector(deps, () => ports, add, wantsReference);
+  function probed(result: number | GuardProbeFailure | undefined): number | undefined {
+    if (typeof result === "number" && Number.isFinite(result) && result > 0) {
+      probeFailure = undefined;
+      return result;
+    }
+    const reason =
+      typeof result === "object" && /^[a-z0-9-]{1,64}$/.test(result.failure)
+        ? result.failure
+        : typeof result === "number"
+          ? "invalid-reading"
+          : "no-reading";
+    probeFailures++;
+    if (reason !== probeFailure) console.warn(`[sandbox] guard probe failed: ${reason}`);
+    probeFailure = reason;
+    return undefined;
+  }
+  const collector = createCollector(deps, () => ports, add, wantsReference, probed);
   function unmeasuredBand(hasReference: boolean): GuardBand {
     // Leased load that cannot be measured fails toward protecting inference.
     if (band === "open") return blindTicks >= GUARD_BLIND_TICKS ? "throttled" : "open";
@@ -474,6 +497,8 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
       });
     if (measurement.belowMinimum > 0)
       conditions.push({ name: "below-minimum", value: measurement.belowMinimum });
+    if (probeFailure !== undefined)
+      conditions.push({ name: `probe-failed:${probeFailure}`, value: probeFailures });
   }
   function decide(
     now: number,
@@ -563,6 +588,7 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
         evidence.postBand = band;
         evidence.ratio = ratio;
         evidence.conditions = [...conditions];
+        evidence.probeFailures = probeFailures;
         evidence.desiredQuota = quotaFor(band);
         evidence.lastAppliedQuota = appliedQuota ?? null;
         evidence.gap ||= evidence.samples.length === 0;
@@ -588,6 +614,7 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
     tick,
     historyLoss: () => history.loss(),
     historyPending: () => history.pending(),
+    probeFailures: () => probeFailures,
     start(value): void {
       if (cancel) return;
       ports = value;

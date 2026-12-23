@@ -4,6 +4,7 @@ import { readBoundedJson } from "../workload/bounded-json.js";
 import {
   inferenceObservations,
   type InferenceObservations,
+  type LocalInferenceRoute,
 } from "../workload/inference-observations.js";
 import {
   GUARD_COUNTER_MIN_SECONDS,
@@ -13,6 +14,7 @@ import {
   GUARD_PROBE_TIMEOUT_MS,
   GUARD_SLICE,
   GUARD_SYSTEMCTL_TIMEOUT_MS,
+  type GuardProbeFailure,
   type PassiveReading,
 } from "./decode-guard.js";
 
@@ -112,20 +114,69 @@ export function createPassiveObserver(
   };
 }
 
+// A wildcard bind also answers on loopback.
+const WILDCARD_HOSTS = new Set(["0.0.0.0", "::"]);
+
+function bare(host: string): string {
+  return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+}
+
+export function matchProbeRoute(
+  url: string,
+  routes: readonly LocalInferenceRoute[],
+): LocalInferenceRoute | undefined {
+  const target = URL.parse(url);
+  if (target === null) return undefined;
+  const host = bare(target.hostname);
+  const port = Number(target.port || "80");
+  return routes.find(
+    (route) =>
+      route.port === port &&
+      (bare(route.host) === host ||
+        WILDCARD_HOSTS.has(bare(route.host)) ||
+        route.host === "localhost"),
+  );
+}
+
+function failed(failure: string): GuardProbeFailure {
+  return { failure };
+}
+
 export function createDecodeProbe(options: {
   url: string;
   tokens: number;
   fetch?: (url: URL, init: RequestInit) => Promise<Response>;
-}): () => Promise<number | undefined> {
+  credential?: string | undefined;
+  routes?: () => readonly LocalInferenceRoute[];
+}): () => Promise<number | GuardProbeFailure> {
   return async () => {
+    const url = URL.parse(options.url);
+    if (url === null) return failed("invalid-url");
+    if (url.hostname !== "127.0.0.1" && url.hostname !== "[::1]") return failed("not-loopback");
+    let model = "default";
+    if (options.routes !== undefined) {
+      // Probe only an address a local inference workload serves.
+      let route: LocalInferenceRoute | undefined;
+      try {
+        route = matchProbeRoute(options.url, options.routes());
+      } catch {
+        return failed("no-route");
+      }
+      if (route === undefined) return failed("no-route");
+      model = route.model;
+    }
+    let response: Response;
     try {
-      const url = new URL(options.url);
-      if (url.hostname !== "127.0.0.1" && url.hostname !== "[::1]") return undefined;
-      const response = await (options.fetch ?? globalThis.fetch)(new URL(GUARD_PROBE_PATH, url), {
+      response = await (options.fetch ?? globalThis.fetch)(new URL(GUARD_PROBE_PATH, url), {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          ...(options.credential === undefined
+            ? {}
+            : { authorization: `Bearer ${options.credential}` }),
+        },
         body: JSON.stringify({
-          model: "default",
+          model,
           messages: [{ role: "user", content: GUARD_PROBE_PROMPT }],
           max_tokens: options.tokens,
           temperature: 0,
@@ -134,14 +185,28 @@ export function createDecodeProbe(options: {
         redirect: "error",
         signal: AbortSignal.timeout(GUARD_PROBE_TIMEOUT_MS),
       });
+    } catch (error) {
+      return failed(
+        error instanceof Error && error.name === "TimeoutError" ? "timeout" : "unreachable",
+      );
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return failed(
+        response.status === 401 || response.status === 403
+          ? "unauthorized"
+          : `http-${String(response.status)}`,
+      );
+    }
+    try {
       const body = await readBoundedJson(response, GUARD_PROBE_MAX_BYTES);
-      if (!body.ok) return undefined;
+      if (!body.ok) return failed("invalid-body");
       const value = parseCompletionTimings(body.value)?.predictedPerSecond;
       return value !== null && value !== undefined && Number.isFinite(value) && value > 0
         ? value
-        : undefined;
+        : failed("no-timings");
     } catch {
-      return undefined;
+      return failed("unreachable");
     }
   };
 }
