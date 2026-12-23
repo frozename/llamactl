@@ -58,11 +58,15 @@ Each SSH session with a sandbox key starts a full agent process: the Bun runtime
 In the global section (these options are not accepted inside `Match`):
 
 ```text
-MaxStartups 10:30:60
+MaxStartups 20:30:60
+PerSourcePenaltyExemptList <client address>,<client address>
 PermitUserEnvironment no
 ```
 
-`MaxStartups` bounds concurrent unauthenticated connections. With `10:30:60`, sshd starts refusing at random at 10 pending connections and refuses all of them at 60. Size it to the number of clients. `PerSourcePenalties` is on by default from OpenSSH 9.8. Keep it on, and leave sandbox client addresses out of `PerSourcePenaltyExemptList`, so that a source that keeps failing or abandoning authentication is refused for a while.
+The sandbox client checks the host key on every run. Before its first data-plane session, it runs `ssh-keyscan` against the host. That opens one connection for each of the five key types, and each connection closes without attempting authentication. Size both settings for that:
+
+- `MaxStartups` bounds concurrent unauthenticated connections. sshd starts refusing at random at `start` pending connections (the first number) and refuses all of them at `full` (the last). Each run start holds about 6 at once: five key scans and the data-plane session. Set `start` to at least 6 × `pool.slots`, plus the host's other SSH use. `20:30:60` suits a pool of two or three slots.
+- `PerSourcePenalties` is on by default from OpenSSH 9.8. Its `noauth` penalty, 1 s by default, applies to every key-scan connection, so each run adds about 5 s of penalty to the client's address. sshd refuses the address once more than 15 s (`min`) is outstanding. Three or four runs that start within a few seconds of each other from one client are enough. A client with `activeLeaseLimit` above 2, or the evidence loops below, starts runs like that. The runs that follow then defer with `llamactl sandbox: DEFER ssh`. List the sandbox clients' fixed addresses in `PerSourcePenaltyExemptList`. Each authorized keys line already pins its client to that address with `from=`. Penalties stay on for every other source. Lowering `noauth` instead would change the penalty for every source.
 
 For the account:
 
@@ -103,7 +107,7 @@ The forced command must not take settings from the client. An SSH client can ask
 
   ```sh
   sudo sshd -T -C user=<agent account>,host=<client name>,addr=<client address> \
-    | grep -E '^(acceptenv|permituserenvironment|maxsessions|maxstartups|persourcepenalties|permittty|disableforwarding|authorizedkeysfile) '
+    | grep -E '^(acceptenv|permituserenvironment|maxsessions|maxstartups|persourcepenalties|persourcepenaltyexemptlist|permittty|disableforwarding|authorizedkeysfile) '
   ```
 
 Today the forced command finds `agent.yaml` in the account's default agent directory, which it resolves from the session environment: `LLAMACTL_AGENT_DIR`, then `DEV_STORAGE`, then `~/.llamactl`. Run the agent with that directory, or set it on the server side with `SetEnv LLAMACTL_AGENT_DIR=<agent dir>` in the `Match` block. (after the cli fix lands) The generated line names the agent directory with `--dir`, and the forced command clears its environment before it reads `agent.yaml`. A line without `--dir` is then refused with a data-plane error that asks for the line to be issued again, so regenerate every line when that fix is deployed.
@@ -363,6 +367,7 @@ Below, `Tw` is `guard.windowS` and `Tp` is `guard.preemptAfterS` (60 s and 120 s
 
 - `cgroupParent: llsbx.slice` and `pool.cpuQuotaPct` above 0, so that the run exercises the throttle.
 - One enrolled client with `priorityCap` 0, used only for this run, whose worktree holds a small repository. No other sandbox client is active.
+- The evidence client's address is in `PerSourcePenaltyExemptList` (see [sshd settings](#sshd-settings-for-the-data-plane-account)), and `MaxStartups` allows about 6 pending connections per slot. Otherwise the loops' host-key scans can get the client refused, which shows as `DEFER ssh` in the run log.
 - An inference load generator on a machine other than the target. It sends chat completions to the served model at the host's expected peak concurrency, with a fixed prompt and a fixed `max_tokens` (for example 256). For each request it records the end time and the decode rate. llama.cpp returns the rate as `timings.predicted_per_second`; otherwise use completion tokens divided by the time from the first token to the last.
 - Clocks on the client, the load generator and the host synchronised, with times recorded in UTC.
 
@@ -428,7 +433,7 @@ for slot in $(seq 1 <pool.slots>); do
 done
 ```
 
-A deferral exits 75, and its last stderr line names the reason, for example `llamactl sandbox: DEFER InferenceGuardClosed` or `llamactl sandbox: DEFER preempted`. A run that reaches its timeout exits 124.
+A deferral exits 75, and its last stderr line names the reason, for example `llamactl sandbox: DEFER InferenceGuardClosed` or `llamactl sandbox: DEFER preempted`. A run that reaches its timeout exits 124. `DEFER ssh` is a transport failure, not a guard action. If it appears, fix the sshd settings and repeat the run.
 
 ### Phases
 
