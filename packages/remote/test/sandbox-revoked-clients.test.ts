@@ -361,7 +361,7 @@ test("a pass whose lease list throws resolves and warns", async () => {
   const original = console.warn;
   console.warn = warn;
   try {
-    expect(await reaper.reap()).toBeUndefined();
+    await reaper.reap();
   } finally {
     console.warn = original;
   }

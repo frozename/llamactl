@@ -12,7 +12,7 @@ const LIVENESS_CHECK_MS = 1000;
 const openStreams = new Map<string, Set<AbortController>>();
 
 export interface RevokedClientReaper {
-  /** One sweep pass. */
+  /** One sweep pass. It never rejects: a failure is logged and the next pass retries. */
   reap(): Promise<void>;
 }
 
@@ -48,6 +48,13 @@ export function whileClientLive(
 
 function endStreams(clientId: string): void {
   for (const stream of openStreams.get(clientId) ?? []) stream.abort();
+}
+
+// Waits for every task, so a pass never ends while one of its releases is still running.
+async function settleAll(tasks: readonly Promise<unknown>[]): Promise<void> {
+  for (const result of await Promise.allSettled(tasks)) {
+    if (result.status === "rejected") throw result.reason;
+  }
 }
 
 type ConfiguredClient = { readonly id: string; readonly tokenHash: string };
@@ -108,13 +115,15 @@ export function createRevokedClientReaper(
       console.warn("[sandbox] could not list a revoked client's leases:", listed.error.message);
       return;
     }
-    for (const { leaseId, state } of listed.data) {
-      if (state !== "active") continue;
-      await control.release({
-        bearer: bridge.clientBearer(client, "sandbox.release"),
-        input: { leaseId },
-      });
-    }
+    const active = listed.data.filter(({ state }) => state === "active");
+    await settleAll(
+      active.map(({ leaseId }) =>
+        control.release({
+          bearer: bridge.clientBearer(client, "sandbox.release"),
+          input: { leaseId },
+        }),
+      ),
+    );
   }
 
   function learn(live: ReadonlyMap<string, string>): void {
@@ -149,19 +158,45 @@ export function createRevokedClientReaper(
     return { revoked, replaced };
   }
 
+  async function pass(): Promise<void> {
+    const read = configured();
+    let replaced: string[] = [];
+    if (read !== undefined) {
+      const live = new Map(read.map(({ id, tokenHash }) => [id, tokenHash]));
+      learn(live);
+      const confirmed = confirm(live);
+      for (const id of confirmed.revoked) bridge.releasing.add(id);
+      for (const id of [...confirmed.revoked, ...confirmed.replaced]) endStreams(id);
+      replaced = confirmed.replaced;
+    }
+    await settleAll([...bridge.releasing, ...replaced].map(releaseLeases));
+  }
+
   return {
     async reap(): Promise<void> {
-      const read = configured();
-      let replaced: string[] = [];
-      if (read !== undefined) {
-        const live = new Map(read.map(({ id, tokenHash }) => [id, tokenHash]));
-        learn(live);
-        const confirmed = confirm(live);
-        for (const id of confirmed.revoked) bridge.releasing.add(id);
-        for (const id of [...confirmed.revoked, ...confirmed.replaced]) endStreams(id);
-        replaced = confirmed.replaced;
+      try {
+        await pass();
+      } catch (error) {
+        console.warn(
+          "[sandbox] revoked client reap failed:",
+          error instanceof Error ? error.message : error,
+        );
       }
-      for (const id of [...bridge.releasing, ...replaced]) await releaseLeases(id);
     },
   };
+}
+
+/**
+ * One sweep pass. Cell's sweep runs first, so expiry and cleanup of other leases never wait on
+ * a revoked client's container stops, and runs even when the reap would fail.
+ */
+export async function sweepThenReap(
+  control: { sweep(): Promise<void> },
+  reaper: RevokedClientReaper,
+): Promise<void> {
+  try {
+    await control.sweep();
+  } finally {
+    await reaper.reap();
+  }
 }
