@@ -16,7 +16,7 @@ MTP on E4B is a catastrophic regression on this task surface — the assistant h
 ## What changed
 
 - Downloaded the E4B assistant head into the production model store:
-  - Path: `/Volumes/WorkSSD/ai-models/llama.cpp/models/gemma-4-E4B-it-assistant-GGUF/gemma-4-E4B-it-assistant.Q4_K_M.gguf`
+  - Path: `$DEV_STORAGE/ai-models/llama.cpp/models/gemma-4-E4B-it-assistant-GGUF/gemma-4-E4B-it-assistant.Q4_K_M.gguf`
   - SHA256: `6c93075cefa2902887afd7e341b32f3710fb3ecc13e3d7f31b272927cb30dacd`
   - Size: 78575008 bytes
 - Two atomic-fork `llama-server` runs on M4 Pro local, same base model + same SWA/KV/cache-reuse args, differing only in MTP wiring:
@@ -52,7 +52,7 @@ The 13 task-level deltas land entirely in five categories (edge, handoff_mgmt, m
 
 ## Mac-mini follow-up
 
-Ran `tools/eval/tune-gemma-e4b.sh` against vanilla llama.cpp (`/Volumes/AI-DATA/src/llama.cpp/build/bin/llama-server`) on mac-mini :18182. The script's hardcoded sweep is `ub=256` only (`ub=512` gated as "already done") so no new tuning knobs were tried this pass. Auto-generated leaderboard doc at `docs/superpowers/specs/2026-05-13-model-eval-gemma-4-E4B-it-UD-Q4_K_XL.md`.
+Ran `tools/eval/tune-gemma-e4b.sh` against vanilla llama.cpp (`$DEV_STORAGE/src/llama.cpp/build/bin/llama-server`) on mac-mini :18182. The script's hardcoded sweep is `ub=256` only (`ub=512` gated as "already done") so no new tuning knobs were tried this pass. Auto-generated leaderboard doc at `docs/superpowers/specs/2026-05-13-model-eval-gemma-4-E4B-it-UD-Q4_K_XL.md`.
 
 | node | ub | tps | ttft_ms | composite | asof |
 | --- | --- | --- | --- | --- | --- |

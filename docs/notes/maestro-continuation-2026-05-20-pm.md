@@ -4,7 +4,7 @@
 
 ---
 
-You are taking over as maestro in `/Volumes/WorkSSD/repos/personal/llamactl`.
+You are taking over as maestro in `$DEV_STORAGE/repos/personal/llamactl`.
 
 If `AGENTS.md` is present in this repo, follow it. Use Penumbra MCP for chain state; do not query sqlite directly except for forensics. Keep commits and repo-facing text neutral, with no AI/tool attribution. Delegate substantive code via `chain_start`; hand-implement only when the worker/daemon won't boot.
 
@@ -13,7 +13,7 @@ If `AGENTS.md` is present in this repo, follow it. Use Penumbra MCP for chain st
 Started from the 2026-05-20 am maestro continuation note focused on cross-node MLX + mac-mini fleet shaping. Pivoted into a deeper investigation when dual-8B fleets on mac-mini kept reproducing `mlx::core::gpu::check_error → std::terminate → abort` IPS crash reports. Result of the session:
 
 - Root-caused dual-8B failure to **Metal command-buffer error thrown from libdispatch completion handler**. Exceptions cannot unwind across libdispatch dispatch blocks → process abort.
-- Authored an upstream MLX patch that converts the throw into a per-stream `exception_ptr` stash, re-thrown synchronously at the next eval/finalize/synchronize waitpoint. Branch in `/Volumes/WorkSSD/src/mlx-fix` is `fix/exception-safe-completion-handler` at `4f7c4a7a` (v3).
+- Authored an upstream MLX patch that converts the throw into a per-stream `exception_ptr` stash, re-thrown synchronously at the next eval/finalize/synchronize waitpoint. Branch in `$DEV_STORAGE/src/mlx-fix` is `fix/exception-safe-completion-handler` at `4f7c4a7a` (v3).
 - Validated three times on mac-mini Fleet L (3 MLX models, single oMLX process at `--max-concurrent-requests=1`): **0 errors across 240 rows, 1041s wall, 0.9235/0.731/0.9/0.84 scores**. Process stays alive throughout; no new IPS crashes.
 - Iterated through three adversarial-review rounds with steadily-decreasing severity: round 1 (4 HIGH / 4 MEDIUM / 1 LOW) → round 2 (2 HIGH / 5 MEDIUM / 2 LOW) → round 3 (**1 HIGH (deferred) / 6 MEDIUM / 3 LOW**). The remaining HIGH is the stream-identity generation-counter limitation; it requires an upstream Stream API change and is explicitly documented in the patch.
 - Ran an adversarial-plan workflow for the back-pressure follow-up. Synthesizer timed out twice; planner personas independently agreed on the same per-stream gate design. A planner left a 15 KB draft patch + 10 KB phased TDD plan in `docs/upstream-patches/`.
@@ -30,7 +30,7 @@ User instruction at end of session was `handoff`.
 | `mlx-back-pressure-phased-tdd-plan.md` | Persona-synthesized 4-phase TDD plan. | Reference for next step |
 | `mlx-backpressure-per-stream-gate.patch` | Persona-drafted back-pressure patch with 3 unit tests. | Not yet validated |
 
-The upstream branch `fix/exception-safe-completion-handler` in `/Volumes/WorkSSD/src/mlx-fix` carries the v3 patch as one squashed commit (`4f7c4a7a`). Patched wheel `mlx-0.31.2-cp314-cp314-macosx_26_0_arm64.whl` is installed in mac-mini's oMLX venv at `/Volumes/AI-DATA/src/omlx/.venv`. `MAX_INFLIGHT_PER_STREAM` env var is **not yet implemented** — back-pressure happens at the oMLX layer via `--max-concurrent-requests=1` in `templates/workloads/stress-fleet-L-mac-mini.yaml`.
+The upstream branch `fix/exception-safe-completion-handler` in `$DEV_STORAGE/src/mlx-fix` carries the v3 patch as one squashed commit (`4f7c4a7a`). Patched wheel `mlx-0.31.2-cp314-cp314-macosx_26_0_arm64.whl` is installed in mac-mini's oMLX venv at `$DEV_STORAGE/src/omlx/.venv`. `MAX_INFLIGHT_PER_STREAM` env var is **not yet implemented** — back-pressure happens at the oMLX layer via `--max-concurrent-requests=1` in `templates/workloads/stress-fleet-L-mac-mini.yaml`.
 
 ## Open threads (pick one with the user)
 

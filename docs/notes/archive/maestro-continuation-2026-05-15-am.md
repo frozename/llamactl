@@ -4,7 +4,7 @@
 
 ---
 
-You are taking over as maestro in `/Volumes/WorkSSD/repos/personal/llamactl`.
+You are taking over as maestro in `$DEV_STORAGE/repos/personal/llamactl`.
 
 If `AGENTS.md` is present in this repo, follow it. Use Penumbra MCP for chain state; do not query sqlite directly except for forensics. Keep commits and repo-facing text neutral, with no AI/tool attribution. Delegate coding work via `chain_start`; hand-code only when the worker/daemon won't boot.
 
@@ -37,14 +37,14 @@ Hand-implementation. After committing `7e0bfcf` I deployed it to mac-mini and th
 
 1. **bonjour-service v1.3.0** synchronously `console.log(new Error("Service name is already in use"))` from inside a dgram data handler when a stale mDNS announcement is still on the LAN. Bun upgrades that to a fatal that wedges the event loop WITH the TCP socket still LISTENing — apply requests "connect but never respond." The existing service-level `error` listener doesn't catch it because the library bypasses event emission. Fixed by adding `LLAMACTL_DISABLE_MDNS=1` env-var escape hatch in `packages/remote/src/server/serve.ts`.
 
-2. **mac-mini launchd plist** was missing USER, TMPDIR, LANG, and `/Users/aimastermind/.bun/bin` in PATH for the bun runtime to make it past its startup file-open phase. `sample`-on-stuck-process showed main thread parked at `openat$NOCANCEL` before `startAgentServer` even ran. Patched plist via PlistBuddy on mac-mini (live edit, not in repo).
+2. **mac-mini launchd plist** was missing USER, TMPDIR, LANG, and `~/.bun/bin` in PATH for the bun runtime to make it past its startup file-open phase. `sample`-on-stuck-process showed main thread parked at `openat$NOCANCEL` before `startAgentServer` even ran. Patched plist via PlistBuddy on mac-mini (live edit, not in repo).
 
 End-to-end verified: `llamactl apply -f templates/workloads/qwen3-8b-mac-mini.yaml` spawns clean; `llamactl disable/enable` swaps in place; new `templates/workloads/qwen35-4b-mac-mini.yaml` ships as the swap target.
 
 **`ffb9d3b` fix(workloads/mac-mini): bump ctx + pin atomic-fork binary**
-Hand-implementation. First home-mgmt smoke test against daemon-managed mac-mini revealed context-overflow: home-mgmt prompt is ~30K tokens, but ctx 32768 / -np 2 = 16K/slot wasn't enough. Bumped Qwen3-8B template to ctx 65536 (= 32K/slot, matches prior SSH-launched). Qwen3.5-4B template to 131072 (= 64K/slot, since 4B weights are smaller). Also added `spec.binary` pinning both to `/Volumes/AI-DATA/src/llama.cpp-atomic/build-shared-cache/bin/llama-server` (May-13 atomic-fork with shared-cache patch) — without the pin, daemon falls back to the LLAMA_CPP_BIN default which on mac-mini is May-7 vanilla upstream (slower).
+Hand-implementation. First home-mgmt smoke test against daemon-managed mac-mini revealed context-overflow: home-mgmt prompt is ~30K tokens, but ctx 32768 / -np 2 = 16K/slot wasn't enough. Bumped Qwen3-8B template to ctx 65536 (= 32K/slot, matches prior SSH-launched). Qwen3.5-4B template to 131072 (= 64K/slot, since 4B weights are smaller). Also added `spec.binary` pinning both to `$DEV_STORAGE/src/llama.cpp-atomic/build-shared-cache/bin/llama-server` (May-13 atomic-fork with shared-cache patch) — without the pin, daemon falls back to the LLAMA_CPP_BIN default which on mac-mini is May-7 vanilla upstream (slower).
 
-The atomic-fork binary on mac-mini had its rpath baked to `/Volumes/WorkSSD/...` (because I rsync'd from M4 Pro). Fixed live with `install_name_tool -delete_rpath ... -add_rpath /Volumes/AI-DATA/src/llama.cpp-atomic/build-shared-cache/bin` on the binary + each `.dylib` — that's a mac-mini-side fix, not in repo.
+The atomic-fork binary on mac-mini had its rpath baked to the M4 Pro's `$DEV_STORAGE/...` (because I rsync'd from M4 Pro). Fixed live with `install_name_tool -delete_rpath ... -add_rpath $DEV_STORAGE/src/llama.cpp-atomic/build-shared-cache/bin` on the binary + each `.dylib` — that's a mac-mini-side fix, not in repo.
 
 ### penumbra repo (1 commit)
 
@@ -60,15 +60,15 @@ Verified live: home-mgmt prefill **30,581 → 13,765 tokens** (-55%, recovering 
 - Workloads running: `gemma4-26b-a4b-mtp-warmup-on-local` (:8181, PID was 21567 at start), no other long-lived servers.
 
 **mac-mini:**
-- node-agent at PID **13199** running source-via-bun (`launchctl kickstart -k gui/$(id -u)/com.llamactl.agent` brought it up after a plist switch from compiled binary). Plist still has `--dir=/Users/aimastermind/.llamactl-agent`.
-- Plist now sets `USER=aimastermind`, `TMPDIR=/var/folders/m3/.../T/`, `LANG=en_US.UTF-8`, `LLAMACTL_DISABLE_MDNS=1`, plus prepends `/Users/aimastermind/.bun/bin` to PATH.
+- node-agent at PID **13199** running source-via-bun (`launchctl kickstart -k gui/$(id -u)/com.llamactl.agent` brought it up after a plist switch from compiled binary). Plist still has `--dir=~/.llamactl-agent`.
+- Plist now sets `USER=<user>`, `TMPDIR=<per-user temp dir>`, `LANG=en_US.UTF-8`, `LLAMACTL_DISABLE_MDNS=1`, plus prepends `~/.bun/bin` to PATH.
 - :8090 served by **daemon-managed `qwen3-8b-mac-mini`** (PID 3455 last I checked) — Qwen3-8B Q4_K_M, ctx 65536 -np 2, atomic-fork May-13 binary. Disabled twin `qwen35-4b-mac-mini` ready for future swap via `llamactl enable/disable`.
 - penumbra agentchat-worker at PID **13199** (kickstarted after the stdio-acp.ts edit).
 
 **Live edits not in any git repo:**
 - `~/.config/agentchat/agentchat.yaml` — added `PENUMBRA_MCP_TOOL_ALLOWLIST` to home-mgmt's mcpServers env. Used canonical names (`memory.search`, not `memory_search`) to match penumbra-mcp's registry.
 - `~/Library/LaunchAgents/com.llamactl.agent.plist` on mac-mini — env vars + program-args swap (bun source-run).
-- `/Volumes/AI-DATA/src/llama.cpp-atomic/build-shared-cache/bin/{llama-server,*.dylib}` on mac-mini — `install_name_tool` rpath fix.
+- `$DEV_STORAGE/src/llama.cpp-atomic/build-shared-cache/bin/{llama-server,*.dylib}` on mac-mini — `install_name_tool` rpath fix.
 
 ## Open follow-ups
 
@@ -95,5 +95,5 @@ Verified live: home-mgmt prefill **30,581 → 13,765 tokens** (-55%, recovering 
 1. `git status --short && launchctl list | grep llamactl && git log --oneline origin/main -10`
 2. `mcp__penumbra__handoff_list_pending` → confirm clean
 3. `curl -sf http://192.168.68.76:8090/v1/models | jq '.models[0]'` → confirm mac-mini :8090 daemon-managed Qwen3-8B is still serving
-4. `llamactl get workloads` → cross-check declared vs running (note: this currently shows only `local` node entries; mac-mini state must be checked via `ssh macmini.ai ps aux | grep llama-server` or the daemon's per-workload runtime dir at `/Volumes/AI-DATA/ai-models/local-ai/workloads/`).
-5. If picking up follow-up #1 (Anthropic-compat tool-call failures): `mcp__penumbra__chain_start initial_agent=home-mgmt message="ha_pulse and report briefly"` then immediately `ssh macmini.ai "tail -200 /Volumes/AI-DATA/ai-models/local-ai/workloads/qwen3-8b-mac-mini/llama-server.log | grep -E 'tool|generated'"` to capture the raw output of a failed call.
+4. `llamactl get workloads` → cross-check declared vs running (note: this currently shows only `local` node entries; mac-mini state must be checked via `ssh macmini.ai ps aux | grep llama-server` or the daemon's per-workload runtime dir at `$DEV_STORAGE/ai-models/local-ai/workloads/`).
+5. If picking up follow-up #1 (Anthropic-compat tool-call failures): `mcp__penumbra__chain_start initial_agent=home-mgmt message="ha_pulse and report briefly"` then immediately `ssh macmini.ai "tail -200 ~/DevStorage/ai-models/local-ai/workloads/qwen3-8b-mac-mini/llama-server.log | grep -E 'tool|generated'"` to capture the raw output of a failed call.

@@ -4,7 +4,7 @@
 
 ---
 
-You are taking over as maestro in `/Volumes/WorkSSD/repos/personal/llamactl`.
+You are taking over as maestro in `$DEV_STORAGE/repos/personal/llamactl`.
 
 If `AGENTS.md` is present, follow it. Use Penumbra MCP for chain state; do not query sqlite directly except for forensics. Keep commits and repo-facing text neutral, no AI/tool attribution. Delegate coding via `chain_start`; hand-code only when the worker/daemon won't boot.
 
@@ -42,7 +42,7 @@ The session arc:
 | gains-host-35b-local | local 127.0.0.1:8096 | 3852 | v2.6b | NOT enabled (no --slot-save-path) |
 | mac-mini canary | macmini.ai 192.168.68.76:8197 | 93970 | v2.6b | enabled, mcr=1 |
 
-All three respond to `/v1/tokenize` and `/v1/slots/capabilities` correctly. M4 canary's slot artifact at `/Volumes/WorkSSD/cache/omlx-slot-canary-m4-slots/v26b_canary.kvslot`; mac-mini's at `/Volumes/AI-DATA/cache/omlx-slot-canary-slots/longprompt1.kvslot` (preserved from v2.5b round-trip).
+All three respond to `/v1/tokenize` and `/v1/slots/capabilities` correctly. M4 canary's slot artifact at `$DEV_STORAGE/cache/omlx-slot-canary-m4-slots/v26b_canary.kvslot`; mac-mini's at `$DEV_STORAGE/cache/omlx-slot-canary-slots/longprompt1.kvslot` (preserved from v2.5b round-trip).
 
 Penumbra daemon + worker restarted post-`f96d435d` land — fresh PIDs 17150 + 17157. UX hygiene improvements now active (next session will see real landed-tip shas, no `force:true` for clean dispatch_land, fuzzy-matched persona names, memory titles in chain_start, PYTHONPATH guidance in codex-acp-deep prompts).
 
@@ -68,7 +68,7 @@ Penumbra `f96d435d` added a contract test that locks the correct behavior for `m
 
 ### B) `chain_start project_id: "penumbra"` rejected with HTTP 400 from llamactl session
 
-Workaround in this session: use `caller_cwd: "/Volumes/WorkSSD/repos/personal/penumbra"` + `task_type: implement_small` (not `implement_substantial`). Could be cost-gate composite (anthropic still happy though), routing-guard mismatch (the project_id name doesn't match what the daemon expects), or both. Worth investigating because cross-repo dispatches are common.
+Workaround in this session: use `caller_cwd: "$DEV_STORAGE/repos/personal/penumbra"` + `task_type: implement_small` (not `implement_substantial`). Could be cost-gate composite (anthropic still happy though), routing-guard mismatch (the project_id name doesn't match what the daemon expects), or both. Worth investigating because cross-repo dispatches are common.
 
 ### C) mcr (`max_concurrent_requests`) still persisted in `~/.omlx/settings.json`
 
@@ -97,7 +97,7 @@ All pushed today:
 
 ## 7 — First moves
 
-1. Parallel: `git status --short && git log --oneline origin/main -5` (llamactl) + `cd /Volumes/WorkSSD/src/omlx && git log --oneline -2 && git branch --show-current` (oMLX) + `cd /Volumes/WorkSSD/repos/personal/penumbra && git log --oneline -2` (penumbra) + `launchctl list | grep penumbra` + `mcp__penumbra__handoff_list_pending` + `mcp__penumbra__cost_quota_status`.
+1. Parallel: `git status --short && git log --oneline origin/main -5` (llamactl) + `cd $DEV_STORAGE/src/omlx && git log --oneline -2 && git branch --show-current` (oMLX) + `cd $DEV_STORAGE/repos/personal/penumbra && git log --oneline -2` (penumbra) + `launchctl list | grep penumbra` + `mcp__penumbra__handoff_list_pending` + `mcp__penumbra__cost_quota_status`.
 2. Live state probes in parallel: `curl -s http://127.0.0.1:8198/v1/slots/capabilities` (M4 canary), `curl -s http://127.0.0.1:8096/v1/models` (gains-host), `ssh macmini.ai 'curl -s http://127.0.0.1:8197/v1/slots/capabilities'` (mac-mini canary).
 3. Decide direction with the user. Most natural pick-up:
    - **(A1)** Smoke-test the penumbra UX hygiene improvements end-to-end: run a tiny `chain_start` + observe `recalled_memories[]` populated; run a `dispatch_land` against `feat/slot-api-phase-a` and check if the placeholder sha returns (open #5A); attempt persona name `"simplifier"` in adversarial-review and confirm fuzzy-match warning surfaces.
@@ -111,5 +111,5 @@ All pushed today:
 - Use Penumbra MCP for state (`handoff_get`, `chain_wait`, `chain_get_response`); never query the live sqlite DB directly except for forensics.
 - Search memory before non-trivial work — `mcp__penumbra__memory_search`.
 - Repo text (commits, PR descriptions) is neutral; no AI-tool authorship attribution.
-- For cross-node oMLX work, use `mcp__llamactl_*` via the daemon; do not ssh into mac-mini and run `llamactl` from there (the source tree there is often stale relative to `/Volumes/WorkSSD/src/omlx`).
+- For cross-node oMLX work, use `mcp__llamactl_*` via the daemon; do not ssh into mac-mini and run `llamactl` from there (the source tree there is often stale relative to `$DEV_STORAGE/src/omlx`).
 - The new `/v1/tokenize` endpoint on oMLX gives `{token_ids, n_tokens, applied_chat_template}` for `{model, messages}` or `{model, prompt}` — use this when crafting slot-save payloads, never load mlx_lm locally just for tokenization.

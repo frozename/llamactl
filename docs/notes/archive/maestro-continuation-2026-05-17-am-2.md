@@ -4,7 +4,7 @@
 
 ---
 
-You are taking over as maestro in `/Volumes/WorkSSD/repos/personal/llamactl`.
+You are taking over as maestro in `$DEV_STORAGE/repos/personal/llamactl`.
 
 If `AGENTS.md` is present in this repo, follow it. Use Penumbra MCP for chain state; do not query sqlite directly except for forensics. Keep commits and repo-facing text neutral, with no AI/tool attribution. Delegate coding work via `chain_start` with `trust_mode: "all"`; hand-code only when the worker/daemon won't boot.
 
@@ -33,11 +33,11 @@ Five commits across two repos, plus live config and one workload swap.
 
 - `~/.config/agentchat/agentchat.yaml` — two stanza edits:
   - `local-granite-8b`: baseUrl `http://127.0.0.1:8080/v1` → `http://127.0.0.1:8083/v1` (Q4 granite-8b moved port long ago; agent was pointing at a dead port).
-  - `granite-mini-8b` → renamed to `granite-mini-3b`; model id `granite41-8b-q4` → `granite-4.1-3b-GGUF/granite-4.1-3b-Q8_0.gguf`; caPath `/tmp/llamactl-mac-mini-ca.pem` → `/Users/acordeiro/.llamactl/certs/mac-mini.pem`; `roles:` cycled through `[memory-refiner]` → `[]` (dormant) → `[memory-refiner]` again.
+  - `granite-mini-8b` → renamed to `granite-mini-3b`; model id `granite41-8b-q4` → `granite-4.1-3b-GGUF/granite-4.1-3b-Q8_0.gguf`; caPath `/tmp/llamactl-mac-mini-ca.pem` → `~/.llamactl/certs/mac-mini.pem`; `roles:` cycled through `[memory-refiner]` → `[]` (dormant) → `[memory-refiner]` again.
 - `~/DevStorage/workloads/granite41-3b-judge-mac-mini.yaml` — new workload manifest (also committed at `templates/workloads/`). Granite-4.1-3B Q8_0 on mac-mini :8086 with `--alias granite-mini-3b --host 0.0.0.0`.
 - `llamactl disable qwen3-8b-mac-mini` — mac-mini was RAM-bound (Qwen3-8B holding 10 GB of 16 GB → granite mid-load OOM'd silently). User approved the swap on the grounds the Qwen3-8B slot is up for benchmark-driven replacement anyway. **Home-mgmt's chat-completions wire (model=`Qwen3-8B-…`) is currently rerouted via the new multi-workload proxy to granite-3b** on model omission. Untested behavior — may want re-eval.
-- `rsync` `/Volumes/WorkSSD/ai-models/llama.cpp/models/granite-4.1-3b-GGUF/granite-4.1-3b-Q8_0.gguf` (3.6 GB) → `macmini.ai:/Volumes/AI-MODELS/llama.cpp/models/granite-4.1-3b-GGUF/` (34 s @ 100 MB/s).
-- `rsync` `packages/core/` + `packages/remote/` from local repo → `macmini.ai:/Volumes/AI-DATA/repos/personal/llamactl/` so the mac-mini agent picks up `c2ee627`. Mac-mini's git is otherwise stale (still at `e87202e` from 2026-05-14).
+- `rsync` `$DEV_STORAGE/ai-models/llama.cpp/models/granite-4.1-3b-GGUF/granite-4.1-3b-Q8_0.gguf` (3.6 GB) → `macmini.ai:$LLAMA_CPP_MODELS/granite-4.1-3b-GGUF/` (34 s @ 100 MB/s).
+- `rsync` `packages/core/` + `packages/remote/` from local repo → `macmini.ai:$DEV_STORAGE/repos/personal/llamactl/` so the mac-mini agent picks up `c2ee627`. Mac-mini's git is otherwise stale (still at `e87202e` from 2026-05-14).
 - `~/Library/LaunchAgents/com.llamactl.agent.plist` on mac-mini — `LLAMA_CPP_PORT` flipped 8090 → 8086 (was the single-workload fallback target; now the back-compat fallback for model-omitted requests).
 
 ## 2. Live state
@@ -52,17 +52,17 @@ Five commits across two repos, plus live config and one workload swap.
 
 ## 3. Open follow-ups
 
-1. **Confirm two-judge pool round-trip with a real rollup.** Once a non-duplicate session lands, log should show `t2 promotion: promoted session count=N` with both judges quiet. If granite-mini-3b fails with a *new* error class (not 502, not "self signed", not "socket closed"), inspect at `~/.penumbra/launchd.daemon.out.log` and `/Volumes/AI-DATA/ai-models/local-ai/workloads/granite41-3b-judge-mac-mini/llama-server.log` on macmini.ai.
+1. **Confirm two-judge pool round-trip with a real rollup.** Once a non-duplicate session lands, log should show `t2 promotion: promoted session count=N` with both judges quiet. If granite-mini-3b fails with a *new* error class (not 502, not "self signed", not "socket closed"), inspect at `~/.penumbra/launchd.daemon.out.log` and `$DEV_STORAGE/ai-models/local-ai/workloads/granite41-3b-judge-mac-mini/llama-server.log` on macmini.ai.
 2. **home-mgmt re-evaluation.** Qwen3-8B mac-mini is disabled. Home-mgmt's POSTs to mac-mini gateway now fall through to granite-3b on model omission, OR route to granite-3b if model matches its rel. Behavior under granite-3b-as-default has not been tested. Likely needs either: (a) re-enable Qwen3-8B mac-mini after a benchmark sweep selects a final model, or (b) update home-mgmt's agentchat entry to target granite-3b explicitly. Defer until benchmarks land.
 3. **B-instr (Task #5) — tick-event writer spec.** Multi-session arc per `docs/notes/fleet-eval-scoping-2026-05-16-night.md` lines 32-38. Pattern: mirror `penumbra@eca9e319 memory_verify` auto-fire. ~1 h to spec, ~2 h to implement. Suggest dispatching the spec write first (claude-acp-sonnet or codex-acp-fast on plan_refine), user-review, then implementation dispatch.
 4. **t2-promotion staleness.** Granite emits `@@metadata` tags before JSON (project memory entry); the t2-judge-pool's `parseJudgeResponse` may misbehave when granite-mini-3b becomes the active judge. Worth probing the first successful two-judge tick's output payload — if parse fails appear, add a strip-step like `eval-classifier.sh` did.
 5. **Verdict gate force-lands.** Four dispatches this session used `force: true` on `dispatch_land` because `reconciler_verdicts` was empty. Probably worth running an adversarial-review pass against the 4 landed diffs (`c97e99b`, `87b039d`, `2823c11`, `02fbeca`, `c2ee627`) once you have a quiet moment.
-6. **Mac-mini repo drift.** `/Volumes/AI-DATA/repos/personal/llamactl` is at `e87202e` (90+ commits behind). Only `packages/core` + `packages/remote` were rsync'd. Full `git pull` would be safer; check whether `aimastermind@macmini.ai` has push/pull credentials configured.
+6. **Mac-mini repo drift.** `$DEV_STORAGE/repos/personal/llamactl` is at `e87202e` (90+ commits behind). Only `packages/core` + `packages/remote` were rsync'd. Full `git pull` would be safer; check whether `<user>@macmini.ai` has push/pull credentials configured.
 
 ## 4. Memories worth reading first
 
-- `reference_penumbra_dispatch_routing.md` — daemon defaults to penumbra repo; for llamactl dispatches use `caller_cwd:/Volumes/WorkSSD/repos/personal/llamactl` (confirmed working this session — `c2ee627` landed on llamactl main).
-- `reference_llamacpp_mtp_binaries.md` — mac-mini's atomic llama.cpp binary lives at `/Volumes/AI-DATA/src/llama.cpp-atomic/build-shared-cache/bin/llama-server`; this is what `LLAMA_SERVER_BIN` must point to at apply time.
+- `reference_penumbra_dispatch_routing.md` — daemon defaults to penumbra repo; for llamactl dispatches use `caller_cwd:$DEV_STORAGE/repos/personal/llamactl` (confirmed working this session — `c2ee627` landed on llamactl main).
+- `reference_llamacpp_mtp_binaries.md` — mac-mini's atomic llama.cpp binary lives at `$DEV_STORAGE/src/llama.cpp-atomic/build-shared-cache/bin/llama-server`; this is what `LLAMA_SERVER_BIN` must point to at apply time.
 - `project_multi_workload_shipped_2026-05-13.md` — soft RAM admission docs. Mac-mini's `expectedMemoryGiB: 4` for granite-3b did NOT actually prevent OOM when Qwen3-8B's 10 GB resident left only 116 MB free. The soft-admit threshold may need tightening.
 - `feedback_decision_contract_pattern.md` — informs the M-track / B-instr direction.
 - `project_attention_thesis_eval_2026-05-16.md` — production-swap candidate ranking; informs the home-mgmt re-eval thread.

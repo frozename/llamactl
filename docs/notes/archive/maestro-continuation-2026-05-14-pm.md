@@ -4,7 +4,7 @@
 
 ---
 
-You are taking over as maestro in `/Volumes/WorkSSD/repos/personal/llamactl`.
+You are taking over as maestro in `$DEV_STORAGE/repos/personal/llamactl`.
 
 `AGENTS.md` is the source of truth. Use Penumbra MCP for chain state (`handoff_list_pending`, `chain_status`, `chain_wait`); never query sqlite directly except for forensics. Keep commits and repo-facing text neutral — no AI/tool authorship attribution. Delegate substantive code via `chain_start`; hand-code only when the worker/daemon won't boot **or** when the task is small enough that scheduling overhead exceeds the work (this session was almost entirely the latter: yaml edits, server-restart sequences, RAM diagnostics on mac-mini over ssh).
 
@@ -20,14 +20,14 @@ Started the day with `--lookup-cache-dynamic` (`-lcd`) showing +15% on M4 Pro `-
 
 - `codex-acp-spark` → `docs/notes/llamacpp-investigation-lcd-scheduler-2026-05-14.md`. Confirmed per-slot ngram cache + `TAG_SERVER_SPEC_REWORK` upstream TODO; proposed shared-per-context dynamic cache fix.
 - `codex-acp-deep` → `docs/notes/llamacpp-grammar-classifier-2026-05-14.md` + drafted `tools/memory-efficacy-bench/grammars/classifier.gbnf`. Original GBNF used multi-line rules that llama.cpp's parser silently truncates; I hand-fixed the grammar to wrap multi-line bodies in `(...)` per the canonical `chess.gbnf` pattern.
-- `gemini-acp-pro` (initial dispatch failed on sandbox restriction reading `/Volumes/WorkSSD/src/llama.cpp`) → re-dispatched to `codex-acp-spark` with narrower scope → `docs/notes/llamacpp-granite-paths-audit-2026-05-14.md`. Negative findings (hybrid state is per-seq-isolated; no Granite-specific EOS quirk) — that was useful in itself: ruled out two hypotheses.
+- `gemini-acp-pro` (initial dispatch failed on sandbox restriction reading `$DEV_STORAGE/src/llama.cpp`) → re-dispatched to `codex-acp-spark` with narrower scope → `docs/notes/llamacpp-granite-paths-audit-2026-05-14.md`. Negative findings (hybrid state is per-seq-isolated; no Granite-specific EOS quirk) — that was useful in itself: ruled out two hypotheses.
 
 Commit `7aa8df4` landed all three reports as a single docs commit.
 
 Then **implementation**, parallel two-prong dispatch:
 
 - **Grammar wire-up** (`codex-acp-deep` STANDARD): added `--grammar-file` to `tools/memory-efficacy-bench/run-bench.ts` + 4 tests. Agent's smoke run returned `[]` from the server; I diagnosed (server silently fell back to unconstrained because of the multi-line-rule GBNF bug above) + fixed the grammar + re-ran smoke (10/10, 100% valid). Commit `8d653c2`.
-- **Shared ngram cache patch** (`codex-acp-spark` BOUNDARY): patched 9 files on `/Volumes/WorkSSD/src/llama.cpp-atomic` (new branch `fix/shared-ngram-cache-dynamic` off `frozename/master`). Agent stalled mid-task on context-window exhaustion (multiple apply_patch retries → ContextWindowExceeded); I reviewed the on-disk diff, finished by hand. Built the binary, ran smoke — counters were always 0 because `reset()` cleared lifetime stats. Fixed by separating per-request vs lifetime counters with a `reset()` body comment. Commits `84ae116a2` + `6424d29ef` (round-trip script stabilization the agent added) + `6d29d4540` (round-1 adversarial-review fix: dropped shared `update_tail` to fix cross-slot mixing + memory leak — both HIGH-severity findings from `adversarial-review` workflow).
+- **Shared ngram cache patch** (`codex-acp-spark` BOUNDARY): patched 9 files on `$DEV_STORAGE/src/llama.cpp-atomic` (new branch `fix/shared-ngram-cache-dynamic` off `frozename/master`). Agent stalled mid-task on context-window exhaustion (multiple apply_patch retries → ContextWindowExceeded); I reviewed the on-disk diff, finished by hand. Built the binary, ran smoke — counters were always 0 because `reset()` cleared lifetime stats. Fixed by separating per-request vs lifetime counters with a `reset()` body comment. Commits `84ae116a2` + `6424d29ef` (round-trip script stabilization the agent added) + `6d29d4540` (round-1 adversarial-review fix: dropped shared `update_tail` to fix cross-slot mixing + memory leak — both HIGH-severity findings from `adversarial-review` workflow).
 
 Then a 470-finding A/B sweep against the production memory-efficacy classifier on mac-mini `:8090` — **bench commits ranked by win/loss:**
 
@@ -68,7 +68,7 @@ Also live-edited (not in git, backups under `~/.config/agentchat/`):
   - M4 Pro `:8181` — Gemma 4 26B-A4B + MTP (atomic fork build), maestro role + Gemma-based long-lived agents.
   - **mac-mini `:8090`** — unified Qwen 3-8B Q4_K_M, `-np 2 --ctx-size 65536`, `--jinja --reasoning off --cache-reuse 256 -ctk q8_0 -ctv q8_0`. ~9.8 GB RSS / 16 GB total. Swap stable at 370 MB. Live PID stored at `/tmp/unified-server.pid` on mac-mini.
 - **SSH tunnels alive on M4 Pro**: `:18090 → mac-mini :8090` (PID 19736 from prior session), `:18091 → mac-mini :8091` (created this session, kept around — mac-mini `:8091` is no longer listening so the tunnel is functionally dead but harmless).
-- **Atomic-fork branch** `fix/shared-ngram-cache-dynamic` pushed to `frozename/atomic-llama-cpp-turboquant`. Patched binary lives on M4 Pro at `/Volumes/WorkSSD/src/llama.cpp-atomic/build-shared-cache/bin/llama-server` AND on mac-mini at `/Volumes/AI-DATA/src/llama.cpp-atomic/build-shared-cache/bin/llama-server` (mac-mini uses this binary for the unified `:8090` server — it behaves identically to vanilla when `-lcd` is unset, so it's a safe production replacement; verified across multiple smoke runs).
+- **Atomic-fork branch** `fix/shared-ngram-cache-dynamic` pushed to `frozename/atomic-llama-cpp-turboquant`. Patched binary lives on M4 Pro at `$DEV_STORAGE/src/llama.cpp-atomic/build-shared-cache/bin/llama-server` AND on mac-mini at `$DEV_STORAGE/src/llama.cpp-atomic/build-shared-cache/bin/llama-server` (mac-mini uses this binary for the unified `:8090` server — it behaves identically to vanilla when `-lcd` is unset, so it's a safe production replacement; verified across multiple smoke runs).
 - **Git**: 18 commits on llamactl `main`, all pushed to `frozename/llamactl`. Working tree clean except for `.penumbra/` (review artifact dirs, gitignored or untracked depending).
 - **Disabled workload templates** (kept on disk for revert + forensic): `granite41-8b-mac-mini.yaml`, `granite41-3b-home-mgmt-mac-mini.yaml`, `qwen3-8b-home-mgmt-mac-mini.yaml`. Each has a comment block explaining the disable + the re-enable conditions.
 
@@ -95,11 +95,11 @@ Ordered by value × actionability.
 
 5. **Run home-mgmt's grammar fix for verbose families.** Per commit `68bbff1` analysis, the current GBNF (200-char reason cap × 10 entries × ~150 token overhead) overflows `max_tokens=2048` on Gemma 4 26B-A4B. If we ever want grammar-constrained classification on Gemma (not just Granite/Qwen), we need a reason cap of ~40 chars or a per-batch-size grammar generator.
 
-6. **`/Volumes/WorkSSD/repos/personal/llamactl/.penumbra/`** is full of adversarial-review artifacts from this session (synthesis.md per review run). Either commit them under a `reviews/` rooted index or .gitignore them. They aren't currently tracked and aren't currently in `.gitignore`.
+6. **`$DEV_STORAGE/repos/personal/llamactl/.penumbra/`** is full of adversarial-review artifacts from this session (synthesis.md per review run). Either commit them under a `reviews/` rooted index or .gitignore them. They aren't currently tracked and aren't currently in `.gitignore`.
 
 ## Memories worth reading
 
-These are in `~/.claude/projects/-Volumes-WorkSSD-repos-personal-llamactl/memory/` (already loaded as t2 context at session start, but flagged for emphasis):
+These are in `~/.claude/projects/<llamactl project dir>/memory/` (already loaded as t2 context at session start, but flagged for emphasis):
 
 - `project_home_mgmt_long_lived_flow_2026-05-14.md` — the model-selection A/B (Granite 3B/8B/UD/Qwen3.5-4B/Qwen3-8B/Gemma 26B) with handoff IDs for forensic replay. Includes the unified-architecture decision rationale + RAM math.
 - `project_spec_draft_granite_no_win_2026-05-14.md` — three-arch spec-draft fleet-wide negative (Granite -15%, Gemma MoE -64%, Qwen dense -50%). Drop speculative decoding from the local optimization list until different hardware is in scope.

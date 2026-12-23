@@ -16,7 +16,7 @@ Today llamactl runs as a federation of independent nodes:
 Two user-named gaps drive this plan:
 
 1. **Distribution + observability** (2026-05-25): "we should distribute workloads to all nodes" + "manage / observe nodes easily". The cluster is half-distributed by manifest but not at the routing or telemetry layer.
-2. **Infra-push channel** (2026-05-25): "we need a way to easily push infra updates to nodes (llamactl, oMLX, llama.cpp, etc)". Today this is hand-rsync — mac-mini's `llamactl source at /Volumes/AI-DATA/repos/personal/llamactl (often stale)` per project memory.
+2. **Infra-push channel** (2026-05-25): "we need a way to easily push infra updates to nodes (llamactl, oMLX, llama.cpp, etc)". Today this is hand-rsync — mac-mini's `llamactl source at $DEV_STORAGE/repos/personal/llamactl (often stale)` per project memory.
 
 These are connected: a placement layer needs accurate node telemetry; pushing infra updates needs a way to address all nodes and orchestrate rollouts.
 

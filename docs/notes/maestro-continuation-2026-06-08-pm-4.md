@@ -38,14 +38,14 @@
 
 ### Mac-mini rebuild (user: "use it as free LLM node; rebuild; behind our proxy")
 - **Hardware**: Apple M4 (base), 16 GB. Engines present: unified
-  `llama.cpp` @ `/Volumes/AI-DATA/src/llama.cpp/build/bin/llama-server`
+  `llama.cpp` @ `$DEV_STORAGE/src/llama.cpp/build/bin/llama-server`
   (embedding-capable) + omlx (from-source venv).
 - **Cleaned**: tore down 13–17-day ORPHAN omlx servers (ppid=1, on 8194/95/96/97)
   + the `iso` stress-supervisor (`launchctl bootout`+`disable com.llamactl.fleet-supervisor`;
   it auto-restarted omlx). Disabled all `*-mac-mini` ModelHost specs in DevStorage.
   RAM **39% → 90%**.
 - **Serving now** (hand-started nohup via unified llama.cpp; GGUFs rsync'd M4→mini
-  to `/Volumes/AI-MODELS/llama.cpp/models/`):
+  to `$LLAMA_CPP_MODELS/`):
   - `:8086` **granite-3b Q8** alias `granite-mini-3b` (the model penumbra's
     memory-efficacy judge + its agentchat `granite-mini-3b` agent use).
   - `:8098` **bge-m3** embed (1024d).
@@ -61,7 +61,7 @@ penumbra's `agentchat.yaml` already has a `granite-mini-3b` agent
   (no proc/log/RAM); and a hand-started server isn't adopted —
   `core/src/server.ts:386 detectPortConflict` refuses (`"port … already bound
   (HTTP 200) — stop the foreign process"`) instead of adopting. Result: no
-  `llama-server.pid`/state in `/Volumes/AI-DATA/ai-models/local-ai/workloads/
+  `llama-server.pid`/state in `$DEV_STORAGE/ai-models/local-ai/workloads/
   granite41-3b-judge-mac-mini/` → absent from node-agent `/v1/models`.
   ModelHost ALREADY has adoption (`remote/src/server/modelhost.ts:146,211,364`);
   **ModelRun does not** — mirror it.
@@ -80,7 +80,7 @@ penumbra's `agentchat.yaml` already has a `granite-mini-3b` agent
    (rel/alias match via `/v1/models` or `/props`), ADOPT — write `llama-server.pid`
    + server state (host/port/rel/aliases) so `listLocalRoutes` surfaces it,
    instead of erroring. Mirror `modelhost.ts` adoption. Add unit test.
-2. **Verify M4→mac-mini peer path**: kubeconfig is at `/Users/acordeiro/DevStorage/config`
+2. **Verify M4→mac-mini peer path**: kubeconfig is at `~/DevStorage/config`
    (NON-standard shape; my probes hit `UNAUTHORIZED — invalid bearer token`).
    Confirm `listPeers()` returns mac-mini + the M4 Pro fetches its peer snapshot
    (TLS CA + token). CA `/tmp/llamactl-mac-mini-ca.pem` is MISSING (ephemeral) —
@@ -106,7 +106,7 @@ penumbra's `agentchat.yaml` already has a `granite-mini-3b` agent
 ## RESOLUTION (pm-4 final) — mac-mini is a productive node; penumbra path works
 
 The chain was fixed end-to-end. **The node-agent's native llama-server spawn is
-TCC-blocked** (launchd-reparented; can't read /Volumes/AI-MODELS), so the fix was
+TCC-blocked** (launchd-reparented; can't read the models volume), so the fix was
 **server adoption**: hand-start the servers (interactive TCC) and the node-agent
 adopts them.
 
@@ -185,7 +185,7 @@ Implemented + landed the keystone, then found the chain is longer than "adoption
 
 - **BROKEN LINK 1 — controller mis-targets remote ModelRun start.** The granite
   start hits **M4 Pro's :8086**, which is occupied by a LOCAL omlx ModelHost
-  (`/Volumes/WorkSSD/src/omlx/.venv/bin/omlx serve`, pid varies) → persistent
+  (`$DEV_STORAGE/src/omlx/.venv/bin/omlx serve`, pid varies) → persistent
   `port 127.0.0.1:8086 already bound (HTTP 200)`. Port 8086 collides between an M4
   Pro omlx workload and the mac-mini granite spec, and the conflict check fires on
   the wrong node. `applyOne` (apply.ts:656) uses `getClient(spec.node)` + a
@@ -221,12 +221,12 @@ Implemented + landed the keystone, then found the chain is longer than "adoption
   intact; iso-supervisor + fleet-supervisor booted out.
 - M4 Pro controller (pid churns) loops a benign `port already bound` on granite every
   ~15s (link 1) — left enabled so the spec stays registered for the eventual fix.
-- M4→mac-mini auth WORKS: kubeconfig `/Users/acordeiro/DevStorage/config` has the
+- M4→mac-mini auth WORKS: kubeconfig `~/DevStorage/config` has the
   mac-mini cert + token `ll_agt_…RRy5P`; `curl -sk https://192.168.68.76:7843/v1/models
   -H "Authorization: Bearer <tok>"` → 200 `{"data":[]}` (empty = nothing registered).
 
 ## First moves (next session)
-1. `git -C /Volumes/WorkSSD/repos/personal/llamactl log --oneline -1` (cef3bb4 == origin);
+1. `git -C $DEV_STORAGE/repos/personal/llamactl log --oneline -1` (cef3bb4 == origin);
    `launchctl list | grep -E 'llamactl|penumbra'`; `mcp__penumbra__handoff_list_pending`.
 2. mac-mini health: `ssh macmini.ai 'for p in 8086 8098; do curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:$p/health; done'`
    (granite-3b + bge-m3 — may be down if mac-mini rebooted; re-launch via the

@@ -4,7 +4,7 @@
 
 ---
 
-You are taking over as maestro in `/Volumes/WorkSSD/repos/personal/llamactl`.
+You are taking over as maestro in `$DEV_STORAGE/repos/personal/llamactl`.
 
 If `AGENTS.md` is present in this repo, follow it. Use Penumbra MCP for chain state; do not query sqlite directly except for forensics. Keep commits and repo-facing text neutral, with no AI/tool attribution. Delegate coding work via `chain_start`; hand-code only when the worker/daemon won't boot.
 
@@ -91,7 +91,7 @@ Two full **8-persona adversarial reviews** ran this session (artifacts under `.p
 
 - **Worker re-registration after daemon restart**: `launchctl kickstart -k gui/$(id -u)/dev.penumbra.daemon` does NOT auto-rebind the worker. If the next `workflow_run` returns `no_worker_registered`, kickstart the worker: `launchctl kickstart -k gui/$(id -u)/dev.penumbra.worker`.
 - **`launchctl kickstart -k` vs `bootout+bootstrap`**: kickstart restarts the process with the CURRENTLY-LOADED ProgramArguments — does NOT pick up plist edits. For new flags, you need `launchctl bootout gui/$(id -u)/<label>; sleep 3; launchctl bootstrap gui/$(id -u) <plist-path>`. Captured twice this session (mac-mini plist edit).
-- **Mac-mini binary rebuild flow**: `ssh macmini.ai 'cd /Volumes/AI-DATA/repos/personal/llamactl && git pull --ff-only origin main && PATH=$HOME/.bun/bin:$PATH bash tools/install-agent-macos.sh && launchctl kickstart -k gui/$(id -u)/com.llamactl.fleet-supervisor'`. The `PATH=...` prefix is required — mini's launchd-spawned shell doesn't have `bun` in PATH.
+- **Mac-mini binary rebuild flow**: `ssh macmini.ai 'cd ~/DevStorage/repos/personal/llamactl && git pull --ff-only origin main && PATH=$HOME/.bun/bin:$PATH bash tools/install-agent-macos.sh && launchctl kickstart -k gui/$(id -u)/com.llamactl.fleet-supervisor'`. The `PATH=...` prefix is required — mini's launchd-spawned shell doesn't have `bun` in PATH.
 - **bun test repo-root output capture quirk**: `bun test 2>&1 | grep "(fail)"` works on direct stdout but loses the `(fail)` markers when piped to `tee` or `>`. Use per-package runs (`bun run --cwd packages/<pkg> test`) for reliable per-test failure enumeration.
 
 ## Untracked-in-repo (intentional)
