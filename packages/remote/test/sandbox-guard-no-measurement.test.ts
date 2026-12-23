@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 
 import type { InferenceObservations } from "../src/workload/inference-observations.js";
 
@@ -382,4 +382,37 @@ test("a sample enters the reference only when every tick it spans held no lease"
   await h.advance(2);
   await leasedAt50();
   expect(h.guard.band()).toBe("closed");
+});
+
+test("an engine that refuses the guard's reads is reported in the offer, the history and a warning", async () => {
+  const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    let unauthorized = true;
+    const refused = (): InferenceObservations => {
+      const observation = modelRun(null, "unavailable");
+      return {
+        ...observation,
+        workloads: observation.workloads.map((w) => ({
+          ...w,
+          ...(unauthorized ? { unauthorized } : {}),
+        })),
+      };
+    };
+    const h = harness(createPassiveObserver(() => Promise.resolve(refused())));
+    h.setLeases([lease]);
+    await h.advance(2);
+    expect(entry(h.guard, "guard:engine-unauthorized")).toEqual({
+      workload: "guard:engine-unauthorized",
+      value: 1,
+      ok: false,
+    });
+    expect(h.history.at(-1)?.conditions).toContainEqual({ name: "engine-unauthorized", value: 1 });
+    const warnings = warn.mock.calls.map((call) => call.join(" "));
+    expect(warnings.filter((line) => line.includes("unauthorized"))).toHaveLength(1);
+    unauthorized = false;
+    await h.advance(1);
+    expect(entry(h.guard, "guard:engine-unauthorized")).toBeUndefined();
+  } finally {
+    warn.mockRestore();
+  }
 });

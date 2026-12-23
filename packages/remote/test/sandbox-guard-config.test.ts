@@ -1,6 +1,12 @@
 import { resolveSandboxBlock } from "@llamactl/core/config/agent-sandbox-config";
 import { expect, spyOn, test } from "bun:test";
 
+import type {
+  InferenceObservationOptions,
+  InferenceObservations,
+  LocalInferenceRoute,
+} from "../src/workload/inference-observations.js";
+
 import { createDecodeGuard, type GuardHistoryTick } from "../src/sandbox/decode-guard.js";
 import { createGuardSignals, guardThrottleState } from "../src/sandbox/guard-signals.js";
 
@@ -175,4 +181,41 @@ test("an unresolvable probe credential warns and the probe runs without it", () 
   expect(warnings).toHaveLength(1);
   expect(warnings[0]).toContain("probe credential could not be resolved");
   expect(warnings.join("\n")).not.toContain("MISSING");
+});
+
+test("the guard's engine reads send the resolved credential only to the probed route", async () => {
+  const requested: InferenceObservationOptions[] = [];
+  const io = {
+    routes: () => [{ host: "127.0.0.1", port: 8080, model: "chat" }],
+    observations: (options: InferenceObservationOptions): Promise<InferenceObservations> => {
+      requested.push(options);
+      return Promise.resolve({
+        sampledAt: "",
+        nodeMemory: {} as InferenceObservations["nodeMemory"],
+        workloads: [],
+      });
+    },
+  };
+  const keyed = quietly(() =>
+    createGuardSignals(
+      settingsWith({ cgroupParent: "llsbx.slice", guard: { probe: { apiKeyRef: "env:KEY" } } }),
+      { ...io, resolveCredential: () => "fixture-engine-key" },
+    ),
+  ).value;
+  const plain = quietly(() =>
+    createGuardSignals(settingsWith({ cgroupParent: "llsbx.slice" }), {
+      ...io,
+      resolveCredential: () => "unused",
+    }),
+  ).value;
+  await keyed.observe();
+  await plain.observe();
+  const [withKey, withoutKey] = requested;
+  const route = (host: string, port: number): LocalInferenceRoute => ({ host, port, model: "m" });
+  expect(withKey?.engineCounters).toBe(true);
+  expect(withKey?.credentialFor?.(route("127.0.0.1", 8080))).toBe("fixture-engine-key");
+  expect(withKey?.credentialFor?.(route("127.0.0.1", 8081))).toBeUndefined();
+  expect(withKey?.credentialFor?.(route("::1", 8080))).toBeUndefined();
+  expect(withoutKey?.engineCounters).toBe(true);
+  expect(withoutKey?.credentialFor?.(route("127.0.0.1", 8080))).toBeUndefined();
 });
