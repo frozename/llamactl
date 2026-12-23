@@ -6,7 +6,16 @@ import { parseToolJson } from "../types.js";
 
 // Mirrors MACHINE_PROFILES in packages/core/src/types.ts. Copied by hand
 // because packages/agents does not depend on @llamactl/core.
-const BUILTIN_PROFILES = ["mac-mini-16g", "balanced", "macbook-pro-48g", "large-128g"] as const;
+const BUILTIN_PROFILES = [
+  "mac-mini-16g",
+  "balanced",
+  "macbook-pro-48g",
+  "large-128g",
+  "small-16g",
+  "standard-48g",
+  "large-64g",
+  "large-96g",
+] as const;
 const ProfileSchema = z.enum(BUILTIN_PROFILES);
 const ParamsSchema = z.object({
   /** If set, only promote on this one profile. Otherwise fan out over

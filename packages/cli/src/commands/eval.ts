@@ -28,7 +28,7 @@ import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { getGlobals } from "../dispatcher.js";
 import { required } from "../required.js";
-import { existsSync, mkdirSync } from "../safe-fs.js";
+import { existsSync, mkdirSync, realpathSync } from "../safe-fs.js";
 import { runEvalPerf } from "./eval-perf.js";
 
 export { __resetEvalPerfTestSeams, __setEvalPerfTestSeams } from "./eval-perf.js";
@@ -180,7 +180,7 @@ async function runSingleUb(opts: {
     ? { proc: null, url: remoteUrl, logPath: "" }
     : spawnServer(
         binary,
-        { modelPath, port: 18181, ub: currentUb, ctxSize: 20480 },
+        { modelPath, catalogName: model, port: 18181, ub: currentUb, ctxSize: 20480 },
         join(runDir, `server-ub${String(currentUb)}.log`),
       );
   try {
@@ -286,20 +286,60 @@ function evalSandboxLaunchRel(model: string): string {
     : model;
 }
 
+// #517: the launch path with symlinks resolved on both sides, relative to the real
+// models root, or null when either side fails to resolve or the real path escapes the
+// root. Same rule as realRelUnder in packages/eval/src/matrix/launch-gate.ts (#1080).
+function evalSandboxLaunchRealRel(model: string): string | null {
+  const models = envValue("LLAMA_CPP_MODELS");
+  if (!models) return null;
+  try {
+    const realRoot = realpathSync(resolve(models));
+    // The same path modelPathForRel launches.
+    const real = realpathSync(resolve(join(models, model)));
+    const rel = relative(realRoot, real);
+    return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+      ? rel
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 // #517: the gate candidates, in the same order as router.ts
 // directStartGroupRels/benchLaunchRefusal (#1151, #1164), the CLI keepAliveGateRel
 // (#1125), benchLaunchGateRel (#1116) and admit measure (#1142): the canonical rel
 // first so the builtin row wins, the raw spelling second so a custom row keyed on it
 // still matches, and the first candidate that has a row decides even when its
-// residencyGroup is undefined. Lexical only, no realpath — a spelling that escapes
-// the root stays raw, which evalSandboxLaunchRel already guarantees.
+// residencyGroup is undefined. A spelling that misses under both lexical candidates is
+// looked up by its real path under the real models root, mirroring launchGateRefusal in
+// packages/eval/src/matrix/launch-gate.ts (#1080); a real path that escapes the root is
+// ignored, so a symlink that leaves the root keeps the pre-fix raw lookup.
 function evalSandboxLaunchCatalogRel(model: string): string {
   const canon = evalSandboxLaunchRel(model);
   const candidates = canon === model ? [model] : [canon, model];
   for (const candidate of candidates) {
     if (catalog.findByRel(candidate) !== null) return candidate;
   }
+  const real = evalSandboxLaunchRealRel(model);
+  if (real !== null && catalog.findByRel(real) !== null) return real;
   return canon;
+}
+
+// Part of #517: llama.cpp applies these variables when -mu/-hf/-dr are missing
+// from argv, and their values replace or redownload the --model path the
+// exclusive residency-group gate resolved. LLAMA_ARG_MODEL is overridden by
+// spawnServer's own --model, LLAMA_ARG_HF_FILE matters only with a repo, and
+// empty values are ignored. The check covers main-model source selectors only:
+// draft and mmproj selectors (e.g. LLAMA_ARG_HFD_REPO, LLAMA_ARG_MMPROJ_URL)
+// add extra artifacts rather than replacing the gated one, and are a follow-up.
+function evalRunModelSourceEnvRefusal(env: NodeJS.ProcessEnv): string | null {
+  for (const name of ["LLAMA_ARG_MODEL_URL", "LLAMA_ARG_HF_REPO", "LLAMA_ARG_DOCKER_REPO"]) {
+    const value = env[name];
+    if (typeof value === "string" && value !== "") {
+      return `${name} is set in the environment; the sandbox llama-server would take its model from it instead of the rel the #517 exclusive residency-group gate checks`;
+    }
+  }
+  return null;
 }
 
 // eslint-disable-next-line sonarjs/cognitive-complexity -- #517: the per-relaunch gate re-check belongs beside the spawn loop, not in a helper
@@ -335,6 +375,14 @@ async function runEvalRun(args: string[]): Promise<number> {
     return 1;
   }
 
+  // Part of #517: read the environment once; process.env does not change
+  // between ub passes, so one check ahead of the loop covers --all.
+  const envRefusal = parsed.remoteUrl ? null : evalRunModelSourceEnvRefusal(process.env);
+  if (envRefusal !== null) {
+    process.stderr.write(`eval run: ${envRefusal}\n`);
+    return 1;
+  }
+
   const evalRoot = ensureEvalRoot();
   const runTs = new Date().toISOString().replaceAll(/[:.]/g, "-");
   const runDir = join(evalRoot, runTs);
@@ -357,7 +405,7 @@ async function runEvalRun(args: string[]): Promise<number> {
   const ubs: (256 | 512)[] = parsed.all ? [256, 512] : [parsed.ub];
   try {
     for (const currentUb of ubs) {
-      // #517: a sandbox eval records no residency_states row, so a group peer
+      // #517: a sandbox releases the group after exit, so a group peer
       // admitted during the -ub 256 pass must be re-checked before the -ub 512 spawn.
       const ubRefusal = launchRefusal();
       if (ubRefusal !== null) {

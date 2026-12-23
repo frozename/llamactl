@@ -343,6 +343,42 @@ test("R6: capability refusal runs before the libosmos greedy rewrite", async () 
   }
 });
 
+test("R7: libosmos refuses Anthropic output_config.format structured output before forwarding", async () => {
+  const t = tempEnv();
+  const calls: ForwardedCall[] = [];
+  try {
+    seedLibosmosHost(t.dir);
+    installUpstreamStub(calls);
+
+    const res = await openaiProxy.proxyOpenAI(
+      requestFor(
+        "/v1/messages",
+        JSON.stringify({
+          model: LIBOSMOS_ALIAS,
+          max_tokens: 16,
+          messages: [{ role: "user", content: "hi" }],
+          output_config: {
+            format: { type: "json_schema", schema: { type: "object" } },
+          },
+        }),
+      ),
+      t.env,
+    );
+
+    expect(res.status).toBe(400);
+    const payload = (await res.json()) as {
+      type?: unknown;
+      error?: Record<string, unknown>;
+    } | null;
+    expect(payload?.type).toBe("error");
+    expect(payload?.error?.["type"]).toBe("invalid_request_error");
+    expect(String(payload?.error?.["message"])).toContain("unsupported-structured-output");
+    expect(libosmosCalls(calls)).toEqual([]);
+  } finally {
+    t.cleanup();
+  }
+});
+
 test("G1: a plain greedy chat to the libosmos alias is forwarded once byte-identical", async () => {
   const t = tempEnv();
   const calls: ForwardedCall[] = [];

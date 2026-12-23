@@ -327,3 +327,31 @@ test("generic readiness cannot publish a managed pre-dispatch intent", async () 
     cleanup();
   }
 });
+
+test("the durable profile reservation honors the current cutoff before moving the fence", () => {
+  const { path, cleanup } = temporaryStore();
+  const store = openResidencyOperationStore({ path });
+  try {
+    const current = commit(store, begin(store, "current", managedProfileTargetState("chat")));
+    finish(store, current, "succeeded");
+    const before = store.currentFence();
+    const cutoffMs = Date.now() - 5;
+    expect(
+      store.claimAndBeginOperation(identity, {
+        operationId: "late-cutoff",
+        model: key,
+        targetState: managedProfileTargetState("vision"),
+        desiredRevision: 0,
+        reservationGiB: 1,
+        nowMs: cutoffMs - 10,
+        claimBeforeMs: cutoffMs,
+        expectedManagedProfileOperationId: current.operationId,
+      }),
+    ).toEqual({ ok: false, reason: "reservation-deadline-exceeded" });
+    expect(store.getOperation("late-cutoff")).toBeNull();
+    expect(store.currentFence()).toEqual(before);
+  } finally {
+    store.close();
+    cleanup();
+  }
+});

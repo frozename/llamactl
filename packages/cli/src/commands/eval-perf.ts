@@ -39,6 +39,7 @@ import {
   defaultLaunchDeps,
   LAUNCH_IO_REASON,
   LAUNCH_SLOTS_REASON,
+  launchModelSourceEnvRefusal,
   launchRefusal,
   preflightLaunch,
   validateLaunch,
@@ -241,6 +242,25 @@ function resolveSuite(id: string): { preset: PerfSuitePreset } | { error: string
   }
 }
 
+/** #521: without --launch, a llamacpp or gufo --flags list declares the serving engine's context size the way matrix provenance reads ModelSpec flags (lastCtxSize). */
+function flagsCtx(
+  launch: boolean,
+  engine: string,
+  ctx: number | null,
+  flags: readonly string[] | null,
+): { ctx: number | null } | { error: string } {
+  if (launch || flags === null || (engine !== "llamacpp" && engine !== "gufo")) return { ctx };
+  const declared = lastCtxSize(flags);
+  if (declared === null) return { ctx };
+  if (ctx === null) return { ctx: declared };
+  if (ctx !== declared) {
+    return {
+      error: `--ctx ${String(ctx)} disagrees with the context size ${String(declared)} that --flags declares (--ctx-size/-c); pass one context size`,
+    };
+  }
+  return { ctx };
+}
+
 function resolveRunInput(values: Record<string, string>, launch = false): ResolveResult {
   const url = values["--url"];
   const model = values["--model"];
@@ -264,6 +284,9 @@ function resolveRunInput(values: Record<string, string>, launch = false): Resolv
       error: `--pid needs a loopback --url (got ${location.hostname}); host counters are read on this machine`,
     };
   }
+  const flags = splitFlags(values["--flags"]);
+  const declared = flagsCtx(launch, engineRaw, ints.ctx, flags);
+  if ("error" in declared) return { error: declared.error };
   const suite = resolveSuite(values["--suite"] ?? "perf-quick");
   if ("error" in suite) return { error: suite.error };
   return {
@@ -272,11 +295,11 @@ function resolveRunInput(values: Record<string, string>, launch = false): Resolv
     engine: engineRaw as EvalEngine,
     preset: suite.preset,
     pid: ints.pid,
-    ctx: ints.ctx,
+    ctx: declared.ctx,
     slots: ints.slots,
     loopback: location.loopback,
     hostname: location.hostname,
-    flags: splitFlags(values["--flags"]),
+    flags,
   };
 }
 
@@ -470,6 +493,9 @@ async function prepareLaunch(
     model: input.model,
   });
   if ("error" in validation) return { ok: false, error: validation.error };
+
+  const envRefusal = launchModelSourceEnvRefusal();
+  if (envRefusal !== null) return { ok: false, error: envRefusal };
 
   const refusal = launchRefusal(input.model, validation.spec.gguf_path);
   if (refusal !== null) return { ok: false, error: refusal };

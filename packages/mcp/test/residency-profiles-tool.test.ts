@@ -208,7 +208,7 @@ async function callProfiles(
 }
 
 describe("llamactl.residency.profiles MCP tool", () => {
-  test("MP1 listing: advertised read-only with only the required node input", async () => {
+  test("MP1 listing: advertised read-only with the required node input and optional managed", async () => {
     const { client } = await connected();
     const list = await client.listTools();
     expect(list.tools.map((tool) => tool.name)).toContain(TOOL);
@@ -220,7 +220,7 @@ describe("llamactl.residency.profiles MCP tool", () => {
       properties?: Record<string, unknown>;
       required?: string[];
     };
-    expect(Object.keys(schema.properties ?? {})).toEqual(["node"]);
+    expect(Object.keys(schema.properties ?? {})).toEqual(["node", "managed"]);
     expect(schema.required).toEqual(["node"]);
   });
 

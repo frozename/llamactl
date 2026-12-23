@@ -177,7 +177,7 @@ export function handleArtifact(
   const path = agentBinaryPath(platform, dir);
   if (!existsSync(path)) {
     return new Response(
-      `agent binary not built for ${platform} — run \`bun build --compile --target=bun-${platform} packages/cli/src/bin.ts --outfile=${path}\` on the control plane.`,
+      `agent binary not built for ${platform} — run \`bun build --compile --target=bun-${platform} --no-compile-autoload-dotenv --no-compile-autoload-bunfig packages/cli/src/bin.ts --outfile=${path}\` on the control plane.`,
       { status: 404 },
     );
   }

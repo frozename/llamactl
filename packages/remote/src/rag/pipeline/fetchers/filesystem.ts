@@ -1,7 +1,3 @@
-import { join, relative } from "node:path";
-
-import type { Fetcher } from "../types.js";
-
 /**
  * Filesystem source fetcher. Walks a root directory with a glob
  * pattern, yields one RawDoc per text file, and skips binary files
@@ -11,8 +7,38 @@ import type { Fetcher } from "../types.js";
  * minimal glob matcher when running under plain Node (dev-time test
  * runs on CI that haven't switched to Bun yet).
  */
-import { readdir, readFile } from "../../../safe-fs-promises.js";
+import { join, relative } from "node:path";
+
+import type { Fetcher } from "../types.js";
+
+import { readdir, stat } from "../../../safe-fs-promises.js";
+import { createReadStream } from "../../../safe-fs.js";
 import { FilesystemSourceSpecSchema } from "../schema.js";
+
+/** Largest filesystem or git source file a RAG pipeline reads. A larger file is skipped with a warning before it is opened, so a model weight or archive caught by a wide glob is never buffered whole by the agent. Part of #367. */
+export const RAG_FILE_MAX_BYTES = 8 * 1024 * 1024;
+
+/** Read `absPath` only while the file stays at or below `maxBytes`.
+ *  Returns null — without opening the file — when the stat already
+ *  shows it over the cap; re-checks the running total while reading
+ *  so a file that grew after the stat is still bounded. */
+export async function readFileUnderCap(absPath: string, maxBytes: number): Promise<Buffer | null> {
+  const info = await stat(absPath);
+  if (info.size > maxBytes) return null;
+  const stream = createReadStream(absPath, { start: 0, end: maxBytes });
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    const buf = chunk as Buffer;
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      stream.destroy();
+      return null;
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks, total);
+}
 
 export const filesystemFetcher: Fetcher = {
   kind: "filesystem",
@@ -22,7 +48,14 @@ export const filesystemFetcher: Fetcher = {
       if (ctx.signal.aborted) return;
       let content: string;
       try {
-        const buf = await readFile(absPath);
+        const buf = await readFileUnderCap(absPath, RAG_FILE_MAX_BYTES);
+        if (buf === null) {
+          ctx.log({
+            level: "warn",
+            msg: `skipping file over ${String(RAG_FILE_MAX_BYTES)} bytes: ${absPath}`,
+          });
+          continue;
+        }
         if (looksBinary(buf)) {
           ctx.log({
             level: "warn",

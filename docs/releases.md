@@ -45,6 +45,7 @@ The `.github/workflows/release-agent.yml` workflow runs on any pushed
 
 1. Installs Bun + the workspace's frozen deps.
 2. Runs `bun build --compile --target=bun-<platform>
+--no-compile-autoload-dotenv --no-compile-autoload-bunfig
 packages/cli/src/bin.ts` — produces a single-file binary
    (~60 MB) that needs no runtime on the target host.
 3. Writes `<binary>.sha256` alongside.

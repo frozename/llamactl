@@ -1,9 +1,11 @@
 import type { router } from "@llamactl/remote";
 
+import { env as envMod, workloadRuntime } from "@llamactl/core";
 import { llamactlHome } from "@llamactl/core/config/env";
 import {
   EVAL_ENGINES,
   type EvalEngine,
+  PERF_SUITE_IDS,
   type PerfEngineClient,
   type PerfEngineClock,
   type PerfSuiteOptions,
@@ -35,6 +37,9 @@ type BenchScheduleCaller = Pick<
 >;
 
 type ScheduleRow = Awaited<ReturnType<BenchScheduleCaller["benchScheduleList"]>>[number];
+// #518: a CLI-local view of a row that the control plane's catalog stage
+// flags; the router/exported types stay untouched.
+type FlaggedScheduleRow = ScheduleRow & { qualificationStage?: "experimental" | "degraded" };
 type LoopStatus = Awaited<ReturnType<BenchScheduleCaller["benchSchedulerStatus"]>>;
 type RecentEntry = LoopStatus["recent"][number];
 
@@ -84,7 +89,10 @@ stop the loop with Ctrl-C or SIGTERM.
 SUBCOMMANDS:
   list      Print every schedule (id, node, rel, mode, kind, declared
             suite fields, every, state, last run, last error). --json
-            emits the raw array.
+            emits the raw array. A row whose rel's routing stage (catalog
+            stage with qualification pin/applied overrides, #518) is
+            experimental or degraded ends with qualification=<stage>, and
+            --json rows carry qualificationStage.
   add       Register a schedule. The target node comes from the global
             --node flag (--node <node> / -n <node>) and is required.
             --every takes a positive integer with an optional s, m, h or
@@ -108,6 +116,9 @@ SUBCOMMANDS:
             --hf-revision <rev> records the HF commit (40 lowercase hex
             characters) in perf provenance (the gateway cannot report it);
             without it hf_revision records unavailable.
+            When <rel>'s routing stage (catalog stage with qualification
+            pin/applied overrides, #518) is experimental or degraded, a
+            second line '  qualification=<stage>' follows 'added <id>'.
   rm        Remove a schedule by id.
   toggle    Enable or disable a schedule: \`toggle <id> on|off\`.
   status    The schedules plus this process's loop state (running, tick
@@ -458,7 +469,28 @@ function rowCells(row: ScheduleRow): string[] {
   ];
 }
 
-function formatScheduleRows(rows: readonly ScheduleRow[]): string[] {
+// #518: only a risky stage earns a flag; every other stage reads as
+// undefined so the caller stays silent.
+function riskyStage(
+  stages: ReadonlyMap<string, string>,
+  rel: string,
+): "experimental" | "degraded" | undefined {
+  const stage = stages.get(rel);
+  return stage === "experimental" || stage === "degraded" ? stage : undefined;
+}
+
+// #518: read the catalog's qualification stages once and tag rows whose rel
+// maps to experimental or degraded. Every other row is passed through as the
+// same object, so unflagged output stays byte-identical.
+function flagScheduleStages(rows: readonly ScheduleRow[]): FlaggedScheduleRow[] {
+  const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+  return rows.map((row) => {
+    const stage = riskyStage(stages, row.rel);
+    return stage === undefined ? row : { ...row, qualificationStage: stage };
+  });
+}
+
+function formatScheduleRows(rows: readonly FlaggedScheduleRow[]): string[] {
   if (rows.length === 0) return [];
   const cells = rows.map(rowCells);
   const widths = ROW_HEADERS.map((header, index) =>
@@ -469,7 +501,10 @@ function formatScheduleRows(rows: readonly ScheduleRow[]): string[] {
       .map((value, index) => padCell(value, widths[index] ?? 0))
       .join("  ")
       .trimEnd();
-  return [line(ROW_HEADERS), ...cells.map(line)];
+  const flagged = rows.map((row) =>
+    row.qualificationStage === undefined ? "" : "  qualification=" + row.qualificationStage,
+  );
+  return [line(ROW_HEADERS), ...cells.map((cell, index) => line(cell) + (flagged[index] ?? ""))];
 }
 
 function formatLoopLine(loop: LoopStatus): string {
@@ -492,7 +527,7 @@ function formatRecentEntry(entry: RecentEntry): string {
 async function runList(args: string[]): Promise<number> {
   const parsed = parseJsonArgs(args);
   if ("bail" in parsed) return parsed.bail;
-  const schedules = await (await resolveCaller()).benchScheduleList();
+  const schedules = flagScheduleStages(await (await resolveCaller()).benchScheduleList());
   if (parsed.json) {
     process.stdout.write(`${JSON.stringify(schedules, null, 2)}\n`);
     return 0;
@@ -672,8 +707,15 @@ function validateSuiteArgs(
   if (kind === "suite" && !suite) {
     return "--suite is required when kind is 'suite'";
   }
-  if (kind !== "suite" && suite) {
+  if (kind !== "suite" && suite !== undefined) {
     return "--suite is only valid when kind is 'suite'";
+  }
+  if (
+    kind === "suite" &&
+    suite !== undefined &&
+    !(PERF_SUITE_IDS as readonly string[]).includes(suite)
+  ) {
+    return `unknown perf suite '${suite}' (known: ${PERF_SUITE_IDS.join(", ")})`;
   }
   if (engine !== undefined && kind !== "suite") {
     return "--engine is only valid when kind is 'suite'";
@@ -932,6 +974,13 @@ async function runAdd(argv: string[]): Promise<number> {
     return 1;
   }
   process.stdout.write(`added ${planned.input.id}\n`);
+  const stage = riskyStage(
+    workloadRuntime.catalogQualificationStages(envMod.resolveEnv()),
+    planned.input.rel,
+  );
+  if (stage !== undefined) {
+    process.stdout.write(`  qualification=${stage}\n`);
+  }
   return 0;
 }
 
@@ -976,7 +1025,8 @@ async function runStatus(argv: string[]): Promise<number> {
   const parsed = parseJsonArgs(argv);
   if ("bail" in parsed) return parsed.bail;
   const c = await resolveCaller();
-  const [schedules, loop] = await Promise.all([c.benchScheduleList(), c.benchSchedulerStatus()]);
+  const [raw, loop] = await Promise.all([c.benchScheduleList(), c.benchSchedulerStatus()]);
+  const schedules = flagScheduleStages(raw);
   if (parsed.json) {
     process.stdout.write(`${JSON.stringify({ loop, schedules }, null, 2)}\n`);
     return 0;

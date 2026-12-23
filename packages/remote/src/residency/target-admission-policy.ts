@@ -104,6 +104,8 @@ export interface NodeManagedAdmissionOptions {
   workloadsDir?: string;
   verifiedCapacity?: () => VerifiedNodeCapacity | undefined;
   readCapacity?: (includeSwapIo: boolean) => ManagedCapacitySample | undefined;
+  /** DEC-3 sandbox pool carved out of the managed model ledger ceiling. */
+  sandboxPoolGiB?: number | undefined;
   onCapacityAudit?: (entry: ManagedCapacityAudit) => void;
   nowMs?: () => number;
   requireExistingStore?: boolean;
@@ -148,6 +150,18 @@ function ownerNodeRun(
 }
 
 function localBudget(
+  opts: NodeManagedAdmissionOptions,
+  workloadsDir: string,
+  aliases: ReadonlySet<string>,
+): number | undefined {
+  const budget = baseLocalBudget(opts, workloadsDir, aliases);
+  const pool = opts.sandboxPoolGiB;
+  if (budget === undefined || pool === undefined || pool === 0) return budget;
+  const reduced = budget - pool;
+  return reduced > 0 ? reduced : undefined;
+}
+
+function baseLocalBudget(
   opts: NodeManagedAdmissionOptions,
   workloadsDir: string,
   aliases: ReadonlySet<string>,
@@ -317,7 +331,13 @@ function physicalCapacity(
   } else {
     quiet.clear();
   }
-  return { ...projected, observedAtMs: sample.observedAtMs };
+  const pool = opts.sandboxPoolGiB;
+  if (pool === undefined || pool === 0) return { ...projected, observedAtMs: sample.observedAtMs };
+  const ledgerCeilingGiB = projected.ledgerCeilingGiB - pool;
+  const limits = { ...projected, ledgerCeilingGiB };
+  return ledgerCeilingGiB <= 0
+    ? { ...limits, ...invalidate("NoMemoryHeadroom") }
+    : { ...limits, observedAtMs: sample.observedAtMs };
 }
 
 function auditCapacity(
@@ -1215,6 +1235,16 @@ function readNativeWakeLimits(
 }
 
 export async function openNodeManagedAdmission(
+  opts: NodeManagedAdmissionOptions,
+): Promise<NodeManagedAdmission> {
+  const pool = opts.sandboxPoolGiB;
+  if (pool !== undefined && (!Number.isFinite(pool) || pool < 0)) {
+    throw new Error("SandboxPoolInvalid");
+  }
+  return await openValidatedNodeManagedAdmission(opts);
+}
+
+async function openValidatedNodeManagedAdmission(
   opts: NodeManagedAdmissionOptions,
 ): Promise<NodeManagedAdmission> {
   const resolved = resolveEnv();

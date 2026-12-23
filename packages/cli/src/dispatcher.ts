@@ -213,6 +213,10 @@ export function extractGlobalFlags(argv: string[]): { globals: Globals; rest: st
       rest.push(...argv.slice(i));
       break;
     }
+    if (arg === "sandbox" && rest.length === 0) {
+      rest.push(...argv.slice(i));
+      break;
+    }
     const split = splitEqFlag(arg);
     const key = split ? split[0] : arg;
     const valueInline = split ? split[1] : undefined;

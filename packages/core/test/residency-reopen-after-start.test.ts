@@ -19,6 +19,7 @@ import {
   setResidencyLeaseRegistry,
 } from "../src/residency/leases.js";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "../src/safe-fs.js";
+import { guardJs } from "./fake-lifetime-guard.js";
 import { envForTemp, makeTempRuntime } from "./helpers.js";
 
 type WithReopenAfterLoad = <R>(
@@ -61,7 +62,9 @@ function parkUnloaded(reg: ResidencyLeases, workload: string): number {
 // (ModelHost readiness) with 200, then blocks until SIGTERM. Mirrors
 // writeFakeServer in packages/remote/test/residency/stop-fence.test.ts.
 function writeFakeServer(path: string, host: string, port: number): void {
+  // #335: guardJs exits the fake once this runner is gone or after a bound.
   const js =
+    guardJs() +
     "const s=Bun.serve({hostname:" +
     JSON.stringify(host) +
     ",port:" +
