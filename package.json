@@ -1,12 +1,15 @@
 {
   "name": "llamactl",
+  "packageManager": "bun@1.4.3",
   "version": "0.0.0",
   "description": "Local-first toolkit for running llama.cpp: discovery, benchmarks, candidate evaluation, shell + web console control surfaces.",
   "repository": "https://github.com/frozename/llamactl",
   "license": "MIT",
   "type": "module",
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "vendor/cell/packages/*",
+    "test/consumers/cell"
   ],
   "scripts": {
     "cli": "bun run --cwd packages/cli src/bin.ts",
@@ -53,7 +56,7 @@
     "prettier": "^3.8.3",
     "typescript": "5.9.3",
     "typescript-eslint": "^8.60.0",
-    "vite": "7.3.7"
+    "vite": "7.3.8"
   },
   "lint-staged": {
     "*.{ts,tsx,mjs,json,md,yml,yaml}": "prettier --check"

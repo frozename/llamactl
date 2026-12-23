@@ -2,7 +2,12 @@ import { z } from "zod";
 
 import type { ResidencyApplyProfileResult } from "../residency/apply-profile.js";
 
-import { countedChatKind } from "../residency/counted-chat-shape.js";
+import { countedChatKind, reasoningChatControlsSchema } from "../residency/counted-chat-shape.js";
+import {
+  createFleetSequenceShadow,
+  type FleetSequenceShadowOptions,
+  stripFleetSequenceHeaders,
+} from "./managed-fleet-sequence-shadow.js";
 
 const activationMode = z.enum(["on-demand", "resident-only"]).optional();
 
@@ -60,6 +65,7 @@ export interface ManagedProfileDemandGatewayOptions {
   ownerFor(ownerNodeId: string): ManagedProfileDemandOwner | undefined;
   fallback(req: Request): Promise<Response> | Response;
   observeParking?: (event: Readonly<ManagedProfileParkingEvent>) => undefined;
+  sequenceShadow?: FleetSequenceShadowOptions;
   limits?: {
     maxBodyBytes?: number;
     bodyReadMs?: number;
@@ -81,8 +87,8 @@ const chatMessage = z.strictObject({
   name: z.string().min(1).max(256).optional(),
 });
 const count = z.number().int().positive().optional();
-const textChat = z
-  .strictObject({
+const textChat = reasoningChatControlsSchema
+  .extend({
     model: z.string(),
     messages: z.array(chatMessage).min(1),
     n: z.literal(1).optional(),
@@ -97,6 +103,7 @@ const textChat = z
     frequency_penalty: z.number().min(-2).max(2).optional(),
     presence_penalty: z.number().min(-2).max(2).optional(),
   })
+  .strict()
   .refine((body) => body.stream_options === undefined || body.stream === true);
 
 const textParts = z
@@ -173,6 +180,10 @@ function reject({ status, code, retrySeconds }: Failure): Response {
 function switchFailure(result: ResidencyApplyProfileResult): Failure | undefined {
   if (result.outcome === "cancelled") return { status: 503, code: "managed_profile_cancelled" };
   const refusal = result.refusal;
+  if (refusal?.reason === "ReservationDeadlineExceeded") {
+    // A retry cannot recover the original first-response budget.
+    return { status: 429, code: "managed_profile_busy" };
+  }
   if (
     result.outcome === "busy" ||
     refusal?.reason === "Busy" ||
@@ -771,6 +782,8 @@ export function createManagedProfileDemandGateway(
   const lanes = new Map<string, OwnerLane>();
   const limits = checkLimits(opts.limits);
   const observeParking = opts.observeParking;
+  const observeSequence =
+    opts.sequenceShadow === undefined ? undefined : createFleetSequenceShadow(opts.sequenceShadow);
   let observedRequestId = 0;
   const nextId = (): number => ++observedRequestId;
   const emit = (event: ManagedProfileParkingEvent): void => {
@@ -782,7 +795,7 @@ export function createManagedProfileDemandGateway(
   };
   return async (req: Request): Promise<Response> => {
     if (bindings.size === 0 || req.method !== "POST" || new URL(req.url).pathname !== CHAT_PATH) {
-      return await opts.fallback(req);
+      return await opts.fallback(stripFleetSequenceHeaders(req));
     }
     const observation =
       observeParking === undefined ? undefined : { arrivedAtMs: performance.now(), nextId, emit };
@@ -790,7 +803,7 @@ export function createManagedProfileDemandGateway(
     if (!("text" in read)) return reject(read);
     const alias = read.body["model"];
     const binding = typeof alias === "string" ? bindings.get(alias) : undefined;
-    const request = rebuild(req, read.text);
+    const request = stripFleetSequenceHeaders(rebuild(req, read.text));
     if (binding === undefined) return await opts.fallback(request);
     if (!requestSupported(req, read.body)) {
       return reject({ status: 400, code: "unsupported_managed_chat" });
@@ -798,6 +811,7 @@ export function createManagedProfileDemandGateway(
     if (req.signal.aborted) return reject(cancelled);
     const owner = configuredOwner(opts, binding.ownerNodeId);
     if (owner === undefined) return reject(unavailable);
+    observeSequence?.(req, binding, read.text);
     let lane = lanes.get(binding.ownerNodeId);
     if (lane === undefined) {
       lane = { parked: 0, observeParking: observeParking !== undefined };

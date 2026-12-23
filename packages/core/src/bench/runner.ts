@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 
 import type { BenchMode, ResolvedEnv } from "../types.js";
@@ -54,6 +54,49 @@ export type RunCli = (
   signal?: AbortSignal,
 ) => Promise<SpawnResult>;
 
+export type BenchLease = { release?: () => void };
+export type BenchLaunchGate = (rel: string, lease?: BenchLease) => string | null;
+
+// Health probes and teardown can finish before the child. Occupancy ends on
+// observed exit, even when the launch failed before reaching readiness.
+export function spawnWithBenchLease<T extends ChildProcess>(lease: BenchLease, start: () => T): T {
+  let child: T;
+  try {
+    child = start();
+  } catch (err) {
+    lease.release?.();
+    throw err;
+  }
+  const release = lease.release;
+  if (release) {
+    const settle = (): void => {
+      try {
+        release();
+      } catch (err) {
+        console.warn("Could not release the exclusive benchmark group", err);
+      }
+    };
+    if (child.pid === undefined) child.once("error", settle);
+    else child.once("exit", settle);
+  }
+  return child;
+}
+
+async function runBenchProcess(
+  rel: string,
+  gate: BenchLaunchGate | undefined,
+  run: () => Promise<SpawnResult>,
+): Promise<SpawnResult | { error: string }> {
+  const lease: BenchLease = {};
+  try {
+    const refusal = gate?.(rel, lease) ?? null;
+    if (refusal !== null) return { error: refusal };
+    return await run();
+  } finally {
+    lease.release?.();
+  }
+}
+
 function drainLines(buf: string, onLine: (line: string) => void): string {
   let remaining = buf;
   let idx = nextLineBreak(remaining);
@@ -75,56 +118,185 @@ function nextLineBreak(value: string): number {
   return Math.min(nl, cr);
 }
 
-export const defaultRunCli: RunCli = (bin, args, onEvent, signal) => {
-  return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "";
-    let stderr = "";
-    const attach = (
-      stream: NodeJS.ReadableStream,
-      kind: "stdout" | "stderr",
-      bucket: (chunk: string) => void,
-    ): void => {
-      let buf = "";
-      stream.on("data", (chunk: Buffer) => {
-        const text = chunk.toString("utf8");
-        bucket(text);
-        buf += text;
-        buf = drainLines(buf, (line) => onEvent?.({ type: kind, line }));
-      });
-      stream.on("end", () => {
-        if (buf.length > 0) onEvent?.({ type: kind, line: buf });
-      });
-    };
-    attach(child.stdout, "stdout", (t) => {
-      stdout += t;
-    });
-    attach(child.stderr, "stderr", (t) => {
-      stderr += t;
-    });
-    const onAbort = (): void => {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // child may already be gone
-      }
-    };
-    if (signal) {
-      if (signal.aborted) onAbort();
-      else signal.addEventListener("abort", onAbort, { once: true });
-    }
-    child.once("error", (err) => {
-      signal?.removeEventListener("abort", onAbort);
-      reject(err);
-    });
-    child.once("exit", (code) => {
-      signal?.removeEventListener("abort", onAbort);
-      const c = code ?? 1;
-      onEvent?.({ type: "exit", code: c });
-      resolve({ code: c, stdout, stderr });
-    });
-  });
+/**
+ * Timers and the liveness probe the lost-exit watchdog uses. Production uses
+ * the real clock and `process.kill(pid, 0)`; tests inject fakes so the
+ * lost-event path runs without depending on a runtime bug (#517).
+ */
+export interface LostExitWatchDeps {
+  isAlive: (pid: number) => boolean;
+  setInterval: (fn: () => void, ms: number) => unknown;
+  clearInterval: (handle: unknown) => void;
+  now: () => number;
+}
+
+export interface LostExitWatchOptions {
+  /** How often to probe the child pid. */
+  pollMs?: number;
+  /** How long the pid may be gone with no exit event before giving up. */
+  graceMs?: number;
+  deps?: Partial<LostExitWatchDeps>;
+}
+
+const LOST_EXIT_POLL_MS = 1_000;
+const LOST_EXIT_GRACE_MS = 2_000;
+
+/** `process.kill(pid, 0)`: ESRCH means the pid is gone; EPERM means alive. */
+export function pidIsAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+const realWatchDeps: LostExitWatchDeps = {
+  isAlive: pidIsAlive,
+  setInterval: (fn, ms) => {
+    const handle = setInterval(fn, ms);
+    // The watchdog must never keep the process alive on its own.
+    handle.unref();
+    return handle;
+  },
+  clearInterval: (handle) => {
+    clearInterval(handle as ReturnType<typeof setInterval>);
+  },
+  now: () => Date.now(),
 };
+
+/**
+ * #517: Bun's node:child_process on macOS can drop a child's stdout and its
+ * 'exit' event entirely, even though the child exited and was reaped. Polls
+ * the pid; once it has been gone for `graceMs` without the caller stopping
+ * the watch, calls `onLost` exactly once. Returns a stop function that clears
+ * the interval; it is safe to call more than once.
+ */
+export function watchForLostExit(
+  pid: number,
+  onLost: () => void,
+  opts: LostExitWatchOptions = {},
+): () => void {
+  const deps: LostExitWatchDeps = { ...realWatchDeps, ...opts.deps };
+  const graceMs = opts.graceMs ?? LOST_EXIT_GRACE_MS;
+  let goneSince: number | null = null;
+  let stopped = false;
+  const stop = (): void => {
+    if (stopped) return;
+    stopped = true;
+    deps.clearInterval(handle);
+  };
+  const handle = deps.setInterval(() => {
+    if (stopped) return;
+    if (deps.isAlive(pid)) {
+      goneSince = null;
+      return;
+    }
+    const now = deps.now();
+    goneSince ??= now;
+    if (now - goneSince < graceMs) return;
+    stop();
+    onLost();
+  }, opts.pollMs ?? LOST_EXIT_POLL_MS);
+  return stop;
+}
+
+/** Exit code a run settles with when the child's exit event was lost. */
+export const LOST_EXIT_CODE = 1;
+
+export interface RunCliDeps {
+  spawn: typeof spawn;
+  lostExit: LostExitWatchOptions;
+}
+
+/**
+ * Build a {@link RunCli}. `deps` is an internal/test seam; production uses
+ * {@link defaultRunCli}.
+ */
+export function createRunCli(deps: Partial<RunCliDeps> = {}): RunCli {
+  const spawnFn = deps.spawn ?? spawn;
+  return (bin, args, onEvent, signal) =>
+    new Promise((resolve, reject) => {
+      const child = spawnFn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      let stopWatch: (() => void) | null = null;
+      const attach = (
+        stream: NodeJS.ReadableStream,
+        kind: "stdout" | "stderr",
+        bucket: (chunk: string) => void,
+      ): void => {
+        let buf = "";
+        stream.on("data", (chunk: Buffer) => {
+          const text = chunk.toString("utf8");
+          bucket(text);
+          buf += text;
+          buf = drainLines(buf, (line) => onEvent?.({ type: kind, line }));
+        });
+        stream.on("end", () => {
+          if (buf.length > 0) onEvent?.({ type: kind, line: buf });
+        });
+      };
+      attach(child.stdout, "stdout", (t) => {
+        stdout += t;
+      });
+      attach(child.stderr, "stderr", (t) => {
+        stderr += t;
+      });
+      const onAbort = (): void => {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // child may already be gone
+        }
+      };
+      // Every settle path goes through here: one settle, interval and abort
+      // listener always released.
+      const settle = (finish: () => void): void => {
+        if (settled) return;
+        settled = true;
+        stopWatch?.();
+        stopWatch = null;
+        signal?.removeEventListener("abort", onAbort);
+        finish();
+      };
+      const exitWith = (code: number): void => {
+        settle(() => {
+          onEvent?.({ type: "exit", code });
+          resolve({ code, stdout, stderr });
+        });
+      };
+      if (signal) {
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      }
+      child.once("spawn", () => {
+        const pid = child.pid;
+        if (settled || pid === undefined) return;
+        stopWatch = watchForLostExit(
+          pid,
+          () => {
+            const note = `llamactl: ${bin} (pid ${String(pid)}) is gone but its exit event was lost; treating the run as failed`;
+            stderr += (stderr.length > 0 && !stderr.endsWith("\n") ? "\n" : "") + note + "\n";
+            onEvent?.({ type: "stderr", line: note });
+            exitWith(LOST_EXIT_CODE);
+          },
+          deps.lostExit,
+        );
+      });
+      child.once("error", (err) => {
+        settle(() => {
+          reject(err);
+        });
+      });
+      child.once("exit", (code) => {
+        exitWith(code ?? 1);
+      });
+    });
+}
+
+export const defaultRunCli: RunCli = createRunCli();
 
 // ---- context helpers ---------------------------------------------------
 
@@ -415,11 +587,11 @@ export interface BenchPresetOptions {
   resolved?: ResolvedEnv;
   signal?: AbortSignal;
   /**
-   * Read-only exclusive-group launch gate (#517), injected by callers because
+   * Exclusive-group launch gate (#517), injected by callers because
    * core cannot read the residency store. Returns a refusal string when the
    * rel's declared-exclusive residency group is occupied, or null to launch.
    */
-  launchRefusal?: (rel: string) => string | null;
+  launchRefusal?: BenchLaunchGate;
 }
 
 export interface BenchPresetAttempt {
@@ -520,13 +692,10 @@ export async function benchPreset(
     if (opts.signal?.aborted) {
       return { error: "Bench preset aborted" };
     }
-    // #517: each profile is a separate llama-bench process that loads the full
-    // model and a sandbox bench writes no residency_states row, so a group peer
-    // admitted during an earlier profile must refuse the later ones. A refused
-    // sweep writes no tuned record.
-    const refusal = opts.launchRefusal?.(rel) ?? null;
-    if (refusal !== null) return { error: refusal };
-    const result = await run(bin, args, opts.onEvent, opts.signal);
+    const result = await runBenchProcess(rel, opts.launchRefusal, () =>
+      run(bin, args, opts.onEvent, opts.signal),
+    );
+    if ("error" in result) return result;
     if (result.code !== 0) {
       attempts.push({ profile, gen_ts: "-1", prompt_ts: "-1", code: result.code, success: false });
       opts.onEvent?.({ type: "profile-fail", profile, code: result.code });
@@ -577,9 +746,38 @@ export async function benchPreset(
 
 // ---- orchestration: bench vision --------------------------------------
 
+// Part of #517: llama.cpp's common argument parser, which llama-mtmd-cli uses,
+// applies these variables when -mu/-hf/-dr are missing from argv, and their
+// value replaces or re-downloads the `-m` artifact the exclusive
+// residency-group gate checked. LLAMA_ARG_MODEL is not listed because argv
+// `-m` overrides it. Projector-source variables such as LLAMA_ARG_MMPROJ_URL
+// are deliberately out of scope: they do not change the gated model rel.
+// llama-bench (benchPreset) is not checked because it has its own parser and
+// reads no LLAMA_ARG_* variables.
+const MTMD_MODEL_SOURCE_ENV = [
+  "LLAMA_ARG_MODEL_URL",
+  "LLAMA_ARG_HF_REPO",
+  "LLAMA_ARG_DOCKER_REPO",
+] as const;
+
+function mtmdModelSourceEnvRefusal(env: NodeJS.ProcessEnv, rel: string): string | null {
+  for (const name of MTMD_MODEL_SOURCE_ENV) {
+    const value = env[name];
+    if (value !== undefined && value !== "") {
+      return `${name} is set in the environment; llama-mtmd-cli would take its model from it instead of ${rel}, the rel the #517 exclusive residency-group gate checks`;
+    }
+  }
+  return null;
+}
+
+function benchFailure(error: unknown): { error: string } {
+  return { error: error instanceof Error ? error.message : String(error) };
+}
+
 export interface BenchVisionOptions {
   target: string;
   onEvent?: (e: BenchEvent) => void;
+  launchRefusal?: BenchLaunchGate;
   runCli?: RunCli;
   resolved?: ResolvedEnv;
   signal?: AbortSignal;
@@ -632,11 +830,14 @@ export async function benchVision(
     };
   }
 
+  const envRefusal = mtmdModelSourceEnvRefusal(process.env, rel);
+  if (envRefusal) return { error: envRefusal };
+
   let image: string;
   try {
     image = resolveReferenceImage(resolved);
   } catch (err) {
-    return { error: err instanceof Error ? err.message : String(err) };
+    return benchFailure(err);
   }
 
   const ctx = ctxForModel(rel, resolved);
@@ -663,7 +864,10 @@ export async function benchVision(
   if (opts.signal?.aborted) {
     return { error: "Bench vision aborted" };
   }
-  const result = await run(bin, args, opts.onEvent, opts.signal);
+  const result = await runBenchProcess(rel, opts.launchRefusal, () =>
+    run(bin, args, opts.onEvent, opts.signal),
+  );
+  if ("error" in result) return result;
   if (result.code !== 0) {
     const tail = result.stderr.split("\n").slice(-20).join("\n");
     return { error: `llama-mtmd-cli failed (code=${String(result.code)})\n${tail}` };

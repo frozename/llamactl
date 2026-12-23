@@ -107,6 +107,8 @@ function classify(ref: string): { backend: SecretBackend; body: string } {
 }
 
 function resolveEnv(varName: string, env: NodeJS.ProcessEnv): string {
+  if (isSiriusReservedEnv(varName))
+    throw new Error("Sirius credentials are reserved for included inference");
   if (!varName) throw new Error("env secret ref has empty variable name");
   const value = env[varName];
   if (value === undefined || value === "") {
@@ -174,4 +176,8 @@ function defaultRunSecurityCli(service: string, account: string): string {
  */
 function shellEscape(s: string): string {
   return `'${s.replaceAll("'", `'\\''`)}'`;
+}
+
+export function isSiriusReservedEnv(name: string): boolean {
+  return ["SIRIUS_INCLUDED_O", "SIRIUS_INCLUDED_A", "SIRIUS_INCLUDED_STATUS_TOKEN"].includes(name);
 }

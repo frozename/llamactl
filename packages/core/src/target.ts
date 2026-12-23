@@ -2,14 +2,14 @@ import type { MachineProfile } from "./types.js";
 
 import { resolveEnv } from "./env.js";
 import { resolvePreset } from "./presets.js";
-import { normalizeProfile } from "./profile.js";
+import { normalizeProfile, tuningProfile } from "./profile.js";
 
 /**
  * Recommended Qwen 3.6 35B-A3B quant for a given profile. Matches
  * `_llama_recommended_qwen36_model_for_profile` in the shell library.
  */
 function qwen36ForProfile(profile: MachineProfile): string {
-  switch (profile) {
+  switch (tuningProfile(profile)) {
     case "mac-mini-16g":
       return "Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q3_K_S.gguf";
     case "balanced":

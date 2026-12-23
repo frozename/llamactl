@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "description": "An unmapped model that no route serves is refused by the agent proxy with the OpenAI-style envelope.",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": { "content-type": "application/json" },
+    "json": {
+      "model": "synthetic-unrouted-model",
+      "messages": [{ "role": "user", "content": "synthetic prompt" }]
+    }
+  },
+  "response": {
+    "status": 404,
+    "headers": { "content-type": "application/json" },
+    "body": {
+      "kind": "json",
+      "fields": {
+        "error.type": "invalid_request_error",
+        "error.code": "model_not_routed",
+        "error.param": "model",
+        "error.message": "<string>",
+        "error.known_models": "<array>"
+      }
+    }
+  }
+}

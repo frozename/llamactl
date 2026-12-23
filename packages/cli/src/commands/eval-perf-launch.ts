@@ -18,7 +18,14 @@ export interface EvalPerfLaunchDeps {
 }
 
 export const defaultLaunchDeps = (): EvalPerfLaunchDeps => {
-  return { ensure: ensureModelServing, teardown: teardownIfOwned };
+  return {
+    ensure: async (spec) =>
+      await ensureModelServing(spec, {
+        launchRefusal: (candidate, lease) =>
+          launchGateRefusal(candidate.name, candidate.gguf_path, lease),
+      }),
+    teardown: teardownIfOwned,
+  };
 };
 
 export interface ValidateLaunchInput {
@@ -61,6 +68,28 @@ export const LAUNCH_OWNED_FLAGS: readonly string[] = [
   "--ssl-key-file",
   "--ssl-cert-file",
 ];
+
+// Part of #517. llama.cpp applies LLAMA_ARG_MODEL_URL / LLAMA_ARG_HF_REPO /
+// LLAMA_ARG_DOCKER_REPO when -mu / -hf / -dr are missing from argv. The
+// launched llama-server inherits this process's environment, so any of them
+// would replace or redownload the --gguf artifact the residency gate checked.
+// LLAMA_ARG_MODEL is overridden by the launch's own -m, and LLAMA_ARG_HF_FILE
+// is used only together with a repo.
+export const LAUNCH_MODEL_SOURCE_ENV: readonly string[] = [
+  "LLAMA_ARG_MODEL_URL",
+  "LLAMA_ARG_HF_REPO",
+  "LLAMA_ARG_DOCKER_REPO",
+];
+
+export function launchModelSourceEnvRefusal(env: NodeJS.ProcessEnv = process.env): string | null {
+  for (const name of LAUNCH_MODEL_SOURCE_ENV) {
+    const value = env[name];
+    if (typeof value === "string" && value !== "") {
+      return `--launch cannot run with ${name} set in the environment; llama-server reads it when -mu/-hf/-dr are missing from argv and would load an artifact other than --gguf`;
+    }
+  }
+  return null;
+}
 
 function ownedFlagName(token: string): string {
   if (!token.startsWith("--")) return token;
@@ -188,9 +217,7 @@ export function createLaunchLoadHooks(
 
   const ensure = async (): Promise<void> => {
     try {
-      // #517: the relaunch follows the cold teardown and a sandbox launch records no
-      // residency_states row, so a peer admitted during the cold measurement must
-      // refuse the relaunch.
+      // Another model can take the group between cold teardown and warm launch.
       const refusal = launchRefusal(spec.name, spec.gguf_path);
       if (refusal !== null) throw new Error(refusal);
 

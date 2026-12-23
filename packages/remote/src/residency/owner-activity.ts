@@ -4,6 +4,7 @@ export interface IdleProfileWindow {
   signal: AbortSignal;
   expectedOperationId?: string;
   deadlineMs?: number;
+  claimBeforeMs?: number;
 }
 
 export interface OwnerAdmissionPause {
@@ -22,7 +23,7 @@ export interface OwnerActivity {
   stop(): void;
 }
 
-export function createOwnerActivity(): OwnerActivity {
+export function createOwnerActivity(interruptPauseOnDemand = true): OwnerActivity {
   let current: AbortController | undefined;
   const shutdown = new AbortController();
   return {
@@ -31,7 +32,7 @@ export function createOwnerActivity(): OwnerActivity {
       if (current === undefined) return !shutdown.signal.aborted;
       // Demand can cancel a transition without reopening admission
       // while its owner is still settling an actuator.
-      current.abort();
+      if (interruptPauseOnDemand) current.abort();
       return false;
     },
     tryPause(verifyIngress, proveInitialIdle): OwnerAdmissionPause | undefined {

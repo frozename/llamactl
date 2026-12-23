@@ -683,6 +683,22 @@ describe("#522 eval record evidence capture (#764, #757, #738)", () => {
       },
       {
         phrase:
+          "`decode_tps` is read by `normaliseDecodeTps` (`packages/eval/src/perf/normalise.ts`) from",
+        cited: [
+          {
+            symbol: "normaliseDecodeTps",
+            path: "packages/eval/src/perf/normalise.ts",
+            declaration: "export function normaliseDecodeTps(",
+            credits: [
+              "a decode rate must be a positive number",
+              "deriving a decode rate needs both to be positive numbers",
+              "engine reports no decode rate",
+            ],
+          },
+        ],
+      },
+      {
+        phrase:
           "Each `PROVENANCE_UNAVAILABLE_FIELDS` field (`packages/eval/src/matrix/types.ts`) —",
         cited: [
           {

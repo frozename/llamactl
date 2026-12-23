@@ -11,6 +11,15 @@ qualification pin/applied overrides, #518) is experimental or degraded, it
 prints a 'qualification: <stage> (<detail>)' line. A ModelRun is keyed by
 spec.target.value and a ModelHost by its first hostedModels rel. --managed
 enable prints no such line.
+
+Before the result line, even before a refusal, enabling a ModelRun that is not
+a spec.gateway manifest, or a ModelHost, prints advisory
+'enable: warning: <text>' lines on stderr. There is one for each NodeRun named
+after the manifest's spec.node, or with that spec.node, whose spec.budget or
+spec.residency is keyed by a metadata.name that differs from its spec.node,
+then one when the NodeRun named after spec.node sets spec.budget.memoryGiB
+next to spec.residency.safetyMarginRatio, which makes the ratio inert. The
+warnings never change the exit code, and --managed enable prints none.
 `;
 
 // Part of #518: the operator-facing gloss on the routing stage. Kept local —

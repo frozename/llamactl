@@ -15,6 +15,7 @@ import {
 } from "./bench/index.js";
 import {
   type BenchEvent,
+  type BenchLaunchGate,
   benchPreset,
   type BenchPresetOptions,
   type BenchPresetResult,
@@ -65,11 +66,11 @@ export interface MaybeTuneAfterPullOptions {
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
   /**
-   * Read-only exclusive-group launch gate (#517), injected by callers because
+   * Exclusive-group launch gate (#517), injected by callers because
    * core cannot read the residency store. Returns a refusal string when the
    * rel's declared-exclusive residency group is occupied, or null to launch.
    */
-  launchRefusal?: (rel: string) => string | null;
+  launchRefusal?: BenchLaunchGate;
 }
 
 export interface MaybeTuneSkipReason {
@@ -254,7 +255,7 @@ interface MaybeVisionArgs {
   resolved: ResolvedEnv;
   env: NodeJS.ProcessEnv;
   signal?: AbortSignal;
-  launchRefusal?: ((rel: string) => string | null) | undefined;
+  launchRefusal?: BenchLaunchGate | undefined;
 }
 
 async function maybeVisionBenchAfterPull(
@@ -318,6 +319,7 @@ async function maybeVisionBenchAfterPull(
   }
 
   const out = await benchVision({
+    ...(args.launchRefusal !== undefined ? { launchRefusal: args.launchRefusal } : {}),
     target: args.rel,
     ...(args.onEvent !== undefined ? { onEvent: args.onEvent } : {}),
     ...(args.runCli !== undefined ? { runCli: args.runCli } : {}),

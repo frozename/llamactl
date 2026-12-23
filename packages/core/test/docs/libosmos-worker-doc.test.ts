@@ -201,6 +201,16 @@ describe("#557 libosmos worker doc", () => {
     expect(PROXY).toContain('"unsupported-endpoint"');
   });
 
+  test("L-structured-output", () => {
+    const start = DOC.indexOf("## Capabilities");
+    const fromHeading = start === -1 ? "" : DOC.slice(start);
+    const nextHeading = fromHeading.indexOf("\n## ", 1);
+    const section = flat(nextHeading === -1 ? fromHeading : fromHeading.slice(0, nextHeading));
+    expect(section).toContain(
+      "Anthropic Messages requests count too: an `output_config.format`, or the deprecated top-level `output_format`, whose `type` is a string other than `text` needs structured output, so the libosmos arm refuses it with `unsupported-structured-output` instead of letting osmos-api ignore the schema.",
+    );
+  });
+
   test("L9: identity and models root", () => {
     expect(DOC).not.toBe("");
     expect(SRC).toContain('const OS_ID_PREFIX = "osmos-";');

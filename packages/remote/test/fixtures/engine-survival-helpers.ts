@@ -4,6 +4,7 @@
 
 import { join } from "node:path";
 
+import { fakeMaxLifetimeMs, ownerExports } from "../../../core/test/fake-lifetime-guard.js";
 import {
   existsSync,
   mkdirSync,
@@ -22,6 +23,9 @@ export interface ParentConfig {
   readonly timeoutSeconds?: number;
   readonly env: NodeJS.ProcessEnv;
   readonly resultPath: string;
+  /** #335: the test runner pid the parked parent watches; filled in by launchFromDyingParent. */
+  readonly ownerPid?: number;
+  readonly maxLifetimeMs?: number;
 }
 
 export interface LaunchOutcome {
@@ -43,6 +47,58 @@ export const MODELRUN_PARENT = join(import.meta.dir, "engine-survival-modelrun-p
 export const FAKE_ENGINE = join(import.meta.dir, "fake-survival-engine.ts");
 
 export const parentPids = new Set<number>();
+
+// #335: a last-resort registry for a runner that dies before its afterAll.
+// SIGTERM, SIGINT, SIGHUP and a normal exit SIGKILL every tracked fake that
+// still looks like one of ours (the argv check guards against a recycled
+// pid). SIGKILL of the runner cannot be caught; the fakes' own owner watchdog
+// (fake-lifetime-guard.ts) covers that case.
+const trackedFakes = new Set<number>();
+const FAKE_ARGV_MARKERS = [FAKE_ENGINE, MODELHOST_PARENT, MODELRUN_PARENT];
+let exitHandlersInstalled = false;
+
+function looksLikeOurFake(pid: number): boolean {
+  const res = Bun.spawnSync(["ps", "-ww", "-o", "command=", "-p", String(pid)]);
+  if (res.exitCode !== 0) {
+    return false;
+  }
+  const command = new TextDecoder().decode(res.stdout);
+  return FAKE_ARGV_MARKERS.some((marker) => command.includes(marker));
+}
+
+function killTrackedFakes(): void {
+  for (const pid of [...trackedFakes, ...parentPids]) {
+    if (looksLikeOurFake(pid)) {
+      killQuiet(pid);
+    }
+  }
+  trackedFakes.clear();
+}
+
+function installExitHandlers(): void {
+  if (exitHandlersInstalled) {
+    return;
+  }
+  exitHandlersInstalled = true;
+  process.on("exit", killTrackedFakes);
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    const onSignal = (): void => {
+      killTrackedFakes();
+      process.removeListener(signal, onSignal);
+      process.kill(process.pid, signal);
+    };
+    process.on(signal, onSignal);
+  }
+}
+
+/** Record a detached fake pid so a runner killed by a signal still reaps it. */
+export function trackFake(pid: number | null | undefined): void {
+  if (pid === null || pid === undefined || pid <= 0) {
+    return;
+  }
+  installExitHandlers();
+  trackedFakes.add(pid);
+}
 
 export function isProcessAlive(pid: number): boolean {
   const res = Bun.spawnSync(["ps", "-o", "pid=", "-p", String(pid)]);
@@ -89,7 +145,12 @@ export async function launchFromDyingParent(
   config: ParentConfig,
   opts: { readonly resultBudgetMs?: number } = {},
 ): Promise<LaunchOutcome> {
-  const proc = Bun.spawn([process.execPath, parentScript, JSON.stringify(config)], {
+  const ownedConfig: ParentConfig = {
+    ownerPid: process.pid,
+    maxLifetimeMs: fakeMaxLifetimeMs(),
+    ...config,
+  };
+  const proc = Bun.spawn([process.execPath, parentScript, JSON.stringify(ownedConfig)], {
     // Pass the live env: Bun does not forward runtime-mutated process.env
     // (FAKE_SURVIVAL_SICK_DIR, FAKE_SURVIVAL_MODEL_ID) to a spawn without one.
     env: { ...process.env },
@@ -98,6 +159,21 @@ export async function launchFromDyingParent(
     stderr: "ignore",
   });
   parentPids.add(proc.pid);
+  trackFake(proc.pid);
+  // #335: the parked parent is killed on every path, not only on success; a
+  // timeout or a failed launch used to leave it to afterAll.
+  try {
+    return await awaitLaunchOutcome(proc.pid, config, opts);
+  } finally {
+    killQuiet(proc.pid);
+  }
+}
+
+async function awaitLaunchOutcome(
+  spawnPid: number,
+  config: ParentConfig,
+  opts: { readonly resultBudgetMs?: number },
+): Promise<LaunchOutcome> {
   // #936: a bare existsSync + parse could read the result while the parent was
   // still writing it, so the reader retries until the JSON is complete. The
   // parents write atomically too (atomicWriteFileSync); this covers torn reads
@@ -134,15 +210,16 @@ export async function launchFromDyingParent(
       throw error instanceof Error ? error : new Error(message);
     }
     throw new Error(
-      `timed out waiting for launch result raw=${JSON.stringify(lastRaw)} spawnPid=${String(proc.pid)}`,
+      `timed out waiting for launch result raw=${JSON.stringify(lastRaw)} spawnPid=${String(spawnPid)}`,
     );
   }
   if (!isSuccessfulOutcome(parsed)) {
-    throw new Error(`launch failed raw=${JSON.stringify(lastRaw)} spawnPid=${String(proc.pid)}`);
+    throw new Error(`launch failed raw=${JSON.stringify(lastRaw)} spawnPid=${String(spawnPid)}`);
   }
   const outcome = parsed;
-  killQuiet(proc.pid);
-  await waitFor(() => !isProcessAlive(proc.pid), "parent death", 10_000);
+  trackFake(outcome.pid);
+  killQuiet(spawnPid);
+  await waitFor(() => !isProcessAlive(spawnPid), "parent death", 10_000);
   return outcome;
 }
 
@@ -195,7 +272,8 @@ export function makeFixtureDirs(scratchRoot: string): FixtureDirs {
   // execs the bun binary under that name (modelhost-libosmos.test.ts pattern).
   writeFileSync(
     join(binDir, "llama-server"),
-    `#!/bin/bash\nexec -a llama-server "${process.execPath}" "${FAKE_ENGINE}" "$@"\n`,
+    // #335: the owner exports give the engine its runner watchdog.
+    `#!/bin/bash\n${ownerExports()}exec -a llama-server "${process.execPath}" "${FAKE_ENGINE}" "$@"\n`,
     { mode: 0o755 },
   );
   return { tmp, modelsDir, binDir, runtimeDir, workloadsDir };

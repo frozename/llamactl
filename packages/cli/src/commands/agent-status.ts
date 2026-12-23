@@ -2,8 +2,14 @@
 // unauthenticated /healthz, loopback-bind detection, the addresses the
 // running listener actually bound, and cert expiry + SAN coverage of the host
 // the operator advertises, defaulting to the one recorded in agent.yaml.
-import type { AgentConfig } from "@llamactl/core/config/agent-config";
-
+import {
+  AgentBearerTokensSchema,
+  type AgentConfig,
+  bearerLastUsedPath,
+  namedBearerAuditLabel,
+  PRIMARY_BEARER_NAME,
+  readBearerLastUsed,
+} from "@llamactl/core/config/agent-config";
 import { findTcpListenerPid } from "@llamactl/core/probe";
 import {
   LOCAL_NODE_ID,
@@ -13,8 +19,10 @@ import {
 import { listModelHosts } from "@llamactl/remote/workload/modelhost-store";
 import { X509Certificate } from "node:crypto";
 import { isIP } from "node:net";
+import { dirname } from "node:path";
 
 import { readFileSync } from "../safe-fs.js";
+import { lastUsedFor } from "./agent-token.js";
 import { defaultUpdateDeps, type UpdateDeps } from "./update/deps.js";
 import { urlHost } from "./update/probes.js";
 import {
@@ -36,6 +44,7 @@ export interface AgentCertStatus {
 }
 
 export interface AgentStatusReport {
+  bearerLastUsed: Record<string, string | null>;
   configPath: string;
   nodeName: string | undefined;
   bind: string;
@@ -407,6 +416,21 @@ function advertisedHostCoverage(
   };
 }
 
+function currentBearerLastUsed(
+  configPath: string,
+  cfg: AgentConfig,
+): Record<string, string | null> {
+  const lastUsed = readBearerLastUsed(bearerLastUsedPath(dirname(configPath)));
+  const entries = AgentBearerTokensSchema.safeParse(cfg.bearerTokens);
+  return Object.fromEntries<string | null>([
+    [PRIMARY_BEARER_NAME, lastUsed[PRIMARY_BEARER_NAME] ?? null],
+    ...(entries.data ?? []).map((entry): [string, string | null] => [
+      namedBearerAuditLabel(entry.name),
+      lastUsedFor(entry, lastUsed) ?? null,
+    ]),
+  ]);
+}
+
 export async function collectAgentStatus(o: {
   configPath: string;
   cfg: AgentConfig;
@@ -463,6 +487,7 @@ export async function collectAgentStatus(o: {
 
   return {
     configPath: o.configPath,
+    bearerLastUsed: currentBearerLastUsed(o.configPath, o.cfg),
     nodeName: o.cfg.nodeName,
     bind,
     certPath: o.cfg.certPath,
@@ -522,6 +547,9 @@ export function formatAgentStatus(r: AgentStatusReport): string {
       ? [`listen  ${r.listenAddresses.join(", ")}`]
       : []),
     ...serviceLines(r.service),
+    ...Object.entries(r.bearerLastUsed).map(
+      ([label, at]) => `bearer  ${label} last used ${at ?? "unknown"}`,
+    ),
     `cert    ${r.certPath}`,
     ...certLines(r.cert),
   ];

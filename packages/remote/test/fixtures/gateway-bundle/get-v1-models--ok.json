@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "description": "The model list is the agent's serving catalog, passed through unchanged; mapped aliases are not advertised.",
+  "request": { "method": "GET", "path": "/v1/models" },
+  "response": {
+    "status": 200,
+    "headers": { "content-type": "application/json", "x-llamactl-route-readiness": "ready" },
+    "body": {
+      "kind": "json",
+      "fields": {
+        "object": "list",
+        "data": "<array>",
+        "data.0.id": "synthetic-served-model",
+        "data.0.object": "model",
+        "data.1": "<absent>"
+      }
+    }
+  }
+}
