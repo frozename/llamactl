@@ -473,6 +473,42 @@ describe("createCompletionTelemetryAccumulator", () => {
     });
   });
 
+  test("a streamed error frame ends as error, matching the equivalent JSON body", () => {
+    const errorBody = { error: { message: "engine fault detail", type: "server_error" } };
+    const accumulator = createCompletionTelemetryAccumulator(chatCtx);
+    accumulator.push(sse({ choices: [{ delta: { content: "hel" }, finish_reason: null }] }));
+    accumulator.push(sse(errorBody));
+
+    const record = accumulator.finish();
+    expect(record.termination).toEqual({ reason: "error" });
+    expect(record.termination).toEqual(normalise(errorBody).termination);
+    expect(JSON.stringify(record)).not.toContain("engine fault detail");
+  });
+
+  test("a llama.cpp error line ends as error", () => {
+    const accumulator = createCompletionTelemetryAccumulator(chatCtx);
+    accumulator.push(sse({ choices: [{ delta: { content: "hel" }, finish_reason: null }] }));
+    accumulator.push(
+      `error: ${JSON.stringify({ code: 500, message: "engine fault", type: "server_error" })}\n\n`,
+    );
+
+    expect(accumulator.finish().termination).toEqual({ reason: "error" });
+  });
+
+  test("a null streamed error field is not an error", () => {
+    const accumulator = createCompletionTelemetryAccumulator(chatCtx);
+    accumulator.push(sse({ choices: [{ delta: {}, finish_reason: null }], error: null }));
+
+    expect(accumulator.finish().termination).toEqual({ reason: "unknown" });
+  });
+
+  test("a client abort wins over a streamed error", () => {
+    const accumulator = createCompletionTelemetryAccumulator(chatCtx);
+    accumulator.push(sse({ error: { message: "engine fault" } }));
+
+    expect(accumulator.finish("client").termination).toEqual({ reason: "cancelled" });
+  });
+
   test("finish abort classifies client cancellation and preemption", () => {
     const client = createCompletionTelemetryAccumulator(chatCtx);
     client.push(sse({ choices: [{ finish_reason: "stop" }] }));

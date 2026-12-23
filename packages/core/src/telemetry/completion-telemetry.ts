@@ -361,14 +361,18 @@ function terminationForRaw(raw: unknown, hasError: boolean): CompletionTelemetry
   }
 }
 
+function hasErrorField(record: Record<string, unknown> | null): boolean {
+  const error = record?.["error"];
+  return error !== undefined && error !== null;
+}
+
 function normaliseTermination(
   root: Record<string, unknown> | null,
   aborted: TelemetryAbort | undefined,
 ): CompletionTelemetryTermination {
   if (aborted === "client") return { reason: "cancelled" };
   if (aborted === "preempted") return { reason: "preempted" };
-  const error = root?.["error"];
-  return terminationForRaw(rawFinishReason(root), error !== undefined && error !== null);
+  return terminationForRaw(rawFinishReason(root), hasErrorField(root));
 }
 
 function copyTags(tags: CompletionTelemetryTags | undefined): CompletionTelemetryTags {
@@ -416,6 +420,12 @@ const MAX_PENDING_FRAME_CHARS = 1024 * 1024;
 
 // "\r\n\r" is the longest prefix of a separator that one chunk can end on.
 const PARTIAL_SEPARATOR_CHARS = 3;
+
+// llama.cpp sends a mid-stream failure as an `error: <json>` line, not a data
+// line; OpenAI-style servers send `data: {"error": ...}` instead.
+function sseFrameHasErrorLine(frameText: string): boolean {
+  return frameText.split(/\r?\n/).some((line) => line.startsWith("error:"));
+}
 
 function sseFrameData(frameText: string): string | null {
   const dataLines = frameText
@@ -477,6 +487,8 @@ export function createCompletionTelemetryAccumulator(
   let usage: Record<string, unknown> | null = null;
   let timings: Record<string, unknown> | null = null;
   let finishReason: string | null = null;
+  // Only that an error arrived is kept; its body may echo request content.
+  let sawError = false;
   let pending = "";
   // Set once an oversized frame is dropped, so its tail, which arrives
   // before the next separator, is dropped too.
@@ -487,6 +499,7 @@ export function createCompletionTelemetryAccumulator(
     usage = eventUsage(event) ?? usage;
     timings = eventTimings(event) ?? timings;
     finishReason = eventFinishReason(event) ?? finishReason;
+    if (hasErrorField(event)) sawError = true;
   };
 
   const captureFrame = (frame: string): void => {
@@ -494,6 +507,7 @@ export function createCompletionTelemetryAccumulator(
       discarding = false;
       return;
     }
+    if (sseFrameHasErrorLine(frame)) sawError = true;
     captureEvent(parseSseFrame(frame));
   };
 
@@ -520,6 +534,7 @@ export function createCompletionTelemetryAccumulator(
       if (usage !== null) payload["usage"] = usage;
       if (timings !== null) payload["timings"] = timings;
       if (finishReason !== null) payload["choices"] = [{ finish_reason: finishReason }];
+      if (sawError) payload["error"] = true;
       const effectiveAbort = abort ?? context.aborted;
       return normaliseCompletionTelemetry(payload, {
         ...context,
