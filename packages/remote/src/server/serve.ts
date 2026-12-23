@@ -1195,19 +1195,45 @@ function currentSandboxClients(opts: StartAgentOptions): ReturnType<typeof liveS
   return liveSandboxClients(settings, settings.enabled ? sandboxLiveHashes(opts) : []);
 }
 
-function sandboxUnauthorizedResponse(url: URL, procedures: readonly string[]): Response {
-  const refusal = {
-    error: {
-      message: "Unauthorized",
-      code: -32001,
-      data: { code: "UNAUTHORIZED", httpStatus: 401 },
-    },
-  };
-  const body = url.searchParams.get("batch") === "1" ? procedures.map(() => refusal) : refusal;
-  return Response.json(body, {
-    status: 401,
-    headers: { "www-authenticate": 'Bearer realm="llamactl-agent"' },
-  });
+interface SandboxRefusal {
+  message: string;
+  code: number;
+  data: { code: "UNAUTHORIZED" | "FORBIDDEN"; httpStatus: 401 | 403 };
+}
+
+const SANDBOX_UNAUTHORIZED: SandboxRefusal = {
+  message: "Unauthorized",
+  code: -32001,
+  data: { code: "UNAUTHORIZED", httpStatus: 401 },
+};
+
+const SANDBOX_TRANSPORT_REFUSED: SandboxRefusal = {
+  message: "sandbox credentials require TLS or a loopback client",
+  code: -32003,
+  data: { code: "FORBIDDEN", httpStatus: 403 },
+};
+
+// The tRPC envelope lets the sandbox client classify the refusal as a client error.
+function sandboxRefusalResponse(
+  url: URL,
+  procedures: readonly string[],
+  refusal: SandboxRefusal,
+): Response {
+  const entry = { error: refusal };
+  const body = url.searchParams.get("batch") === "1" ? procedures.map(() => entry) : entry;
+  const status = refusal.data.httpStatus;
+  const headers: Record<string, string> =
+    status === 401 ? { "www-authenticate": 'Bearer realm="llamactl-agent"' } : {};
+  return Response.json(body, { status, headers });
+}
+
+/**
+ * A plain-HTTP listener would carry the sandbox bearer, and the exec token
+ * an acquire returns, in clear text, so off-host peers are refused there
+ * the way /included/ refuses them. Loopback peers and TLS listeners pass.
+ */
+function sandboxTransportRefused(opts: StartAgentOptions, peer: ClientAddress | null): boolean {
+  return !opts.tls && !isLoopbackAddress(peer?.address);
 }
 
 const agentTrpcRouter = withSandboxErrorFormatter(appRouter);
@@ -1219,12 +1245,21 @@ export function handleSandboxRequest(
   endpoint: string,
   token: string,
   opts: StartAgentOptions,
+  peer: ClientAddress | null,
   router: AnyRouter = agentTrpcRouter,
 ): Promise<Response> | Response {
   const procedures = sandboxPathElements(url.pathname, endpoint);
+  if (sandboxTransportRefused(opts, peer)) {
+    return procedures === null
+      ? Response.json(
+          { error: { code: "FORBIDDEN", message: SANDBOX_TRANSPORT_REFUSED.message } },
+          { status: 403 },
+        )
+      : sandboxRefusalResponse(url, procedures, SANDBOX_TRANSPORT_REFUSED);
+  }
   if (procedures === null) return unauthorizedResponse();
   const claims = sandboxRequestClaims(opts, token);
-  if (claims === null) return sandboxUnauthorizedResponse(url, procedures);
+  if (claims === null) return sandboxRefusalResponse(url, procedures, SANDBOX_UNAUTHORIZED);
   return fetchRequestHandler({
     req,
     endpoint,
@@ -1292,7 +1327,7 @@ function createAgentFetchHandler(args: AgentFetchOptions): AgentFetchHandler {
         : undefined;
     if (peerCold !== undefined) return peerCold;
     if (sandboxBearer !== null)
-      return handleSandboxRequest(req, url, endpoint, sandboxBearer, opts);
+      return handleSandboxRequest(req, url, endpoint, sandboxBearer, opts, clientAddress);
     const infra = handleInfraRoutes(req, url, server, opts, tunnelServer);
     if (infra) return infra;
     if (url.pathname.startsWith("/included/")) {
