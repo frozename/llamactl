@@ -1,5 +1,5 @@
 import type { LinuxBackendConfiguration } from "@cell/backends";
-import type { DataPlaneVerb } from "@cell/contract";
+import type { AcquireRequestSchema, DataPlaneVerb } from "@cell/contract";
 import type { IsolationBackend } from "@cell/executor";
 import type { AdmissionPriority, ControlPlane, NodeServiceDependencies } from "@cell/node";
 
@@ -12,6 +12,7 @@ import type { HelperEntryRuntime } from "./helper-entry.js";
 import type { HostFacts, HostReport } from "./host-facts.js";
 import type { RunningSandboxService, SandboxServiceOptions } from "./service.js";
 
+import { recordSandboxPreemption } from "../server/metrics.js";
 import { createBridgeCredential } from "./bridge-credential.js";
 import { sandboxClasses, sandboxFlavours } from "./catalogue.js";
 import { dataPlaneSocketPath } from "./data-plane-relay-frames.js";
@@ -136,6 +137,37 @@ function admission(
   };
 }
 
+type SandboxControl = RunningSandboxService["service"]["control"];
+
+const repositoryRefusal = {
+  ok: false,
+  reason: "KindNotOffered",
+  detail: "The repository is not in the sandbox repository allowlist",
+} as const;
+
+// Entries match a repoKey exactly and, like the image and environment allowlists, are fixed at
+// startup. A request without a repoKey gets a lease-scoped workspace that no entry covers, so a
+// non-empty allowlist refuses it too. Cell still answers malformed requests itself.
+function restrictRepositories(
+  control: SandboxControl,
+  allowlist: readonly string[],
+  schema: typeof AcquireRequestSchema,
+): SandboxControl {
+  if (allowlist.length === 0) return control;
+  const allowed = new Set(allowlist);
+  return {
+    ...control,
+    acquire: (request): ReturnType<SandboxControl["acquire"]> => {
+      const parsed = schema.safeParse(request.input);
+      const repoKey = parsed.data?.requirements.repoKey;
+      if (!parsed.success || (repoKey !== undefined && allowed.has(repoKey))) {
+        return control.acquire(request);
+      }
+      return Promise.resolve({ ok: true, data: repositoryRefusal });
+    },
+  };
+}
+
 export function startSandboxSweep(
   control: Pick<ControlPlane, "sweep">,
   interval: number,
@@ -238,6 +270,7 @@ export async function createSandboxService(
   try {
     const { createNodeService } = await import("@cell/node");
     const { backendsForPlatform } = await import("@cell/backends");
+    const { AcquireRequestSchema } = await import("@cell/contract");
     const platform = input.platform ?? process.platform;
     const backends =
       input.backends ?? backendsForPlatform(platform, backendOptions(settings, input.runtime));
@@ -288,7 +321,12 @@ export async function createSandboxService(
       wake: () => {
         service.control.wake();
       },
-      leases: createGuardLeases(service.control, bridge.clientBearer, clientIds),
+      leases: createGuardLeases(
+        service.control,
+        bridge.clientBearer,
+        clientIds,
+        recordSandboxPreemption,
+      ),
     });
     const closeSweep = startSandboxSweep(
       service.control,
@@ -313,7 +351,11 @@ export async function createSandboxService(
     }
     return {
       service: {
-        control: service.control,
+        control: restrictRepositories(
+          service.control,
+          settings.repoAllowlist,
+          AcquireRequestSchema,
+        ),
         clientBearer: bridge.clientBearer,
         operatorBearer: bridge.operatorBearer,
         clientIds,

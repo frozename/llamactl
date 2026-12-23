@@ -74,6 +74,7 @@ const PEER = { name: "gateway", tokenHash: "3".repeat(64), models: ["models/test
 const DISABLED = { enabled: false } as const;
 const INVALID = "the sandbox configuration is invalid";
 const HASH_REUSE = "a sandbox client token hash is also another credential";
+const CONTROL_KEYS = "controlKeys are not supported; remove them to enable the sandbox";
 
 let dir: string;
 let configPath: string;
@@ -143,6 +144,7 @@ test.each([
   ["explicit opt-out", DISABLED],
   ["no enabled field", { nodeId: "worker-1" }],
   ["fully specified opt-out", { ...ENABLED, enabled: false }],
+  ["control keys while disabled", { ...ENABLED, enabled: false, controlKeys: [CONTROL_KEY] }],
   [
     "valid paths without a cell root",
     { workspaceRoot: "/srv/workspaces", podman: { home: "/srv/podman" } },
@@ -202,7 +204,7 @@ test("preserves explicit values and resolves remaining defaults beneath a root p
     guard: { windowS: 45, probe: { url: "http://[::1]:8080" } },
     workspaceRetention: { minRetainS: 0 },
     clients: [{ ...CLIENT, priorityCap: 3, maintenance: true }],
-    controlKeys: [CONTROL_KEY],
+    controlKeys: [],
     dataPlane: [{ ...DATA_PLANE, host: "[2001:db8::1]", port: 65535 }],
     repoAllowlist: ["github.example/team/project", "ssh://git@host/team/other+name"],
   };
@@ -460,6 +462,17 @@ test.each(invalidBlocks)("ignores %s with one value-free warning", (_label, bloc
     expect(() => loadAgentConfig(configPath)).not.toThrow();
   });
   expectWarning(stderr, INVALID, block);
+});
+
+test("an enabled block with control keys is ignored with one value-free warning", () => {
+  const block = { ...ENABLED, controlKeys: [CONTROL_KEY] };
+  writeBlock(block);
+  const read = sandboxConfigReader(configPath);
+  const stderr = captureStderr(() => {
+    expect(read()).toEqual(DISABLED);
+    expect(read()).toEqual(DISABLED);
+  });
+  expectWarning(stderr, CONTROL_KEYS, block);
 });
 
 const collisions: [string, string, Partial<AgentConfig>][] = [

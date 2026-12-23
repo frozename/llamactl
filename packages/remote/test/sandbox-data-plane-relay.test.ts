@@ -115,6 +115,50 @@ function connect(): Socket {
   return socket;
 }
 
+async function openPaused(clientId: string = header.clientId): Promise<Socket> {
+  const socket = connect();
+  socket.on("error", () => undefined);
+  await once(socket, "connect");
+  socket.write(frameHeader({ ...header, clientId }));
+  socket.write(encodeFrame(STDIN_EOF, new Uint8Array()));
+  socket.pause();
+  return socket;
+}
+
+// Reads at most `bytes` every `everyMs` until the socket ends or `forMs`
+// passes, so the relay sees a reader that keeps making slow progress.
+async function readSlowly(
+  socket: Socket,
+  bytes: number,
+  everyMs: number,
+  forMs: number,
+): Promise<{ ended: boolean; frames: { type: number; payload: Uint8Array }[] }> {
+  const received: Buffer[] = [];
+  const until = Date.now() + forMs;
+  while (!socket.destroyed && !socket.readableEnded && Date.now() < until) {
+    const chunk = (socket.read(bytes) ?? socket.read()) as Buffer | null;
+    if (chunk !== null) {
+      received.push(chunk);
+    }
+    await Bun.sleep(everyMs);
+  }
+  return {
+    ended: socket.destroyed || socket.readableEnded,
+    frames: [...new FrameDecoder().read(Buffer.concat(received))],
+  };
+}
+
+// Flowing mode hands each chunk over as soon as it is read, so nothing is
+// left in the socket's own buffer when the relay closes the connection.
+async function readToClose(socket: Socket): Promise<{ type: number; payload: Uint8Array }[]> {
+  const received: Buffer[] = [];
+  const closed = once(socket, "close");
+  socket.on("data", (chunk: Buffer) => received.push(chunk));
+  socket.resume();
+  await closed;
+  return [...new FrameDecoder().read(Buffer.concat(received))];
+}
+
 async function listenRaw(onConnect: (socket: Socket) => void): Promise<Server> {
   mkdirSync(dirname(socketPath), { mode: 0o700 });
   const server = createServer(onConnect);
@@ -557,6 +601,139 @@ test("the exit frame lands after output queued behind backpressure", async () =>
       .reduce((sum, frame) => sum + frame.payload.length, 0),
   ).toBe(payload.length);
 });
+
+test("a finished session whose backlog outlives the post-exit deadline is dropped", async () => {
+  // 16 KiB every 50 ms would take about 13 s to drain 4 MiB, so the reader
+  // makes progress throughout and the drain watchdog never fires; only the
+  // post-exit deadline can end the connection inside the bound.
+  const exitLimits = {
+    ...fastLimits,
+    drainTimeoutMs: 60000,
+    postExitDrainMs: 300,
+    maxPendingOutputBytes: 64 * MAX_FRAME_BYTES,
+  } satisfies Partial<RelayLimits>;
+  await listen(({ stdout }) => {
+    stdout(new Uint8Array(4 * 1024 * 1024));
+    return Promise.resolve(0);
+  }, exitLimits);
+  const socket = await openPaused();
+  const { ended, frames } = await readSlowly(socket, 16 * 1024, 50, 6000);
+  expect(ended).toBe(true);
+  expect(frames.some((frame) => frame.type === EXIT)).toBe(false);
+}, 15000);
+
+test("a reader that drains while the handler runs is not cut by the post-exit deadline", async () => {
+  // The reader needs several times the post-exit deadline to drain 2 MiB,
+  // but finishes well before the handler returns: the deadline starts at
+  // the exit frame, not at the first backlog. The longer endGrace leaves a
+  // polling reader time to collect the exit frame after our FIN.
+  const payload = new Uint8Array(2 * 1024 * 1024);
+  const exitLimits = {
+    ...fastLimits,
+    drainTimeoutMs: 60000,
+    endGraceMs: 2000,
+    postExitDrainMs: 200,
+    maxPendingOutputBytes: 64 * MAX_FRAME_BYTES,
+  } satisfies Partial<RelayLimits>;
+  await listen(async ({ stdout }) => {
+    stdout(payload);
+    await Bun.sleep(2500);
+    return 3;
+  }, exitLimits);
+  const socket = await openPaused();
+  const { ended, frames } = await readSlowly(socket, 64 * 1024, 20, 10000);
+  expect(ended).toBe(true);
+  const exit = frames.at(-1);
+  expect(exit?.type).toBe(EXIT);
+  expect(exit?.payload).toEqual(Uint8Array.of(3));
+  expect(
+    frames
+      .filter((frame) => frame.type === STDOUT)
+      .reduce((sum, frame) => sum + frame.payload.length, 0),
+  ).toBe(payload.length);
+}, 15000);
+
+test("the lifetime bound ends sessions whose handlers still run and frees their client slots", async () => {
+  // Output keeps flowing to a reader that keeps up, so neither the drain
+  // watchdog nor the post-exit deadline applies; only the lifetime bound
+  // can free the slots before the handlers return.
+  const lifetimeLimits = { ...fastLimits, maxConnectionMs: 300 } satisfies Partial<RelayLimits>;
+  const slots = fastLimits.maxConnectionsPerClient;
+  let calls = 0;
+  let stopped = false;
+  await listen(async ({ stdin, stdout }) => {
+    await new Response(stdin).arrayBuffer();
+    if (++calls > slots) {
+      return 0;
+    }
+    stdout(utf8.encode("tick"));
+    while (!stopped) {
+      await Bun.sleep(20);
+      stdout(utf8.encode("."));
+    }
+    return 0;
+  }, lifetimeLimits);
+  try {
+    const started = Date.now();
+    const held = await Promise.all(
+      Array.from({ length: slots }, () => requestBytes(header.clientId)),
+    );
+    expect(Date.now() - started).toBeLessThan(3000);
+    for (const reply of held) {
+      expect(reply.exit).toBe(69);
+      expect(reply.outBytes).toBeGreaterThan(4);
+    }
+    await Bun.sleep(50);
+    expect(await request()).toEqual({ exit: 0, output: [] });
+  } finally {
+    stopped = true;
+  }
+});
+
+test("the shared output budget drops the largest backlog of the client holding the most", async () => {
+  // solo holds the single largest backlog (4 MiB), but "many" holds the most
+  // in total. The first three sessions (10 MiB) fit the 10.5 MiB budget; m3
+  // pushes past it. One of m1/m2 (3 MiB each) must be dropped: not solo (the
+  // largest connection) and not m3 (whose write crossed the budget). After
+  // that drop the rest fits, so every other session completes.
+  const budgetLimits = {
+    ...fastLimits,
+    drainTimeoutMs: 60000,
+    maxPendingOutputBytes: 64 * MAX_FRAME_BYTES,
+    maxTotalPendingOutputBytes: 10.5 * MAX_FRAME_BYTES,
+  } satisfies Partial<RelayLimits>;
+  const sizes: Record<string, number> = { solo: 4 * MAX_FRAME_BYTES, many: 3 * MAX_FRAME_BYTES };
+  const gate = Promise.withResolvers<undefined>();
+  let wrote = Promise.withResolvers<undefined>();
+  await listen(async ({ clientId, stdout }) => {
+    stdout(new Uint8Array(sizes[clientId] ?? 0));
+    wrote.resolve(undefined);
+    await gate.promise;
+    return 0;
+  }, budgetLimits);
+  const open = async (clientId: string): Promise<Socket> => {
+    wrote = Promise.withResolvers<undefined>();
+    const socket = await openPaused(clientId);
+    await wrote.promise;
+    return socket;
+  };
+  const opened = [];
+  for (const clientId of ["solo", "many", "many", "many"]) {
+    opened.push(await open(clientId));
+  }
+  gate.resolve(undefined);
+  const outcome = (await Promise.all(opened.map(readToClose))).map((frames) =>
+    frames.at(-1)?.type === EXIT
+      ? frames
+          .filter((frame) => frame.type === STDOUT)
+          .reduce((sum, frame) => sum + frame.payload.length, 0)
+      : "dropped",
+  );
+  const [solo, m1, m2, m3] = outcome;
+  expect(solo).toBe(4 * MAX_FRAME_BYTES);
+  expect([m1, m2].toSorted()).toEqual([3 * MAX_FRAME_BYTES, "dropped"]);
+  expect(m3).toBe(3 * MAX_FRAME_BYTES);
+}, 20000);
 
 test("uses a 0700 directory and 0600 socket and unlinks on idempotent close", async () => {
   const started = await listen();

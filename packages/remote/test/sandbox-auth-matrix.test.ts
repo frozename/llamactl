@@ -621,6 +621,7 @@ test("the sandbox HTTP handler passes verified claims to the tRPC procedure", as
     "/trpc",
     credentials.sandbox,
     opts,
+    { address: "127.0.0.1" },
     router,
   );
 

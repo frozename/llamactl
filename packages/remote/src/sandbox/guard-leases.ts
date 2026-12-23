@@ -6,6 +6,7 @@ export function createGuardLeases(
   control: Pick<ControlPlane, "list" | "preempt">,
   bearer: (client: string, procedure: "sandbox.list") => string,
   clientIds: () => readonly string[],
+  onPreempted?: (client: string) => void,
 ): GuardLeases {
   return {
     async active(): Promise<readonly GuardLease[]> {
@@ -28,6 +29,8 @@ export function createGuardLeases(
       if (!result.data.preempted && result.data.state === "active") {
         throw new Error("Lease was not eligible for preemption");
       }
+      // Only the call that committed the preemption reports it, so a retry is not counted twice.
+      if (result.data.preempted) onPreempted?.(lease.client);
     },
   };
 }
