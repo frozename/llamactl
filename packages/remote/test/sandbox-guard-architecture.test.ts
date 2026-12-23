@@ -84,6 +84,7 @@ test("guard uses only the slice command and configured probe", async () => {
   let now = 0;
   let value = 100;
   let preemptions = 0;
+  let leases: { leaseId: string; client: string; preemptible: boolean }[] = [];
   const quota = createSliceThrottle((argv) => {
     commands.push([...argv]);
     return Promise.resolve({ code: 0 });
@@ -111,7 +112,7 @@ test("guard uses only the slice command and configured probe", async () => {
       return;
     },
     leases: {
-      active: () => Promise.resolve([{ leaseId: "a", client: "c", preemptible: true }]),
+      active: () => Promise.resolve(leases),
       preempt: () => {
         preemptions++;
         return Promise.resolve();
@@ -119,6 +120,7 @@ test("guard uses only the slice command and configured probe", async () => {
     },
   });
   for (let i = 0; i < 3; i++) await guard.tick();
+  leases = [{ leaseId: "a", client: "c", preemptible: true }];
   now = 61000;
   value = 90;
   await guard.tick();

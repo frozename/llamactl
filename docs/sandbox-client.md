@@ -2,6 +2,8 @@
 
 `llamactl sandbox` submits checks from an enrolled Git worktree to one Cell node. Place `sandbox` immediately after `llamactl`. Leading global options return usage status 64.
 
+Enabling, verifying and turning off the node side on a Linux agent is covered in [sandbox-production.md](sandbox-production.md).
+
 ```text
 llamactl sandbox run --worktree <absolute> --cwd <relative-or-dot> --class <test|typecheck|lint|build> --local defer --shadow never [--timeout <seconds>] --tag <tag> -- <child argv...>
 llamactl sandbox offer

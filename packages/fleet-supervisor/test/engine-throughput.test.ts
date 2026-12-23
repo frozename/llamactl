@@ -120,6 +120,24 @@ describe("parseEngineMetrics", () => {
       predictedTokensTotal: 7,
     });
   });
+
+  it("reads the generation time counter only when the engine reports it", () => {
+    const m = load();
+    const fixture = [
+      "# TYPE llamacpp:tokens_predicted_total counter",
+      "llamacpp:tokens_predicted_total 1000",
+      "# TYPE llamacpp:tokens_predicted_seconds_total counter",
+      "llamacpp:tokens_predicted_seconds_total 12.5",
+    ].join("\n");
+    expect(m.parseEngineMetrics(fixture)).toEqual({
+      ...NULL_METRICS,
+      predictedTokensTotal: 1000,
+      predictedSecondsTotal: 12.5,
+    });
+    expect(m.parseEngineMetrics("llamacpp:tokens_predicted_total 1000")).not.toHaveProperty(
+      "predictedSecondsTotal",
+    );
+  });
 });
 
 describe("parseCompletionTimings", () => {
