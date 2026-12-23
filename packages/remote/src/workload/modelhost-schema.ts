@@ -10,6 +10,64 @@ import { z } from "zod";
 
 export const LOCAL_NODE_ID = "local" as const;
 
+const ArtifactPrefetchSchema = z
+  .strictObject({
+    port: z.int().min(1).max(65535),
+    tokenRef: z.string().regex(/^(?:file:|env:|keychain:|\$).+$/),
+    manifestSha256: z.string().regex(/^[a-f0-9]{64}$/),
+    timeoutMs: z.int().positive().max(30_000),
+    maxBytes: z
+      .int()
+      .min(4096)
+      .max(512 * 1024 * 1024),
+    blocks: z
+      .array(
+        z.strictObject({
+          path: z
+            .string()
+            .max(256)
+            .regex(/^\/[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/),
+          index: z.int().nonnegative(),
+        }),
+      )
+      .min(1)
+      .max(64),
+  })
+  .refine(
+    ({ blocks }) =>
+      new Set(blocks.map(({ path, index }) => `${path}:${String(index)}`)).size === blocks.length,
+    {
+      path: ["blocks"],
+      message: "prefetch blocks must be unique",
+    },
+  );
+
+export type ArtifactPrefetch = z.infer<typeof ArtifactPrefetchSchema>;
+
+const MODEL_SOURCE_FLAGS = new Set([
+  "-m",
+  "--model",
+  "-mu",
+  "--model-url",
+  "-hf",
+  "-hfr",
+  "--hf-repo",
+  "-hff",
+  "--hf-file",
+]);
+
+function allowsArtifactPrefetch(spec: {
+  engine: string;
+  extraArgs: string[];
+  env?: Record<string, string> | undefined;
+}): boolean {
+  return (
+    spec.engine === "llamacpp" &&
+    !spec.extraArgs.some((arg) => MODEL_SOURCE_FLAGS.has(arg.split("=", 1)[0] ?? "")) &&
+    !Object.keys(spec.env ?? {}).some((key) => /^LLAMA_ARG_(?:MODEL|HF_REPO|HF_FILE)/.test(key))
+  );
+}
+
 // #282 DF-09: the managed oMLX per-model settings. Every key is optional and
 // deliberately carries NO .default(): the document codec in
 // @llamactl/core/engines/omlx-model-settings writes only the keys the manifest
@@ -330,6 +388,65 @@ function omlxNativeIssues(spec: {
       ];
 }
 
+// #557: the first --budget token's parsed GiB value, or undefined when absent,
+// malformed ("auto", hex, exponent, whitespace, a flag-as-value — none of
+// which BUDGET_GIB_RE matches) or
+// non-positive — those refusals stay with the libosmos adapter's validateSpec,
+// which owns the flag grammar.
+const BUDGET_GIB_RE = /^(?:0|[1-9]\d*)(?:\.\d+)?$/;
+
+function firstBudgetRaw(extraArgs: readonly string[]): string | undefined {
+  for (let i = 0; i < extraArgs.length; i += 1) {
+    const token = extraArgs[i];
+    if (token === undefined) continue;
+    if (token === "--budget") {
+      const value = extraArgs[i + 1];
+      return value ?? "";
+    }
+    if (token.startsWith("--budget=")) return token.slice("--budget=".length);
+  }
+  return undefined;
+}
+
+function libosmosBudgetGiB(extraArgs: readonly string[]): number | undefined {
+  const raw = firstBudgetRaw(extraArgs);
+  if (raw === undefined) return undefined;
+  const gib = Number(raw);
+  return BUDGET_GIB_RE.test(raw) && Number.isFinite(gib) && gib > 0 ? gib : undefined;
+}
+
+// #557: osmos-serve holds the --budget GiB of experts and dense weights in GPU
+// memory (osmos 934b51b9 tools/serve/main.c), so residency admission must not
+// charge less than that budget. The charge is the larger of residentGiB and
+// expectedMemoryGiB when both are declared; auto, malformed and undeclared
+// cases are left to the adapter. Disabled manifests carry no admission charge,
+// which lets committed-disabled runtime arms be tuned before they are enabled.
+function libosmosBudgetIssues(spec: {
+  engine: string;
+  enabled: boolean;
+  resources?:
+    | { expectedMemoryGiB?: number | undefined; residentGiB?: number | undefined }
+    | undefined;
+  extraArgs: readonly string[];
+}): { path: PropertyKey[]; message: string }[] {
+  if (spec.engine !== "libosmos" || !spec.enabled) return [];
+  const { residentGiB, expectedMemoryGiB } = spec.resources ?? {};
+  const charge =
+    residentGiB !== undefined && expectedMemoryGiB !== undefined
+      ? Math.max(residentGiB, expectedMemoryGiB)
+      : (residentGiB ?? expectedMemoryGiB);
+  if (charge === undefined) return [];
+  const raw = firstBudgetRaw(spec.extraArgs);
+  const budget = libosmosBudgetGiB(spec.extraArgs);
+  if (raw === undefined || budget === undefined || budget <= charge) return [];
+  return [
+    {
+      path: ["extraArgs"],
+      message: `libosmos --budget ${raw} GiB exceeds the declared memory charge of ${String(charge)} GiB (the larger of resources.residentGiB and resources.expectedMemoryGiB): osmos-serve holds the --budget weights in GPU memory, so admission must reserve at least that much`,
+    },
+  ];
+}
+
 export const ModelHostSpecSchema = z
   .object({
     // Engine selection. The registry in packages/core/src/engines/ holds
@@ -396,12 +513,23 @@ export const ModelHostSpecSchema = z
     // readiness.path is restricted to llama-server's unauthenticated
     // endpoints (enforced by apiKeyRefIssues above).
     apiKeyRef: z.string().min(1).optional(),
+    artifactPrefetch: ArtifactPrefetchSchema.optional(),
     omlxCacheEpoch: z.int().nonnegative().optional(),
     omlxNativeResidency: z.literal("v0.8.4").optional(),
     omlxReclaimCheckpointCache: z.boolean().optional(),
     omlxReclaimPrefixCacheOnStop: z.boolean().optional(),
   })
   .strict()
+  .superRefine((spec, ctx) => {
+    if (spec.artifactPrefetch !== undefined && !allowsArtifactPrefetch(spec)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["artifactPrefetch"],
+        message:
+          "artifactPrefetch requires a llama.cpp hosted model without a model source override",
+      });
+    }
+  })
   .superRefine((spec, ctx) => {
     const cacheIssue = omlxCacheIssue(spec);
     if (spec.resources?.diskBackedGiB !== undefined && spec.resources.residentGiB === undefined) {
@@ -429,11 +557,14 @@ export const ModelHostSpecSchema = z
         }
       }
     }
+    // #557: osmos 934b51b9 tools/serve/main.c — "--budget: GiB of experts and
+    // dense weights in GPU memory"; residentGiB is the admission charge.
     const issues = [
       ...apiKeyRefIssues(spec),
       ...hostedModelOmlxIssues(spec.engine, spec.hostedModels),
       ...(cacheIssue === undefined ? [] : [cacheIssue]),
       ...omlxNativeIssues(spec),
+      ...libosmosBudgetIssues(spec),
     ];
     for (const issue of issues) {
       ctx.addIssue({ code: "custom", ...issue });
@@ -466,6 +597,16 @@ export const ModelHostManifestSchema = z
   .superRefine((manifest, ctx) => {
     const annotations = manifest.metadata.annotations;
     if (annotations === undefined) return;
+    if (
+      manifest.spec.artifactPrefetch !== undefined &&
+      annotations["llamactl.io/evict"] !== undefined
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["metadata", "annotations", "llamactl.io/evict"],
+        message: "artifactPrefetch activation cannot evict another workload",
+      });
+    }
     // llamactl.io/evict is legal ModelHost metadata (DF-02): a ModelHost can
     // name eviction victims. force-admit stays ModelRun-only because
     // ModelHost admission has no force override path. The evicted-by /

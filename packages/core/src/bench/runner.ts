@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 
 import type { BenchMode, ResolvedEnv } from "../types.js";
@@ -53,6 +53,49 @@ export type RunCli = (
   onEvent?: (e: BenchEvent) => void,
   signal?: AbortSignal,
 ) => Promise<SpawnResult>;
+
+export type BenchLease = { release?: () => void };
+export type BenchLaunchGate = (rel: string, lease?: BenchLease) => string | null;
+
+// Health probes and teardown can finish before the child. Occupancy ends on
+// observed exit, even when the launch failed before reaching readiness.
+export function spawnWithBenchLease<T extends ChildProcess>(lease: BenchLease, start: () => T): T {
+  let child: T;
+  try {
+    child = start();
+  } catch (err) {
+    lease.release?.();
+    throw err;
+  }
+  const release = lease.release;
+  if (release) {
+    const settle = (): void => {
+      try {
+        release();
+      } catch (err) {
+        console.warn("Could not release the exclusive benchmark group", err);
+      }
+    };
+    if (child.pid === undefined) child.once("error", settle);
+    else child.once("exit", settle);
+  }
+  return child;
+}
+
+async function runBenchProcess(
+  rel: string,
+  gate: BenchLaunchGate | undefined,
+  run: () => Promise<SpawnResult>,
+): Promise<SpawnResult | { error: string }> {
+  const lease: BenchLease = {};
+  try {
+    const refusal = gate?.(rel, lease) ?? null;
+    if (refusal !== null) return { error: refusal };
+    return await run();
+  } finally {
+    lease.release?.();
+  }
+}
 
 function drainLines(buf: string, onLine: (line: string) => void): string {
   let remaining = buf;
@@ -544,11 +587,11 @@ export interface BenchPresetOptions {
   resolved?: ResolvedEnv;
   signal?: AbortSignal;
   /**
-   * Read-only exclusive-group launch gate (#517), injected by callers because
+   * Exclusive-group launch gate (#517), injected by callers because
    * core cannot read the residency store. Returns a refusal string when the
    * rel's declared-exclusive residency group is occupied, or null to launch.
    */
-  launchRefusal?: (rel: string) => string | null;
+  launchRefusal?: BenchLaunchGate;
 }
 
 export interface BenchPresetAttempt {
@@ -649,13 +692,10 @@ export async function benchPreset(
     if (opts.signal?.aborted) {
       return { error: "Bench preset aborted" };
     }
-    // #517: each profile is a separate llama-bench process that loads the full
-    // model and a sandbox bench writes no residency_states row, so a group peer
-    // admitted during an earlier profile must refuse the later ones. A refused
-    // sweep writes no tuned record.
-    const refusal = opts.launchRefusal?.(rel) ?? null;
-    if (refusal !== null) return { error: refusal };
-    const result = await run(bin, args, opts.onEvent, opts.signal);
+    const result = await runBenchProcess(rel, opts.launchRefusal, () =>
+      run(bin, args, opts.onEvent, opts.signal),
+    );
+    if ("error" in result) return result;
     if (result.code !== 0) {
       attempts.push({ profile, gen_ts: "-1", prompt_ts: "-1", code: result.code, success: false });
       opts.onEvent?.({ type: "profile-fail", profile, code: result.code });
@@ -706,9 +746,38 @@ export async function benchPreset(
 
 // ---- orchestration: bench vision --------------------------------------
 
+// Part of #517: llama.cpp's common argument parser, which llama-mtmd-cli uses,
+// applies these variables when -mu/-hf/-dr are missing from argv, and their
+// value replaces or re-downloads the `-m` artifact the exclusive
+// residency-group gate checked. LLAMA_ARG_MODEL is not listed because argv
+// `-m` overrides it. Projector-source variables such as LLAMA_ARG_MMPROJ_URL
+// are deliberately out of scope: they do not change the gated model rel.
+// llama-bench (benchPreset) is not checked because it has its own parser and
+// reads no LLAMA_ARG_* variables.
+const MTMD_MODEL_SOURCE_ENV = [
+  "LLAMA_ARG_MODEL_URL",
+  "LLAMA_ARG_HF_REPO",
+  "LLAMA_ARG_DOCKER_REPO",
+] as const;
+
+function mtmdModelSourceEnvRefusal(env: NodeJS.ProcessEnv, rel: string): string | null {
+  for (const name of MTMD_MODEL_SOURCE_ENV) {
+    const value = env[name];
+    if (value !== undefined && value !== "") {
+      return `${name} is set in the environment; llama-mtmd-cli would take its model from it instead of ${rel}, the rel the #517 exclusive residency-group gate checks`;
+    }
+  }
+  return null;
+}
+
+function benchFailure(error: unknown): { error: string } {
+  return { error: error instanceof Error ? error.message : String(error) };
+}
+
 export interface BenchVisionOptions {
   target: string;
   onEvent?: (e: BenchEvent) => void;
+  launchRefusal?: BenchLaunchGate;
   runCli?: RunCli;
   resolved?: ResolvedEnv;
   signal?: AbortSignal;
@@ -761,11 +830,14 @@ export async function benchVision(
     };
   }
 
+  const envRefusal = mtmdModelSourceEnvRefusal(process.env, rel);
+  if (envRefusal) return { error: envRefusal };
+
   let image: string;
   try {
     image = resolveReferenceImage(resolved);
   } catch (err) {
-    return { error: err instanceof Error ? err.message : String(err) };
+    return benchFailure(err);
   }
 
   const ctx = ctxForModel(rel, resolved);
@@ -792,7 +864,10 @@ export async function benchVision(
   if (opts.signal?.aborted) {
     return { error: "Bench vision aborted" };
   }
-  const result = await run(bin, args, opts.onEvent, opts.signal);
+  const result = await runBenchProcess(rel, opts.launchRefusal, () =>
+    run(bin, args, opts.onEvent, opts.signal),
+  );
+  if ("error" in result) return result;
   if (result.code !== 0) {
     const tail = result.stderr.split("\n").slice(-20).join("\n");
     return { error: `llama-mtmd-cli failed (code=${String(result.code)})\n${tail}` };

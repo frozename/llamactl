@@ -11,7 +11,8 @@
 // must name existing paths inside the models dir (or absolute paths), and a
 // flag token is never taken as a flag value. --picks must be a regular file
 // and --dspark a directory, both checked before a prior host is reaped and
-// again at launch, with symlinks followed.
+// again at launch, with symlinks followed. A --dspark directory must hold
+// regular dspark.json and dspark.bin files, checked at the same two points.
 // --budget takes a plain positive decimal GiB value or "auto", with no hex,
 // exponent, sign, leading zero or surrounding whitespace, the same
 // strictness as the integer flags. A declared
@@ -78,6 +79,12 @@ const OS_ID_PREFIX = "osmos-";
 const INT_FLAG_RE = /^[1-9]\d*$/;
 const BUDGET_GIB_RE = /^(?:0|[1-9]\d*)(?:\.\d+)?$/;
 const INT_MAX = 10_000_000;
+// #557: osmos-api 934b51b9 include/osmos/run/drafter.h drafter_create reads
+// the drafter from dir (dspark.json, dspark.bin), and include/osmos/model/
+// dspark.h dspark_index reads dir/dspark.json and the tensors in dir/dspark.bin.
+// A drafter dir missing either file makes osmos-serve fail at startup, after
+// the prior host was reaped.
+const DSPARK_FILES = ["dspark.json", "dspark.bin"] as const;
 const PACK_MAX_BYTES = 63;
 const SPLIT_SHARD_RE = /-(\d{5})-of-(\d{5})\.gguf$/;
 const OSMOS_DIALECT_ARCHITECTURES: readonly string[] = ["deepseek41", "qwen4exp"];
@@ -420,6 +427,21 @@ function assetKindError(flag: string, resolved: string, value: string): string |
   return null;
 }
 
+function dsparkFilesError(resolved: string, value: string): string | null {
+  for (const name of DSPARK_FILES) {
+    let stats: ReturnType<typeof statSync>;
+    try {
+      stats = statSync(join(resolved, name));
+    } catch {
+      return `libosmos requires --dspark to contain a regular ${name} file (osmos-serve loads the DSpark drafter from dspark.json and dspark.bin): ${value}`;
+    }
+    if (!stats.isFile()) {
+      return `libosmos requires --dspark to contain a regular ${name} file (osmos-serve loads the DSpark drafter from dspark.json and dspark.bin): ${value}`;
+    }
+  }
+  return null;
+}
+
 function resolveAssetPath(modelsDir: string, value: string, flag: string): string {
   const root = resolve(modelsDir);
   const absolute = isAbsolute(value);
@@ -436,6 +458,10 @@ function resolveAssetPath(modelsDir: string, value: string, flag: string): strin
   }
   const kindError = assetKindError(flag, resolved, value);
   if (kindError !== null) throw new Error(kindError);
+  if (flag === "--dspark") {
+    const filesError = dsparkFilesError(resolved, value);
+    if (filesError !== null) throw new Error(filesError);
+  }
   return resolved;
 }
 
@@ -733,16 +759,26 @@ export const libosmosEngine: EngineAdapter = {
   },
 
   buildBootCommand(spec, env) {
+    // #557: osmos 934b51b9 — tools/api/engine.c execv runs osmos-serve with
+    // osmos-api's env; tools/serve/main.c:117 only keeps conversation slots
+    // when OSMOS_SLOT_KEEP != 0; main.c:59-64 defaults OSMOS_SLOT_DIR to
+    // <dirname(--model)>/slots, inside the shared models root next to the
+    // shards; include/osmos/serve/slots.h slots_create deletes another
+    // identity's slots at start, so arms of one rel would delete each other's
+    // kept conversations. The remote sanitizeChildEnv merge lets a spec.env
+    // OSMOS_SLOT_DIR still win.
+    const home = runtimeHome(env);
     return {
       binary: spec.binary,
       args: [
         "--config",
-        join(runtimeHome(env), "osmos.json"),
+        join(home, "osmos.json"),
         "--host",
         spec.endpoint.host,
         "--port",
         String(spec.endpoint.port),
       ],
+      envOverrides: { OSMOS_SLOT_DIR: join(home, "slots") },
     };
   },
 

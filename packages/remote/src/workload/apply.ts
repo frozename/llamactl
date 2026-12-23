@@ -70,6 +70,7 @@ import {
 } from "./modelhost-schema.js";
 import { saveModelHost } from "./modelhost-store.js";
 import { withNodeLock } from "./node-mutex.js";
+import { listInvalidNodeRuns, listNodeRuns } from "./noderun-store.js";
 import { ModelRunSchema } from "./schema.js";
 import {
   defaultWorkloadsDir,
@@ -2577,11 +2578,29 @@ function checkEvictTarget(
   }
   const gated = checkEvictSessionGate(ctx, target);
   if (gated !== null) return { status: "refused", refusal: gated };
-  const young = checkEvictMinResidency(ctx, target, sameNode);
+  const young = checkEvictMinResidency(ctx, target, workloadsDir, sameNode);
   if (young !== null) return { status: "refused", refusal: young };
   const cooling = checkEvictSwitchCooldown(ctx, target);
   if (cooling !== null) return { status: "refused", refusal: cooling };
   return { status: "verified", kind: loaded.kind };
+}
+
+/** The workloads-dir file that makes the victim node's residency policy
+ *  unavailable (#519): null when the caller passes no getNodeResidency lookup
+ *  (legacy callers opt out), when a valid NodeRun for the node wins (a valid
+ *  winner beats an invalid duplicate), or when no invalid file is attributable
+ *  to the node; otherwise the file name of the first invalid NodeRun whose
+ *  metadata.name is the node or whose file is the canonical `<node>.yaml`. */
+function evictPolicyUnavailableFile(ctx: EvictionStageCtx, workloadsDir: string): string | null {
+  if (ctx.opts?.getNodeResidency === undefined) return null;
+  const node = ctx.manifest.spec.node;
+  for (const run of listNodeRuns(workloadsDir)) {
+    if (run.metadata.name === node) return null;
+  }
+  for (const entry of listInvalidNodeRuns(workloadsDir)) {
+    if (entry.name === node || entry.file === `${node}.yaml`) return entry.file;
+  }
+  return null;
 }
 
 function checkEvictSessionGate(ctx: EvictionStageCtx, target: string): EvictStageRefusal | null {
@@ -2880,13 +2899,27 @@ async function prefetchEvictReadiness(ctx: EvictionStageCtx): Promise<void> {
 /** #519: a verified evict victim whose node-local residency lifecycle row has
  *  been `ready` for fewer than the node's minResidencySeconds is refused
  *  before any marker, stop or start; an unreadable readiness source fails
- *  closed with EvictMinResidencyUnknown. Disabled (no read, no refusal) when
+ *  closed with EvictMinResidencyUnknown. When the victim's node has no valid
+ *  NodeRun but an invalid NodeRun file for it exists (Part of #519), the
+ *  policy is unavailable and the victim is refused EvictMinResidencyUnknown
+ *  the same way, before the disabled-policy early-out: a by-name lookup
+ *  yields undefined for an invalid file, and apply cannot tell "policy
+ *  disabled" from "policy unreadable". Disabled (no read, no refusal) when
  *  minResidencySeconds is absent or 0. */
 function checkEvictMinResidency(
   ctx: EvictionStageCtx,
   target: string,
+  workloadsDir: string,
   sameNode: (node: string) => boolean,
 ): EvictStageRefusal | null {
+  const unavailableFile = evictPolicyUnavailableFile(ctx, workloadsDir);
+  if (unavailableFile !== null) {
+    return {
+      target,
+      reason: "EvictMinResidencyUnknown",
+      why: `its residency readiness could not be verified (NodeRun file '${unavailableFile}' for node '${ctx.manifest.spec.node}' failed validation, so its minResidencySeconds and switchCooldownSeconds are unavailable; fix the file and re-apply it with llamactl apply -f)`,
+    };
+  }
   const min = evictMinResidencySeconds(ctx);
   if (min <= 0) return null;
   let readySinceMs: number | null | undefined;

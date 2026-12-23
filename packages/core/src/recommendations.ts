@@ -4,7 +4,7 @@ import { findByRel } from "./catalog.js";
 import { resolveEnv } from "./env.js";
 import { summaryForRel } from "./hf.js";
 import { type PresetName, type PresetOverrideSource, resolvePreset } from "./presets.js";
-import { normalizeProfile } from "./profile.js";
+import { normalizeProfile, tuningProfile, type TuningProfile } from "./profile.js";
 import { quantFromRel } from "./quant.js";
 import { MACHINE_PROFILES } from "./types.js";
 // Same import cycle noted in presets.ts (workloadRuntime → server → target →
@@ -62,7 +62,7 @@ const TARGET_ORDER: readonly string[] = [...PRESET_TARGETS, "qwen", "qwen27"];
  * into the same envelope. Verified live: 31 gen tok/s on M4.
  */
 function qwen36ForProfile(profile: MachineProfile): string {
-  switch (profile) {
+  switch (tuningProfile(profile)) {
     case "mac-mini-16g":
       return "Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-IQ2_M.gguf";
     case "balanced":
@@ -79,7 +79,7 @@ function qwen36ForProfile(profile: MachineProfile): string {
  * IQ2_M (10.2 GB) for that profile.
  */
 function qwen35ForProfile(profile: MachineProfile): string {
-  switch (profile) {
+  switch (tuningProfile(profile)) {
     case "mac-mini-16g":
       return "Qwen3.5-27B-GGUF/Qwen3.5-27B-UD-IQ2_M.gguf";
     case "balanced":
@@ -89,14 +89,14 @@ function qwen35ForProfile(profile: MachineProfile): string {
   }
 }
 
-const QWEN_CTX_BY_PROFILE: Record<MachineProfile, string> = {
+const QWEN_CTX_BY_PROFILE: Record<TuningProfile, string> = {
   "mac-mini-16g": "16384",
   balanced: "32768",
   "macbook-pro-48g": "65536",
   "large-128g": "131072",
 };
 
-const GEMMA_CTX_BY_PROFILE: Record<MachineProfile, string> = {
+const GEMMA_CTX_BY_PROFILE: Record<TuningProfile, string> = {
   "mac-mini-16g": "16384",
   balanced: "24576",
   "macbook-pro-48g": "32768",
@@ -113,7 +113,7 @@ function ctxForRelUnderProfile(rel: string, profile: MachineProfile): string {
   const isQwenFamily =
     rel.startsWith("Qwen3.6-35B-A3B-GGUF/") || rel.startsWith("Qwen3.5-27B-GGUF/");
   const table = isQwenFamily ? QWEN_CTX_BY_PROFILE : GEMMA_CTX_BY_PROFILE;
-  return table[profile];
+  return table[tuningProfile(profile)];
 }
 
 /** Part of #518: the qualificationStage field is carried only when the

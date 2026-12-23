@@ -14,11 +14,13 @@
  * starve the scheduler.
  */
 
+import { dirname } from "node:path";
+
 import type { RunSummary } from "./runtime.js";
 import type { RagPipelineManifest } from "./schema.js";
 import type { PipelineRecord } from "./store.js";
 
-import { type JournalEntry, openJournal } from "./journal.js";
+import { appendFile, mkdir } from "../../safe-fs-promises.js";
 import { runPipeline } from "./runtime.js";
 import { journalPathFor, listPipelines, writeLastRun } from "./store.js";
 
@@ -230,6 +232,10 @@ async function fireScheduledRun(
 ): Promise<void> {
   deps.inFlight.add(rec.name);
   const nextAfter = nextRunAt(schedule, nowMs, nowMs);
+  // The scheduler only appends its own line, and its entries never feed
+  // dedupe, so it must not load the journal: openJournal reads the whole
+  // append-only file and builds the per-doc chunk-id index, and this runs
+  // on every tick, so loading the journal held the whole journal in memory (#367).
   await appendSchedulerEntry(deps.journalPath(rec.name), {
     kind: "schedule-fired",
     ts,
@@ -321,17 +327,18 @@ export function startPipelineScheduler(
   };
 }
 
+/**
+ * Append-only journal write: the scheduler only appends its own line and
+ * never reads the file back, so it must not go through openJournal — that
+ * loads the whole journal and builds the per-doc chunk-id index, which ran
+ * on every tick and held the entire journal in memory (#367). The JSON
+ * shape on disk is unchanged (one JSON.stringify(entry) line ending in a
+ * newline), so `rag pipeline logs` and existing readers still work.
+ */
 async function appendSchedulerEntry(path: string, entry: SchedulerJournalEntry): Promise<void> {
   try {
-    const j = await openJournal(path);
-    // Scheduler entries piggyback on the runtime's journal; the
-    // runtime's JournalEntry union doesn't list them, so we cast.
-    // The on-disk JSON shape is unchanged — readers that don't know
-    // the new `kind` values will tolerate them (the `logs` tailer
-    // just prints the JSON as-is).
-
-    await j.append(entry as unknown as JournalEntry);
-    await j.close();
+    await mkdir(dirname(path), { recursive: true });
+    await appendFile(path, JSON.stringify(entry) + "\n", "utf8");
   } catch {
     // Journal failures are non-fatal — we continue the tick so one
     // broken pipeline doesn't freeze the scheduler.

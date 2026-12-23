@@ -42,6 +42,13 @@ export interface ModelCapacity {
   context: number | null;
 }
 
+/** Engine counters the sandbox decode guard derives a busy-time decode rate from. */
+export interface EngineCounters {
+  predictedTokens: number | null;
+  predictedSeconds: number | null;
+  processing: number | null;
+}
+
 interface WorkloadObservation {
   workload: string;
   slots: SlotProgress[] | null;
@@ -52,6 +59,23 @@ interface WorkloadObservation {
   kvBytes?: number | null;
   source?: "kapitsa-control";
   runs: InferenceRun[] | null;
+  engineCounters?: EngineCounters;
+  /** The engine refused the decode guard's /slots or /metrics read as unauthorized. */
+  unauthorized?: true;
+}
+
+export interface LocalInferenceRoute {
+  workload: string;
+  host: string;
+  port: number;
+  model: string;
+}
+
+export interface InferenceObservationOptions {
+  /** Attach engine counters for the decode guard; the console view never asks for them. */
+  engineCounters?: boolean;
+  /** A bearer credential for a route's /slots and /metrics reads, for an engine started with an API key. */
+  credentialFor?: (route: LocalInferenceRoute) => string | undefined;
 }
 
 export interface InferenceObservations {
@@ -191,7 +215,11 @@ async function readKapitsaCapacity(endpoint: URL, model: string): Promise<ModelC
 // osmos-api refuses an unknown or mistyped key and requires pack and model at
 // boot (config.c), so a config it would refuse never describes the running
 // server and yields no observation, and the HTTP slots fallback applies.
+// osmos-api 934b51b9 config.c reads max_context, parallel and max_tokens only
+// as JSON integers, and json.c makes 65536.0 or 6.5536e4 a JSON_FLOAT, so an
+// integral float literal for any of them yields no observation either.
 // Part of #557
+const OSMOS_INTEGER_KEYS = new Set(["max_context", "parallel", "max_tokens"]);
 const osmosPath = z
   .string()
   .min(1)
@@ -251,7 +279,23 @@ async function readLibosmosCapacity(
       }
       const buffer = Buffer.alloc(stat.size);
       const { bytesRead } = await file.read(buffer, 0, stat.size, 0);
-      const parsed = OsmosConfig.safeParse(JSON.parse(buffer.toString("utf8", 0, bytesRead)));
+      const floatLiteralKeys: string[] = [];
+      const json: unknown = JSON.parse(
+        buffer.toString("utf8", 0, bytesRead),
+        (key: string, value: unknown, context?: { source?: string }): unknown => {
+          if (
+            typeof value === "number" &&
+            OSMOS_INTEGER_KEYS.has(key) &&
+            typeof context?.source === "string" &&
+            !/^-?(?:0|[1-9]\d*)$/.test(context.source)
+          ) {
+            floatLiteralKeys.push(key);
+          }
+          return value;
+        },
+      );
+      if (floatLiteralKeys.length > 0) return null;
+      const parsed = OsmosConfig.safeParse(json);
       return parsed.success
         ? { slots: parsed.data.parallel ?? 1, context: parsed.data.max_context }
         : null;
@@ -266,15 +310,56 @@ async function readLibosmosCapacity(
 const probeFetch = ((input, init) =>
   fetch(input, { ...init, redirect: "error" })) as typeof globalThis.fetch;
 
+function credentialFetch(credential: string | undefined): typeof globalThis.fetch {
+  if (credential === undefined) return probeFetch;
+  return ((input, init) => {
+    const headers = new Headers(init?.headers);
+    headers.set("authorization", `Bearer ${credential}`);
+    return fetch(input, { ...init, headers, redirect: "error" });
+  }) as typeof globalThis.fetch;
+}
+
+function refusedRead(reading: { available: boolean; reason?: string }): boolean {
+  return !reading.available && (reading.reason === "HTTP 401" || reading.reason === "HTTP 403");
+}
+
+// Only the decode guard asks for these fields; the console view stays as it was.
+function guardFields(
+  observation: InferenceObservationOptions,
+  slots: Awaited<ReturnType<typeof readSlotProgress>>,
+  metrics: Awaited<ReturnType<typeof readEngineMetrics>>,
+): Pick<WorkloadObservation, "engineCounters" | "unauthorized"> {
+  if (observation.engineCounters !== true) return {};
+  return {
+    ...(metrics.available
+      ? {
+          engineCounters: {
+            predictedTokens: metrics.metrics.predictedTokensTotal,
+            predictedSeconds: metrics.metrics.predictedSecondsTotal ?? null,
+            processing: metrics.metrics.requestsProcessing,
+          },
+        }
+      : {}),
+    ...(refusedRead(slots) || refusedRead(metrics) ? { unauthorized: true as const } : {}),
+  };
+}
+
 async function observeHttpWorkload(
   env: ResolvedEnv,
   route: LocalRoute,
   dir: string,
+  observation: InferenceObservationOptions,
 ): Promise<WorkloadObservation> {
   const host =
     route.host.includes(":") && !route.host.startsWith("[") ? `[${route.host}]` : route.host;
   const endpoint = new URL(`http://${host}:${String(route.port)}`);
-  const options = { timeoutMs: 1200, fetch: probeFetch };
+  const credential = observation.credentialFor?.({
+    workload: route.workload,
+    host: route.host,
+    port: route.port,
+    model: route.model,
+  });
+  const options = { timeoutMs: 1200, fetch: credentialFetch(credential) };
   const [slots, metrics, runs, kapitsaCapacity, libosmosCapacity] = await Promise.all([
     readSlotProgress(endpoint.origin, options),
     readEngineMetrics(endpoint.origin, options),
@@ -298,10 +383,15 @@ async function observeHttpWorkload(
     capacity,
     queued: metrics.metrics.requestsDeferred,
     runs,
+    ...guardFields(observation, slots, metrics),
   };
 }
 
-async function observeWorkload(env: ResolvedEnv, route: LocalRoute): Promise<WorkloadObservation> {
+async function observeWorkload(
+  env: ResolvedEnv,
+  route: LocalRoute,
+  options: InferenceObservationOptions,
+): Promise<WorkloadObservation> {
   const dir = workloadRuntimeDir(env, { name: route.workload });
   if (route.engine === "kapitsa") {
     const native = await readKapitsaObservation(dir, route.port, route.model);
@@ -322,15 +412,17 @@ async function observeWorkload(env: ResolvedEnv, route: LocalRoute): Promise<Wor
       };
     }
   }
-  return await observeHttpWorkload(env, route, dir);
+  return await observeHttpWorkload(env, route, dir, options);
 }
 
-export async function inferenceObservations(): Promise<InferenceObservations> {
+export async function inferenceObservations(
+  options: InferenceObservationOptions = {},
+): Promise<InferenceObservations> {
   const env = resolveEnv();
   const sampledAt = new Date().toISOString();
   const workloads = new Map(listLocalRoutes(env).map((route) => [route.workload, route]));
   const observations = Promise.all(
-    [...workloads.values()].map((route) => observeWorkload(env, route)),
+    [...workloads.values()].map((route) => observeWorkload(env, route, options)),
   );
   const [nodeMemory, rows, externalModels] = await Promise.all([
     probeNodeMem(),
@@ -341,4 +433,13 @@ export async function inferenceObservations(): Promise<InferenceObservations> {
     ),
   ]);
   return { sampledAt, nodeMemory, workloads: rows, externalModels };
+}
+
+export function localInferenceRoutes(): LocalInferenceRoute[] {
+  return listLocalRoutes(resolveEnv()).map(({ workload, host, port, model }) => ({
+    workload,
+    host,
+    port,
+    model,
+  }));
 }

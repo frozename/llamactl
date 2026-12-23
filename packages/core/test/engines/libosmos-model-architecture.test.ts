@@ -209,6 +209,30 @@ describe("#557 libosmos model architecture", () => {
     );
   });
 
+  test("A10: prepareLaunch refuses a header without general.architecture before writing osmos.json", async () => {
+    writeModelBytes(REL, ggufHeader(3, [strKv("general.name", "x")]));
+    const runtimeDir = join(tmp, "runtime-a10");
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
+    const env: EngineBootEnv = {
+      LLAMACTL_MODELS_DIR: modelsDir,
+      LLAMACTL_RUNTIME_DIR: runtimeDir,
+      workloadName: "arch-none",
+    };
+
+    let thrown: unknown;
+    try {
+      await prepare(env);
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).message).toBe(refusal(REL, "(none)"));
+    expect(fs.existsSync(join(runtimeDir, "workloads", "arch-none", ".osmos", "osmos.json"))).toBe(
+      false,
+    );
+  });
+
   test("G1: accepts deepseek41", () => {
     writeArchitectureModel("deepseek41");
     expect(preflight(REL)).toEqual({ ok: true });
@@ -234,9 +258,9 @@ describe("#557 libosmos model architecture", () => {
     expect(preflight(REL)).toEqual({ ok: true });
   });
 
-  test("G6: accepts a parsed header without general.architecture", () => {
+  test("A7: refuses a header read in full that declares no general.architecture", () => {
     writeModelBytes(REL, ggufHeader(3, [strKv("general.name", "x")]));
-    expect(preflight(REL)).toEqual({ ok: true });
+    expect(preflight(REL)).toEqual({ ok: false, error: refusal(REL, "(none)") });
   });
 
   test("G7: accepts a header truncated inside the architecture value", () => {
@@ -252,11 +276,30 @@ describe("#557 libosmos model architecture", () => {
     expect(preflight(REL)).toEqual({ ok: true });
   });
 
-  test("G9: accepts a non-string general.architecture as unknown", () => {
+  test("A8: refuses a non-string general.architecture", () => {
     const name = Buffer.from("glm4moe", "utf8");
     // Type u32, then bytes that would read as the string "glm4moe" if the type were ignored.
     const kv = Buffer.concat([kvKey("general.architecture"), u32(4), u64(name.length), name]);
     writeModelBytes(REL, ggufHeader(3, [kv]));
+    expect(preflight(REL)).toEqual({ ok: false, error: refusal(REL, "(none)") });
+  });
+
+  test("A9: refuses a header with zero metadata keys", () => {
+    writeModelBytes(REL, ggufHeader(3, []));
+    expect(preflight(REL)).toEqual({ ok: false, error: refusal(REL, "(none)") });
+  });
+
+  test("preflight distinguishes an architecture ending at the scan limit from one byte past it", () => {
+    const header = (padding: number): Buffer =>
+      ggufHeader(3, [
+        strKv("general.padding", "x".repeat(padding)),
+        strKv("general.architecture", "glm4moe"),
+      ]);
+    const padding = (1 << 20) - header(0).length;
+    writeModelBytes(REL, header(padding));
+    expect(preflight(REL)).toEqual({ ok: false, error: refusal(REL, "glm4moe") });
+
+    writeModelBytes(REL, header(padding + 1));
     expect(preflight(REL)).toEqual({ ok: true });
   });
 
@@ -267,6 +310,14 @@ describe("#557 libosmos model architecture", () => {
         strKv("general.padding", "x".repeat(1 << 20)),
         strKv("general.architecture", "glm4moe"),
       ]),
+    );
+    expect(preflight(REL)).toEqual({ ok: true });
+  });
+
+  test("G11: accepts a header without general.architecture whose metadata runs past the 1 MiB scan", () => {
+    writeModelBytes(
+      REL,
+      ggufHeader(3, [strKv("general.padding", "x".repeat(1 << 20)), strKv("general.name", "x")]),
     );
     expect(preflight(REL)).toEqual({ ok: true });
   });

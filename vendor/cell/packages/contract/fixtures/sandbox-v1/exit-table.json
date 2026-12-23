@@ -1,0 +1,1172 @@
+{
+  "contract": "sandbox-contract v1",
+  "source": "penumbra origin/main packages/agentchat/src/worker/testhost-executor.ts",
+  "rows": [
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "ran-test-0",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "bun test passes",
+      "rc": 0,
+      "stdout_or_stderr_line": null,
+      "text": "bun test v1.4.3\n\n 12 pass\n 0 fail\nRan 12 tests across 3 files. [1.20s]\n",
+      "penumbra_verdict": {
+        "ran": true,
+        "timedOut": false
+      },
+      "notes": "Final result; reconciler accepts it, no local rerun."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "ran-test-1",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "bun test has a failing test",
+      "rc": 1,
+      "stdout_or_stderr_line": null,
+      "text": "bun test v1.4.3\n(fail) suite > case [3.00ms]\n\n 11 pass\n 1 fail\nRan 12 tests across 3 files. [1.20s]\n",
+      "penumbra_verdict": {
+        "ran": true,
+        "timedOut": false
+      },
+      "notes": "Check failure is final, never retried locally."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "ran-typecheck-0",
+      "argv_class": "typecheck",
+      "argv": [
+        "bun",
+        "tsc",
+        "-b"
+      ],
+      "child_behaviour": "tsc clean",
+      "rc": 0,
+      "stdout_or_stderr_line": null,
+      "text": "",
+      "penumbra_verdict": {
+        "ran": true,
+        "timedOut": false
+      },
+      "notes": "Empty output with rc 0 is a clean run (only rc 127 + empty output is spawn_failed)."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "ran-typecheck-1",
+      "argv_class": "typecheck",
+      "argv": [
+        "bun",
+        "tsc",
+        "-b"
+      ],
+      "child_behaviour": "tsc reports errors, exit 1",
+      "rc": 1,
+      "stdout_or_stderr_line": null,
+      "text": "src/a.ts(3,7): error TS2322: Type 'string' is not assignable to type 'number'.\n",
+      "penumbra_verdict": {
+        "ran": true,
+        "timedOut": false
+      },
+      "notes": ""
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "ran-typecheck-2",
+      "argv_class": "typecheck",
+      "argv": [
+        "bun",
+        "tsc",
+        "-b"
+      ],
+      "child_behaviour": "tsc reports errors, exit 2",
+      "rc": 2,
+      "stdout_or_stderr_line": null,
+      "text": "src/a.ts(3,7): error TS2322: Type 'string' is not assignable to type 'number'.\n",
+      "penumbra_verdict": {
+        "ran": true,
+        "timedOut": false
+      },
+      "notes": "typecheck documents {0,1,2}."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "ran-lint-0",
+      "argv_class": "lint",
+      "argv": [
+        "bun",
+        "run",
+        "lint"
+      ],
+      "child_behaviour": "lint clean",
+      "rc": 0,
+      "stdout_or_stderr_line": null,
+      "text": "",
+      "penumbra_verdict": {
+        "ran": true,
+        "timedOut": false
+      },
+      "notes": ""
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "ran-lint-1",
+      "argv_class": "lint",
+      "argv": [
+        "bun",
+        "run",
+        "lint"
+      ],
+      "child_behaviour": "lint findings, exit 1",
+      "rc": 1,
+      "stdout_or_stderr_line": null,
+      "text": "src/a.ts\n  3:7  error  'x' is assigned a value but never used  no-unused-vars\n",
+      "penumbra_verdict": {
+        "ran": true,
+        "timedOut": false
+      },
+      "notes": ""
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "ran-lint-2",
+      "argv_class": "lint",
+      "argv": [
+        "bun",
+        "run",
+        "lint"
+      ],
+      "child_behaviour": "linter config error, exit 2",
+      "rc": 2,
+      "stdout_or_stderr_line": null,
+      "text": "Oops! Something went wrong!\n",
+      "penumbra_verdict": {
+        "ran": true,
+        "timedOut": false
+      },
+      "notes": "lint documents {0,1,2}."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "ran-any-2",
+      "argv_class": "any",
+      "argv": [
+        "bun",
+        "tsc"
+      ],
+      "child_behaviour": "class not passed to the interpreter, exit 2",
+      "rc": 2,
+      "stdout_or_stderr_line": null,
+      "text": "src/a.ts(3,7): error TS2322: Type 'string' is not assignable to type 'number'.\n",
+      "penumbra_verdict": {
+        "ran": true,
+        "timedOut": false
+      },
+      "notes": "Without a class the union {0,1,2} applies. Both production callers pass a class."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "oos-test-2",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "test run exits 2 (e.g. bun test argument error)",
+      "rc": 2,
+      "stdout_or_stderr_line": null,
+      "text": "error: unknown flag\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "unexpected_exit:2"
+      },
+      "notes": "test documents {0,1}; anything else falls back locally."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "oos-typecheck-3",
+      "argv_class": "typecheck",
+      "argv": [
+        "bun",
+        "tsc",
+        "-b"
+      ],
+      "child_behaviour": "typecheck exits 3",
+      "rc": 3,
+      "stdout_or_stderr_line": null,
+      "text": "unexpected\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "unexpected_exit:3"
+      },
+      "notes": ""
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "oos-lint-3",
+      "argv_class": "lint",
+      "argv": [
+        "bun",
+        "run",
+        "lint"
+      ],
+      "child_behaviour": "lint exits 3",
+      "rc": 3,
+      "stdout_or_stderr_line": null,
+      "text": "unexpected\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "unexpected_exit:3"
+      },
+      "notes": ""
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "oos-any-3",
+      "argv_class": "any",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "no class, exit 3",
+      "rc": 3,
+      "stdout_or_stderr_line": null,
+      "text": "unexpected\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "unexpected_exit:3"
+      },
+      "notes": ""
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "bun-crash-133",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "Bun panics (SIGTRAP, reported as 128+5)",
+      "rc": 133,
+      "stdout_or_stderr_line": "panic(main thread): Segmentation fault at address 0x0",
+      "text": "bun test v1.4.3\npanic(main thread): Segmentation fault at address 0x0\noh no: Bun has crashed. This indicates a bug in Bun, not your code.\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "unexpected_exit:133"
+      },
+      "notes": "Undocumented code -> local fallback. Must never map to ran (P1 conformance kill)."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "oom-137",
+      "argv_class": "typecheck",
+      "argv": [
+        "bun",
+        "tsc",
+        "-b"
+      ],
+      "child_behaviour": "check killed by OOM (SIGKILL, 128+9) inside the sandbox",
+      "rc": 137,
+      "stdout_or_stderr_line": null,
+      "text": "",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "unexpected_exit:137"
+      },
+      "notes": "Podman/cgroup OOM surfaces as 137; local fallback plus class-size metric."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "sigterm-143",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "check terminated by SIGTERM, client forwards 128+15",
+      "rc": 143,
+      "stdout_or_stderr_line": null,
+      "text": "bun test v1.4.3\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "unexpected_exit:143"
+      },
+      "notes": "Signal deaths of the remote child arrive as 128+n exit codes, not as a client signal."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "sigint-130-code",
+      "argv_class": "lint",
+      "argv": [
+        "bun",
+        "run",
+        "lint"
+      ],
+      "child_behaviour": "client itself exits 130 (remote SIGINT) without a penumbra abort",
+      "rc": 130,
+      "stdout_or_stderr_line": null,
+      "text": "",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "unexpected_exit:130"
+      },
+      "notes": "Distinct from runner-abort, where penumbra synthesises 130 itself."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "rc-127-with-output",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "remote shell cannot find bun",
+      "rc": 127,
+      "stdout_or_stderr_line": "bash: bun: command not found",
+      "text": "bash: bun: command not found\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "unexpected_exit:127"
+      },
+      "notes": "127 is spawn_failed only when the output is empty."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "rc-127-empty",
+      "argv_class": "any",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "client exec failed with no output",
+      "rc": 127,
+      "stdout_or_stderr_line": null,
+      "text": "",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "spawn_failed"
+      },
+      "notes": ""
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "defer-saturated",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "client refuses: all hosts saturated",
+      "rc": 75,
+      "stdout_or_stderr_line": "testhost-run: DEFER saturated",
+      "text": "testhost-run: DEFER saturated\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "defer:saturated"
+      },
+      "notes": "Local HeavyJobGate fallback; logged at info, not warn."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "defer-trimmed-reason",
+      "argv_class": "typecheck",
+      "argv": [
+        "bun",
+        "tsc",
+        "-b"
+      ],
+      "child_behaviour": "DEFER after other client lines, reason with trailing spaces",
+      "rc": 75,
+      "stdout_or_stderr_line": "testhost-run: DEFER no host available  ",
+      "text": "testhost-run: placing job\ntesthost-run: DEFER no host available  \n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "defer:no host available"
+      },
+      "notes": "Multiline match; reason is trimmed."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "defer-lock",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "client could not take the heavy-job lock",
+      "rc": 75,
+      "stdout_or_stderr_line": "testhost-run: heavy-job lock /x not acquired within 1s",
+      "text": "testhost-run: heavy-job lock /x not acquired within 1s\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "lock_not_acquired"
+      },
+      "notes": ""
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "notrun-75-bare",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "rc 75 with no DEFER line",
+      "rc": 75,
+      "stdout_or_stderr_line": null,
+      "text": "check output without a defer line\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "not_run"
+      },
+      "notes": "75 is did-not-run whatever the text; must never map to ran (P1 conformance kill)."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "notrun-75-precedence",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "rc 75 with a client traceback",
+      "rc": 75,
+      "stdout_or_stderr_line": "Traceback (most recent call last):",
+      "text": "Traceback (most recent call last):\n  File \"/x/testhost-run\", line 1, in <module>\nKeyError: 'rc'\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "not_run"
+      },
+      "notes": "75 is checked before every other rule."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "usage-prefixed",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "client rejects its arguments",
+      "rc": 64,
+      "stdout_or_stderr_line": "testhost-run: bad --worktree",
+      "text": "testhost-run: bad --worktree\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "usage"
+      },
+      "notes": "Warned (a penumbra or config bug), then local fallback."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "usage-plain",
+      "argv_class": "lint",
+      "argv": [
+        "bun",
+        "run",
+        "lint"
+      ],
+      "child_behaviour": "rc 64 with unrelated text",
+      "rc": 64,
+      "stdout_or_stderr_line": null,
+      "text": "plain output without a testhost prefix\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "usage"
+      },
+      "notes": "64 is usage whatever the text."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "usage-llamactl",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "llamactl sandbox run rejects its arguments",
+      "rc": 64,
+      "stdout_or_stderr_line": "llamactl sandbox: usage: --worktree must be absolute",
+      "text": "llamactl sandbox: usage: --worktree must be absolute\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "usage"
+      },
+      "notes": "v1 client form; already handled today because 64 is text-independent."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "timeout-marker",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "remote check killed at --timeout",
+      "rc": 124,
+      "stdout_or_stderr_line": "testhost-exec: bun timed out after 300s",
+      "text": "bun test v1.4.3\ntesthost-exec: bun timed out after 300s\n",
+      "penumbra_verdict": {
+        "ran": true,
+        "timedOut": true
+      },
+      "notes": "Ran, timed out, final. No local rerun."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "timeout-marker-typecheck",
+      "argv_class": "typecheck",
+      "argv": [
+        "bun",
+        "tsc",
+        "-b"
+      ],
+      "child_behaviour": "remote typecheck killed at --timeout",
+      "rc": 124,
+      "stdout_or_stderr_line": "testhost-exec: tsc timed out after 600s",
+      "text": "testhost-exec: tsc timed out after 600s\n",
+      "penumbra_verdict": {
+        "ran": true,
+        "timedOut": true
+      },
+      "notes": "Timeout rule is class-independent."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "timeout-no-marker",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "the check itself exits 124",
+      "rc": 124,
+      "stdout_or_stderr_line": null,
+      "text": "the check itself exited 124\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "unexpected_exit:124"
+      },
+      "notes": "124 without the marker is not a timeout (P1 kill: '124 without the marker treated as timedOut')."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "timeout-marker-indented",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "marker text not at line start",
+      "rc": 124,
+      "stdout_or_stderr_line": "  testhost-exec: bun timed out after 300s",
+      "text": "  testhost-exec: bun timed out after 300s\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "unexpected_exit:124"
+      },
+      "notes": "The marker is anchored at line start."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "py-open-errno2",
+      "argv_class": "typecheck",
+      "argv": [
+        "bun",
+        "tsc",
+        "-b"
+      ],
+      "child_behaviour": "python cannot open the client script",
+      "rc": 2,
+      "stdout_or_stderr_line": "/usr/bin/python3: can't open file '/missing/testhost-run': [Errno 2] No such file or directory",
+      "text": "/usr/bin/python3: can't open file '/missing/testhost-run': [Errno 2] No such file or directory\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "spawn_failed"
+      },
+      "notes": "Python-specific; would otherwise read as a typecheck result."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "py-open-errno1-after-client-line",
+      "argv_class": "lint",
+      "argv": [
+        "bun",
+        "run",
+        "lint"
+      ],
+      "child_behaviour": "TCC denies the script after a client status line",
+      "rc": 2,
+      "stdout_or_stderr_line": "/usr/bin/python3: can't open file '/protected/testhost-run': [Errno 1] Operation not permitted",
+      "text": "testhost-run: starting\n/usr/bin/python3: can't open file '/protected/testhost-run': [Errno 1] Operation not permitted\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "spawn_failed"
+      },
+      "notes": "testhost-run: lines are skipped when finding the first startup line."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "py-fatal-startup",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "Fatal Python error during interpreter init",
+      "rc": 1,
+      "stdout_or_stderr_line": "Fatal Python error: init_import_site: Failed to import the site module",
+      "text": "Fatal Python error: init_import_site: Failed to import the site module\nPython runtime state: initialized\nPermissionError: [Errno 1] Operation not permitted\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "spawn_failed"
+      },
+      "notes": ""
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "py-bare-permission",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "bare PermissionError as the first line",
+      "rc": 1,
+      "stdout_or_stderr_line": "PermissionError: [Errno 1] Operation not permitted: '/Volumes/x'",
+      "text": "PermissionError: [Errno 1] Operation not permitted: '/Volumes/x'\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "spawn_failed"
+      },
+      "notes": ""
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "py-frozen-traceback",
+      "argv_class": "typecheck",
+      "argv": [
+        "bun",
+        "tsc",
+        "-b"
+      ],
+      "child_behaviour": "startup traceback with only <frozen …> frames",
+      "rc": 2,
+      "stdout_or_stderr_line": "Traceback (most recent call last):",
+      "text": "Traceback (most recent call last):\n  File \"<frozen site>\", line 626, in <module>\n  File \"<frozen site>\", line 609, in main\nPermissionError: [Errno 1] Operation not permitted\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "spawn_failed"
+      },
+      "notes": ""
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "py-client-crash",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "client crashes after streaming check output",
+      "rc": 1,
+      "stdout_or_stderr_line": "Traceback (most recent call last):",
+      "text": "remote check output\nTraceback (most recent call last):\n  File \"/x/testhost-run\", line 1287, in <module>\n    sys.exit(main())\nKeyError: 'rc'\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "client_crashed"
+      },
+      "notes": "Outermost frame is the testhost-run script and the traceback ends the output."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "py-client-crash-rc0",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "client crash traceback with rc 0",
+      "rc": 0,
+      "stdout_or_stderr_line": "Traceback (most recent call last):",
+      "text": "Traceback (most recent call last):\n  File \"/x/testhost-run\", line 9, in <module>\n    main()\nOSError: boom\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "client_crashed"
+      },
+      "notes": "Client-failure rules run before the documented-code check, so even rc 0 falls back."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "py-client-crash-colored",
+      "argv_class": "lint",
+      "argv": [
+        "bun",
+        "run",
+        "lint"
+      ],
+      "child_behaviour": "FORCE_COLOR client traceback (Python 3.13+)",
+      "rc": 1,
+      "stdout_or_stderr_line": "Traceback (most recent call last): [ANSI coloured]",
+      "text": "remote check output\n\u001b[1;35mTraceback\u001b[0m (most recent call last):\n  File \u001b[35m\"/x/testhost-run\"\u001b[0m, line \u001b[35m1287\u001b[0m, in \u001b[35m<module>\u001b[0m\n    sys.exit(main())\n\u001b[1;35mKeyError\u001b[0m: \u001b[35m'rc'\u001b[0m\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "client_crashed"
+      },
+      "notes": "ANSI SGR is stripped before matching."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "py-nested-traceback-then-summary",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "a test spawns testhost-run which crashes; bun summary follows",
+      "rc": 1,
+      "stdout_or_stderr_line": "Traceback (most recent call last):",
+      "text": "bun test v1.4.3\n(fail) runs the client\nTraceback (most recent call last):\n  File \"/remote/scripts/testhost-run\", line 12, in <module>\n    main()\nKeyError: 'rc'\n\n 0 pass\n 1 fail\nRan 1 test across 1 file. [40.00ms]\n",
+      "penumbra_verdict": {
+        "ran": true,
+        "timedOut": false
+      },
+      "notes": "A traceback not at the end of the output is check output."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "py-check-traceback",
+      "argv_class": "test",
+      "argv": [
+        "python3",
+        "-m",
+        "pytest"
+      ],
+      "child_behaviour": "the remote check itself prints a traceback",
+      "rc": 1,
+      "stdout_or_stderr_line": "Traceback (most recent call last):",
+      "text": "Traceback (most recent call last):\n  File \"/remote/tests/test_check.py\", line 9, in test_check\n    assert False\nAssertionError\n",
+      "penumbra_verdict": {
+        "ran": true,
+        "timedOut": false
+      },
+      "notes": "Outermost frame is not the client script."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "py-open-failure-not-first",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "check prints a python open failure after its own output",
+      "rc": 1,
+      "stdout_or_stderr_line": "python3: can't open file '/wt/missing.py': [Errno 2] No such file or directory",
+      "text": "check startup output\npython3: can't open file '/wt/missing.py': [Errno 2] No such file or directory\n",
+      "penumbra_verdict": {
+        "ran": true,
+        "timedOut": false
+      },
+      "notes": "Only the first non-client line is a startup failure."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "bun-client-uncaught-rc1",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "a Bun client throws an uncaught error (Bun exits 1)",
+      "rc": 1,
+      "stdout_or_stderr_line": "error: Cannot read properties of undefined (reading 'leaseId')",
+      "text": "1 | const x = lease.leaseId;\n                   ^\nerror: Cannot read properties of undefined (reading 'leaseId')\n    at run (/opt/llamactl/sandbox-run.ts:42:20)\n\nBun v1.4.3 (macOS arm64)\n",
+      "penumbra_verdict": {
+        "ran": true,
+        "timedOut": false
+      },
+      "notes": "HAZARD for the Bun client: today this reads as a test failure. The Python traceback heuristics do not apply to Bun, so v1 requires the client to catch every internal error and exit 75 + DEFER client_error (row v1-defer-client-error)."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "runner",
+      "stream": "none",
+      "id": "runner-disabled",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "remote heavy disabled (config null: enabled false or no command)",
+      "rc": null,
+      "stdout_or_stderr_line": null,
+      "text": "",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "disabled"
+      },
+      "runner_case": "disabled",
+      "notes": "No spawn. The file and env kill switches are honoured by the client and arrive as 75."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "runner",
+      "stream": "none",
+      "id": "runner-client-missing",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "configured client executable is absent / not executable",
+      "rc": null,
+      "stdout_or_stderr_line": null,
+      "text": "",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "spawn_failed"
+      },
+      "runner_case": "client_missing",
+      "notes": "configuredClientAvailable check before spawn."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "runner",
+      "stream": "none",
+      "id": "runner-client-signaled",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "client process dies by a signal (SIGKILL)",
+      "rc": null,
+      "stdout_or_stderr_line": null,
+      "text": "",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "client_signaled"
+      },
+      "runner_case": "signaled",
+      "notes": "signalCode set -> local fallback."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "runner",
+      "stream": "none",
+      "id": "runner-deadline",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "client outlives timeout + deadline slack; penumbra SIGTERMs the group",
+      "rc": 124,
+      "stdout_or_stderr_line": null,
+      "text": "",
+      "penumbra_verdict": {
+        "ran": true,
+        "timedOut": true
+      },
+      "runner_case": "deadline",
+      "notes": "rc 124 is synthesised by penumbra; no marker needed."
+    },
+    {
+      "v1_new": false,
+      "verify_via": "runner",
+      "stream": "none",
+      "id": "runner-abort",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "reconcile aborted via AbortSignal",
+      "rc": 130,
+      "stdout_or_stderr_line": null,
+      "text": "",
+      "penumbra_verdict": {
+        "ran": true,
+        "timedOut": false
+      },
+      "runner_case": "abort",
+      "notes": "rc 130 synthesised; ran so that no local rerun starts. Reconciler path only passes the signal after P1 1a.1."
+    },
+    {
+      "v1_new": true,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "v1-defer-pool",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "every node refuses: PoolMemoryExhausted",
+      "rc": 75,
+      "stdout_or_stderr_line": "llamactl sandbox: DEFER PoolMemoryExhausted",
+      "text": "llamactl sandbox: DEFER PoolMemoryExhausted\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "defer:PoolMemoryExhausted"
+      },
+      "notes": "Reason is a SandboxRefusal value."
+    },
+    {
+      "v1_new": true,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "v1-defer-guard",
+      "argv_class": "typecheck",
+      "argv": [
+        "bun",
+        "tsc",
+        "-b"
+      ],
+      "child_behaviour": "inference guard closed on every node",
+      "rc": 75,
+      "stdout_or_stderr_line": "llamactl sandbox: DEFER InferenceGuardClosed",
+      "text": "llamactl sandbox: DEFER InferenceGuardClosed\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "defer:InferenceGuardClosed"
+      },
+      "notes": ""
+    },
+    {
+      "v1_new": true,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "v1-defer-contract",
+      "argv_class": "lint",
+      "argv": [
+        "bun",
+        "run",
+        "lint"
+      ],
+      "child_behaviour": "hello.contract differs from the client's",
+      "rc": 75,
+      "stdout_or_stderr_line": "llamactl sandbox: DEFER ContractMismatch",
+      "text": "llamactl sandbox: DEFER ContractMismatch\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "defer:ContractMismatch"
+      },
+      "notes": "Also raises an alert."
+    },
+    {
+      "v1_new": true,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "v1-defer-transport",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "transport drop during exec (no @@SANDBOX-RC marker), no rerun node",
+      "rc": 75,
+      "stdout_or_stderr_line": "llamactl sandbox: DEFER transport",
+      "text": "bun test v1.4.3\nllamactl sandbox: DEFER transport\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "defer:transport"
+      },
+      "notes": "Partial check output may precede the DEFER line."
+    },
+    {
+      "v1_new": true,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "v1-defer-preempted",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "@@SANDBOX-ERR preempted, re-place disabled",
+      "rc": 75,
+      "stdout_or_stderr_line": "llamactl sandbox: DEFER preempted",
+      "text": "llamactl sandbox: DEFER preempted\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "defer:preempted"
+      },
+      "notes": "Data-plane @@SANDBOX-ERR lines never reach penumbra; the client maps them to DEFER."
+    },
+    {
+      "v1_new": true,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "v1-defer-client-error",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "client internal error caught by the top-level handler",
+      "rc": 75,
+      "stdout_or_stderr_line": "llamactl sandbox: DEFER client_error",
+      "text": "llamactl sandbox: DEFER client_error\n",
+      "penumbra_verdict": {
+        "ran": false,
+        "reason": "defer:client_error"
+      },
+      "notes": "Required replacement for the Python traceback heuristics; see bun-client-uncaught-rc1."
+    },
+    {
+      "v1_new": true,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "v1-timeout-test",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "node kills the check at --timeout",
+      "rc": 124,
+      "stdout_or_stderr_line": "sandbox-exec: bun timed out after 300s",
+      "text": "bun test v1.4.3\nsandbox-exec: bun timed out after 300s\n",
+      "penumbra_verdict": {
+        "ran": true,
+        "timedOut": true
+      },
+      "notes": ""
+    },
+    {
+      "v1_new": true,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "v1-timeout-typecheck",
+      "argv_class": "typecheck",
+      "argv": [
+        "bun",
+        "tsc",
+        "-b"
+      ],
+      "child_behaviour": "node kills tsc at --timeout",
+      "rc": 124,
+      "stdout_or_stderr_line": "sandbox-exec: tsc timed out after 600s",
+      "text": "sandbox-exec: tsc timed out after 600s\n",
+      "penumbra_verdict": {
+        "ran": true,
+        "timedOut": true
+      },
+      "notes": ""
+    },
+    {
+      "v1_new": false,
+      "verify_via": "interpret",
+      "stream": "stderr",
+      "id": "v1-defer-line-wrong-rc",
+      "argv_class": "test",
+      "argv": [
+        "bun",
+        "test"
+      ],
+      "child_behaviour": "a test prints a DEFER-looking line and fails",
+      "rc": 1,
+      "stdout_or_stderr_line": "llamactl sandbox: DEFER PoolExhausted",
+      "text": "(fail) prints a DEFER line\nllamactl sandbox: DEFER PoolExhausted\n",
+      "penumbra_verdict": {
+        "ran": true,
+        "timedOut": false
+      },
+      "notes": "Marker lines only count with their rc (75 / 124). Same verdict today and in v1."
+    }
+  ]
+}

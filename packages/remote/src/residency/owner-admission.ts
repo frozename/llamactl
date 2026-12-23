@@ -1,4 +1,5 @@
 import type {
+  LocalEngineDemand,
   LocalEngineDispatch,
   LocalEngineForwarder,
   LocalEngineRequest,
@@ -25,6 +26,7 @@ import { isIP } from "node:net";
 import type { CountedChatKind } from "./counted-chat-shape.js";
 import type { InferenceHoldReceipt, InferenceHolds } from "./inference-holds.js";
 import type { OwnerActivity } from "./owner-activity.js";
+import type { OwnerProfileCutoff } from "./owner-profile-cutoff.js";
 
 import { bearerFromHeader } from "../server/auth.js";
 import { admissionErrorResponse } from "../server/chat-admission.js";
@@ -137,13 +139,17 @@ export interface OwnerAdmission {
     request: LocalEngineRequest,
     model: string,
     countedChat?: CountedChatKind,
+    resident?: boolean,
   ) => OwnerPreflight | undefined;
   forwardCountedChat: (
     dispatch: LocalEngineDispatch,
     count: CountChatInput,
     kind: CountedChatKind,
+    demandAlreadyAccepted?: boolean,
   ) => Promise<Response>;
   acquire: (request: LocalEngineRequest) => OwnerReservation | undefined;
+  checkWorkerSubmit?: (request: LocalEngineDemand | undefined) => RequestAdmissionError | undefined;
+  acquireAcceptedWorkerStream: (request: LocalEngineRequest) => OwnerReservation | undefined;
   forward: LocalEngineForwarder;
   stop: () => void;
   isQuiescent: () => boolean;
@@ -884,6 +890,7 @@ function acquireMatched(
   request: LocalEngineRequest,
   noAuth: boolean,
   count?: { execute: CountChatInput; kind: CountedChatKind },
+  checkCutoff?: (request: LocalEngineRequest) => RequestAdmissionError | undefined,
 ): OwnerReservation {
   const preflight = preflightMatched(group, priority, request, noAuth, undefined, count?.kind);
   if ("refusal" in preflight) return preflight;
@@ -900,6 +907,8 @@ function acquireMatched(
           maxContextTokens: context,
         }
       : undefined;
+  const cutoff = checkCutoff?.(request);
+  if (cutoff !== undefined) return { refusal: cutoff };
   const signal = AbortSignal.any([
     request.clientSignal,
     group.stopping.signal,
@@ -970,17 +979,20 @@ function preflightBoundedColdGroup(
   return preflightMatched(match.group, match.priority, request, noAuth, model, countedChat);
 }
 
-type OwnerAdmissionOptions = {
+interface OwnerAdmissionOptions {
   noAuth?: boolean;
   inferenceHolds?: InferenceHolds;
   activity?: OwnerActivity;
+  profileCutoff?: OwnerProfileCutoff;
   allowsProfileServing?: (workload: string) => boolean;
   allowsManagedServing?: (workload: string) => boolean;
   selectEngineTransport?: SelectOwnerTransport;
   readInferenceEngineGeneration?: (workload: string) => GenerationRecord | undefined;
   onFenced?: (group: string, workload: string | undefined) => void;
   observeWait?: (group: string, sample: RequestQueueWait) => void;
-};
+}
+
+type ExecutionTarget = { group: ExecutionGroup; priority: RequestPriority };
 
 function createExecutionGroup(
   spec: ExecutionAdmissionConfig[number],
@@ -1042,12 +1054,9 @@ function createExecutionGroup(
 function createExecutionGroups(
   config: ExecutionAdmissionConfig,
   options: OwnerAdmissionOptions,
-): {
-  groups: ExecutionGroup[];
-  targets: Map<number, { group: ExecutionGroup; priority: RequestPriority }>;
-} {
-  const targets = new Map<number, { group: ExecutionGroup; priority: RequestPriority }>();
+): { groups: ExecutionGroup[]; targets: Map<number, ExecutionTarget> } {
   const observeWait = options.observeWait;
+  const targets = new Map<number, ExecutionTarget>();
   const groups = ExecutionAdmissionSchema.parse(config).map((spec): ExecutionGroup => {
     const group = createExecutionGroup(spec, options, observeWait);
     for (const port of spec.foregroundPorts) targets.set(port, { group, priority: "interactive" });
@@ -1147,13 +1156,31 @@ export function createOwnerAdmission(
     const port = loopbackPort(target);
     return port === undefined ? undefined : targets.get(port);
   };
+  const isQuiescent = (): boolean => groups.length > 0 && groups.every(groupQuiescent);
+  const { profileCutoff } = options;
+  const checkWarm = (request: LocalEngineDemand | undefined): RequestAdmissionError | undefined => {
+    if (options.activity?.allowDemand() === false) {
+      return new RequestAdmissionError("QueueFull", 1000, "owner-profile-cutoff");
+    }
+    return profileCutoff?.checkDemand(
+      request === undefined || matchTarget(request.target) === undefined ? undefined : request,
+    );
+  };
   const acquire = (
     request: LocalEngineRequest,
     count?: { execute: CountChatInput; kind: CountedChatKind },
+    demandAlreadyAccepted = false,
   ): OwnerReservation | undefined => {
     const match = matchTarget(request.target);
     if (match !== undefined) {
-      return acquireMatched(match.group, match.priority, request, options.noAuth === true, count);
+      return acquireMatched(
+        match.group,
+        match.priority,
+        request,
+        options.noAuth === true,
+        count,
+        demandAlreadyAccepted || profileCutoff === undefined ? undefined : checkWarm,
+      );
     }
     return options.inferenceHolds === undefined && options.selectEngineTransport === undefined
       ? undefined
@@ -1161,22 +1188,44 @@ export function createOwnerAdmission(
   };
   return {
     acquire,
-    preflightCold: (request, model, countedChat) =>
-      preflightBoundedColdGroup(
+    ...(profileCutoff === undefined ? {} : { checkWorkerSubmit: checkWarm }),
+    acquireAcceptedWorkerStream: (request) => acquire(request, undefined, true),
+    preflightCold: (request, model, countedChat, resident): OwnerPreflight | undefined => {
+      const result = preflightBoundedColdGroup(
         matchTarget(request.target),
         request,
         model,
         options.noAuth === true,
         countedChat,
-      ),
-    forwardCountedChat: (dispatch, execute, kind) =>
-      forwardReservation(acquire(dispatch, { execute, kind }), dispatch) ??
+      );
+      if (result !== undefined && !("refusal" in result)) {
+        const refusal = profileCutoff?.checkDemand(resident === true ? request : undefined);
+        if (refusal !== undefined) return { refusal };
+      }
+      return result;
+    },
+    forwardCountedChat: (dispatch, execute, kind, demandAlreadyAccepted) =>
+      forwardReservation(acquire(dispatch, { execute, kind }, demandAlreadyAccepted), dispatch) ??
       Promise.resolve(unconfiguredTarget()),
-    forward: (dispatch) => forwardReservation(acquire(dispatch), dispatch),
+    forward: Object.assign(
+      (dispatch: LocalEngineDispatch): Promise<Response> | undefined =>
+        forwardReservation(acquire(dispatch), dispatch),
+      profileCutoff === undefined
+        ? {}
+        : {
+            checkDemand(request: LocalEngineDemand): Response | undefined {
+              const refusal = checkWarm(request);
+              return refusal === undefined ? undefined : admissionErrorResponse(refusal);
+            },
+            forwardAccepted(dispatch: LocalEngineDispatch): Promise<Response> | undefined {
+              return forwardReservation(acquire(dispatch, undefined, true), dispatch);
+            },
+          },
+    ),
     stop: (): void => {
       for (const group of groups) group.stopping.abort();
     },
-    isQuiescent: (): boolean => groups.length > 0 && groups.every(groupQuiescent),
+    isQuiescent,
     snapshot: (): OwnerAdmissionSnapshot[] => snapshotExecutionGroups(groups),
     recoverySnapshot: (): OwnerAdmissionRecoveryGroup[] => recoverySnapshotExecutionGroups(groups),
     clearFence: (name): boolean => clearExecutionFence(groups, name),

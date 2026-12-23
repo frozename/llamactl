@@ -254,6 +254,42 @@ function keepAliveLaunchRefusal(rel: string, ignoreModel?: string): string | nul
   });
 }
 
+// #517 — llama.cpp applies a model option's env var when argv lacks that
+// option; -mu/-hf/-dr env values replace or redownload the -m path core
+// startServer passes; the keep-alive worker's llama-server inherits
+// process.env, so an inherited value would boot an artifact the exclusive
+// residency-group gate never resolved; LLAMA_ARG_MODEL is overridden by -m,
+// LLAMA_ARG_HF_FILE matters only with a repo, and empty values are ignored.
+const KEEP_ALIVE_MODEL_SOURCE_ENV: readonly string[] = [
+  "LLAMA_ARG_MODEL_URL",
+  "LLAMA_ARG_HF_REPO",
+  "LLAMA_ARG_DOCKER_REPO",
+];
+
+function keepAliveModelSourceEnvRefusal(env: NodeJS.ProcessEnv): string | null {
+  for (const name of KEEP_ALIVE_MODEL_SOURCE_ENV) {
+    const value = env[name];
+    if (value !== undefined && value !== "") {
+      return `${name} is set in the environment; llama-server would take its model from it instead of the target rel the #517 exclusive residency-group gate checks`;
+    }
+  }
+  return null;
+}
+
+// #517: refuses before spawning the worker when an inherited llama.cpp
+// model-source env var would boot a different artifact than the resolved rel.
+function keepAliveModelSourceEnvGate(json: boolean): number | null {
+  const envRefusal = keepAliveModelSourceEnvRefusal(process.env);
+  if (envRefusal === null) return null;
+  const error = `keep-alive start: ${envRefusal}`;
+  if (json) {
+    process.stdout.write(`${JSON.stringify({ ok: false, pid: null, error }, null, 2)}\n`);
+  } else {
+    process.stderr.write(`${error}\n`);
+  }
+  return 1;
+}
+
 // The lifecycle opts the worker's recorded start/stop run under (#517): the
 // local store, the group of the resolved catalog rel, and the same proven-down
 // and running predicates the agent's direct ModelRun procedures use.
@@ -327,6 +363,18 @@ async function keepAliveRecordedStop(
   return outcome.ran ? outcome.result.stop : { stopped: false, pid: null, killed: false };
 }
 
+// #517: lifted out of runStart to keep it under the cognitive-complexity
+// budget; the duplicate-supervisor guard keeps its precedence over every
+// launch-path refusal.
+function keepAliveDuplicateStartGate(json: boolean): number | null {
+  const refusal = duplicateStartRefusal();
+  if (refusal === null) return null;
+  if (json)
+    process.stdout.write(`${JSON.stringify({ error: refusal.msg, pid: refusal.pid }, null, 2)}\n`);
+  else process.stderr.write(`${refusal.msg}\n`);
+  return 1;
+}
+
 async function runStart(args: string[]): Promise<number> {
   const parsed = parseJsonPositionalArgs(args);
   if ("exit" in parsed) return parsed.exit;
@@ -337,15 +385,8 @@ async function runStart(args: string[]): Promise<number> {
     return await runStartRemote(target, json);
   }
 
-  const refusal = duplicateStartRefusal();
-  if (refusal !== null) {
-    if (json)
-      process.stdout.write(
-        `${JSON.stringify({ error: refusal.msg, pid: refusal.pid }, null, 2)}\n`,
-      );
-    else process.stderr.write(`${refusal.msg}\n`);
-    return 1;
-  }
+  const duplicateGate = keepAliveDuplicateStartGate(json);
+  if (duplicateGate !== null) return duplicateGate;
 
   // Gate on the resolved rel, as the worker does. An unresolvable target
   // skips the gate and spawns as before; the worker records resolve-failed.
@@ -364,6 +405,9 @@ async function runStart(args: string[]): Promise<number> {
     }
     return 1;
   }
+
+  const envGate = keepAliveModelSourceEnvGate(json);
+  if (envGate !== null) return envGate;
 
   // Spawn this same CLI as a detached worker. Use `process.execPath`
   // (bun) + argv[1] (bin.ts) so whether the user launched via shim or
@@ -647,7 +691,8 @@ async function runWorker(args: string[]): Promise<number> {
       ...(intervalSeconds !== undefined ? { intervalSeconds } : {}),
       ...(maxBackoff !== undefined ? { maxBackoff } : {}),
       signal: controller.signal,
-      beforeStart: (rel) => keepAliveLaunchRefusal(rel, target),
+      beforeStart: (rel) =>
+        keepAliveLaunchRefusal(rel, target) ?? keepAliveModelSourceEnvRefusal(process.env),
       start: keepAliveRecordedStart,
       stop: keepAliveRecordedStop,
     });

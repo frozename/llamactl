@@ -362,3 +362,21 @@ describe("matrix exclusive-group launch refusal (#517)", () => {
     }
   });
 });
+
+test("#517 matrix releases the launch lease when a managed boot exits", async () => {
+  const { model, marker } = await fakeManagedModel("leased-model");
+  const events: string[] = [];
+  await rejectionOf(
+    ensureModelServing(model, {
+      launchRefusal: (_candidate, lease) => {
+        if (!lease) return "missing launch lease";
+        events.push("claimed");
+        lease.release = (): void => {
+          events.push(existsSync(marker) ? "released" : "premature");
+        };
+        return null;
+      },
+    }),
+  );
+  expect(events).toEqual(["claimed", "released"]);
+});

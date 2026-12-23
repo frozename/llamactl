@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "description": "With a binding configured, a chat body that is not a JSON object is refused by the overlay before any routing.",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": { "content-type": "application/json" },
+    "text": "{\"model\": \"synthetic-served-model\","
+  },
+  "response": {
+    "status": 400,
+    "headers": { "content-type": "application/json", "cache-control": "no-store" },
+    "body": {
+      "kind": "json",
+      "fields": {
+        "error.type": "managed_profile_demand",
+        "error.code": "invalid_chat_request",
+        "error.message": "<absent>"
+      }
+    }
+  }
+}

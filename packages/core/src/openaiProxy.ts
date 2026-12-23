@@ -18,9 +18,11 @@ import { translateOpenAIResponse } from "./anthropic/translateResponse.js";
 import { translateOpenAIStreamToAnthropic } from "./anthropic/translateStream.js";
 import { boundaryNaiveBytePrefixSha, canonicalRequestSha } from "./cache-identity/canonical.js";
 import { listCatalog } from "./catalog.js";
+import { defaultConfigPath } from "./config/kubeconfig.js";
 import { listPeers, type PeerNode } from "./config/peers.js";
 import { LOCAL_NODE_NAME } from "./config/schema.js";
 import { ctxForModel } from "./ctx.js";
+import { carryLibosmosAnthropicThinkingDisabled } from "./engines/libosmos-thinking.js";
 import { clampLibosmosTokenCaps } from "./engines/libosmos-token-cap.js";
 import { sanitizeLibosmosGreedyBody } from "./engines/libosmos.js";
 import { checkServingReadiness } from "./engines/lifecycle.js";
@@ -55,6 +57,7 @@ import {
   type ColdEngineDispatch,
   type ColdEngineForwarder,
   getLocalEngineForwarder,
+  type LocalEngineForwarder,
   type LocalEngineRequest,
   selectLocalEngineReadiness,
   withLocalEngineBody,
@@ -268,16 +271,76 @@ function createdAtForRoute(route: workloadRuntime.ClusterRoute, resolved: Resolv
   return 0;
 }
 
+type RouteDiscoveryReason =
+  | "local_runtime_unreadable"
+  | "peer_config_unreadable"
+  | "peer_snapshots_unavailable";
+
+export class RouteDiscoveryUnavailable extends Error {
+  constructor(readonly reason: RouteDiscoveryReason) {
+    super("Route discovery unavailable");
+  }
+}
+
+function proxyPeerSnapshots(): ReadonlyMap<string, workloadRuntime.PeerSnapshot> {
+  return clusterRoutingOverrideForTests?.peerSnapshots ?? productionPeerSnapshots;
+}
+
+let knownPeerConfigPath: string | undefined;
+
+function configuredProxyPeers(): PeerNode[] {
+  if (clusterRoutingOverrideForTests?.clusterPeers !== undefined) {
+    return clusterRoutingOverrideForTests.clusterPeers;
+  }
+  const path = defaultConfigPath();
+  try {
+    const peers = listPeers({ requireConfig: true });
+    if (peers.length > 0) knownPeerConfigPath = path;
+    else if (knownPeerConfigPath === path) knownPeerConfigPath = undefined;
+    return peers;
+  } catch (error) {
+    // A standalone agent does not require kubeconfig. Published snapshots
+    // alone do not establish that this process read from this config path.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" && knownPeerConfigPath !== path) {
+      return [];
+    }
+    throw new RouteDiscoveryUnavailable("peer_config_unreadable");
+  }
+}
+
 function listRoutesForProxy(resolved: ResolvedEnv): workloadRuntime.ClusterRoute[] {
-  const localRoutes = workloadRuntime.listLocalRoutes(resolved);
-  const peers = clusterRoutingOverrideForTests?.clusterPeers ?? listPeers();
-  const clusterConfig = {
-    peers,
-  };
-  const peerSnapshots = clusterRoutingOverrideForTests?.peerSnapshots ?? productionPeerSnapshots;
-  return workloadRuntime.listClusterRoutes(localRoutes, peerSnapshots, clusterConfig, Date.now(), {
-    stageByModel: workloadRuntime.catalogQualificationStages(resolved),
-  });
+  let localRoutes: workloadRuntime.LocalRoute[];
+  try {
+    localRoutes = workloadRuntime.listLocalRoutes(resolved);
+  } catch {
+    throw new RouteDiscoveryUnavailable("local_runtime_unreadable");
+  }
+  return workloadRuntime.listClusterRoutes(
+    localRoutes,
+    proxyPeerSnapshots(),
+    { peers: configuredProxyPeers() },
+    Date.now(),
+    { stageByModel: workloadRuntime.catalogQualificationStages(resolved) },
+  );
+}
+
+/** Called only when the serving catalog is empty. */
+export function checkEmptyServingCatalog(): void {
+  const peers = configuredProxyPeers();
+  if (peers.length === 0) return;
+  const snapshots = proxyPeerSnapshots();
+  const now = Date.now();
+  if (
+    peers.every((peer) => {
+      const snapshot = snapshots.get(peer.id);
+      return (
+        snapshot?.pressure !== "NORMAL" ||
+        now - snapshot.fetchedAt > workloadRuntime.PEER_ROUTE_STALE_MS
+      );
+    })
+  ) {
+    throw new RouteDiscoveryUnavailable("peer_snapshots_unavailable");
+  }
 }
 
 /**
@@ -528,8 +591,11 @@ function workloadRuntimeCacheSignature(resolved: ResolvedEnv): string {
       parts.push(entry.name, statMtimeNs(dir));
       for (const file of WORKLOAD_STATE_FILES) parts.push(statMtimeNs(join(dir, file)));
     }
-  } catch {
-    // workloads root missing/unreadable — signature is just the root stat.
+  } catch (error) {
+    // A cached route cannot vouch for an inventory we can no longer read.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw new RouteDiscoveryUnavailable("local_runtime_unreadable");
+    }
   }
   // #518: catalog qualification join — editing the custom catalog must
   // invalidate the route/models caches without a workload restart.
@@ -538,21 +604,35 @@ function workloadRuntimeCacheSignature(resolved: ResolvedEnv): string {
   // invalidate the route/models caches without a workload restart. Same
   // resolver catalogQualificationStages reads, so the stat tracks that file.
   parts.push(statMtimeNs(qualificationOverridesFileFor(resolved)));
+  const peerConfig = defaultConfigPath();
+  parts.push(peerConfig, statMtimeNs(peerConfig));
   return parts.join("|");
 }
 
-let modelsResponseCache: { sig: string; response: OpenAIModelListResponse } | null = null;
+function nextPeerExpiry(now: number): number {
+  let expiresAt = Number.POSITIVE_INFINITY;
+  for (const snapshot of proxyPeerSnapshots().values()) {
+    const expiry = snapshot.fetchedAt + workloadRuntime.PEER_ROUTE_STALE_MS + 1;
+    if (expiry > now) expiresAt = Math.min(expiresAt, expiry);
+  }
+  return expiresAt;
+}
+
+let modelsResponseCache: {
+  sig: string;
+  expiresAt: number;
+  response: OpenAIModelListResponse;
+} | null = null;
 
 function getCachedModelsResponse(resolved: ResolvedEnv): OpenAIModelListResponse {
-  try {
-    const sig = workloadRuntimeCacheSignature(resolved);
-    if (modelsResponseCache?.sig === sig) return modelsResponseCache.response;
-    const response = buildListOpenAIModels(resolved);
-    modelsResponseCache = { sig, response };
-    return response;
-  } catch {
-    return buildListOpenAIModels(resolved);
+  const sig = workloadRuntimeCacheSignature(resolved);
+  const now = Date.now();
+  if (modelsResponseCache?.sig === sig && now < modelsResponseCache.expiresAt) {
+    return modelsResponseCache.response;
   }
+  const response = buildListOpenAIModels(resolved);
+  modelsResponseCache = { sig, response, expiresAt: nextPeerExpiry(now) };
+  return response;
 }
 
 function isJsonContentType(contentType: string | null): boolean {
@@ -736,6 +816,7 @@ type ProxyContext = {
   bodyText?: string;
   preferredWorkload?: string;
   trustedColdOwner?: ColdEngineForwarder;
+  acceptedLocalDemand?: LocalEngineForwarder;
   coldRoute?: Pick<ColdEngineDispatch, "declaration" | "path">;
   isAnthropic?: boolean;
   anthropicModel?: string;
@@ -764,7 +845,7 @@ type ProxyContext = {
   sessionAffinity?: (workload: string) => boolean;
 };
 
-let routeMapCache: { sig: string; map: RouteMap } | null = null;
+let routeMapCache: { sig: string; expiresAt: number; map: RouteMap } | null = null;
 let routeMapBuildCount = 0;
 // #280 DF-07: serving-readiness verdict cache for chat routing. Keyed
 // `${workload}\0${host}\0${port}\0${pid}\0${path}` so a restart (new pid)
@@ -1220,15 +1301,12 @@ function buildRouteMap(resolved: ResolvedEnv): RouteMap {
 }
 
 function getRouteMap(resolved: ResolvedEnv): RouteMap {
-  try {
-    const sig = workloadRuntimeCacheSignature(resolved);
-    if (routeMapCache?.sig === sig) return routeMapCache.map;
-    const map = buildRouteMap(resolved);
-    routeMapCache = { sig, map };
-    return map;
-  } catch {
-    return buildRouteMap(resolved);
-  }
+  const sig = workloadRuntimeCacheSignature(resolved);
+  const now = Date.now();
+  if (routeMapCache?.sig === sig && now < routeMapCache.expiresAt) return routeMapCache.map;
+  const map = buildRouteMap(resolved);
+  routeMapCache = { sig, map, expiresAt: nextPeerExpiry(now) };
+  return map;
 }
 
 export function __resetOpenAIProxyRouteMapCacheForTests(): void {
@@ -1236,6 +1314,7 @@ export function __resetOpenAIProxyRouteMapCacheForTests(): void {
   modelsResponseCache = null;
   routeMapBuildCount = 0;
   clusterRoutingOverrideForTests = null;
+  knownPeerConfigPath = undefined;
   declaredModelSource = null;
   declaredModelSourceSignature = null;
   declaredBindingCache = null;
@@ -2291,6 +2370,9 @@ async function maybeSynthesizeOmlxSseResponse(
   ) {
     context.responseCacheCanonicalBody = new TextEncoder().encode(JSON.stringify(json));
   }
+  // #367: the reply is read once via the clone, so cancel the original copy
+  // instead of keeping an unread body alive until GC.
+  await discardUpstreamBody(upstream);
   const sseBody = jsonCompletionToSse(json);
   const respHeaders = sanitizedResponseHeaders(upstream);
   respHeaders.set("content-type", "text/event-stream");
@@ -3041,6 +3123,18 @@ export function declaredModelBinding(
   return byId.get(model);
 }
 
+function peerDenialEntry(model: string, ownerNodeId: string, known: boolean): DeclaredModelEntryV1 {
+  return {
+    id: model,
+    workload: "peer-declaration-history",
+    kind: "ModelRun",
+    ownerNodeId,
+    state: known ? "cold" : "unavailable",
+    autoLoadEligible: false,
+    reason: known ? "peer-owner-unverified" : "peer-owner-history-overflow",
+  };
+}
+
 /** Historic peer evidence fences fallback only after selection finds no serving route. */
 export function retainedPeerDeclaration(
   model: string,
@@ -3051,17 +3145,33 @@ export function retainedPeerDeclaration(
     if (ownerNodeId === nodeId || ownerNodeId === LOCAL_NODE_NAME || declaredDenials === undefined)
       continue;
     const known = declaredDenials.aliases.has(model);
-    if (known || declaredDenials.saturated) {
-      return {
-        id: model,
-        workload: "peer-declaration-history",
-        kind: "ModelRun",
-        ownerNodeId,
-        state: known ? "cold" : "unavailable",
-        autoLoadEligible: false,
-        reason: known ? "peer-owner-unverified" : "peer-owner-history-overflow",
-      };
+    if (known || declaredDenials.saturated) return peerDenialEntry(model, ownerNodeId, known);
+  }
+  return undefined;
+}
+
+function expiredLegacyPeerAlias(
+  model: string,
+  resolved: ResolvedEnv,
+): DeclaredModelEntryV1 | undefined {
+  const now = Date.now();
+  for (const [ownerNodeId, snapshot] of proxyPeerSnapshots()) {
+    if (
+      ownerNodeId === LOCAL_NODE_NAME ||
+      now - snapshot.fetchedAt <= workloadRuntime.PEER_ROUTE_STALE_MS
+    ) {
+      continue;
     }
+    const advertised = snapshot.workloads.find((row) => row.modelId === model);
+    if (advertised === undefined) continue;
+    if (
+      defaultTargetModelIds(resolved).has(model) &&
+      (isExperimentalRoute(advertised) ||
+        workloadRuntime.catalogQualificationStages(resolved).get(model) === "experimental")
+    ) {
+      continue;
+    }
+    return peerDenialEntry(model, ownerNodeId, true);
   }
   return undefined;
 }
@@ -3306,7 +3416,8 @@ async function applyBodyModelRoute(
     clearServingWarming(model);
     return context;
   }
-  const peerDenial = retainedPeerDeclaration(model);
+  const peerDenial =
+    retainedPeerDeclaration(model) ?? expiredLegacyPeerAlias(model, context.resolved);
   if (peerDenial !== undefined) return declaredNotLoadedResponse(model, peerDenial, bodyText);
   if (outcome === null) return routeMissResponse(context, model);
   // A withdrawn default ModelRun may itself be the engine behind the fallback.
@@ -3592,6 +3703,7 @@ function forwardColdOwner(
     deadlineMs: Math.min(options?.deadlineMs ?? Infinity, Date.now() + upstreamTimeoutMs()),
     ...omitUndefined({ stillOwnsTarget: options?.stillOwnsTarget }),
     principal: { bearer: context.req.headers.get("authorization") },
+    pinned: context.req.headers.has(SESSION_HEADER),
     send: (target, signal, body, transport = fetch) => {
       const upstream: RequestInit & { timeout: boolean } = {
         ...withLocalEngineBody(init, body),
@@ -3613,12 +3725,14 @@ function forwardAdmittedEngine(
   if (admit === undefined) return undefined;
   const { signal } = context.init;
   const route = context.route;
-  return admit({
+  const forward = context.acceptedLocalDemand === admit ? (admit.forwardAccepted ?? admit) : admit;
+  return forward({
     target: context.target,
     clientSignal: context.req.signal,
     deadlineMs: Date.now() + upstreamTimeoutMs(),
     body: requestBodyForAdmission(init.body),
     principal: { bearer: context.req.headers.get("authorization") },
+    pinned: context.req.headers.has(SESSION_HEADER),
     ...(route === undefined
       ? bindManagedDefaultEngine(context)
       : {
@@ -3989,7 +4103,8 @@ function translateAnthropicSseResponse(context: ProxyContext, upstream: Response
 
 async function translateAnthropicJsonResponse(upstream: Response): Promise<Response> {
   try {
-    const translated = translateOpenAIResponse((await upstream.clone().json()) as never);
+    // #367: read the reply once; no unread clone copy is kept.
+    const translated = translateOpenAIResponse((await upstream.json()) as never);
     const respHeaders = sanitizedResponseHeaders(upstream);
     return Response.json(translated, { status: upstream.status, headers: respHeaders });
   } catch (error) {
@@ -4007,7 +4122,8 @@ async function translateAnthropicJsonResponse(upstream: Response): Promise<Respo
 
 async function translateResponsesJsonResponse(upstream: Response): Promise<Response> {
   try {
-    const translated = translateChatCompletionToResponses((await upstream.clone().json()) as never);
+    // #367: read the reply once; no unread clone copy is kept.
+    const translated = translateChatCompletionToResponses((await upstream.json()) as never);
     const respHeaders = sanitizedResponseHeaders(upstream);
     return Response.json(translated, { status: upstream.status, headers: respHeaders });
   } catch (error) {
@@ -4135,7 +4251,10 @@ function stripVendorFieldsFromBody(routed: ProxyContext): void {
  * same parsed record; already-greedy bodies and every other engine stay
  * byte-identical. An integer max_completion_tokens or max_tokens above
  * LIBOSMOS_MAX_TOKEN_CAP is clamped to it, since osmos-api only accepts a
- * cap of at most nine digits.
+ * cap of at most nine digits. An Anthropic Messages request with
+ * `thinking.type` "disabled" gets `thinking: {type: "disabled"}` added to the
+ * translated body, because osmos-api reads it natively and the translator
+ * drops it.
  */
 function sanitizeLibosmosGreedyFromBody(routed: ProxyContext): void {
   if (routed.route?.engine !== "libosmos") return;
@@ -4147,7 +4266,15 @@ function sanitizeLibosmosGreedyFromBody(routed: ProxyContext): void {
     return;
   }
   if (!isRecord(parsedBody)) return;
-  const fields = [...sanitizeLibosmosGreedyBody(parsedBody), ...clampLibosmosTokenCaps(parsedBody)];
+  // Hoisted so the carry call stays on one line: the doc pin T4 matches the
+  // `carryLibosmosAnthropicThinkingDisabled(parsedBody,` substring.
+  const routedAnthropic: unknown =
+    routed.isAnthropic === true ? routed.anthropicRequest : undefined;
+  const fields = [
+    ...sanitizeLibosmosGreedyBody(parsedBody),
+    ...clampLibosmosTokenCaps(parsedBody),
+    ...carryLibosmosAnthropicThinkingDisabled(parsedBody, routedAnthropic),
+  ];
   if (fields.length === 0) return;
   const bodyText = JSON.stringify(parsedBody);
   routed.bodyText = bodyText;
@@ -4227,6 +4354,44 @@ function nonAutoToolChoiceMessage(
 }
 
 /**
+ * #557: osmos-api 934b51b9 tools/api/request.c request_tools reads only
+ * `tools`, and request_read reads only `tool_choice`. So the deprecated OpenAI
+ * `functions` list and `function_call` are silently ignored: the model runs with
+ * no tools and a forced call is not forced. Yields a refusal message when the
+ * body carries a non-empty `functions` or a non-inert `function_call`.
+ */
+function legacyFunctionsMessage(
+  workload: string,
+  bodyText: string | undefined,
+): string | undefined {
+  const body: unknown = parseJsonRecordOrNull(bodyText);
+  if (!isRecord(body)) return undefined;
+  const functions = Object.prototype.hasOwnProperty.call(body, "functions")
+    ? body["functions"]
+    : undefined;
+  const hasFunctions = Array.isArray(functions) && functions.length > 0;
+  const functionCall = Object.prototype.hasOwnProperty.call(body, "function_call")
+    ? body["function_call"]
+    : undefined;
+  const hasForcedCall =
+    functionCall !== undefined &&
+    functionCall !== null &&
+    functionCall !== "none" &&
+    functionCall !== "auto";
+  if (!hasFunctions && !hasForcedCall) return undefined;
+  return `libosmos route ${workload} does not support the deprecated functions/function_call fields: osmos-api reads only tools (with tool_choice auto) and would silently drop them`;
+}
+
+function libosmosInvalidRequest(context: ProxyContext, code: string, message: string): Response {
+  return Response.json(
+    context.isAnthropic === true
+      ? { type: "error", error: { type: "invalid_request_error", message } }
+      : { error: { type: "invalid_request_error", code, message } },
+    { status: 400 },
+  );
+}
+
+/**
  * #557: the legacy (non-unified) path enforces the same
  * LIBOSMOS_PROXY_CAPABILITIES surface the unified gate filters on, because a
  * residency-exclusive libosmos arm has no other arm to fall through to: an
@@ -4239,7 +4404,8 @@ function nonAutoToolChoiceMessage(
  * refusal also applies to an admitted libosmos arm on the unified path; route
  * capabilities do not model endpoints, so it is a refusal rather than a
  * fall-through. It also refuses a non-auto `tool_choice`, which osmos-api would
- * answer with a 400.
+ * answer with a 400. It additionally refuses the deprecated `functions` /
+ * forced `function_call` fields, which osmos-api would silently drop.
  */
 function libosmosCapabilityRefusal(context: ProxyContext): Response | undefined {
   const { route } = context;
@@ -4258,27 +4424,17 @@ function libosmosCapabilityRefusal(context: ProxyContext): Response | undefined 
   if (rejection === null) {
     if (context.pathname !== LIBOSMOS_CHAT_PATH) {
       const message = `libosmos route ${route.workload} does not serve ${context.pathname}: osmos-api serves only POST /v1/chat/completions`;
-      return Response.json(
-        context.isAnthropic === true
-          ? { type: "error", error: { type: "invalid_request_error", message } }
-          : { error: { type: "invalid_request_error", code: "unsupported-endpoint", message } },
-        { status: 400 },
-      );
+      return libosmosInvalidRequest(context, "unsupported-endpoint", message);
     }
     const toolChoice = nonAutoToolChoiceMessage(route.workload, context.bodyText);
-    if (toolChoice === undefined) return undefined;
-    return Response.json(
-      context.isAnthropic === true
-        ? { type: "error", error: { type: "invalid_request_error", message: toolChoice } }
-        : {
-            error: {
-              type: "invalid_request_error",
-              code: "unsupported-tool-choice",
-              message: toolChoice,
-            },
-          },
-      { status: 400 },
-    );
+    if (toolChoice !== undefined) {
+      return libosmosInvalidRequest(context, "unsupported-tool-choice", toolChoice);
+    }
+    const legacyFunctions = legacyFunctionsMessage(route.workload, context.bodyText);
+    if (legacyFunctions !== undefined) {
+      return libosmosInvalidRequest(context, "unsupported-functions", legacyFunctions);
+    }
+    return undefined;
   }
   const message = `libosmos route ${route.workload} does not support the request: ${rejection.reason}`;
   return Response.json(
@@ -4358,7 +4514,12 @@ function attachLeaseAbortRelease(
  * maybeKvLookup because the warm-KV path rewrites init; forward() folds it
  * together with the client signal and the upstream budget unchanged.
  */
-function composeLeaseIntoInit(context: ProxyContext, lease: Lease): void {
+function composeLeaseIntoInit(
+  context: ProxyContext,
+  lease: Lease,
+  acceptedDemand?: LocalEngineForwarder,
+): void {
+  if (acceptedDemand !== undefined) context.acceptedLocalDemand = acceptedDemand;
   context.init = {
     ...context.init,
     signal: composeAbortSignals(context.init.signal, lease.signal) ?? null,
@@ -4807,6 +4968,12 @@ export async function proxyOpenAI(
     return withResponseCacheLookup.responseCacheHit;
   }
 
+  const demandCheck = checkLocalDemandBeforeLease(
+    withResponseCacheLookup,
+    trimmedSessionId !== null,
+  );
+  if (demandCheck instanceof Response) return demandCheck;
+
   const sessionResult =
     trimmedSessionId !== null && sessionRegistry !== null && leaseRegistry !== null
       ? acquireProxySession(sessionRegistry, trimmedSessionId, withResponseCacheLookup.route)
@@ -4824,12 +4991,30 @@ export async function proxyOpenAI(
   if (prepared instanceof Response) return prepared;
 
   const withKvLookup = await withKvFallback(withResponseCacheLookup);
-  if (prepared.lease !== null) composeLeaseIntoInit(withKvLookup, prepared.lease);
+  if (prepared.lease !== null) composeLeaseIntoInit(withKvLookup, prepared.lease, demandCheck);
   return await forwardAndBindResidencyLease(
     withKvLookup,
     prepared.lease,
     prepared.onClientAbort,
     prepared.onSessionRelease,
+  );
+}
+
+function checkLocalDemandBeforeLease(
+  context: ProxyContext,
+  pinned: boolean,
+): LocalEngineForwarder | Response | undefined {
+  if (context.req.method !== "POST" || context.route?.isPeer === true) return undefined;
+  const forwarder = getLocalEngineForwarder();
+  if (forwarder?.checkDemand === undefined) return undefined;
+  return (
+    forwarder.checkDemand({
+      target: context.target,
+      body: context.bodyText ?? null,
+      pinned,
+      principal: { bearer: context.req.headers.get("authorization") },
+      ...omitUndefined({ workload: context.route?.workload }),
+    }) ?? forwarder
   );
 }
 

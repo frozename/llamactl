@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "description": "A mapped alias accepts only the bounded chat shapes; anything else is refused before the owner is contacted.",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": { "content-type": "application/json" },
+    "json": {
+      "model": "synthetic-mapped-model",
+      "messages": [{ "role": "user", "content": "synthetic prompt" }],
+      "n": 2
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": { "content-type": "application/json", "cache-control": "no-store" },
+    "body": {
+      "kind": "json",
+      "fields": { "error.type": "managed_profile_demand", "error.code": "unsupported_managed_chat" }
+    }
+  }
+}

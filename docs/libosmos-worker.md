@@ -96,7 +96,23 @@ anything:
   regular file (osmos-serve reads a ranking file); `--dspark` must name a
   directory (the drafter's directory, as the shipped DSpark assets are). Both
   are checked with symlinks followed before the manifest is saved or a prior
-  host is reaped, and again at launch before `osmos.json` is replaced.
+  host is reaped, and again at launch before `osmos.json` is replaced. A
+  `--dspark` directory must also hold `dspark.json` and `dspark.bin` as
+  regular files (symlinks followed), because osmos-serve loads the drafter's
+  index and weights from them; a directory missing either is refused at the
+  same two points.
+
+osmos-api runs osmos-serve with its own env. With `OSMOS_SLOT_KEEP` set,
+osmos-serve keeps conversations in `OSMOS_SLOT_DIR`, by default a `slots`
+folder beside the model's shards in the shared models root, and prunes another
+model/build identity's slots at start, so arms of the same rel would delete
+each other's kept conversations. The adapter therefore points `OSMOS_SLOT_DIR`
+at the workload's `.osmos/slots` and leaves `OSMOS_SLOT_KEEP` to the manifest.
+Because spec.env is merged after engine overrides, a `spec.env`
+`OSMOS_SLOT_DIR` still wins. The kept-slot store (up to `OSMOS_SLOT_GB`, 16 GiB by
+default) therefore counts against the runtime dir's disk, so a manifest that
+wants it on another volume or smaller sets `OSMOS_SLOT_DIR` and
+`OSMOS_SLOT_GB` in `spec.env`.
 
 ## Readiness
 
@@ -118,7 +134,7 @@ generation runs past client stop strings — a semantic change accepted for a
 benchmark arm, and never a silent one: every rewrite logs a `libosmos_greedy_rewrite`
 line naming the workload and the rewritten fields.
 An already-greedy body whose token caps are at most 999,999,999 stays
-byte-identical, absent keys are never added, and
+byte-identical, absent sampling keys are never added, and
 null values, an empty `stop` list and a non-integer `n` are left alone because
 osmos-api accepts them. The rewrite runs on the routed body, so it applies to
 translated Messages and Responses requests too.
@@ -130,6 +146,14 @@ that is left anyway. So on a libosmos route the proxy clamps an integer
 `max_completion_tokens` or `max_tokens` above 999,999,999 to 999,999,999 and
 names it in the same `libosmos_greedy_rewrite` line; an in-range, null,
 negative or fractional cap is left for osmos-api to judge.
+
+osmos-api also reads a top-level `thinking` whose `type` is `disabled` and
+then answers in its plain mode, without reasoning. The Anthropic Messages
+translation has no chat field for `thinking`, so when a `/v1/messages` request
+on a libosmos route sets `thinking.type` to `disabled`, the proxy adds
+`"thinking": {"type": "disabled"}` to the translated chat body and names
+`thinking` in the same `libosmos_greedy_rewrite` line. An enabled or absent
+`thinking`, a native chat body and every other engine are left as they are.
 
 ## Capabilities
 
@@ -147,6 +171,11 @@ The capability gate rejects the libosmos arm for anything outside that surface,
 so unified routing falls through to another arm of the same rel — a `llamacpp`
 arm, where one is deployed — for embeddings, token counting and structured
 output.
+
+Anthropic Messages requests count too: an `output_config.format`, or the
+deprecated top-level `output_format`, whose `type` is a string other than
+`text` needs structured output, so the libosmos arm refuses it with
+`unsupported-structured-output` instead of letting osmos-api ignore the schema.
 
 osmos-api serves no other POST endpoint, so the proxy refuses any other endpoint
 a request names for a libosmos route — `/v1/completions` or

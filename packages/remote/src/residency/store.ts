@@ -185,6 +185,7 @@ type OperationSpec = {
 
 type BeginOperationInput = OperationSpec & { fenceToken: number };
 type ClaimAndBeginOperationSpec = OperationSpec & {
+  claimBeforeMs?: number;
   expectedManagedProfileOperationId?: string | null | undefined;
 };
 
@@ -214,7 +215,7 @@ export type BeginOperationResult =
 
 type ClaimAndBeginOperationResult =
   | BeginOperationResult
-  | { ok: false; reason: "profile-selection-changed" }
+  | { ok: false; reason: "profile-selection-changed" | "reservation-deadline-exceeded" }
   | { ok: false; reason: "busy"; operationId: string | null };
 
 type MutationResult = { ok: true } | { ok: false; reason: ResidencyStoreFailure };
@@ -887,6 +888,9 @@ function claimAndBeginOperationTx(
 
   // Commit the new fence and its blocking reservation as one write. A
   // rejected reservation must leave the preceding writer's fence intact.
+  if (input.claimBeforeMs !== undefined && Date.now() >= input.claimBeforeMs) {
+    return { ok: false, reason: "reservation-deadline-exceeded" };
+  }
   const authority = claimOwnershipTx(db, identity);
   return createPendingOperation(db, input, authority);
 }
@@ -1389,4 +1393,60 @@ function isFenceToken(value: number): boolean {
 
 function isNonEmpty(value: string): boolean {
   return value.length > 0;
+}
+
+// A stable key bounds the journal to one bench row per group. Both edges are
+// atomic so neither a partial claim nor a stale release can displace a peer.
+export function reserveBenchGroup(path: string, group: string, identity: ClaimInput): () => void {
+  const db = openOperationDb({ path, verifyExistingSchema: true });
+  const model = `bench-group:${group}`;
+  const walk = db.transaction((heldVersion?: number): number => {
+    const current = readAuthority(db);
+    if (current !== null && current.ownerId !== identity.ownerId) {
+      throw new Error("another owner holds the residency fence");
+    }
+    if (listNonterminalRows(db).length > 0) {
+      throw new Error("residency operation in flight");
+    }
+    const row = selectResidencyStateRow(db, model);
+    const token = claimOwnershipTx(db, identity).fenceToken;
+    let version = heldVersion ?? row?.version ?? 0;
+    function step(to: ResidencyState): void {
+      const result = transitionResidencyStateTx(db, {
+        fenceToken: token,
+        model,
+        group,
+        to,
+        expectedVersion: version,
+        nowMs: Date.now(),
+      });
+      if (!result.ok) {
+        throw new Error(
+          result.reason === "lifecycle-refused" ? result.decision.detail : result.reason,
+        );
+      }
+      version = result.record.version;
+    }
+    if (heldVersion === undefined) {
+      if (!row) step("downloaded");
+      step("loading");
+    } else {
+      step("unloading");
+      step("downloaded");
+    }
+    return version;
+  });
+  try {
+    const heldVersion = walk.immediate();
+    return () => {
+      try {
+        walk.immediate(heldVersion);
+      } finally {
+        db.close();
+      }
+    };
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }

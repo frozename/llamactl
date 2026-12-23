@@ -198,6 +198,35 @@ export function residencyStoreNotice(
   return null;
 }
 
+// Part of #284: the console explanation when the node cannot provide a
+// displayable residency lifecycle. Query errors are deliberately generic so
+// socket and filesystem paths never reach the rendered page.
+export type ResidencyQueryOutcome =
+  | { kind: "pending" }
+  | { kind: "error" }
+  | { kind: "success"; data: WorkloadResidencyStatus | null | undefined };
+
+export function residencyUnavailableNotice(
+  outcome: ResidencyQueryOutcome,
+  node: string,
+): string | null {
+  if (outcome.kind === "pending") return null;
+  if (outcome.kind === "error") {
+    return "Residency status unavailable: the node did not answer the status request";
+  }
+  const data = outcome.data;
+  if (data === null || data === undefined) {
+    return "Residency status unavailable: the node returned no displayable status";
+  }
+  if (data.node !== node) {
+    return "Residency status unavailable: the status answered for another node";
+  }
+  if (data.lifecycle?.status === "unavailable") {
+    return "Residency lifecycle unavailable on this node; workload rows show Unknown";
+  }
+  return null;
+}
+
 // Part of #284: the managed owner's ledger claim for this exact workload,
 // shown beside the serving-process lifecycle label so a Running PID is not
 // read as resident. Null when there is no managed section, the ledger is
@@ -211,6 +240,31 @@ export function workloadManagedClaimOf(
   const claim = managed.claims.find((entry) => entry.workload === workload);
   if (claim === undefined) return null;
   return `Managed ${claim.state} · ${claim.allocationGiB.toFixed(1)} GiB`;
+}
+
+// Part of #284: the busy read-out — in-flight request leases and queued
+// waiters from the serving process's lease registry — so a Ready or Draining
+// row with traffic is not read as idle. Null when the lease data is absent or
+// unavailable, when the workload has no lease row, or when there is no activity.
+export function workloadLeaseActivityOf(
+  status: WorkloadResidencyStatus | undefined,
+  workload: string,
+): string | null {
+  if (status?.leases?.status !== "available") return null;
+  const row = status.leases.workloads.find((entry) => entry.workload === workload);
+  if (row === undefined) return null;
+  const countOf = (value: unknown): number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+  const active = countOf(row.activeLeaseCount);
+  const waiting = countOf(row.waiters);
+  const segments: string[] = [];
+  if (active > 0) {
+    segments.push(`${String(active)} active request${active === 1 ? "" : "s"}`);
+  }
+  if (waiting > 0) {
+    segments.push(`${String(waiting)} waiting`);
+  }
+  return segments.length === 0 ? null : segments.join(" · ");
 }
 
 // Part of #284: the console wording for an oMLX host's native/process mode on

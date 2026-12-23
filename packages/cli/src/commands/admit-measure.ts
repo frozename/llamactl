@@ -3,7 +3,7 @@ import type { ChildProcess } from "node:child_process";
 
 // Relative import so the worktree's measured-memory module is used directly,
 // bypassing the node_modules symlink that points at the main checkout.
-import { catalog } from "@llamactl/core";
+import { bench, catalog } from "@llamactl/core";
 import { writeMeasuredMemoryCache } from "@llamactl/fleet-supervisor/measured-memory";
 import {
   defaultResidencyStorePath,
@@ -114,6 +114,25 @@ const ADMIT_MEASURE_MODEL_SOURCE_FLAGS: readonly string[] = [
 ];
 const ADMIT_MEASURE_MODEL_SOURCE_FLAG_SET = new Set(ADMIT_MEASURE_MODEL_SOURCE_FLAGS);
 
+// #517: llama.cpp applies a model option's env var when that option is
+// missing from argv. -mu, -hf and -dr are separate options from --model, and
+// their values replace or redownload model.path. LLAMA_ARG_MODEL is
+// overridden by the sandbox's own --model, and LLAMA_ARG_HF_FILE matters only
+// together with a repo. Empty values are ignored.
+const ADMIT_MEASURE_MODEL_SOURCE_ENV: readonly string[] = [
+  "LLAMA_ARG_MODEL_URL",
+  "LLAMA_ARG_HF_REPO",
+  "LLAMA_ARG_DOCKER_REPO",
+];
+
+function modelSourceEnv(env: NodeJS.ProcessEnv): string | null {
+  for (const name of ADMIT_MEASURE_MODEL_SOURCE_ENV) {
+    const value = env[name];
+    if (typeof value === "string" && value.length > 0) return name;
+  }
+  return null;
+}
+
 function modelSourceFlagName(token: string): string {
   if (!token.startsWith("--")) return token;
   const equalsIndex = token.indexOf("=");
@@ -140,8 +159,14 @@ function modelRunModelSourceRefusal(
   const override = modelSourceFlag(
     stripPortHost((spec["extraArgs"] as string[] | undefined) ?? []),
   );
-  if (override === null) return null;
-  return `admit measure: ModelRun spec.extraArgs cannot carry ${override}; the sandbox llama-server takes its model from spec.target, the artifact the #517 exclusive residency-group gate checks and the measured-memory key names`;
+  if (override !== null) {
+    return `admit measure: ModelRun spec.extraArgs cannot carry ${override}; the sandbox llama-server takes its model from spec.target, the artifact the #517 exclusive residency-group gate checks and the measured-memory key names`;
+  }
+  const inherited = modelSourceEnv(process.env);
+  if (inherited !== null) {
+    return `admit measure: ModelRun sandbox launch cannot inherit ${inherited} from the environment; the sandbox llama-server takes its model from spec.target, the artifact the #517 exclusive residency-group gate checks and the measured-memory key names`;
+  }
+  return null;
 }
 
 /** Remove --port / -p / --host and their values from an extraArgs list. */
@@ -212,7 +237,9 @@ function admitMeasureRealRel(modelRel: string, modelsDir: string): string | null
   if (!modelsDir) return null;
   try {
     const realRoot = realpathSync(resolve(modelsDir));
-    // The same file the ModelRun branch launches as `${modelsDir}/${modelRel}`.
+    // Resolves the rel under the models root for both the ModelRun target and
+    // the ModelHost first hosted rel, the same rule as profileRealRel in
+    // packages/remote/src/residency/coordinator.ts (#1466).
     const real = realpathSync(resolve(join(modelsDir, modelRel)));
     const r = relative(realRoot, real);
     return r !== "" && r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r) ? r : null;
@@ -230,11 +257,12 @@ function admitMeasureRealRel(modelRel: string, modelsDir: string): string | null
 // LLAMA_CPP_MODELS first (#517) and keep the raw spelling as a fallback, which
 // matches the agent's modelhost.ts modelHostResidencyGroup and router.ts
 // directStartGroupRels for ModelHost first hosted rels. Only when every lexical
-// candidate misses does the ModelRun branch fall back to the realpath of the
-// launched file under the real models root (#517, admitMeasureRealRel, passed
-// in as realRel), so a lexical row wins even when its residencyGroup is
-// undefined. yaml.parse can yield non-string label values, and the normalizer
-// trims what it reads, so the record is filtered to strings first.
+// candidate misses do the ModelRun and the oMLX ModelHost branches fall back to
+// the realpath of the launched file under the real models root (#517,
+// admitMeasureRealRel, passed in as realRel), so a lexical row wins even when
+// its residencyGroup is undefined. yaml.parse can yield non-string label
+// values, and the normalizer trims what it reads, so the record is filtered to
+// strings first.
 function resolveResidencyGroup(
   meta: Record<string, unknown>,
   rels: readonly string[],
@@ -322,7 +350,12 @@ function readLaunchConfig(target: string, manifestPath: string): LaunchConfig | 
     launchArgs = ["serve", modelRel, ...extraArgs];
     healthPath = "/v1/models";
     timeoutSecs = (spec["timeoutSeconds"] as number | undefined) ?? 60;
-    residencyGroup = resolveResidencyGroup(meta, admitMeasureResidencyRels(modelRel, modelsDir));
+    // #517: same realpath fallback as the ModelRun branch, for the first hosted rel.
+    residencyGroup = resolveResidencyGroup(
+      meta,
+      admitMeasureResidencyRels(modelRel, modelsDir),
+      admitMeasureRealRel(modelRel, modelsDir) ?? undefined,
+    );
   } else {
     return { error: `admit measure: unsupported manifest kind '${kind ?? "none"}'` };
   }
@@ -415,10 +448,22 @@ async function runMeasureAttempt(
   process.stdout.write(`launching: ${config.binary} ... --port ${String(port)}\n`);
 
   let stderr = "";
-  const proc = spawn(config.binary, cmdArgs, {
-    stdio: ["ignore", "ignore", "pipe"],
-    detached: false,
-  });
+  const lease: bench.BenchLease = {};
+  const refusal = exclusiveGroupLaunchRefusal(
+    {
+      id: config.workloadName,
+      group: config.residencyGroup,
+      storePath: defaultResidencyStorePath(),
+    },
+    lease,
+  );
+  if (refusal) return { kind: "failure", error: `admit measure: ${refusal}`, stderrTail: "" };
+  const proc = bench.spawnWithBenchLease(lease, () =>
+    spawn(config.binary, cmdArgs, {
+      stdio: ["ignore", "ignore", "pipe"],
+      detached: false,
+    }),
+  );
   const pid = proc.pid;
   if (pid === undefined) {
     return {

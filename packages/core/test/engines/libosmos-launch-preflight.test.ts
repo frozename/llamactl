@@ -248,6 +248,8 @@ describe("#557 libosmos launch preflight", () => {
     writeModel(modelsDir, REL);
     writeModel(modelsDir, "ranking.picks");
     mkdirSync(join(modelsDir, "dspark-dir"), { recursive: true });
+    writeFileSync(join(modelsDir, "dspark-dir", "dspark.json"), "");
+    writeFileSync(join(modelsDir, "dspark-dir", "dspark.bin"), "");
     writeModel(tmp, "absolute-ranking.picks");
     const absolutePicks = join(tmp, "absolute-ranking.picks");
     const env: EngineBootEnv = { LLAMACTL_MODELS_DIR: modelsDir };

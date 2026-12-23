@@ -60,11 +60,25 @@ Subcommands:
                             Sweep llama-bench across the three canonical
                             profiles (default / throughput / conservative) and
                             save the fastest as the tuned record for the
-                            target. --json emits the structured result.
+                            target. --json emits the structured result. When
+                            the saved rel's routing stage (catalog stage with
+                            qualification pin/applied overrides, #518) is
+                            experimental or degraded, a final
+                            'qualification=<stage>' line follows and --json
+                            carries qualificationStage. The stage is read from
+                            this machine's catalog and overrides file, also
+                            with --node. Signal only.
 
   vision <target> [--json]  Run the real multimodal bench via llama-mtmd-cli
                             on the target's mmproj sibling and record the
                             timings into bench-vision.tsv. --json emits JSON.
+                            When the saved rel's routing stage (catalog stage
+                            with qualification pin/applied overrides, #518) is
+                            experimental or degraded, a final
+                            'qualification=<stage>' line follows and --json
+                            carries qualificationStage. The stage is read from
+                            this machine's catalog and overrides file, also
+                            with --node. Signal only.
 
   schedule <list|add|rm|toggle|status|kick|run>
                             Recurring benches stored on the control plane.
@@ -291,6 +305,17 @@ function qualificationFlag(stage: string | undefined): string | null {
   return stage === "experimental" || stage === "degraded" ? stage : null;
 }
 
+/**
+ * The saved-rel stage read for the bench preset and vision reports (#518),
+ * read unwrapped like `bench current`: the catalog and overrides readers
+ * already swallow unreadable or malformed files.
+ */
+function savedRelQualification(rel: string): string | null {
+  return qualificationFlag(
+    workloadRuntime.catalogQualificationStages(envMod.resolveEnv()).get(rel),
+  );
+}
+
 export function qualificationSuffix(row: bench.BenchCompareRow): string {
   const stage = qualificationFlag(row.qualificationStage);
   return stage === null ? "" : ` qualification=${stage}`;
@@ -454,7 +479,7 @@ function benchLaunchRealRel(rel: string): string | null {
 }
 
 /**
- * Read-only exclusive-group gate for a bench launch (#517). Resolves `<target>`
+ * Exclusive-group gate for a bench launch (#517). Resolves `<target>`
  * with `resolveTarget`, canonicalizes that rel under `LLAMA_CPP_MODELS` before
  * the catalog lookup and delegates to `exclusiveGroupLaunchRefusal` with the
  * local store, so the refusal names the canonicalized rel. A canonical spelling
@@ -465,7 +490,7 @@ function benchLaunchRealRel(rel: string): string | null {
  * or a rel with no catalog row returns null, so the bench launches as before;
  * a node with no store file launches as before.
  */
-export function benchLaunchRefusal(target: string): string | null {
+export function benchLaunchRefusal(target: string, lease?: bench.BenchLease): string | null {
   const rel = targetMod.resolveTarget(target);
   if (rel === null) return null;
   const gateRel = benchLaunchGateRel(rel);
@@ -473,22 +498,28 @@ export function benchLaunchRefusal(target: string): string | null {
   for (const candidate of lexicalCandidates) {
     const entry = catalog.findByRel(candidate);
     if (entry) {
-      return exclusiveGroupLaunchRefusal({
-        id: candidate,
-        group: entry.residencyGroup,
-        storePath: defaultResidencyStorePath(),
-      });
+      return exclusiveGroupLaunchRefusal(
+        {
+          id: candidate,
+          group: entry.residencyGroup,
+          storePath: defaultResidencyStorePath(),
+        },
+        lease,
+      );
     }
   }
   const real = benchLaunchRealRel(rel);
   if (real !== null && !lexicalCandidates.includes(real)) {
     const entry = catalog.findByRel(real);
     if (entry) {
-      return exclusiveGroupLaunchRefusal({
-        id: real,
-        group: entry.residencyGroup,
-        storePath: defaultResidencyStorePath(),
-      });
+      return exclusiveGroupLaunchRefusal(
+        {
+          id: real,
+          group: entry.residencyGroup,
+          storePath: defaultResidencyStorePath(),
+        },
+        lease,
+      );
     }
   }
   return null;
@@ -523,8 +554,11 @@ function reportPresetResult(
     else process.stderr.write(`${result.error}\n`);
     return 1;
   }
+  const stage = savedRelQualification(result.rel);
   if (json) {
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    process.stdout.write(
+      `${JSON.stringify(stage === null ? result : { ...result, qualificationStage: stage }, null, 2)}\n`,
+    );
     return 0;
   }
   process.stdout.write(`Saved tuned launch profile for ${result.rel}\n`);
@@ -534,6 +568,7 @@ function reportPresetResult(
   process.stdout.write(
     `profile=${result.bestProfile} gen_tps=${result.gen_ts} prompt_tps=${result.prompt_ts}\n`,
   );
+  if (stage !== null) process.stdout.write(`qualification=${stage}\n`);
   return 0;
 }
 
@@ -594,8 +629,11 @@ function reportVisionResult(
     else process.stderr.write(`${result.error}\n`);
     return 1;
   }
+  const stage = savedRelQualification(result.rel);
   if (json) {
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    process.stdout.write(
+      `${JSON.stringify(stage === null ? result : { ...result, qualificationStage: stage }, null, 2)}\n`,
+    );
     return 0;
   }
   process.stdout.write(`Saved vision bench record for ${result.rel}\n`);
@@ -605,6 +643,7 @@ function reportVisionResult(
   process.stdout.write(
     `load_ms=${result.load_ms} image_encode_ms=${result.image_encode_ms} prompt_tps=${result.prompt_tps} gen_tps=${result.gen_tps}\n`,
   );
+  if (stage !== null) process.stdout.write(`qualification=${stage}\n`);
   return 0;
 }
 
@@ -620,7 +659,11 @@ async function runVision(args: string[]): Promise<number> {
       process.stderr.write(`bench vision: ${refusal}\n`);
       return 1;
     }
-    result = await bench.benchVision({ target, onEvent: forwardBenchEvent });
+    result = await bench.benchVision({
+      launchRefusal: benchLaunchRefusal,
+      target,
+      onEvent: forwardBenchEvent,
+    });
   } else {
     const remote = await runVisionRemote(target);
     if (remote === null) return 1;

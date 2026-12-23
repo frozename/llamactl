@@ -106,7 +106,9 @@ export interface SpawnResult {
 
 /**
  * Streaming spawn contract. `stdout` yields lines as they arrive
- * (without the trailing newline); `stderrPromise` resolves to the
+ * (without the trailing newline); each line is bounded at
+ * `CLI_STDOUT_MAX_BYTES` UTF-8 bytes — a longer line rejects the
+ * iteration and the spawner kills the child; `stderrPromise` resolves to the
  * first `CLI_STDERR_MAX_BYTES` bytes of the child's stderr once it
  * has drained to EOF; `exitedPromise`
  * resolves to the child's final state. Adapters consuming this
@@ -1020,7 +1022,10 @@ export const CLI_STDERR_MAX_BYTES = 64 * 1024;
  *  buffers per request — the same 32 MiB the chat body caps use.
  *  A child that floods past this is killed and the spawn rejects,
  *  so one runaway CLI can't grow the agent's resident set without
- *  bound. Part of #367. */
+ *  bound. Also bounds one streamed line from
+ *  `defaultBunSpawnStream`: a newline-terminated segment or pending
+ *  fragment over the cap cancels the reader, kills the child and
+ *  rejects the iteration. Part of #367. */
 export const CLI_STDOUT_MAX_BYTES = 32 * 1024 * 1024;
 
 /**
@@ -1179,10 +1184,40 @@ export const defaultBunSpawnStream: SpawnStreamFn = (argv, opts) => {
     const reader = proc.stdout.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    // Raw UTF-8 byte count of the current unterminated line, counted
+    // before decoding so one line can't grow past the cap.
+    let pendingBytes = 0;
+    const overflow = async (): Promise<void> => {
+      buffer = "";
+      try {
+        await reader.cancel();
+      } catch {
+        /* the child is about to be killed anyway */
+      }
+      killWithEscalation(proc, opts.killGraceMs ?? CLI_KILL_GRACE_MS);
+      throw new Error(
+        `stdout line exceeded CLI_STDOUT_MAX_BYTES (${String(CLI_STDOUT_MAX_BYTES)} bytes)`,
+      );
+    };
+    const chunkOverCap = (value: Uint8Array): boolean => {
+      let prev = -1;
+      for (let i = value.indexOf(0x0a); i !== -1; i = value.indexOf(0x0a, i + 1)) {
+        const seg = prev === -1 ? pendingBytes + i : i - prev - 1;
+        if (seg > CLI_STDOUT_MAX_BYTES) {
+          return true;
+        }
+        prev = i;
+      }
+      pendingBytes = prev === -1 ? pendingBytes + value.length : value.length - prev - 1;
+      return pendingBytes > CLI_STDOUT_MAX_BYTES;
+    };
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
+        if (chunkOverCap(value)) {
+          await overflow();
+        }
         buffer += decoder.decode(value, { stream: true });
         let nl = buffer.indexOf("\n");
         while (nl >= 0) {

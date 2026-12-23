@@ -70,15 +70,7 @@ import {
 } from "./residency/leases.js";
 import { managedRuntimeRefusesMutation } from "./residency/managed-runtime.js";
 import { currentSessionRefcounts, type SessionRefcounts } from "./residency/sessions.js";
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readFileSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from "./safe-fs.js";
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, unlinkSync } from "./safe-fs.js";
 import { resolveTarget } from "./target.js";
 import { ensureWorkloadRuntimeDir, workloadRuntimeDir } from "./workloadRuntime.js";
 
@@ -253,9 +245,14 @@ export function readServerPid(
   }
 }
 
+// These records are the adopt handoff a restarted agent rebuilds routes
+// from (#806). A torn record parses as "no record", and rename replaces a
+// symlink planted at the record path instead of following it. Pid identity
+// is unaffected because rename still sets a fresh mtime (verifyPidFile reads
+// the record mtime).
 function writeServerPid(resolved: ResolvedEnv, key: WorkloadKey, pid: number): void {
   ensureWorkloadRuntimeDir(resolved, key);
-  writeFileSync(pidFile(resolved, key), `${String(pid)}\n`);
+  atomicWriteFile(pidFile(resolved, key), `${String(pid)}\n`);
 }
 
 function removeServerPid(resolved: ResolvedEnv, key: WorkloadKey): void {
@@ -422,8 +419,7 @@ export function readServerState(
 
 function writeServerState(resolved: ResolvedEnv, key: WorkloadKey, state: ServerState): void {
   ensureWorkloadRuntimeDir(resolved, key);
-  const write = state.publicationPending === true ? atomicWriteFile : writeFileSync;
-  write(serverStateFile(resolved, key), JSON.stringify(state, null, 2));
+  atomicWriteFile(serverStateFile(resolved, key), JSON.stringify(state, null, 2));
 }
 
 function removeServerState(resolved: ResolvedEnv, key: WorkloadKey): void {

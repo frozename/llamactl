@@ -188,10 +188,15 @@ describe("#522 bench preset output and refusals", () => {
       "Model file not found: ${modelPath}",
       "llama-bench binary not found: ${bin}",
       'return { error: "Bench preset aborted" };',
-      "const refusal = opts.launchRefusal?.(rel) ?? null;",
+      "await runBenchProcess(rel, opts.launchRefusal,",
       "No successful benchmark profiles for ${rel}",
     ]);
 
+    expectAscending(enclosingBody(RUNNER, "async function runBenchProcess("), [
+      "gate?.(rel, lease)",
+      "return await run()",
+      "lease.release?.()",
+    ]);
     const fixture = makePresetFixture(temp);
     let runs = 0;
     const countingRun: RunCli = () => {
@@ -502,6 +507,8 @@ describe("#522 bench preset output and refusals", () => {
       "`Saved tuned launch profile for <rel>`",
       "`machine=<machine> mode=<mode> ctx=<ctx> build=<build>`",
       "`profile=<profile> gen_tps=<gen_ts> prompt_tps=<prompt_ts>`",
+      "a fourth line `qualification=<stage>`",
+      "`qualificationStage`",
       "`attempts`",
       "`llama-bench-profiles.tsv`",
       "`llama-bench-history.tsv`",
@@ -523,6 +530,7 @@ describe("#522 bench preset output and refusals", () => {
     expect(report).toContain(
       "`profile=${result.bestProfile} gen_tps=${result.gen_ts} prompt_tps=${result.prompt_ts}\\n`",
     );
+    expect(report).toContain("qualification=${");
 
     const events = enclosingBody(BENCH, "function forwardBenchEvent(");
     expect(events, "forwardBenchEvent body").not.toBe("");

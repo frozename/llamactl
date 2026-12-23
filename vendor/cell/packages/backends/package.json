@@ -1,0 +1,24 @@
+{
+  "name": "@cell/backends",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Isolation backends, one directory per host OS",
+  "type": "module",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./helper-entry": "./src/linux/helper-entry.ts"
+  },
+  "imports": {
+    "#linux-backend": "./src/linux/index.ts",
+    "#linux-workspace-*": "./src/linux/workspace-*.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bun --bun tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@cell/contract": "workspace:*",
+    "@cell/executor": "workspace:*"
+  }
+}

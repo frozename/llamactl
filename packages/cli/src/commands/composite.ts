@@ -26,11 +26,23 @@ Subcommands:
       Tear down a composite in reverse-topological order. --purge-volumes
       also removes any anonymous docker volumes attached to its services
       (docker runtime only — k8s runtimes always cascade via namespace
-      delete and honour the PVC lifecycle in that layer).
+      delete and honour the PVC lifecycle in that layer). With --dry-run,
+      a workload component whose rel's routing stage (catalog stage plus
+      qualification pin/applied overrides, #518) is experimental or degraded
+      ends with 'qualification=<stage>'.
   list
       List every persisted composite with its phase and component count.
+      For each workload whose rel's routing stage (catalog stage plus
+      qualification pin/applied overrides, #518) is experimental or
+      degraded, a 'qualification: composite/<name> workload/<node> is
+      <stage> (...)' note is written to stderr and the stdout table is
+      unchanged.
   get <name>
-      Print the stored manifest for <name> as YAML.
+      Print the stored manifest for <name> as YAML. For each workload whose
+      rel's routing stage (catalog stage plus qualification pin/applied
+      overrides, #518) is experimental or degraded, a
+      'qualification: workload/<node> is <stage> (...)' note is written to
+      stderr and stdout stays the plain manifest.
   status <name>
       Stream CompositeApplyEvents from the last known / in-flight apply.
 `;
@@ -98,12 +110,11 @@ function reportParseError(error: string): number {
   return error === "help" ? 0 : 1;
 }
 
-function compositeWorkloadStages(
+function flagWorkloadStages(
   workloads: readonly { node: string; target: { kind: string; value: string } }[],
+  stages: ReadonlyMap<string, string>,
 ): Map<string, "experimental" | "degraded"> {
   const stagesByWorkload = new Map<string, "experimental" | "degraded">();
-  if (!workloads.some((w) => w.target.kind === "rel")) return stagesByWorkload;
-  const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
   for (const w of workloads) {
     if (w.target.kind !== "rel") continue;
     const stage = stages.get(w.target.value);
@@ -114,6 +125,15 @@ function compositeWorkloadStages(
     stagesByWorkload.set(w.node, stage);
   }
   return stagesByWorkload;
+}
+
+function compositeWorkloadStages(
+  workloads: readonly { node: string; target: { kind: string; value: string } }[],
+): Map<string, "experimental" | "degraded"> {
+  const stagesByWorkload = new Map<string, "experimental" | "degraded">();
+  if (!workloads.some((w) => w.target.kind === "rel")) return stagesByWorkload;
+  const stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+  return flagWorkloadStages(workloads, stages);
 }
 
 function workloadStage(
@@ -327,7 +347,10 @@ function parseDestroyFlags(args: string[]): DestroyFlags | { error: string } {
   return { name, dryRun, purgeVolumes };
 }
 
-function printDestroyDryRun(result: unknown): number {
+function printDestroyDryRun(
+  result: unknown,
+  stages: ReadonlyMap<string, "experimental" | "degraded">,
+): number {
   const r = result as {
     dryRun: true;
     name: string;
@@ -339,10 +362,36 @@ function printDestroyDryRun(result: unknown): number {
     process.stdout.write(`    (none)\n`);
   } else {
     for (const [i, ref] of r.wouldRemove.entries()) {
-      process.stdout.write(`    ${String(i + 1)}. ${ref.kind}/${ref.name}\n`);
+      const qualification = workloadStage(ref, stages);
+      const suffix = qualification === undefined ? "" : ` qualification=${qualification}`;
+      process.stdout.write(`    ${String(i + 1)}. ${ref.kind}/${ref.name}${suffix}\n`);
     }
   }
   return 0;
+}
+
+async function destroyDryRunStages(
+  client: ReturnType<typeof getNodeClient>,
+  name: string,
+): Promise<Map<string, "experimental" | "degraded">> {
+  try {
+    // Part of #518: the destroy dry-run result carries no manifest, so
+    // re-read it for this consumer-only suffix; the workload ref name is
+    // spec.node, mirroring workloadRefName.
+    const manifest: unknown = await client.compositeGet.query({ name });
+    if (manifest === null || manifest === undefined) return new Map();
+    const workloads = (
+      manifest as {
+        spec?: {
+          workloads?: readonly { node: string; target: { kind: string; value: string } }[];
+        };
+      }
+    ).spec?.workloads;
+    if (workloads === undefined) return new Map();
+    return compositeWorkloadStages(workloads);
+  } catch {
+    return new Map();
+  }
 }
 
 export function printDestroyResult(result: unknown, name: string): number {
@@ -395,7 +444,8 @@ async function runDestroy(args: string[]): Promise<number> {
   }
 
   if (parsed.dryRun) {
-    return printDestroyDryRun(result);
+    const stages = await destroyDryRunStages(client, parsed.name);
+    return printDestroyDryRun(result, stages);
   }
   return printDestroyResult(result, parsed.name);
 }
@@ -463,10 +513,84 @@ async function runList(args: string[]): Promise<number> {
       `${pad(e.name, nameW)}  ${pad(e.phase, phaseW)}  ${pad(e.components, compsW)}  ${e.applied}\n`,
     );
   }
+  writeListQualificationNotes(rows);
   return 0;
 }
 
 // ---- get -----------------------------------------------------------
+
+function qualificationDetail(stage: "experimental" | "degraded"): string {
+  return stage === "experimental"
+    ? "served only on an exact model pin"
+    : "served but ranked behind healthy routes";
+}
+
+type QualifyingWorkload = { node: string; target: { kind: string; value: string } };
+
+/** Narrows an unvalidated manifest workload entry defensively, skipping
+ * malformed ones. */
+function toQualifyingWorkload(entry: unknown): QualifyingWorkload | null {
+  if (typeof entry !== "object" || entry === null) return null;
+  const w = entry as { node?: unknown; target?: unknown };
+  if (typeof w.node !== "string") return null;
+  if (typeof w.target !== "object" || w.target === null) return null;
+  const target = w.target as { kind?: unknown; value?: unknown };
+  if (typeof target.kind !== "string" || typeof target.value !== "string") return null;
+  return { node: w.node, target: { kind: target.kind, value: target.value } };
+}
+
+/** Part of #518: consumer-only qualification notes on stderr for composite
+ * list, after the stdout table is written; a stage-read failure or a
+ * rel-free listing writes nothing. */
+function writeListQualificationNotes(rows: CompositeListRow[]): void {
+  const workloadsByRow = rows.map((row) =>
+    row.spec.workloads.flatMap((entry): QualifyingWorkload[] => {
+      const w = toQualifyingWorkload(entry);
+      return w === null ? [] : [w];
+    }),
+  );
+  if (!workloadsByRow.some((ws) => ws.some((w) => w.target.kind === "rel"))) return;
+  let stages: ReadonlyMap<string, string>;
+  try {
+    stages = workloadRuntime.catalogQualificationStages(envMod.resolveEnv());
+  } catch {
+    // A catalog or overrides read failure writes nothing and never changes
+    // the exit code or stdout.
+    return;
+  }
+  for (const [i, row] of rows.entries()) {
+    for (const [node, stage] of flagWorkloadStages(workloadsByRow[i] ?? [], stages)) {
+      process.stderr.write(
+        `qualification: composite/${row.metadata.name} workload/${node} is ${stage} (${qualificationDetail(stage)})\n`,
+      );
+    }
+  }
+}
+
+/** Part of #518: consumer-only qualification notes on stderr, mirroring MCP
+ * composite.get, so stdout stays the plain manifest and still pipes into
+ * `composite apply -f`. */
+function writeGetQualificationNotes(manifest: unknown): void {
+  const workloads = (
+    manifest as {
+      spec?: { workloads?: readonly { node: string; target: { kind: string; value: string } }[] };
+    }
+  ).spec?.workloads;
+  if (workloads === undefined) return;
+  let stages: ReadonlyMap<string, "experimental" | "degraded">;
+  try {
+    stages = compositeWorkloadStages(workloads);
+  } catch {
+    // A catalog or overrides read failure writes nothing and never changes
+    // the exit code or stdout.
+    stages = new Map();
+  }
+  for (const [node, stage] of stages) {
+    process.stderr.write(
+      `qualification: workload/${node} is ${stage} (${qualificationDetail(stage)})\n`,
+    );
+  }
+}
 
 async function runGet(args: string[]): Promise<number> {
   let name = "";
@@ -503,6 +627,7 @@ async function runGet(args: string[]): Promise<number> {
     return 1;
   }
   process.stdout.write(stringifyYaml(manifest));
+  writeGetQualificationNotes(manifest);
   return 0;
 }
 

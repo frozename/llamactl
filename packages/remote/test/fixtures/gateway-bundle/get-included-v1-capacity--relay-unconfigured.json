@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "description": "Without relay settings the included routes are unavailable, whatever the credential.",
+  "fault": "included-unconfigured",
+  "request": { "method": "GET", "path": "/included/v1/capacity", "credential": "included-client" },
+  "response": {
+    "status": 503,
+    "headers": { "content-type": "application/json" },
+    "body": { "kind": "json", "fields": { "error.code": "included_unavailable" } }
+  }
+}

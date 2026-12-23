@@ -1,3 +1,4 @@
+import type { bench } from "@llamactl/core";
 import type { Database } from "bun:sqlite";
 
 import { randomUUID } from "node:crypto";
@@ -30,10 +31,10 @@ export interface RunMatrixOpts {
   corpusOverrides?: Map<string, string>;
   concurrency?: number;
   provenanceReaders?: ProvenanceReaders;
-  // #517: read-only pre-spawn gate for the managed boots this runner makes;
+  // #517: pre-spawn gate for the managed boots this runner makes;
   // returns the refusal text for a model whose exclusive residency group is
   // occupied, or null to let the boot proceed.
-  launchRefusal?: ((model: ModelSpec) => string | null) | undefined;
+  launchRefusal?: ((model: ModelSpec, lease?: bench.BenchLease) => string | null) | undefined;
   // #517: returns a model's declared-exclusive residency group, or null when it
   // has none; used to keep a judge boot out of the group this run's own model
   // engine holds.
@@ -326,14 +327,16 @@ const CTX_SIZE_VALUE_RE = /^\d+$/;
 function positiveIntOrNull(raw: string | undefined): number | null {
   if (raw === undefined) return null;
   const n = Number.parseInt(raw, 10);
-  return Number.isInteger(n) && n > 0 ? n : null;
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
 /** Scans `flags` (start_args then extra_args) from the end, so the last
  *  `--ctx-size N` / `--ctx-size=N` / `-c N` occurrence wins.
  *  - An inline `--ctx-size=N` match, or a `--ctx-size`/`-c` followed by an
- *    all-digit argument, ends the scan: N if it is a positive integer,
- *    otherwise null (e.g. `-c 0` yields null, not an earlier value).
+ *    all-digit argument, ends the scan: N if it is a positive safe integer,
+ *    otherwise null. An all-digit value above Number.MAX_SAFE_INTEGER also
+ *    ends the scan as null (e.g. `-c 0` or `-c 99999999999999999999` yield
+ *    null, not an earlier value).
  *  - A `--ctx-size`/`-c` with no following argument, or one that is not
  *    all digits (e.g. `-c auto`), is not a match: the scan falls through
  *    to earlier occurrences. */
@@ -450,9 +453,9 @@ function recordBootError(
   return cellsWritten;
 }
 
-/** #521: a cell where every corpus row failed inference is stored unscored,
- *  never as a scored 0; only the first inference error's first line lands
- *  on the cell. */
+/** #521: a cell where no corpus rows are scored — because inference failed
+ *  every row or the corpus yielded no rows — is stored unscored, never as a
+ *  scored 0; inference failures store only the first error's first line. */
 function recordAllRowsFailedCell(
   opts: RunMatrixOpts,
   model: ModelSpec,
@@ -483,6 +486,13 @@ function recordAllRowsFailedCell(
   });
 }
 
+/** #521: the reason stored on a cell whose corpus loaded but yielded no rows. */
+function emptyCorpusReason(corpusErrors: number): string {
+  return corpusErrors > 0
+    ? `every corpus line failed to parse as JSON (${String(corpusErrors)})`
+    : "corpus has no rows";
+}
+
 async function runWorkloadCell(
   opts: RunMatrixOpts,
   model: ModelSpec,
@@ -493,13 +503,13 @@ async function runWorkloadCell(
 ): Promise<void> {
   let judgeBoot: Awaited<ReturnType<typeof ensureModelServing>> | undefined;
   const judge = workload.judge_model;
-  // #517: when this run spawned the model under test, its engine is invisible to
-  // the residency store, so a judge that declares the same exclusive group is
+  // #517: when this run spawned the model under test, the journal can be absent,
+  // so a judge that declares the same exclusive group is
   // refused here; every other judge falls through to the store gate.
-  const judgeLaunchRefusal = (candidate: ModelSpec): string | null =>
+  const judgeLaunchRefusal = (candidate: ModelSpec, lease?: bench.BenchLease): string | null =>
     heldGroup !== null && opts.exclusiveGroupOf?.(candidate) === heldGroup
       ? `residency lifecycle refused ${candidate.name} downloaded -> loading: ExclusiveGroupOccupied: exclusive group ${heldGroup} is held by ${model.name} (booted by this eval matrix run)`
-      : (opts.launchRefusal?.(candidate) ?? null);
+      : (opts.launchRefusal?.(candidate, lease) ?? null);
   if (judge) {
     try {
       judgeBoot = await ensureModelServing(judge, {
@@ -541,6 +551,19 @@ async function runWorkloadCell(
         finished_at: new Date().toISOString(),
         host_machine: os.hostname(),
       });
+      return;
+    }
+    if (rows.length === 0) {
+      recordAllRowsFailedCell(
+        opts,
+        model,
+        workload,
+        runId,
+        started,
+        new Date().toISOString(),
+        emptyCorpusReason(corpusErrors),
+        corpusErrors,
+      );
       return;
     }
     const result = await runWorkloadRows(model, workload, rows, concurrency, runId, opts.db);

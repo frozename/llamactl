@@ -5,6 +5,8 @@ import type {
   ExecutionAdmissionConfig,
   ManagedColdModelRuns,
 } from "@llamactl/core/config/agent-config";
+import type { SandboxSettings } from "@llamactl/core/config/agent-sandbox-config";
+import type { AnyRouter } from "@trpc/server";
 
 import { inferenceRpc, nodeFacts, openaiProxy } from "@llamactl/core";
 import {
@@ -40,6 +42,7 @@ import type { ResidencyApplyProfileResult } from "../residency/apply-profile.js"
 import type { InferenceHolds } from "../residency/inference-holds.js";
 import type { ManagedLaunchAdmission } from "../residency/managed-launch-admission.js";
 import type { RequestAdmission } from "../residency/request-admission.js";
+import type { RunningSandboxService, SandboxServiceFactory } from "../sandbox/service.js";
 import type { ModelRun } from "../workload/schema.js";
 
 import {
@@ -78,6 +81,11 @@ import {
   type SelectOwnerTransport,
 } from "../residency/owner-admission.js";
 import {
+  type ApplyCutoffProfile,
+  OwnerProfileCutoff,
+  type OwnerProfileCutoffOptions,
+} from "../residency/owner-profile-cutoff.js";
+import {
   type ApplyReservedProfile,
   createReservedProfileApply,
 } from "../residency/owner-reserved-profile.js";
@@ -105,6 +113,7 @@ import {
 } from "../router.js";
 import { type FleetSnapshotRouteOptions, handleFleetSnapshotRoute } from "../routes/fleet.js";
 import { existsSync, readFileSync } from "../safe-fs.js";
+import { publishSandboxService, withSandboxErrorFormatter } from "../sandbox/procedures.js";
 import { type SearchIngestStop, startSearchIngest } from "../search/ingest/lifecycle.js";
 import {
   type ClientWebSocketConstructor,
@@ -116,6 +125,7 @@ import {
   type TunnelReq,
   type TunnelServer,
   type TunnelState,
+  type TunnelSubscription,
 } from "../tunnel/index.js";
 import { isInferenceRpcProcedure } from "../tunnel/messages.js";
 import { LOCAL_NODE_ID } from "../workload/modelhost-schema.js";
@@ -137,6 +147,7 @@ import {
 } from "./auth.js";
 import { admitChatCompletions } from "./chat-admission.js";
 import { type ManagedColdOwnerFactory, prepareColdOwnerMount } from "./cold-owner-mount.js";
+import { relayIncluded } from "./included-relay.js";
 import { handleInstallScript, type InstallScriptHandlerOptions } from "./install-script.js";
 import { publishAgentMdns, type PublishedAgent } from "./mdns.js";
 import {
@@ -151,6 +162,7 @@ import {
   openaiRequestDurationSeconds,
   openaiRequestsTotal,
   openaiUpstreamErrorsTotal,
+  sandboxClientRequestsTotal,
   setAgentRuntimeIdentity,
   setModelHostMetricsNode,
   setOwnerAdmissionMetricsReader,
@@ -162,9 +174,40 @@ import { type PeerSnapshotPoller, startPeerSnapshotPoller } from "./peer-snapsho
 import { defaultProcessMemoryReader, type ProcessMemoryReader } from "./process-memory.js";
 import { handleRagChatCompletions } from "./rag-chat-endpoint.js";
 import { handleRegister, type RegisterHandlerOptions } from "./register.js";
+import {
+  liveSandboxClients,
+  operatorMethodRefused,
+  operatorSandboxRefused,
+  SANDBOX_TOKEN_PREFIX,
+  type SandboxClientClaims,
+  sandboxClientFor,
+  sandboxLiveHashes,
+  sandboxPathElements,
+  type SandboxRequestContext,
+  trpcPathElements,
+} from "./sandbox-auth.js";
 import { loadCert } from "./tls.js";
 import { handleTunnelRelay } from "./tunnel-relay.js";
 import { prepareUnmanagedPeerInventory } from "./unmanaged-peer-inventory.js";
+
+export type SandboxRefusalReason =
+  | "insecure_transport"
+  | "non_sandbox_path"
+  | "sandbox_disabled"
+  | "clients_unavailable"
+  | "unknown_client";
+
+type SandboxOutcome =
+  | { outcome: "authenticated" }
+  | { outcome: "refused"; reason: SandboxRefusalReason };
+
+export type SandboxAuditRecord = {
+  clientId: string;
+  method: string;
+  /** The comma-joined sandbox procedures, or the request path when it names none. */
+  procedure: string;
+  remote: string;
+} & SandboxOutcome;
 
 export interface StartAgentOptions {
   bindHost?: string; // default '127.0.0.1'
@@ -179,6 +222,14 @@ export interface StartAgentOptions {
    * audited under the primary's name 'default'.
    */
   bearerTokens?: () => readonly NamedBearerToken[] | undefined;
+  sandbox?: () => SandboxSettings;
+  sandboxServiceFactory?: SandboxServiceFactory;
+  /**
+   * The sandbox settings already read once at startup. The managed bootstrap passes the snapshot
+   * its pool carve-out used, so the service starts from the same pool. Without it the service
+   * reads `sandbox` once itself.
+   */
+  sandboxStartupSettings?: SandboxSettings;
   /**
    * Per-request audit hook (#218), called once for each request the
    * bearer gate admits, with the matched token's name ('default' for
@@ -189,6 +240,15 @@ export interface StartAgentOptions {
    * the hook replaces that line.
    */
   onAuthenticated?: (record: { tokenName: string; method: string; pathname: string }) => void;
+  /**
+   * Sandbox audit hook, called once for each request whose sandbox client
+   * bearer names a live client, admitted or refused. It never receives the
+   * token or its hash. When omitted, the agent writes one stderr line per
+   * such request; passing the hook replaces that line. A bearer that names
+   * no live client is only counted, so unidentified traffic cannot flood
+   * the log.
+   */
+  onSandboxAudit?: (record: SandboxAuditRecord) => void;
   /**
    * The persisted per-token last-use store (#218), wired by `agent serve`
    * beside agent.yaml. Every bearer the gate admits is handed to `record`
@@ -414,6 +474,7 @@ export interface StartAgentOptions {
     verifyExclusiveIngress: () => unknown;
     enableReservedProfileApply?: boolean;
   };
+  managedOwnerProfileCutoff?: OwnerProfileCutoffOptions;
   /**
    * Per-role runtime memory budget. Sets the identity (role + optional
    * memory budget) so the Prometheus gauges emit per-role series. When
@@ -434,6 +495,7 @@ export interface RunningAgent {
   handleRequest?: (req: Request, address?: ClientAddress | null) => Promise<Response>;
   tryQuiesceOwnerAdmissions?: () => OwnerAdmissionPause | undefined;
   tryApplyIdleProfile?: (window: IdleProfileWindow) => Promise<ResidencyApplyProfileResult>;
+  tryApplyCutoffProfile?: ApplyCutoffProfile;
   /** Present only when StartAgentOptions.tunnelCentral was set. */
   tunnelServer?: TunnelServer;
   /** Present only when StartAgentOptions.tunnelDial was set. */
@@ -642,7 +704,44 @@ type ServingAgentOptions = StartAgentOptions & {
   peerCold?: ReturnType<typeof preparePeerColdHandler>;
   peerColdGateway?: UnifiedProxy | undefined;
   readUnmanagedPeerInventory?: ReturnType<typeof prepareUnmanagedPeerInventory>;
+  recoverPeerCatalog?: PeerSnapshotPoller["recover"] | undefined;
 };
+
+async function readServingCatalog(
+  includeDeclared: boolean,
+  recover?: PeerSnapshotPoller["recover"],
+): Promise<openaiProxy.OpenAIModelListResponse> {
+  const original = await openaiProxy.listServingOpenAIModels();
+  // The opt-in inventory must remain available even with no serving peers.
+  if (includeDeclared || original.data.length > 0 || recover === undefined) return original;
+  try {
+    openaiProxy.checkEmptyServingCatalog();
+    return original;
+  } catch (error) {
+    if (
+      !(error instanceof openaiProxy.RouteDiscoveryUnavailable) ||
+      error.reason !== "peer_snapshots_unavailable"
+    )
+      throw error;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const refreshed = await Promise.race([
+        recover(),
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => {
+            resolve(false);
+          }, 1_000);
+        }),
+      ]);
+      if (!refreshed) throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+    const updated = await openaiProxy.listServingOpenAIModels();
+    if (updated.data.length === 0) openaiProxy.checkEmptyServingCatalog();
+    return updated;
+  }
+}
 
 async function handleOpenAIRoute(
   req: Request,
@@ -664,10 +763,13 @@ async function handleOpenAIRoute(
         .getAll("include")
         .flatMap((v) => v.split(","))
         .some((v) => v.trim() === "declared");
-      const full = await openaiProxy.listServingOpenAIModels();
-      llamaServerUp.set(full.data.length > 0 ? 1 : 0);
+      const full = await readServingCatalog(includeDeclared, opts.recoverPeerCatalog);
+      const hasRoutes = full.data.length > 0;
+      llamaServerUp.set(hasRoutes ? 1 : 0);
       status = 200;
-      return Response.json(openaiProxy.projectModelsResponseBody(full, includeDeclared));
+      return Response.json(openaiProxy.projectModelsResponseBody(full, includeDeclared), {
+        headers: { "x-llamactl-route-readiness": hasRoutes ? "ready" : "no_routes" },
+      });
     }
     server.timeout?.(req, proxiedRouteIdleSeconds());
     const forward = (): Promise<Response> =>
@@ -678,6 +780,22 @@ async function handleOpenAIRoute(
     status = res.status;
     if (status === 502) openaiUpstreamErrorsTotal.inc();
     return res;
+  } catch (error) {
+    if (!(error instanceof openaiProxy.RouteDiscoveryUnavailable)) throw error;
+    status = 503;
+    return Response.json(
+      {
+        error: {
+          code: "route_discovery_unavailable",
+          type: "service_unavailable",
+          reason: error.reason,
+        },
+      },
+      {
+        status,
+        headers: { "cache-control": "no-store", "x-llamactl-route-readiness": "unavailable" },
+      },
+    );
   } finally {
     endTimer();
     openaiRequestsTotal.inc({ path: pathLabel, status_class: statusClass(status) });
@@ -1011,14 +1129,9 @@ function handleMetricsRoute(
  * along to another procedure, nor reaches one by another spelling.
  */
 function inferenceRpcOnly(pathname: string, endpoint: string): boolean {
-  if (!pathname.startsWith(`${endpoint}/`)) return false;
-  let paths: string[];
-  try {
-    paths = decodeURIComponent(pathname.slice(endpoint.length + 1)).split(",");
-  } catch {
-    return false;
-  }
-  return paths.every((path) => isInferenceRpcProcedure(path));
+  return (
+    trpcPathElements(pathname, endpoint)?.every((path) => isInferenceRpcProcedure(path)) ?? false
+  );
 }
 
 /**
@@ -1038,9 +1151,10 @@ function requestContext(
   opts: StartAgentOptions,
   claims: InferenceClaims | null,
   applyReservedProfile?: ApplyReservedProfile,
-): AgentRouterContext & InferenceRpcContext {
+  sandboxClaims?: SandboxClientClaims,
+): AgentRouterContext & InferenceRpcContext & SandboxRequestContext {
   // Assigned field by field so a renamed context field fails to compile.
-  const context: AgentRouterContext & InferenceRpcContext = {};
+  const context: AgentRouterContext & InferenceRpcContext & SandboxRequestContext = {};
   if (opts.fleetJournalPath !== undefined) context.fleetJournalPath = opts.fleetJournalPath;
   // #281 DF-08: the shared chat admission reaches the router's local chat
   // branches through both /trpc and the tunnel client's contextFor, since
@@ -1055,6 +1169,7 @@ function requestContext(
     context.inferenceHoldRecovery = opts.inferenceHoldRecovery;
   }
   if (claims !== null) context.inferenceClaims = claims;
+  if (sandboxClaims !== undefined) context.sandboxClaims = sandboxClaims;
   if (applyReservedProfile !== undefined) context.applyReservedProfile = applyReservedProfile;
   return context;
 }
@@ -1099,55 +1214,243 @@ function directReservedProfileApply(
     return apply;
 }
 
-function createAgentFetchHandler(args: {
+type SandboxAuthentication =
+  | { claims: SandboxClientClaims }
+  | { claims: null; reason: "sandbox_disabled" | "clients_unavailable" | "unknown_client" };
+
+function authenticateSandbox(opts: StartAgentOptions, token: string): SandboxAuthentication {
+  const settings = readSandboxSettings(opts);
+  if (!settings.enabled) return { claims: null, reason: "sandbox_disabled" };
+  try {
+    // An enabled block always lists clients, so an empty live set means a collision.
+    const clients = liveSandboxClients(settings, sandboxLiveHashes(opts));
+    if (clients.length === 0) return { claims: null, reason: "clients_unavailable" };
+    const claims = sandboxClientFor(token, clients);
+    return claims === null ? { claims: null, reason: "unknown_client" } : { claims };
+  } catch {
+    return { claims: null, reason: "clients_unavailable" };
+  }
+}
+
+function sandboxAuditLine(record: SandboxAuditRecord): string {
+  const verdict =
+    record.outcome === "authenticated"
+      ? `auth client=${record.clientId}`
+      : `refused client=${record.clientId} reason=${record.reason}`;
+  return `[agent] sandbox ${verdict} ${record.method} ${record.procedure} from ${record.remote}\n`;
+}
+
+/**
+ * Counts a request that carried a sandbox client bearer, then audits it
+ * when the bearer named a live client: `onSandboxAudit` when given, else
+ * one stderr line, mirroring `recordBearerUse`. A throwing sink never
+ * fails the request; a note without any token is written instead.
+ */
+function recordSandboxRequest(
+  req: Request,
+  procedure: string,
+  peer: ClientAddress | null,
+  opts: StartAgentOptions,
+  clientId: string | null,
+  result: SandboxOutcome,
+): void {
+  sandboxClientRequestsTotal.inc({
+    ...(clientId === null ? {} : { client: clientId }),
+    outcome: result.outcome,
+    ...(result.outcome === "refused" ? { reason: result.reason } : {}),
+  });
+  if (clientId === null) return;
+  const record: SandboxAuditRecord = {
+    clientId,
+    method: req.method,
+    procedure,
+    remote: formatClientAddress(peer),
+    ...result,
+  };
+  try {
+    if (opts.onSandboxAudit) opts.onSandboxAudit(record);
+    else process.stderr.write(sandboxAuditLine(record));
+  } catch {
+    process.stderr.write(
+      `[agent] sandbox audit sink failed for client=${clientId} ${req.method} ${procedure}\n`,
+    );
+  }
+}
+
+function readSandboxSettings(opts: StartAgentOptions): SandboxSettings {
+  try {
+    return opts.sandbox?.() ?? { enabled: false };
+  } catch {
+    return { enabled: false };
+  }
+}
+
+function currentSandboxClients(opts: StartAgentOptions): ReturnType<typeof liveSandboxClients> {
+  const settings = readSandboxSettings(opts);
+  return liveSandboxClients(settings, settings.enabled ? sandboxLiveHashes(opts) : []);
+}
+
+interface SandboxRefusal {
+  message: string;
+  code: number;
+  data: { code: "UNAUTHORIZED" | "FORBIDDEN"; httpStatus: 401 | 403 };
+}
+
+const SANDBOX_UNAUTHORIZED: SandboxRefusal = {
+  message: "Unauthorized",
+  code: -32001,
+  data: { code: "UNAUTHORIZED", httpStatus: 401 },
+};
+
+const SANDBOX_TRANSPORT_REFUSED: SandboxRefusal = {
+  message: "sandbox credentials require TLS or a loopback client",
+  code: -32003,
+  data: { code: "FORBIDDEN", httpStatus: 403 },
+};
+
+// The tRPC envelope lets the sandbox client classify the refusal as a client error.
+function sandboxRefusalResponse(
+  url: URL,
+  procedures: readonly string[],
+  refusal: SandboxRefusal,
+): Response {
+  const entry = { error: refusal };
+  const body = url.searchParams.get("batch") === "1" ? procedures.map(() => entry) : entry;
+  const status = refusal.data.httpStatus;
+  const headers: Record<string, string> =
+    status === 401 ? { "www-authenticate": 'Bearer realm="llamactl-agent"' } : {};
+  return Response.json(body, { status, headers });
+}
+
+/**
+ * A plain-HTTP listener would carry the sandbox bearer, and the exec token
+ * an acquire returns, in clear text, so off-host peers are refused there
+ * the way /included/ refuses them. Loopback peers and TLS listeners pass.
+ */
+function sandboxTransportRefused(opts: StartAgentOptions, peer: ClientAddress | null): boolean {
+  return !opts.tls && !isLoopbackAddress(peer?.address);
+}
+
+const agentTrpcRouter = withSandboxErrorFormatter(appRouter);
+
+/** The router argument lets tests inspect the authenticated sandbox context. */
+export function handleSandboxRequest(
+  req: Request,
+  url: URL,
+  endpoint: string,
+  token: string,
+  opts: StartAgentOptions,
+  peer: ClientAddress | null,
+  router: AnyRouter = agentTrpcRouter,
+): Promise<Response> | Response {
+  const procedures = sandboxPathElements(url.pathname, endpoint);
+  // The credential is matched first so a refusal is attributed to its client.
+  const authentication = authenticateSandbox(opts, token);
+  const clientId = authentication.claims?.clientId ?? null;
+  const record = (result: SandboxOutcome): void => {
+    const procedure = procedures?.join(",") ?? url.pathname;
+    recordSandboxRequest(req, procedure, peer, opts, clientId, result);
+  };
+  if (sandboxTransportRefused(opts, peer)) {
+    record({ outcome: "refused", reason: "insecure_transport" });
+    return procedures === null
+      ? Response.json(
+          { error: { code: "FORBIDDEN", message: SANDBOX_TRANSPORT_REFUSED.message } },
+          { status: 403 },
+        )
+      : sandboxRefusalResponse(url, procedures, SANDBOX_TRANSPORT_REFUSED);
+  }
+  if (procedures === null) {
+    record({ outcome: "refused", reason: "non_sandbox_path" });
+    return unauthorizedResponse();
+  }
+  if (authentication.claims === null) {
+    record({ outcome: "refused", reason: authentication.reason });
+    return sandboxRefusalResponse(url, procedures, SANDBOX_UNAUTHORIZED);
+  }
+  const { claims } = authentication;
+  record({ outcome: "authenticated" });
+  return fetchRequestHandler({
+    req,
+    endpoint,
+    router,
+    createContext: () => requestContext(opts, null, undefined, claims),
+  });
+}
+
+const SANDBOX_PROCEDURE_REFUSED = "sandbox procedure requires sandbox client credentials";
+
+interface AgentFetchOptions {
   opts: ServingAgentOptions;
   endpoint: string;
   tunnelServer: TunnelServer | null;
   gate: NoAuthGate;
   workerRpc: WorkerRpcServing | null;
   applyReservedProfile?: ApplyReservedProfile | undefined;
-}): AgentFetchHandler {
-  const { opts, endpoint, tunnelServer, gate, workerRpc } = args;
+}
+
+function handleAgentTrpc(
+  req: Request,
+  url: URL,
+  server: AgentFetchServer,
+  clientAddress: ClientAddress | null,
+  bearer: string | null,
+  args: AgentFetchOptions,
+): Promise<Response> | Response {
+  const { opts, endpoint, gate, workerRpc } = args;
+  // A worker-RPC credential can stand in for an operator only on worker-RPC procedures.
+  const claims =
+    workerRpc !== null && inferenceRpcOnly(url.pathname, endpoint)
+      ? workerRpc.claimsFor(bearer)
+      : null;
+  if (claims === null && !negotiateOnly(url.pathname, endpoint)) {
+    const denied = authGateReject(req, url.pathname, clientAddress, opts, gate);
+    if (denied) return denied;
+  }
+  if (operatorSandboxRefused(url.pathname, endpoint))
+    return Response.json({ error: SANDBOX_PROCEDURE_REFUSED }, { status: 403 });
+  setManagedProfileApplyTimeout(req, url.pathname, endpoint, server);
+  const reservedProfile = directReservedProfileApply(req, url, endpoint, args.applyReservedProfile);
+  if (reservedProfile !== undefined)
+    server.timeout?.(req, MANAGED_PROFILE_RESERVATION_MAX_MS / 1000 + 10);
+  return fetchRequestHandler({
+    req,
+    endpoint,
+    router: agentTrpcRouter,
+    createContext: () => requestContext(opts, claims, reservedProfile),
+  });
+}
+
+function createAgentFetchHandler(args: AgentFetchOptions): AgentFetchHandler {
+  const { opts, endpoint, tunnelServer, gate } = args;
   scheduleCaptureExpiry();
   return (req, server) => {
     const url = new URL(req.url);
     const clientAddress = typeof server.requestIP === "function" ? server.requestIP(req) : null;
     opts.onRequest?.(url);
-    const peerCold = handlePeerColdRequest(req, url.pathname, opts.peerCold, server);
+    const bearer = extractBearer(req);
+    const sandboxBearer = bearer?.startsWith(SANDBOX_TOKEN_PREFIX) === true ? bearer : null;
+    // A mistakenly reused sandbox credential must not authenticate as a cold peer.
+    const peerCold =
+      sandboxBearer === null
+        ? handlePeerColdRequest(req, url.pathname, opts.peerCold, server)
+        : undefined;
     if (peerCold !== undefined) return peerCold;
+    if (sandboxBearer !== null)
+      return handleSandboxRequest(req, url, endpoint, sandboxBearer, opts, clientAddress);
     const infra = handleInfraRoutes(req, url, server, opts, tunnelServer);
     if (infra) return infra;
+    if (url.pathname.startsWith("/included/")) {
+      if (!opts.tls && !isLoopbackAddress(clientAddress?.address))
+        return new Response(null, { status: 403 });
+      return relayIncluded(req, url);
+    }
     const api = handleAuthedApiRoutes(req, url, clientAddress, opts, gate, server);
     if (api) return api;
     if (!url.pathname.startsWith(endpoint)) {
       return new Response("not found", { status: 404 });
     }
-    // A worker-RPC service credential stands in for the operator bearer
-    // on the worker-RPC procedures alone, and carries its verified claims; the
-    // operator bearer keeps its scope and carries none.
-    const claims =
-      workerRpc !== null && inferenceRpcOnly(url.pathname, endpoint)
-        ? workerRpc.claimsFor(extractBearer(req))
-        : null;
-    if (claims === null && !negotiateOnly(url.pathname, endpoint)) {
-      const denied = authGateReject(req, url.pathname, clientAddress, opts, gate);
-      if (denied) return denied;
-    }
-    setManagedProfileApplyTimeout(req, url.pathname, endpoint, server);
-    const reservedProfile = directReservedProfileApply(
-      req,
-      url,
-      endpoint,
-      args.applyReservedProfile,
-    );
-    if (reservedProfile !== undefined)
-      server.timeout?.(req, MANAGED_PROFILE_RESERVATION_MAX_MS / 1000 + 10);
-    return fetchRequestHandler({
-      req,
-      endpoint,
-      router: appRouter,
-      createContext: () => requestContext(opts, claims, reservedProfile),
-    });
+    return handleAgentTrpc(req, url, server, clientAddress, bearer, args);
   };
 }
 
@@ -1334,15 +1637,24 @@ function maybeStartTunnelClient(
         : null;
     return requestContext(opts, claims);
   };
-  const handleRequest = (req: TunnelReq): Promise<unknown> =>
-    createTunnelRouterHandler(appRouter.createCaller(contextFor(req)))(req);
-  const handleSubscription = createTunnelSubscriptionHandler(appRouter, contextFor);
+  const subscribeToRouter = createTunnelSubscriptionHandler(appRouter, contextFor);
   const tunnelClient = createTunnelClient({
     url: opts.tunnelDial.url,
     bearer: opts.tunnelDial.bearer,
     nodeName: opts.tunnelDial.nodeName,
-    handleRequest,
-    handleSubscription,
+    handleRequest(req) {
+      if (operatorMethodRefused(req.method)) throw new Error(SANDBOX_PROCEDURE_REFUSED);
+      return createTunnelRouterHandler(appRouter.createCaller(contextFor(req)))(req);
+    },
+    handleSubscription(req): TunnelSubscription {
+      if (!operatorMethodRefused(req.method)) return subscribeToRouter(req);
+      return {
+        subscribe({ onError }): { cancel: () => void } {
+          onError(new Error(SANDBOX_PROCEDURE_REFUSED));
+          return { cancel: () => undefined };
+        },
+      };
+    },
     ...(opts.tunnelDial.onStateChange !== undefined
       ? { onStateChange: opts.tunnelDial.onStateChange }
       : {}),
@@ -1461,16 +1773,86 @@ interface WorkerRpcServing {
   unpublish(): void;
 }
 
+interface SandboxServing {
+  settled: Promise<void>;
+  closing: boolean;
+  started?: RunningSandboxService;
+  restore?: () => void;
+  closed?: Promise<void>;
+}
+
+function sandboxWarning(action: string, error: unknown): void {
+  console.warn(`[sandbox] ${action} failed:`, error instanceof Error ? error.message : error);
+}
+
+async function loadSandboxFactory(): Promise<SandboxServiceFactory> {
+  // Bun bundles the literal after erasing the type expression. TypeScript uses the local factory
+  // interface so importing the remote package does not pull Cell into browser projects.
+  const implementation = (await import("../sandbox/node.js" satisfies string)) as {
+    createMeasuredSandboxService: SandboxServiceFactory;
+  };
+  return implementation.createMeasuredSandboxService;
+}
+
+function maybeStartSandbox(opts: StartAgentOptions, nodeName: string): SandboxServing | null {
+  // Enabling a disabled block or changing structural settings requires an agent restart.
+  const settings = opts.sandboxStartupSettings ?? readSandboxSettings(opts);
+  if (!settings.enabled) return null;
+
+  const handle: SandboxServing = { settled: Promise.resolve(), closing: false };
+  // Until startup publishes the service, PRECONDITION_FAILED lets the Cell client fall back.
+  const start = async (): Promise<void> => {
+    const factory = opts.sandboxServiceFactory ?? (await loadSandboxFactory());
+    const started = await factory({
+      settings,
+      liveSettings: () => readSandboxSettings(opts),
+      liveClients: () => {
+        try {
+          return currentSandboxClients(opts);
+        } catch {
+          return [];
+        }
+      },
+      nodeName,
+    });
+    if (handle.closing) {
+      await started.close();
+      return;
+    }
+    handle.started = started;
+    handle.restore = publishSandboxService(started.service);
+  };
+  handle.settled = start().catch((error: unknown) => {
+    sandboxWarning(handle.closing ? "shutdown" : "startup", error);
+  });
+  return handle;
+}
+
+async function closeSandbox(handle: SandboxServing | null): Promise<void> {
+  if (handle === null) return;
+  handle.closing = true;
+  handle.closed ??= handle.settled
+    .then(() => handle.started?.close())
+    .catch((error: unknown) => {
+      sandboxWarning("shutdown", error);
+    })
+    .finally(() => handle.restore?.());
+  await handle.closed;
+}
+
+interface StartedAgentResources {
+  server?: { stop(closeActive?: boolean): unknown };
+  unregisterDeclaredModels?: (() => void) | null;
+  mdns?: ReturnType<typeof maybePublishAgentMdns>;
+  tunnelClient?: ReturnType<typeof maybeStartTunnelClient>;
+  sandbox?: SandboxServing | null;
+}
+
 // Rollback helpers started during startup: best-effort, each step
 // individually try/catch'd so one failure cannot mask the original
 // error or skip the others.
 function rollbackStartupResources(
-  started: {
-    server?: { stop(closeActive?: boolean): unknown };
-    unregisterDeclaredModels?: (() => void) | null;
-    mdns?: ReturnType<typeof maybePublishAgentMdns>;
-    tunnelClient?: ReturnType<typeof maybeStartTunnelClient>;
-  },
+  started: StartedAgentResources,
   workerRpc: WorkerRpcServing | null,
   leases: ReturnType<typeof maybePublishResidencyLeases> | null,
   engineScope: ReturnType<typeof maybePublishEngineScope> | null,
@@ -1487,6 +1869,11 @@ function rollbackStartupResources(
   }
   try {
     void started.server?.stop(true);
+  } catch {
+    /* ignore */
+  }
+  try {
+    void closeSandbox(started.sandbox ?? null);
   } catch {
     /* ignore */
   }
@@ -1518,6 +1905,7 @@ function rollbackStartupResources(
 // unregister declared-models.
 async function stopAgentServerResources(
   workerRpc: WorkerRpcServing | null,
+  sandbox: SandboxServing | null,
   onUncaughtException: (err: Error) => void,
   onUnhandledRejection: (err: Error) => void,
   stopPeerSnapshotPoller: (() => void) | null,
@@ -1565,6 +1953,7 @@ async function stopAgentServerResources(
       }
     }
     void server.stop(true);
+    if (sandbox !== null) await closeSandbox(sandbox);
     workerRpc?.unpublish();
     // Guarded at the call site: awaiting even an empty async function
     // costs a microtask, and the default stop() (no opt-in, no mDNS) must
@@ -1712,11 +2101,25 @@ export function maybePublishEngineScope(
 type ExecutionOwnerAdmissionOptions = NonNullable<Parameters<typeof createOwnerAdmission>[1]>;
 type ExecutionRecovery = ReturnType<typeof createInferenceHoldRecovery>;
 
+function prepareOwnerActivity(opts: StartAgentOptions): {
+  activity?: OwnerActivity;
+  profileCutoff?: OwnerProfileCutoff;
+} {
+  if (opts.managedOwnerProfileCutoff !== undefined) {
+    return {
+      profileCutoff: new OwnerProfileCutoff(opts.managedOwnerProfileCutoff),
+      activity: createOwnerActivity(false),
+    };
+  }
+  return opts.managedOwnerActivity === undefined ? {} : { activity: createOwnerActivity() };
+}
+
 function executionOwnerAdmissionOptions(
   opts: StartAgentOptions,
-  activity: OwnerActivity | undefined,
+  ownerActivity: ReturnType<typeof prepareOwnerActivity>,
   recovery: () => ExecutionRecovery | undefined,
 ): ExecutionOwnerAdmissionOptions {
+  const { activity, profileCutoff } = ownerActivity;
   const allowsProfileServing =
     activity === undefined ? undefined : opts.managedLaunchAdmission?.allowsProfileServing;
   const options: ExecutionOwnerAdmissionOptions = {
@@ -1731,6 +2134,7 @@ function executionOwnerAdmissionOptions(
   const allowsManagedServing = opts.managedLaunchAdmission?.allowsManagedServing;
   if (allowsManagedServing !== undefined) options.allowsManagedServing = allowsManagedServing;
   if (activity !== undefined) options.activity = activity;
+  if (profileCutoff !== undefined) options.profileCutoff = profileCutoff;
   if (allowsProfileServing !== undefined) options.allowsProfileServing = allowsProfileServing;
   if (opts.selectManagedEngineTransport !== undefined) {
     options.selectEngineTransport = opts.selectManagedEngineTransport;
@@ -1785,25 +2189,24 @@ function executionHooks(
   };
 }
 
-function prepareExecutionHooks(opts: StartAgentOptions): {
+function prepareExecutionHooks(opts: StartAgentOptions): ReturnType<typeof prepareOwnerActivity> & {
   hooks: ReturnType<typeof maybePublishEngineScope>;
   owner?: OwnerAdmission;
-  activity?: OwnerActivity;
 } {
   const scope = maybePublishEngineScope(opts);
   if (!opts.executionAdmission?.length && opts.managedInferenceHolds === undefined) {
     return { hooks: scope };
   }
-  const activity = opts.managedOwnerActivity === undefined ? undefined : createOwnerActivity();
+  const ownerActivity = prepareOwnerActivity(opts);
   let recovery = opts.inferenceHoldRecovery;
   const owner = createOwnerAdmission(
     opts.executionAdmission ?? [],
-    executionOwnerAdmissionOptions(opts, activity, () => recovery),
+    executionOwnerAdmissionOptions(opts, ownerActivity, () => recovery),
   );
   recovery = ensureInferenceHoldRecovery(opts, owner);
   return {
     owner,
-    ...(activity === undefined ? {} : { activity }),
+    ...ownerActivity,
     hooks: executionHooks(opts, scope, owner),
   };
 }
@@ -1942,6 +2345,17 @@ function verifyManagedEngineTransportAdmission(opts: StartAgentOptions): void {
   }
 }
 
+function verifyOwnerActivityIngress(opts: StartAgentOptions): void {
+  if (opts.managedOwnerActivity !== undefined && opts.workerRpc !== undefined)
+    throw new Error("ManagedOwnerActivityIngressUnsupported");
+  if (
+    opts.managedOwnerProfileCutoff !== undefined &&
+    (opts.managedOwnerActivity !== undefined || opts.tls === undefined || opts.noAuth === true)
+  ) {
+    throw new Error("ManagedOwnerCutoffIngressUnsupported");
+  }
+}
+
 /**
  * Seeds the per-token last-used gauge from the persisted store (#218) so a
  * restarted agent reports when a token was last seen rather than nothing.
@@ -1969,8 +2383,7 @@ function seedBearerLastUsedGauges(opts: StartAgentOptions): void {
 export function startAgentServer(opts: StartAgentOptions): RunningAgent {
   verifyManagedEngineTransportAdmission(opts);
   verifyDeclaredModelScope(opts);
-  if (opts.managedOwnerActivity !== undefined && opts.workerRpc !== undefined)
-    throw new Error("ManagedOwnerActivityIngressUnsupported");
+  verifyOwnerActivityIngress(opts);
   if (
     hasManagedRuntimeMarker(resolveEnv().LOCAL_AI_RUNTIME_DIR) &&
     (opts.managedLaunchAdmission?.runOwnedLifecycle === undefined ||
@@ -2113,6 +2526,17 @@ function prepareServingColdOwner(
   });
 }
 
+function tryPauseBefore(
+  cutoffMs: number,
+  tryPause: () => OwnerAdmissionPause | undefined,
+): OwnerAdmissionPause | undefined {
+  if (Date.now() >= cutoffMs) return undefined;
+  const pause = tryPause();
+  if (Date.now() < cutoffMs) return pause;
+  pause?.release();
+  return undefined;
+}
+
 function ownerAdmissionPause(
   opts: StartAgentOptions,
   nodeName: string,
@@ -2120,13 +2544,16 @@ function ownerAdmissionPause(
   cold: ReturnType<typeof prepareServingColdOwner>,
   leases: ResidencyLeases | undefined,
 ): {
-  methods: Pick<RunningAgent, "tryQuiesceOwnerAdmissions" | "tryApplyIdleProfile">;
+  methods: Pick<
+    RunningAgent,
+    "tryQuiesceOwnerAdmissions" | "tryApplyIdleProfile" | "tryApplyCutoffProfile"
+  >;
   whenIdle: (() => Promise<void>) | undefined;
   applyReservedProfile?: ApplyReservedProfile;
 } {
-  const { owner, activity } = execution;
+  const { owner, activity, profileCutoff } = execution;
   const managed = opts.managedLaunchAdmission;
-  const proof = opts.managedOwnerActivity;
+  const proof = opts.managedOwnerActivity ?? opts.managedOwnerProfileCutoff;
   const holds = opts.managedInferenceHolds;
   if (
     owner === undefined ||
@@ -2174,16 +2601,32 @@ function ownerAdmissionPause(
   };
   const apply = (window: IdleProfileWindow): Promise<ResidencyApplyProfileResult> =>
     track(runIdleProfileMutation(nodeName, window, managed, tryPause, trackSettlement));
+  const applyCutoff = profileCutoff?.apply(
+    nodeName,
+    (window, cutoffMs) =>
+      track(
+        runIdleProfileMutation(
+          nodeName,
+          window,
+          managed,
+          () => tryPauseBefore(cutoffMs, tryPause),
+          trackSettlement,
+        ),
+      ),
+    activity.shutdown,
+  );
   const enabled =
-    proof.enableReservedProfileApply === true && opts.tls !== undefined && opts.noAuth !== true;
+    opts.managedOwnerActivity?.enableReservedProfileApply === true &&
+    opts.tls !== undefined &&
+    opts.noAuth !== true;
   const reserve = enabled
     ? createReservedProfileApply(nodeName, apply, activity.shutdown)
     : undefined;
   return {
-    methods: {
-      tryQuiesceOwnerAdmissions: tryPause,
-      tryApplyIdleProfile: apply,
-    },
+    methods:
+      applyCutoff === undefined
+        ? { tryQuiesceOwnerAdmissions: tryPause, tryApplyIdleProfile: apply }
+        : { tryApplyCutoffProfile: (head, signal) => track(applyCutoff(head, signal)) },
     ...(reserve === undefined
       ? {}
       : {
@@ -2222,7 +2665,7 @@ function coldServingOptions(
   opts: StartAgentOptions,
   nodeName: string,
   cold: ReturnType<typeof prepareServingColdOwner>,
-  refreshPeerSnapshots: PeerSnapshotPoller["refresh"] | undefined,
+  peerSnapshots: PeerSnapshotPoller | null,
 ): ServingAgentOptions {
   const gateway = opts.managedPeerColdGateway;
   if (gateway !== undefined && (opts.noAuth === true || opts.tls === undefined)) {
@@ -2233,10 +2676,11 @@ function coldServingOptions(
     trustedColdOwner: cold?.forward,
     readUnmanagedPeerInventory: prepareUnmanagedPeerInventory(opts),
     peerCold: preparePeerColdHandler(opts, nodeName, cold),
+    recoverPeerCatalog: peerSnapshots?.recover,
     peerColdGateway:
       gateway === undefined
         ? undefined
-        : createPeerColdGateway(gateway, nodeName, refreshPeerSnapshots),
+        : createPeerColdGateway(gateway, nodeName, peerSnapshots?.refresh),
   };
 }
 
@@ -2285,17 +2729,14 @@ function startAgentServerAfterHandlers(
   const workerRpc = maybePublishWorkerRpc(opts, leases?.registry ?? null, execution.owner);
   const idleProfile = ownerAdmissionPause(opts, nodeName, execution, cold, leases?.registry);
 
-  const started: {
-    server?: { stop(closeActive?: boolean): unknown };
-    unregisterDeclaredModels?: (() => void) | null;
-    mdns?: ReturnType<typeof maybePublishAgentMdns>;
-    tunnelClient?: ReturnType<typeof maybeStartTunnelClient>;
-  } = {};
+  const started: StartedAgentResources = {};
   try {
+    const sandbox = maybeStartSandbox(opts, nodeName);
+    started.sandbox = sandbox;
     applyAgentRuntimeIdentity(opts);
 
     const baseFetchHandler = createAgentFetchHandler({
-      opts: coldServingOptions(opts, nodeName, cold, stopPeerSnapshotPoller?.refresh),
+      opts: coldServingOptions(opts, nodeName, cold, stopPeerSnapshotPoller),
       endpoint,
       tunnelServer,
       gate,
@@ -2357,10 +2798,12 @@ function startAgentServerAfterHandlers(
         });
       },
       stop: async (): Promise<void> => {
+        if (sandbox !== null) sandbox.closing = true;
         execution.activity?.stop();
         cold?.stop();
         await stopAgentServerResources(
           workerRpc,
+          sandbox,
           onUncaughtException,
           onUnhandledRejection,
           stopPeerSnapshotPoller,
