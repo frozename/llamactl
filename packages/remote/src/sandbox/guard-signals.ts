@@ -6,6 +6,7 @@ import { readBoundedJson } from "../workload/bounded-json.js";
 import {
   inferenceObservations,
   type InferenceObservations,
+  type InferenceRun,
   type LocalInferenceRoute,
 } from "../workload/inference-observations.js";
 import {
@@ -15,6 +16,7 @@ import {
   GUARD_PROBE_PATH,
   GUARD_PROBE_PROMPT,
   GUARD_PROBE_TIMEOUT_MS,
+  GUARD_SAMPLE_INTERVAL_MS,
   GUARD_SLICE,
   GUARD_SYSTEMCTL_TIMEOUT_MS,
   type GuardProbeFailure,
@@ -23,7 +25,13 @@ import {
 } from "./decode-guard.js";
 
 type Workload = InferenceObservations["workloads"][number];
-type Counters = { tokens: number; seconds: number };
+// since is the read after which the counted generation began; undefined means
+// it may have begun before the first read.
+type Counters = { tokens: number; seconds: number; since: number | undefined };
+type Sample = PassiveReading["samples"][number];
+// read is this observation's index; lastQuiet is the latest earlier read that
+// saw the workload with nothing in flight.
+type ReadContext = { read: number; quiet: boolean; lastQuiet: number | undefined };
 
 function hasTraffic(workload: Workload): boolean {
   const processing = workload.engineCounters?.processing ?? null;
@@ -36,13 +44,21 @@ function hasTraffic(workload: Workload): boolean {
   );
 }
 
+// The guard ticks once per read, so a span counts both reads and ticks.
+function sample(source: string, decodeTps: number, read: number, since?: number): Sample {
+  const spanTicks = since === undefined ? read + 1 : Math.min(read + 1, Math.max(1, read - since));
+  return { source, decodeTps, ...(spanTicks === 1 ? {} : { spanTicks }) };
+}
+
 // llama-server adds a request's tokens and generation time to its counters when
 // the request finishes, so the delta is the decode rate of the requests that
-// finished in between, measured while inference was busy.
+// finished in between, measured while inference was busy. Those requests began
+// after the last read that saw nothing in flight.
 function collectCounters(
   workload: Workload,
   seen: Map<string, Counters>,
-  samples: PassiveReading["samples"],
+  samples: Sample[],
+  context: ReadContext,
 ): void {
   const tokens = workload.engineCounters?.predictedTokens ?? null;
   const seconds = workload.engineCounters?.predictedSeconds ?? null;
@@ -50,23 +66,42 @@ function collectCounters(
     seen.delete(workload.workload);
     return;
   }
+  const since = context.quiet ? context.read : context.lastQuiet;
   const previous = seen.get(workload.workload);
   if (previous === undefined || tokens < previous.tokens || seconds < previous.seconds) {
-    seen.set(workload.workload, { tokens, seconds });
+    seen.set(workload.workload, { tokens, seconds, since });
     return;
   }
   const elapsed = seconds - previous.seconds;
-  if (elapsed < GUARD_COUNTER_MIN_SECONDS) return;
-  seen.set(workload.workload, { tokens, seconds });
+  if (elapsed < GUARD_COUNTER_MIN_SECONDS) {
+    if (context.quiet && elapsed === 0 && tokens === previous.tokens)
+      seen.set(workload.workload, { ...previous, since: context.read });
+    return;
+  }
+  seen.set(workload.workload, { tokens, seconds, since });
   const decodeTps = (tokens - previous.tokens) / elapsed;
   if (Number.isFinite(decodeTps) && decodeTps > 0)
-    samples.push({ source: workload.workload, decodeTps });
+    samples.push(sample(workload.workload, decodeTps, context.read, previous.since));
+}
+
+// A run first listed now finished since the previous read. It began after the
+// last read that saw nothing in flight, and no earlier than its own duration
+// before the previous read; reads are at least a sample interval apart.
+function runSince(run: InferenceRun, context: ReadContext): number | undefined {
+  const bounds = [
+    context.lastQuiet,
+    run.durationMs === null || !Number.isFinite(run.durationMs) || run.durationMs < 0
+      ? undefined
+      : context.read - 1 - Math.ceil(run.durationMs / GUARD_SAMPLE_INTERVAL_MS),
+  ].filter((bound) => bound !== undefined);
+  return bounds.length === 0 ? undefined : Math.max(...bounds);
 }
 
 function collectRuns(
   workload: Workload,
   seen: Map<string, Set<string>>,
-  samples: PassiveReading["samples"],
+  samples: Sample[],
+  context: ReadContext,
 ): void {
   if (workload.runs === null) return;
   const previous = seen.get(workload.workload);
@@ -83,34 +118,54 @@ function collectRuns(
       Number.isFinite(run.decodeTps) &&
       run.decodeTps > 0
     )
-      samples.push({ source: workload.workload, decodeTps: run.decodeTps });
+      samples.push(sample(workload.workload, run.decodeTps, context.read, runSince(run, context)));
   }
   seen.set(workload.workload, current);
 }
 
+type ObserverState = {
+  seen: Map<string, Set<string>>;
+  counters: Map<string, Counters>;
+  quietAt: Map<string, number>;
+};
+
+// Returns whether the workload had anything in flight.
+function observeWorkload(
+  workload: Workload,
+  state: ObserverState,
+  read: number,
+  samples: Sample[],
+): boolean {
+  const quiet = !hasTraffic(workload);
+  const context = { read, quiet, lastQuiet: state.quietAt.get(workload.workload) };
+  // Engine logs are the finer signal; counters stand in where no run is logged.
+  if (workload.runs === null || workload.runs.length === 0)
+    collectCounters(workload, state.counters, samples, context);
+  else state.counters.delete(workload.workload);
+  collectRuns(workload, state.seen, samples, context);
+  if (quiet) state.quietAt.set(workload.workload, read);
+  return !quiet;
+}
+
 export function createPassiveObserver(
-  read: () => Promise<InferenceObservations> = () =>
+  load: () => Promise<InferenceObservations> = () =>
     inferenceObservations({ engineCounters: true }),
 ): () => Promise<PassiveReading> {
-  const seen = new Map<string, Set<string>>();
-  const counters = new Map<string, Counters>();
+  const state: ObserverState = { seen: new Map(), counters: new Map(), quietAt: new Map() };
+  let reads = 0;
   return async () => {
+    const read = reads++;
     try {
-      const observation = await read();
-      const samples: PassiveReading["samples"] = [];
+      const observation = await load();
+      const samples: Sample[] = [];
       let traffic = observation.workloads.length === 0;
       const present = new Set<string>();
       for (const workload of observation.workloads) {
         present.add(workload.workload);
-        traffic ||= hasTraffic(workload);
-        // Engine logs are the finer signal; counters stand in where no run is logged.
-        if (workload.runs === null || workload.runs.length === 0)
-          collectCounters(workload, counters, samples);
-        else counters.delete(workload.workload);
-        if (workload.runs === null) continue;
-        collectRuns(workload, seen, samples);
+        traffic = observeWorkload(workload, state, read, samples) || traffic;
       }
-      for (const name of counters.keys()) if (!present.has(name)) counters.delete(name);
+      for (const map of [state.counters, state.quietAt])
+        for (const name of map.keys()) if (!present.has(name)) map.delete(name);
       return { samples, traffic };
     } catch {
       return { samples: [], traffic: true };

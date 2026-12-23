@@ -46,13 +46,21 @@ export const GUARD_INITIAL_BAND = "open";
 export const GUARD_BLIND_TICKS = 6;
 // Workload names cannot contain a colon, so offer entries with this prefix are guard conditions.
 export const GUARD_CONDITION_PREFIX = "guard:";
+// A longer pause between ticks restarts the run of zero-lease ticks, since a lease could
+// have come and gone unseen; a tick that waits out the probe timeout stays within it.
+export const GUARD_REFERENCE_GAP_MS = GUARD_PROBE_TIMEOUT_MS + 2 * GUARD_SAMPLE_INTERVAL_MS;
 
 export type GuardBand = HostReport["guard"]["state"];
 export type GuardThresholds = Pick<
   Extract<SandboxSettings, { enabled: true }>["guard"],
   "windowS" | "openAtOrAbove" | "closedBelow" | "preemptAfterS"
 > & { minDecodeTps?: Readonly<Record<string, number>> | undefined };
-export type PassiveReading = { samples: { source: string; decodeTps: number }[]; traffic: boolean };
+// spanTicks is how many ticks back the measured interval may reach; absent means one,
+// the interval since the previous tick's observation.
+export type PassiveReading = {
+  samples: { source: string; decodeTps: number; spanTicks?: number }[];
+  traffic: boolean;
+};
 export type GuardCondition = { name: string; value: number };
 export type GuardProbeFailure = { failure: string };
 export type GuardThrottleDisabled = "no-cgroup-parent" | "slice-mismatch" | "no-cpu-quota";
@@ -85,7 +93,7 @@ export function nextBand(
   return "open";
 }
 
-// A baseline sample was taken while no lease was active.
+// A baseline sample measured an interval in which no lease was active.
 type Sample = { at: number; source: string; decodeTps: number; baseline: boolean };
 type GuardState = {
   samples: Sample[];
@@ -304,10 +312,11 @@ function recordSample(
   evidence.samples.push({ kind, source, decodeTps, measurementTimeMs: null, intervalSlot: null });
 }
 
+type PendingSample = { source: string; decodeTps: number; spanTicks: number };
+
 function createCollector(
   deps: DecodeGuardDependencies,
   getPorts: () => GuardPorts | undefined,
-  add: (now: number, source: string, value: number, baseline: boolean) => void,
   wantsReference: (now: number) => boolean,
   probed: (result: number | GuardProbeFailure | undefined) => number | undefined,
 ): {
@@ -316,7 +325,7 @@ function createCollector(
     now: number,
     leases: readonly GuardLease[] | undefined,
     evidence?: GuardHistoryTick,
-  ): Promise<PassiveReading>;
+  ): Promise<{ reading: PassiveReading; pending: PendingSample[] }>;
 } {
   let lastProbeAt = -Infinity;
   async function readLeases(
@@ -335,29 +344,32 @@ function createCollector(
       return undefined;
     }
   }
+  // Samples wait for the closing lease snapshot, which decides whether they join the reference.
   async function collect(
     now: number,
     leases: readonly GuardLease[] | undefined,
     evidence?: GuardHistoryTick,
-  ): Promise<PassiveReading> {
-    // Only a sample taken with no lease active may become part of the reference.
-    const baseline = leases?.length === 0;
+  ): Promise<{ reading: PassiveReading; pending: PendingSample[] }> {
     const reading = await deps.observe();
+    const pending: PendingSample[] = [];
     for (const sample of reading.samples) {
-      add(now, sample.source, sample.decodeTps, baseline);
+      pending.push({ ...sample, spanTicks: sample.spanTicks ?? 1 });
       recordSample(evidence, "passive", sample.source, sample.decodeTps);
     }
     if (
       !reading.traffic &&
       now - lastProbeAt >= GUARD_PROBE_INTERVAL_MS &&
-      ((leases?.length ?? 0) > 0 || (baseline && wantsReference(now)))
+      ((leases?.length ?? 0) > 0 || (leases?.length === 0 && wantsReference(now)))
     ) {
       lastProbeAt = now;
       const value = probed(await deps.probe());
       recordSample(evidence, "probe", GUARD_PROBE_SOURCE, value);
-      if (value !== undefined) add(now, GUARD_PROBE_SOURCE, value, baseline);
+      // The previous tick must also have held no lease, so a lease that just ended
+      // does not linger in the reference.
+      if (value !== undefined)
+        pending.push({ source: GUARD_PROBE_SOURCE, decodeTps: value, spanTicks: 1 });
     }
-    return reading;
+    return { reading, pending };
   }
   return { readLeases, collect };
 }
@@ -417,6 +429,9 @@ function attributeWindow(
   return { leaseId, activeLeases, reason: "single-lease" };
 }
 
+// close() returns how many ticks in a row, this one included, had no lease at either
+// snapshot. The time before the first tick counts as one: the guard starts with the
+// sandbox service, and a lease still active then shows in the first tick's snapshots.
 function createWindowTracker(
   deps: DecodeGuardDependencies,
   ports: () => GuardPorts | undefined,
@@ -425,27 +440,41 @@ function createWindowTracker(
     now: number,
     opening: readonly GuardLease[] | undefined,
     evidence: GuardHistoryTick | undefined,
-  ): Promise<void>;
+  ): Promise<number>;
   clear(): void;
 } {
   let windowLease: { leaseId: string; atMs: number } | undefined;
+  let zeroLeaseTicks = 1;
+  let lastTickAt: number | undefined;
+  async function readClosing(): Promise<readonly GuardLease[] | undefined> {
+    const current = ports();
+    if (current === undefined) return [];
+    try {
+      return await current.leases.active();
+    } catch {
+      return undefined;
+    }
+  }
   return {
     clear(): void {
       windowLease = undefined;
+      zeroLeaseTicks = 0;
     },
-    async close(now, opening, evidence): Promise<void> {
-      if (evidence === undefined) return;
-      let closing: readonly GuardLease[] | undefined;
-      try {
-        closing = await ports()?.leases.active();
-      } catch {
-        /* The closing read only bounds attribution. */
-      }
+    async close(now, opening, evidence): Promise<number> {
+      const contiguous = lastTickAt === undefined || now - lastTickAt <= GUARD_REFERENCE_GAP_MS;
+      lastTickAt = now;
+      // Without history the closing read is needed only while the tick can still count as zero-lease.
+      const closing =
+        evidence !== undefined || opening?.length === 0 ? await readClosing() : undefined;
+      zeroLeaseTicks =
+        opening?.length === 0 && closing?.length === 0 ? (contiguous ? zeroLeaseTicks : 0) + 1 : 0;
+      if (evidence === undefined) return zeroLeaseTicks;
       evidence.attribution = attributeWindow(windowLease, opening, closing, now);
       windowLease =
         closing?.length === 1 && closing[0] !== undefined
           ? { leaseId: closing[0].leaseId, atMs: deps.nowMs() }
           : undefined;
+      return zeroLeaseTicks;
     },
   };
 }
@@ -651,7 +680,6 @@ export function createDecodeGuard(deps: DecodeGuardDependencies): DecodeGuard {
   const collector = createCollector(
     deps,
     () => ports,
-    add,
     wantsReference,
     (result) => probes.probed(result),
   );
@@ -676,8 +704,10 @@ export function createDecodeGuard(deps: DecodeGuardDependencies): DecodeGuard {
     let ratio: number | null = null;
     try {
       const leases = await collector.readLeases(evidence);
-      const reading = await collector.collect(now, leases, evidence);
-      await window.close(now, leases, evidence);
+      const { reading, pending } = await collector.collect(now, leases, evidence);
+      // A sample joins the reference only if every tick its interval spans held no lease.
+      const zeroLeaseTicks = await window.close(now, leases, evidence);
+      for (const s of pending) add(now, s.source, s.decodeTps, s.spanTicks < zeroLeaseTicks);
       const measurement = measure(state, now, deps.thresholds);
       ratio = measurement.ratio ?? null;
       if (bands.decide(now, measurement, leases, reading.traffic)) {
