@@ -42,6 +42,13 @@ export interface ModelCapacity {
   context: number | null;
 }
 
+/** Engine counters the sandbox decode guard derives a busy-time decode rate from. */
+export interface EngineCounters {
+  predictedTokens: number | null;
+  predictedSeconds: number | null;
+  processing: number | null;
+}
+
 interface WorkloadObservation {
   workload: string;
   slots: SlotProgress[] | null;
@@ -52,6 +59,18 @@ interface WorkloadObservation {
   kvBytes?: number | null;
   source?: "kapitsa-control";
   runs: InferenceRun[] | null;
+  engineCounters?: EngineCounters;
+}
+
+export interface InferenceObservationOptions {
+  /** Attach engine counters for the decode guard; the console view never asks for them. */
+  engineCounters?: boolean;
+}
+
+export interface LocalInferenceRoute {
+  host: string;
+  port: number;
+  model: string;
 }
 
 export interface InferenceObservations {
@@ -290,6 +309,7 @@ async function observeHttpWorkload(
   env: ResolvedEnv,
   route: LocalRoute,
   dir: string,
+  observation: InferenceObservationOptions,
 ): Promise<WorkloadObservation> {
   const host =
     route.host.includes(":") && !route.host.startsWith("[") ? `[${route.host}]` : route.host;
@@ -318,10 +338,23 @@ async function observeHttpWorkload(
     capacity,
     queued: metrics.metrics.requestsDeferred,
     runs,
+    ...(observation.engineCounters === true && metrics.available
+      ? {
+          engineCounters: {
+            predictedTokens: metrics.metrics.predictedTokensTotal,
+            predictedSeconds: metrics.metrics.predictedSecondsTotal ?? null,
+            processing: metrics.metrics.requestsProcessing,
+          },
+        }
+      : {}),
   };
 }
 
-async function observeWorkload(env: ResolvedEnv, route: LocalRoute): Promise<WorkloadObservation> {
+async function observeWorkload(
+  env: ResolvedEnv,
+  route: LocalRoute,
+  options: InferenceObservationOptions,
+): Promise<WorkloadObservation> {
   const dir = workloadRuntimeDir(env, { name: route.workload });
   if (route.engine === "kapitsa") {
     const native = await readKapitsaObservation(dir, route.port, route.model);
@@ -342,15 +375,17 @@ async function observeWorkload(env: ResolvedEnv, route: LocalRoute): Promise<Wor
       };
     }
   }
-  return await observeHttpWorkload(env, route, dir);
+  return await observeHttpWorkload(env, route, dir, options);
 }
 
-export async function inferenceObservations(): Promise<InferenceObservations> {
+export async function inferenceObservations(
+  options: InferenceObservationOptions = {},
+): Promise<InferenceObservations> {
   const env = resolveEnv();
   const sampledAt = new Date().toISOString();
   const workloads = new Map(listLocalRoutes(env).map((route) => [route.workload, route]));
   const observations = Promise.all(
-    [...workloads.values()].map((route) => observeWorkload(env, route)),
+    [...workloads.values()].map((route) => observeWorkload(env, route, options)),
   );
   const [nodeMemory, rows, externalModels] = await Promise.all([
     probeNodeMem(),
@@ -361,4 +396,8 @@ export async function inferenceObservations(): Promise<InferenceObservations> {
     ),
   ]);
   return { sampledAt, nodeMemory, workloads: rows, externalModels };
+}
+
+export function localInferenceRoutes(): LocalInferenceRoute[] {
+  return listLocalRoutes(resolveEnv()).map(({ host, port, model }) => ({ host, port, model }));
 }
