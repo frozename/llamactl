@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "description": "Unmapped chat when the agent behind the gateway refuses the connection.",
+  "fault": "fallback-refused",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": { "content-type": "application/json" },
+    "json": {
+      "model": "synthetic-served-model",
+      "messages": [{ "role": "user", "content": "synthetic prompt" }]
+    }
+  },
+  "response": {
+    "status": 502,
+    "headers": { "content-type": "application/json" },
+    "body": { "kind": "json", "fields": { "error.code": "gateway_upstream_unavailable" } }
+  }
+}

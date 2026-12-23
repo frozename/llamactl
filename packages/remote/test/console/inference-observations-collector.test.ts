@@ -153,7 +153,8 @@ await mock.module("../../src/workload/observed-models.js", () => ({
   readObservedModels: readObservedModelsMock,
 }));
 
-const { inferenceObservations } = await import("../../src/workload/inference-observations.js");
+const { inferenceObservations, localInferenceRoutes } =
+  await import("../../src/workload/inference-observations.js");
 
 afterAll(() => {
   void mock.module("@llamactl/core/env", () => envReal);
@@ -1339,4 +1340,115 @@ test("F2: libosmos capacity keeps plain integer literals and float budgets", asy
     slots: 2,
     context: 65536,
   });
+});
+
+test("engine counters are attached only when the decode guard asks for them", async () => {
+  useTempRuntime();
+  fixture.routes = [routeFor("chat-run", { engine: "llamacpp", kind: "ModelRun" })];
+  fixture.metrics = {
+    available: true,
+    metrics: {
+      promptTokensTotal: 10,
+      predictedTokensTotal: 1000,
+      predictedSecondsTotal: 10,
+      requestsProcessing: 2,
+      requestsDeferred: 0,
+    },
+  };
+
+  const plain = requireWorkload(await inferenceObservations(), "chat-run");
+  const guarded = requireWorkload(
+    await inferenceObservations({ engineCounters: true }),
+    "chat-run",
+  );
+
+  expect(plain).not.toHaveProperty("engineCounters");
+  expect(guarded.engineCounters).toEqual({
+    predictedTokens: 1000,
+    predictedSeconds: 10,
+    processing: 2,
+  });
+});
+
+test("engine counters are absent when the engine has no metrics endpoint", async () => {
+  useTempRuntime();
+  fixture.routes = [routeFor("chat-run", { engine: "llamacpp", kind: "ModelRun" })];
+
+  const observed = requireWorkload(
+    await inferenceObservations({ engineCounters: true }),
+    "chat-run",
+  );
+
+  expect(observed).not.toHaveProperty("engineCounters");
+});
+
+test("the guard's engine reads carry the credential for the route it names", async () => {
+  useTempRuntime();
+  fixture.useRealProbes = true;
+  const seen: string[] = [];
+  const engine = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const { pathname } = new URL(request.url);
+      const authorization = request.headers.get("authorization") ?? "none";
+      seen.push(`${pathname} ${authorization}`);
+      if (authorization !== "Bearer fixture-engine-key") return new Response("", { status: 401 });
+      if (pathname === "/slots") return Response.json([{ id: 0, is_processing: false }]);
+      return new Response(
+        "llamacpp:tokens_predicted_total 1000\nllamacpp:tokens_predicted_seconds_total 10\nllamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n",
+      );
+    },
+  });
+  try {
+    const port = engine.port ?? 0;
+    fixture.routes = [routeFor("chat-run", { engine: "llamacpp", kind: "ModelRun", port })];
+    const credentialFor = (route: { host: string; port: number }): string | undefined =>
+      route.port === port ? "fixture-engine-key" : undefined;
+
+    const keyed = requireWorkload(
+      await inferenceObservations({ engineCounters: true, credentialFor }),
+      "chat-run",
+    );
+    expect(keyed.slots).toHaveLength(1);
+    expect(keyed.engineCounters).toEqual({
+      predictedTokens: 1000,
+      predictedSeconds: 10,
+      processing: 0,
+    });
+    expect(keyed).not.toHaveProperty("unauthorized");
+    expect([...seen].sort((a, b) => a.localeCompare(b))).toEqual([
+      "/metrics Bearer fixture-engine-key",
+      "/slots Bearer fixture-engine-key",
+    ]);
+
+    seen.length = 0;
+    const refused = requireWorkload(
+      await inferenceObservations({ engineCounters: true }),
+      "chat-run",
+    );
+    expect(refused.slots).toBeNull();
+    expect(refused).not.toHaveProperty("engineCounters");
+    expect(refused.unauthorized).toBe(true);
+    expect([...seen].sort((a, b) => a.localeCompare(b))).toEqual(["/metrics none", "/slots none"]);
+
+    expect(requireWorkload(await inferenceObservations(), "chat-run")).not.toHaveProperty(
+      "unauthorized",
+    );
+  } finally {
+    await engine.stop(true);
+  }
+});
+
+test("local inference routes expose only the workload, address and model the guard matches", () => {
+  useTempRuntime();
+  fixture.routes = [
+    routeFor("chat-run", { kind: "ModelRun", port: 18101, model: "chat" }),
+    routeFor("ipv6-host", { host: "::1", port: 18102, model: "other" }),
+  ];
+
+  expect(localInferenceRoutes()).toEqual([
+    { workload: "chat-run", host: "127.0.0.1", port: 18101, model: "chat" },
+    { workload: "ipv6-host", host: "::1", port: 18102, model: "other" },
+  ]);
 });

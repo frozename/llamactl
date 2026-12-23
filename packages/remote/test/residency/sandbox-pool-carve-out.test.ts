@@ -269,5 +269,5 @@ test("an enabled resolved sandbox block supplies the startup pool memory", () =>
     [],
   );
   expect(settings.enabled).toBe(true);
-  expect(sandboxPoolCarveOutGiB(() => settings)).toBe(24);
+  expect(sandboxPoolCarveOutGiB(settings)).toBe(24);
 });

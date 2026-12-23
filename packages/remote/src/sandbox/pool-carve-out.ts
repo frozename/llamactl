@@ -1,13 +1,17 @@
 import type { SandboxSettings } from "@llamactl/core/config/agent-sandbox-config";
 
-// Snapshot the service's startup pool. Changing it requires an agent restart.
-export function sandboxPoolCarveOutGiB(
+// The carve-out and the sandbox service share this one startup read, so a concurrent edit cannot
+// split them. Changing the pool requires an agent restart.
+export function readStartupSandboxSettings(
   read: (() => SandboxSettings) | undefined,
-): number | undefined {
+): SandboxSettings {
   try {
-    const settings = read?.();
-    return settings?.enabled === true ? settings.pool.memGiB : undefined;
+    return read?.() ?? { enabled: false };
   } catch {
-    return undefined;
+    return { enabled: false };
   }
+}
+
+export function sandboxPoolCarveOutGiB(settings: SandboxSettings): number | undefined {
+  return settings.enabled ? settings.pool.memGiB : undefined;
 }

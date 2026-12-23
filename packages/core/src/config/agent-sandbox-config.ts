@@ -55,6 +55,8 @@ const probe = z.strictObject({
       "Expected a loopback HTTP probe URL without credentials, query or fragment",
     )
     .default("http://127.0.0.1:8080"),
+  // A secret reference for the engine's API key, sent as a bearer token.
+  apiKeyRef: z.string().min(1).max(1024).optional(),
 });
 
 const guard = z
@@ -64,6 +66,10 @@ const guard = z
     closedBelow: ratio.default(0.85),
     preemptAfterS: positiveInteger.default(120),
     probe: probe.prefault({}),
+    // Decode sources are workload names and the probe's decode-probe.
+    minDecodeTps: z
+      .record(z.string().regex(/^[A-Za-z0-9._-]{1,128}$/), z.number().positive())
+      .optional(),
   })
   .refine(({ closedBelow, openAtOrAbove }) => closedBelow < openAtOrAbove, {
     message: "The closed threshold must be below the open threshold",
@@ -365,5 +371,13 @@ export function resolveSandboxBlock(
     };
   }
   if (!parsed.data.enabled) return { settings: { enabled: false } };
+  // The node verifies only its in-memory bridge key, so a configured external issuer would be
+  // silently ignored. Fail closed until external issuers are wired into the verifier.
+  if (parsed.data.controlKeys.length > 0) {
+    return {
+      settings: { enabled: false },
+      warning: "controlKeys are not supported; remove them to enable the sandbox",
+    };
+  }
   return { settings: { ...parsed.data, ...resolvePaths(parsed.data.cellRoot, parsed.data) } };
 }

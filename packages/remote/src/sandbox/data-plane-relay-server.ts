@@ -12,6 +12,7 @@ import { createConnection } from "node:net";
 import { dirname } from "node:path";
 
 import { chmodSync, lstatSync, mkdirSync, unlinkSync } from "../safe-fs.js";
+import { sandboxClasses } from "./catalogue.js";
 import {
   encodeFrame,
   EXIT,
@@ -42,19 +43,46 @@ export interface RelayLimits {
   firstInputTimeoutMs: number;
   drainTimeoutMs: number;
   endGraceMs: number;
+  postExitDrainMs: number;
+  maxConnectionMs: number;
   maxPendingOutputBytes: number;
+  maxTotalPendingOutputBytes: number;
   maxConnectionsPerClient: number;
+}
+
+// Output every connection still holds, summed across the relay so the
+// total stays under maxTotalPendingOutputBytes (see createOutputBudget).
+interface OutputBudget {
+  change(bytes: number): void;
+  enforce(): void;
 }
 
 const maxConnections = 32;
 const headerTimeoutMs = 5000;
+const endGraceMs = 5000;
+// Once the handler has returned the session produces nothing more, so its
+// backlog (at most maxPendingOutputBytes) must drain inside this window
+// however steadily the peer reads; a full 18 MiB outbox needs about
+// 300 KiB/s.
+const postExitDrainMs = 60000;
+// A connection only serves a lease that already exists, and no lease
+// outlives its class's maxTtlS, so a connection never has a reason to run
+// longer than the longest lease plus the post-exit tail. Lease expiry aborts
+// the handler; this bound covers whatever keeps the connection open anyway.
+const longestLeaseMs = Math.max(...sandboxClasses.map(({ maxTtlS }) => maxTtlS)) * 1000;
 const defaultLimits: RelayLimits = {
   firstInputTimeoutMs: headerTimeoutMs,
   drainTimeoutMs: 30000,
-  endGraceMs: 5000,
+  endGraceMs,
+  postExitDrainMs,
+  maxConnectionMs: longestLeaseMs + postExitDrainMs + endGraceMs,
   // Sits above the largest sandbox output limit (16 MiB) plus framing;
-  // liveness is enforced by the drain deadline, not by this cap.
+  // liveness is enforced by the drain, post-exit and lifetime deadlines,
+  // not by this cap.
   maxPendingOutputBytes: 18 * 1024 * 1024,
+  // 32 connections at the per-connection cap would hold 576 MiB of agent
+  // heap; the shared budget keeps the total to a fraction of that.
+  maxTotalPendingOutputBytes: 128 * 1024 * 1024,
   maxConnectionsPerClient: 8,
 };
 const utf8 = new TextDecoder("utf-8", { fatal: true });
@@ -144,8 +172,10 @@ class RelayConnection {
   private acceptedBytes = 0;
   private progressBaseline = 0;
   private readonly deadline: ReturnType<typeof setTimeout>;
+  private readonly lifetime: ReturnType<typeof setTimeout>;
   private firstInputDeadline: ReturnType<typeof setTimeout> | undefined;
   private drainWatchdog: ReturnType<typeof setTimeout> | undefined;
+  private postExitDeadline: ReturnType<typeof setTimeout> | undefined;
   private endGrace: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
@@ -154,6 +184,7 @@ class RelayConnection {
     private readonly limits: RelayLimits,
     private readonly admit: (clientId: string) => boolean,
     private readonly release: (clientId: string) => void,
+    private readonly budget: OutputBudget,
   ) {
     this.stdin = new ReadableStream<Uint8Array>(
       {
@@ -173,6 +204,17 @@ class RelayConnection {
     this.deadline = setTimeout(() => {
       this.terminate();
     }, headerTimeoutMs);
+    this.lifetime = setTimeout(() => {
+      this.terminate();
+    }, limits.maxConnectionMs);
+  }
+
+  get clientId(): string | undefined {
+    return this.admittedClientId;
+  }
+
+  get pendingOutputBytes(): number {
+    return this.outboxBytes;
   }
 
   onData(chunk: Uint8Array): void {
@@ -211,9 +253,12 @@ class RelayConnection {
     }
     this.cleanedUp = true;
     clearTimeout(this.deadline);
+    clearTimeout(this.lifetime);
     clearTimeout(this.firstInputDeadline);
     clearTimeout(this.drainWatchdog);
+    clearTimeout(this.postExitDeadline);
     clearTimeout(this.endGrace);
+    this.discardOutbox();
     if (this.admittedClientId !== undefined) {
       const clientId = this.admittedClientId;
       this.admittedClientId = undefined;
@@ -223,12 +268,25 @@ class RelayConnection {
     this.controller?.error(new Error("Data-plane relay disconnected"));
   }
 
-  private terminate(): void {
+  terminate(): void {
     if (this.closed) {
       return;
     }
     this.closed = true;
+    this.discardOutbox();
     this.socket.terminate();
+  }
+
+  private discardOutbox(): void {
+    this.budget.change(-this.outboxBytes);
+    this.outbox.length = 0;
+    this.outboxBytes = 0;
+  }
+
+  private queue(frame: Uint8Array): void {
+    this.outbox.push(frame);
+    this.outboxBytes += frame.length;
+    this.budget.change(frame.length);
   }
 
   private drain(): void {
@@ -337,6 +395,7 @@ class RelayConnection {
       this.terminate();
       return;
     }
+    this.budget.enforce();
     this.maybeEnd();
   }
 
@@ -361,6 +420,7 @@ class RelayConnection {
     }
     this.acceptedBytes += written;
     this.outboxBytes -= written;
+    this.budget.change(-written);
     if (written < frame.length) {
       this.outbox[0] = frame.subarray(written);
       this.outboxBlocked = true;
@@ -375,6 +435,7 @@ class RelayConnection {
       return;
     }
     this.endSent = true;
+    clearTimeout(this.postExitDeadline);
     try {
       // shutdown(SHUT_WR), not socket.end(): end() tears the socket down
       // immediately, which can discard data still queued for a peer that
@@ -396,9 +457,7 @@ class RelayConnection {
   private write(type: typeof STDOUT | typeof STDERR, bytes: Uint8Array): void {
     try {
       for (let offset = 0; offset < bytes.length && !this.closed; offset += MAX_FRAME_BYTES) {
-        const frame = encodeFrame(type, bytes.subarray(offset, offset + MAX_FRAME_BYTES));
-        this.outbox.push(frame);
-        this.outboxBytes += frame.length;
+        this.queue(encodeFrame(type, bytes.subarray(offset, offset + MAX_FRAME_BYTES)));
         this.flushOutbox();
       }
       this.trackPendingOutput();
@@ -426,10 +485,15 @@ class RelayConnection {
       if (!this.closed) {
         // The EXIT frame goes through the outbox so it cannot overtake
         // stdout/stderr frames still queued behind backpressure.
-        const frame = encodeFrame(EXIT, Uint8Array.of(code));
-        this.outbox.push(frame);
-        this.outboxBytes += frame.length;
+        this.queue(encodeFrame(EXIT, Uint8Array.of(code)));
         this.endRequested = true;
+        // The drain watchdog only needs some progress per window, so on its
+        // own a slowly read backlog could hold the slot long after the
+        // handler is done. Armed before the flush so an outbox that empties
+        // at once hands straight over to endGrace.
+        this.postExitDeadline = setTimeout(() => {
+          this.terminate();
+        }, this.limits.postExitDrainMs);
         this.flushOutbox();
         this.trackPendingOutput();
       }
@@ -437,6 +501,54 @@ class RelayConnection {
       this.terminate();
     }
   }
+}
+
+// Over budget, the client holding the most output pays: its largest
+// backlog is dropped, so another client's write crossing the line does not
+// cost that client its session.
+function largestBacklog(sockets: ReadonlySet<RelaySocket>): RelayConnection | undefined {
+  const held = new Map<string, number>();
+  for (const { data } of sockets) {
+    if (data?.clientId !== undefined) {
+      held.set(data.clientId, (held.get(data.clientId) ?? 0) + data.pendingOutputBytes);
+    }
+  }
+  let client: string | undefined;
+  let most = 0;
+  for (const [id, bytes] of held) {
+    if (bytes > most) {
+      client = id;
+      most = bytes;
+    }
+  }
+  if (client === undefined) {
+    return undefined;
+  }
+  let largest: RelayConnection | undefined;
+  for (const { data } of sockets) {
+    if (data?.clientId === client && data.pendingOutputBytes > (largest?.pendingOutputBytes ?? 0)) {
+      largest = data;
+    }
+  }
+  return largest;
+}
+
+function createOutputBudget(sockets: ReadonlySet<RelaySocket>, limit: number): OutputBudget {
+  let pending = 0;
+  return {
+    change(bytes): void {
+      pending += bytes;
+    },
+    enforce(): void {
+      while (pending > limit) {
+        const largest = largestBacklog(sockets);
+        if (largest === undefined) {
+          return;
+        }
+        largest.terminate();
+      }
+    },
+  };
 }
 
 export async function startDataPlaneRelay({
@@ -473,6 +585,7 @@ export async function startDataPlaneRelay({
     }
   };
   const sockets = new Set<RelaySocket>();
+  const budget = createOutputBudget(sockets, resolved.maxTotalPendingOutputBytes);
   let notifyDrained: (() => void) | undefined;
   const finish = (socket: RelaySocket): void => {
     socket.data?.onClose();
@@ -495,7 +608,7 @@ export async function startDataPlaneRelay({
           return;
         }
         sockets.add(socket);
-        socket.data = new RelayConnection(socket, handle, resolved, admit, release);
+        socket.data = new RelayConnection(socket, handle, resolved, admit, release, budget);
       },
       data(socket, chunk): void {
         socket.data?.onData(chunk);
