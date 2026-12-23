@@ -26,11 +26,13 @@ import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import fs, {
   closeSync,
   constants,
+  fstatSync,
   fsyncSync,
   linkSync,
   lstatSync,
   openSync,
   readSync,
+  renameSync,
   statSync,
   unlinkSync,
   writeSync,
@@ -69,6 +71,10 @@ const EXCLUSIVE_WRITE_FLAGS =
   constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
 const LOCK_WAIT_MS = 250;
 const LOCK_RETRY_MS = 25;
+// A holder writes its owner record right after creating the lock, so a lock without one
+// (for example from a version that wrote no record) is abandoned once it is this old.
+const UNOWNED_LOCK_STALE_MS = 10_000;
+const LOCK_RECORD = /^([1-9]\d{0,9}) ([0-9a-f]{32})\n$/;
 
 export interface AgentRuntime {
   main: string;
@@ -87,11 +93,25 @@ interface RawSandboxBlock {
   clients?: unknown[];
 }
 
+interface CredentialLock {
+  path: string;
+  fd: number;
+  nonce: string;
+}
+
+interface LockOwner {
+  ino: number;
+  mtimeMs: number;
+  pid: number | undefined;
+  nonce: string | undefined;
+}
+
 interface ConfigEdit {
   path: string;
   config: AgentConfig;
   stamp: string | undefined;
   onSave: SandboxCredentialDeps["onSave"];
+  lock: CredentialLock;
 }
 
 interface ParsedCommand {
@@ -186,22 +206,111 @@ function configStamp(path: string): string | undefined {
     : [stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
 }
 
-async function acquireLock(path: string): Promise<number> {
+function readLockOwner(path: string): LockOwner | undefined {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new CredentialError(`could not read the credential lock ${path}`);
+  }
+  try {
+    const { ino, mtimeMs } = fstatSync(fd);
+    const buffer = Buffer.alloc(64);
+    const record = LOCK_RECORD.exec(buffer.toString("utf8", 0, readSync(fd, buffer, 0, 64, 0)));
+    const pid = record?.[1] === undefined ? undefined : Number(record[1]);
+    return { ino, mtimeMs, pid, nonce: record?.[2] };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function ownerRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM means the process exists under another user.
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function abandoned(owner: LockOwner): boolean {
+  return owner.pid === undefined
+    ? Date.now() - owner.mtimeMs > UNOWNED_LOCK_STALE_MS
+    : !ownerRunning(owner.pid);
+}
+
+function removeAbandonedLock(path: string, owner: LockOwner): void {
+  const moved = `${path}.abandoned-${String(process.pid)}-${randomBytes(8).toString("hex")}`;
+  try {
+    renameSync(path, moved);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw new CredentialError(`could not remove the abandoned credential lock ${path}`);
+  }
+  try {
+    // Another command replaced the abandoned lock first: put its lock back.
+    if (lstatSync(moved).ino !== owner.ino) linkSync(moved, path);
+  } catch {
+    // A third command holds the path now. The owner of the moved lock sees it is gone before saving.
+  } finally {
+    unlinkSync(moved);
+  }
+}
+
+function createLock(path: string): CredentialLock | undefined {
+  let fd: number;
+  try {
+    fd = openSync(path, EXCLUSIVE_WRITE_FLAGS, 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return undefined;
+    throw new CredentialError("could not save agent.yaml: could not create its credential lock");
+  }
+  const nonce = randomBytes(16).toString("hex");
+  try {
+    writeSync(fd, `${String(process.pid)} ${nonce}\n`);
+  } catch {
+    closeSync(fd);
+    unlinkSync(path);
+    throw new CredentialError("could not save agent.yaml: could not write its credential lock");
+  }
+  return { path, fd, nonce };
+}
+
+function holdsLock(lock: CredentialLock): boolean {
+  try {
+    return readLockOwner(lock.path)?.nonce === lock.nonce;
+  } catch {
+    return false;
+  }
+}
+
+function releaseLock(lock: CredentialLock): void {
+  try {
+    closeSync(lock.fd);
+  } finally {
+    // A lock that changed hands belongs to its new owner.
+    if (holdsLock(lock)) unlinkSync(lock.path);
+  }
+}
+
+async function acquireLock(path: string): Promise<CredentialLock> {
   const deadline = performance.now() + LOCK_WAIT_MS;
-  do {
-    try {
-      return openSync(path, EXCLUSIVE_WRITE_FLAGS, 0o600);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-        throw new CredentialError(
-          "could not save agent.yaml: could not create its credential lock",
-        );
-      }
-    }
+  let owner: LockOwner | undefined;
+  for (;;) {
+    const lock = createLock(path);
+    if (lock !== undefined) return lock;
+    owner = readLockOwner(path);
     const remaining = deadline - performance.now();
-    if (remaining > 0) await Bun.sleep(Math.min(LOCK_RETRY_MS, remaining));
-  } while (performance.now() < deadline);
-  throw new CredentialError("timed out waiting for agent.yaml.sandbox-credential.lock");
+    if (owner !== undefined && abandoned(owner)) removeAbandonedLock(path, owner);
+    else if (remaining > 0) await Bun.sleep(Math.min(LOCK_RETRY_MS, remaining));
+    else break;
+  }
+  const holder = owner?.pid === undefined ? "" : ` held by pid ${String(owner.pid)}`;
+  throw new CredentialError(
+    `timed out waiting for the credential lock ${path}${holder}; if no credential command is running, remove the lock file and retry`,
+  );
 }
 
 async function editConfig<T>(
@@ -209,18 +318,13 @@ async function editConfig<T>(
   onSave: ConfigEdit["onSave"],
   edit: (snapshot: ConfigEdit) => T,
 ): Promise<T> {
-  const lockPath = `${path}.sandbox-credential.lock`;
-  const fd = await acquireLock(lockPath);
+  const lock = await acquireLock(`${path}.sandbox-credential.lock`);
   try {
     const stamp = configStamp(path);
     const config = readConfig(path);
-    return edit({ path, config, stamp, onSave });
+    return edit({ path, config, stamp, onSave, lock });
   } finally {
-    try {
-      closeSync(fd);
-    } finally {
-      unlinkSync(lockPath);
-    }
+    releaseLock(lock);
   }
 }
 
@@ -235,7 +339,7 @@ function verifyClient(path: string, id: string, tokenHash: string | undefined): 
 }
 
 function saveBlock(
-  { path, config, stamp, onSave }: ConfigEdit,
+  { path, config, stamp, onSave, lock }: ConfigEdit,
   edited: RawSandboxBlock,
   id: string,
   tokenHash?: string,
@@ -246,6 +350,9 @@ function saveBlock(
   const { warning } = resolveSandboxBlock(edited, otherCredentialHashes(config, config));
   if (warning !== undefined) throw new CredentialError(warning);
   onSave?.("before");
+  if (!holdsLock(lock)) {
+    throw new CredentialError("the credential lock was taken over; retry the command");
+  }
   if (configStamp(path) !== stamp) {
     throw new CredentialError("agent.yaml changed while editing; retry the command");
   }
