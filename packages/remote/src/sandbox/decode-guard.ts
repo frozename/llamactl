@@ -40,6 +40,10 @@ export const GUARD_SLICE = "llsbx.slice";
 export const GUARD_SYSTEMCTL_TIMEOUT_MS = 5000;
 // An idle host must be able to acquire its first lease.
 export const GUARD_INITIAL_BAND = "open";
+// Throttle after this many ticks of inference traffic under a lease with no usable measurement.
+export const GUARD_BLIND_TICKS = 6;
+// Workload names cannot contain a colon, so offer entries with this prefix are guard conditions.
+export const GUARD_CONDITION_PREFIX = "guard:";
 
 export type GuardBand = HostReport["guard"]["state"];
 export type GuardThresholds = Pick<
@@ -47,6 +51,7 @@ export type GuardThresholds = Pick<
   "windowS" | "openAtOrAbove" | "closedBelow" | "preemptAfterS"
 > & { minDecodeTps?: Readonly<Record<string, number>> | undefined };
 export type PassiveReading = { samples: { source: string; decodeTps: number }[]; traffic: boolean };
+export type GuardCondition = { name: string; value: number };
 export type GuardLease = { leaseId: string; client: string; preemptible: boolean };
 export type GuardLeases = {
   active(): Promise<readonly GuardLease[]>;
@@ -91,6 +96,8 @@ export type GuardHistoryTick = {
   samples: GuardHistorySample[];
   preBand: GuardBand;
   postBand: GuardBand;
+  ratio: number | null;
+  conditions: GuardCondition[];
   configuredQuota: number;
   desiredQuota: number | null;
   lastAppliedQuota: number | null;
@@ -335,6 +342,8 @@ function newEvidence(
     samples: [],
     preBand: band,
     postBand: band,
+    ratio: null,
+    conditions: [],
     configuredQuota: quota,
     desiredQuota: null,
     lastAppliedQuota: applied ?? null,
@@ -417,6 +426,10 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
   let stopping: Promise<void> | undefined;
   let closedSince: number | undefined;
   let appliedQuota: number | undefined;
+  let blindTicks = 0;
+  let firstTickAt: number | undefined;
+  let measuredAt: number | undefined;
+  let conditions: GuardCondition[] = [];
   const history = historyDelivery(deps.history);
   const window = createWindowTracker(deps, () => ports);
   const state: GuardState = { samples: [], probes: [] };
@@ -433,15 +446,62 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
     );
   }
   const collector = createCollector(deps, () => ports, add, wantsReference);
-  function decide(now: number, measurement: Measurement): void {
-    if (measurement.ratio === undefined && measurement.belowMinimum === 0) return;
-    const next =
-      measurement.ratio === undefined || measurement.belowMinimum > 0
-        ? "closed"
-        : nextBand(band, measurement.ratio, deps.thresholds);
-    if (next === band) return;
-    band = next;
-    closedSince = next === "closed" ? now : undefined;
+  function unmeasuredBand(hasReference: boolean): GuardBand {
+    // Leased load that cannot be measured fails toward protecting inference.
+    if (band === "open") return blindTicks >= GUARD_BLIND_TICKS ? "throttled" : "open";
+    // A held reference keeps the band until a window sample can be compared with it.
+    if (hasReference) return band;
+    // Nothing is left to justify the band, so fall back to the unmeasured state.
+    return blindTicks > 0 ? "throttled" : GUARD_INITIAL_BAND;
+  }
+  function describe(
+    now: number,
+    measured: boolean,
+    measurement: Measurement,
+    leased: boolean,
+  ): void {
+    conditions = [];
+    if (!measured && leased && blindTicks > 0)
+      conditions.push({
+        name: `blind:${measurement.hasReference ? "no-sample" : "no-reference"}`,
+        value: blindTicks,
+      });
+    if (!measured && band !== "open")
+      conditions.push({
+        name: `${band}-no-ratio`,
+        value: Math.round((now - (measuredAt ?? firstTickAt ?? now)) / 1000),
+      });
+    if (measurement.belowMinimum > 0)
+      conditions.push({ name: "below-minimum", value: measurement.belowMinimum });
+  }
+  function decide(
+    now: number,
+    measurement: Measurement,
+    leases: readonly GuardLease[] | undefined,
+    traffic: boolean,
+  ): void {
+    const measured = measurement.ratio !== undefined || measurement.belowMinimum > 0;
+    const leased = leases === undefined || leases.length > 0;
+    let next: GuardBand;
+    if (measured) {
+      blindTicks = 0;
+      measuredAt = now;
+      next =
+        measurement.ratio === undefined || measurement.belowMinimum > 0
+          ? "closed"
+          : nextBand(band, measurement.ratio, deps.thresholds);
+    } else {
+      if (!leased) blindTicks = 0;
+      else if (traffic) blindTicks++;
+      next = unmeasuredBand(measurement.hasReference);
+    }
+    const changed = next !== band;
+    if (changed) {
+      band = next;
+      closedSince = next === "closed" ? now : undefined;
+    }
+    describe(now, measured, measurement, leased);
+    if (!changed) return;
     try {
       ports?.wake();
     } catch {
@@ -473,12 +533,15 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
     const evidence = deps.history
       ? newEvidence(now, band, deps.cpuQuotaPct, appliedQuota)
       : undefined;
+    firstTickAt ??= now;
+    let ratio: number | null = null;
     try {
       const leases = await collector.readLeases(evidence);
-      await collector.collect(now, leases, evidence);
+      const reading = await collector.collect(now, leases, evidence);
       await window.close(now, leases, evidence);
       const measurement = measure(state, now, deps.thresholds);
-      decide(now, measurement);
+      ratio = measurement.ratio ?? null;
+      decide(now, measurement, leases, reading.traffic);
       await reconcile();
       if (
         (measurement.ratio !== undefined || measurement.belowMinimum > 0) &&
@@ -497,6 +560,8 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
     } finally {
       if (evidence) {
         evidence.postBand = band;
+        evidence.ratio = ratio;
+        evidence.conditions = [...conditions];
         evidence.desiredQuota = quotaFor(band);
         evidence.lastAppliedQuota = appliedQuota ?? null;
         evidence.gap ||= evidence.samples.length === 0;
@@ -511,7 +576,14 @@ export function createDecodeGuard(deps: Dependencies): DecodeGuard {
   }
   return {
     band: () => band,
-    probes: () => state.probes,
+    probes: () => [
+      ...state.probes,
+      ...conditions.map(({ name, value }) => ({
+        workload: `${GUARD_CONDITION_PREFIX}${name}`,
+        value,
+        ok: false,
+      })),
+    ],
     tick,
     historyLoss: () => history.loss(),
     historyPending: () => history.pending(),
