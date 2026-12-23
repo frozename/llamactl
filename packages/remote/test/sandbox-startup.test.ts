@@ -161,6 +161,21 @@ for (const [name, overrides] of inactive) {
   });
 }
 
+// Kills: the running service reading a failed read of agent.yaml the same as `enabled: false`.
+test("the service factory receives the sandbox block reader", async () => {
+  const pending = Promise.withResolvers<Started>();
+  const factory = mock<Factory>(() => pending.promise);
+  const sandboxBlock = (): undefined => undefined;
+  const agent = start({ sandbox: enabled, sandboxBlock, sandboxServiceFactory: factory });
+  try {
+    expect(factory).toHaveBeenCalledTimes(1);
+    expect(factory.mock.calls[0]?.[0].liveBlock).toBe(sandboxBlock);
+  } finally {
+    pending.resolve(fakeStarted(() => Promise.resolve()));
+    await agent.stop();
+  }
+});
+
 test("enabled sandbox starts asynchronously and stop waits for service close", async () => {
   const pending = Promise.withResolvers<Started>();
   const closeEntered = Promise.withResolvers<undefined>();

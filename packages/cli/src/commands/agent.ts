@@ -170,7 +170,9 @@ Subcommands:
   sandbox-credential <subcommand>
       Manage sandbox client credentials: issue, revoke, list, init-exec-key,
       authorized-keys-line. See 'llamactl agent sandbox-credential --help'.
-  sandbox-exec --client <id>   SSH forced command (data plane); reads SSH_ORIGINAL_COMMAND
+  sandbox-exec --dir <abs path> --client <id>
+      SSH forced command (data plane); reads SSH_ORIGINAL_COMMAND and no other
+      environment variable. 'sandbox-credential authorized-keys-line' writes it.
   rpc-doctor [--node=<name>] [--json]
       Verify $LLAMA_CPP_BIN/rpc-server is available for tensor-parallel
       workloads. Checks the local node by default; pass --node=<name>
@@ -2098,6 +2100,8 @@ export function buildServeOptions(
 ): Parameters<typeof startAgentServer>[0] {
   const { dialUrl, dialBearer, tunnelCentralOn, tunnelCentralBearer } = wiring;
   const identity = resolveServeRuntimeIdentity(parsed, env);
+  // One reader backs both sandbox views, so they agree and an ignored block warns once.
+  const sandboxBlock = agentConfigMod.sandboxBlockReader(join(parsed.dir, "agent.yaml"));
   const serverOptions = {
     bindHost: parsed.bindHost ?? cfg.bindHost,
     port: parsed.port ?? cfg.port,
@@ -2110,7 +2114,9 @@ export function buildServeOptions(
     // Named operator bearer tokens (#218), re-read on every request, so
     // 'agent token add' / 'revoke' apply without a restart.
     bearerTokens: agentConfigMod.bearerTokensReader(join(parsed.dir, "agent.yaml")),
-    sandbox: agentConfigMod.sandboxConfigReader(join(parsed.dir, "agent.yaml")),
+    sandbox: (): NonNullable<ReturnType<typeof sandboxBlock>> =>
+      sandboxBlock() ?? { enabled: false },
+    sandboxBlock,
     // #218: when each bearer was last seen, persisted beside agent.yaml so
     // the last-used gauge survives a restart and `agent token list` can
     // show it. Labels only — never a token or a hash.

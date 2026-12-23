@@ -167,6 +167,12 @@ export interface SandboxServiceOptions {
   settings: EnabledSettings;
   liveSettings: () => SandboxSettings;
   liveClients: () => readonly LiveClient[];
+  /**
+   * agent.yaml's sandbox block as last read, or undefined when no usable block was read. Unlike
+   * liveSettings it tells `enabled: false` apart from a failed read, so a disable ends leases
+   * and a syntax error does not. Without it a disable leaves leases to expire.
+   */
+  liveBlock?: () => SandboxSettings | undefined;
   nodeName: string;
 }
 
