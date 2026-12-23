@@ -4,7 +4,7 @@
 
 ---
 
-You are taking over as maestro in `/Volumes/WorkSSD/repos/personal/llamactl`.
+You are taking over as maestro in `$DEV_STORAGE/repos/personal/llamactl`.
 
 If `AGENTS.md` is present, follow it. Use Penumbra MCP for chain state; do not query sqlite directly except for forensics. Keep commits and repo-facing text neutral, no AI/tool attribution. Delegate coding via `chain_start`; hand-code only when the worker/daemon won't boot.
 
@@ -60,9 +60,9 @@ Today's last session burst added v2.5a/b/c + v2.6b + one critical hotfix (asynci
 ### Canary still running on mac-mini
 
 - Workload: `mlx-granite-3b-slot-canary-mac-mini` (granite-4.1-3b-4bit, port 8197, mcr=1, slot enabled)
-- Process: manual launch at pid 76781 (or whatever the latest manual restart was) — NOT under llamactl reconciler control because the reconciler spawn pipes stdio to /dev/null, blocking forensics. To capture stderr: `kill -9 $(cat /tmp/canary.pid); /Volumes/AI-DATA/src/omlx/.venv/bin/omlx serve --model-dir <path> --host 0.0.0.0 --port 8197 --max-concurrent-requests 1 --paged-ssd-cache-dir /Volumes/AI-DATA/cache/omlx-slot-canary --slot-save-path /Volumes/AI-DATA/cache/omlx-slot-canary-slots > /tmp/canary-stdout.log 2> /tmp/canary-stderr.log &`
-- Persisted slot artifact: `mac-mini:/Volumes/AI-DATA/cache/omlx-slot-canary-slots/longprompt1.kvslot` + `.manifest.json` (256 tokens; usable for replay)
-- v2.5b oMLX code (incl. asyncio import) was rsync'd from local `/Volumes/WorkSSD/src/omlx` → `/Volumes/AI-DATA/src/omlx` mid-session. Mac-mini's iso-granite-3b workload at port 8194 also runs against this same source dir, so a future restart of that workload will pick up v2 code too — generally backwards compatible (v1 alias preserved) but worth flagging.
+- Process: manual launch at pid 76781 (or whatever the latest manual restart was) — NOT under llamactl reconciler control because the reconciler spawn pipes stdio to /dev/null, blocking forensics. To capture stderr: `kill -9 $(cat /tmp/canary.pid); $DEV_STORAGE/src/omlx/.venv/bin/omlx serve --model-dir <path> --host 0.0.0.0 --port 8197 --max-concurrent-requests 1 --paged-ssd-cache-dir $DEV_STORAGE/cache/omlx-slot-canary --slot-save-path $DEV_STORAGE/cache/omlx-slot-canary-slots > /tmp/canary-stdout.log 2> /tmp/canary-stderr.log &`
+- Persisted slot artifact: `mac-mini:$DEV_STORAGE/cache/omlx-slot-canary-slots/longprompt1.kvslot` + `.manifest.json` (256 tokens; usable for replay)
+- v2.5b oMLX code (incl. asyncio import) was rsync'd from local `$DEV_STORAGE/src/omlx` → mac-mini's `$DEV_STORAGE/src/omlx` mid-session. Mac-mini's iso-granite-3b workload at port 8194 also runs against this same source dir, so a future restart of that workload will pick up v2 code too — generally backwards compatible (v1 alias preserved) but worth flagging.
 
 ### Local M4 oMLX
 
@@ -130,7 +130,7 @@ User's open question: "if we rewrite oMLX in rust would it be better?" My take:
 ## 7 — First moves
 
 1. `git status --short && launchctl list | grep penumbra && git log --oneline origin/main -5`
-2. `cd /Volumes/WorkSSD/src/omlx && git log --oneline -1 && git branch --show-current` — confirm feat/slot-api-phase-a at e4411ce2
+2. `cd $DEV_STORAGE/src/omlx && git log --oneline -1 && git branch --show-current` — confirm feat/slot-api-phase-a at e4411ce2
 3. `mcp__penumbra__handoff_list_pending` + `mcp__penumbra__cost_quota_status` (parallel) — confirm clean queue + quota windows (Anthropic 7-day should reset 2026-05-30)
 4. `ssh macmini.ai 'curl -sk http://192.168.68.76:8197/v1/slots/capabilities | head -1'` — confirm canary still up at port 8197
 5. **Decide direction**: v2.6a hardening dispatch vs. configurable block-size vs. push decisions vs. user pivots elsewhere.

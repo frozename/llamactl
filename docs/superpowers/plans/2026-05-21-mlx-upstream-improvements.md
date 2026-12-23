@@ -11,7 +11,7 @@ llamactl `env` field); Phase B ships the load-bearing MLX per-stream isolation (
 `MTL::CommandQueue`, per-stream `MTL::ResidencySet`); Phase C improves oMLX recovery and concurrency
 control; Phase D adds the llamactl Fleet abstraction.
 
-**Predecessor patches (already on `fix/exception-safe-completion-handler` in `/Volumes/WorkSSD/src/mlx-fix`):**
+**Predecessor patches (already on `fix/exception-safe-completion-handler` in `$DEV_STORAGE/src/mlx-fix`):**
 
 - `8c514a1a` — exception-safe Metal command-buffer error handling (v3, validated)
 - `982ef62d` — per-stream in-flight back-pressure gate (validated unit-only)
@@ -26,8 +26,8 @@ control; Phase D adds the llamactl Fleet abstraction.
 
 **Upstream working trees:**
 
-- MLX core: `/Volumes/WorkSSD/src/mlx-fix` (`fix/exception-safe-completion-handler` branch)
-- oMLX: `/Volumes/WorkSSD/src/omlx` (local fork of `jundot/omlx`)
+- MLX core: `$DEV_STORAGE/src/mlx-fix` (`fix/exception-safe-completion-handler` branch)
+- oMLX: `$DEV_STORAGE/src/omlx` (local fork of `jundot/omlx`)
 
 **Llamactl deliverables per phase** — patches, PR descriptions, schema changes, and workload
 templates all land in this repo under `docs/upstream-patches/` or `packages/`.
@@ -79,7 +79,7 @@ TEST(StreamGeneration, StaleCompletionHandlerDoesNotPolluteLiveStream) { ... }
 
 Tests must not require Metal hardware — drive through the `Scheduler` API directly.
 
-**Implementation** — in `/Volumes/WorkSSD/src/mlx-fix`:
+**Implementation** — in `$DEV_STORAGE/src/mlx-fix`:
 
 1. `mlx/stream.h` — add `uint64_t generation = 0;` to the `Stream` struct.
 2. `mlx/stream.cpp` (`new_stream` / `gpu::new_stream`) — bump a process-global `std::atomic<uint64_t>
@@ -93,7 +93,7 @@ stream_generation_counter_` and set `s.generation` on allocation.
 **Verify:**
 
 ```bash
-cd /Volumes/WorkSSD/src/mlx-fix/build
+cd $DEV_STORAGE/src/mlx-fix/build
 cmake --build . -t mlx_tests && ./mlx_tests "[StreamGeneration]"
 ```
 
@@ -103,10 +103,10 @@ still pass.
 **Artifact export:**
 
 ```bash
-cd /Volumes/WorkSSD/src/mlx-fix
+cd $DEV_STORAGE/src/mlx-fix
 git format-patch origin/main --stdout -- \
   mlx/stream.h mlx/stream.cpp mlx/scheduler.h mlx/scheduler.cpp mlx/tests/ \
-  > /Volumes/WorkSSD/repos/personal/llamactl/docs/upstream-patches/mlx-stream-generation-counter.patch
+  > $DEV_STORAGE/repos/personal/llamactl/docs/upstream-patches/mlx-stream-generation-counter.patch
 ```
 
 **Verify artifact:**
@@ -199,7 +199,7 @@ cmake --build . -t mlx_tests && ./mlx_tests "[MetalDeviceKnobs]"
 ```bash
 git format-patch origin/main --stdout -- \
   mlx/backend/metal/device.cpp mlx/tests/ \
-  > /Volumes/WorkSSD/repos/personal/llamactl/docs/upstream-patches/mlx-metal-max-ops-per-buffer-env.patch
+  > $DEV_STORAGE/repos/personal/llamactl/docs/upstream-patches/mlx-metal-max-ops-per-buffer-env.patch
 ```
 
 **Verify artifact:**
@@ -231,7 +231,7 @@ risk_class: paste-ready
 ```
 
 **Context:** `--max-completion-batch-size` was implemented locally in this session (~12 lines across
-`omlx/settings.py` and `omlx/cli.py` in `/Volumes/WorkSSD/src/omlx`). It needs a clean diff plus a
+`omlx/settings.py` and `omlx/cli.py` in `$DEV_STORAGE/src/omlx`). It needs a clean diff plus a
 unit test on the settings round-trip before opening an upstream PR to `jundot/omlx`.
 
 **Failing test** — add to `tests/test_settings.py` (or equivalent oMLX test file):
@@ -254,7 +254,7 @@ def test_max_completion_batch_size_cli_parse(tmp_path):
     assert cfg.scheduler.max_completion_batch_size == 1
 ```
 
-**Implementation** — in `/Volumes/WorkSSD/src/omlx`:
+**Implementation** — in `$DEV_STORAGE/src/omlx`:
 
 1. Confirm `omlx/settings.py` has `max_completion_batch_size: int | None = None` on `SchedulerConfig`.
 2. Confirm `omlx/cli.py` has `--max-completion-batch-size` flag wired to that field.
@@ -263,7 +263,7 @@ def test_max_completion_batch_size_cli_parse(tmp_path):
 **Verify:**
 
 ```bash
-cd /Volumes/WorkSSD/src/omlx
+cd $DEV_STORAGE/src/omlx
 python -m pytest tests/test_settings.py -k "max_completion_batch_size" -v
 ```
 
@@ -272,9 +272,9 @@ Expected: three tests pass.
 **Artifact export:**
 
 ```bash
-cd /Volumes/WorkSSD/src/omlx
+cd $DEV_STORAGE/src/omlx
 git diff origin/main -- omlx/settings.py omlx/cli.py tests/ \
-  > /Volumes/WorkSSD/repos/personal/llamactl/docs/upstream-patches/omlx-max-completion-batch-size.patch
+  > $DEV_STORAGE/repos/personal/llamactl/docs/upstream-patches/omlx-max-completion-batch-size.patch
 ```
 
 **Verify artifact:**
@@ -446,7 +446,7 @@ TEST(StreamTag, UntaggedAndTaggedStreamsDifferentiate) {
 }
 ```
 
-**Implementation** — in `/Volumes/WorkSSD/src/mlx-fix`:
+**Implementation** — in `$DEV_STORAGE/src/mlx-fix`:
 
 1. `mlx/stream.h` — add `std::optional<std::string> tag;` to the `Stream` struct (after
    `generation` added in A.1, keeping the struct layout stable).
@@ -466,7 +466,7 @@ Expected: all three tag tests pass.
 
 ```bash
 git format-patch <A.1-commit>..HEAD --stdout -- mlx/stream.h mlx/tests/ \
-  > /Volumes/WorkSSD/repos/personal/llamactl/docs/upstream-patches/mlx-stream-tag.patch
+  > $DEV_STORAGE/repos/personal/llamactl/docs/upstream-patches/mlx-stream-tag.patch
 ```
 
 Integration: this patch is intentionally tiny (~10 lines). PR description should note it is a
@@ -533,7 +533,7 @@ TEST(PerStreamQueue, DefaultStreamQueueExists) {
 CPU-only CI: gate with `#ifdef MLX_METAL_ENABLED` so the tests compile but are empty stubs on
 Linux/CPU-only.
 
-**Implementation** — in `/Volumes/WorkSSD/src/mlx-fix`:
+**Implementation** — in `$DEV_STORAGE/src/mlx-fix`:
 
 1. `mlx/backend/metal/device.h` — replace:
 
@@ -604,7 +604,7 @@ Expected: unit tests pass; Python smoke prints `ok` with both streams completing
 git format-patch <B.1-commit>..HEAD --stdout -- \
   mlx/backend/metal/device.h mlx/backend/metal/device.cpp \
   mlx/backend/metal/eval.cpp mlx/backend/metal/event.cpp mlx/tests/ \
-  > /Volumes/WorkSSD/repos/personal/llamactl/docs/upstream-patches/mlx-per-stream-command-queue.patch
+  > $DEV_STORAGE/repos/personal/llamactl/docs/upstream-patches/mlx-per-stream-command-queue.patch
 ```
 
 Integration: once B.2 and B.3 both pass, run the mac-mini multi-model benchmark (Task B.4) before
@@ -685,7 +685,7 @@ MLX_BUILD_METAL=ON cmake --build . -t mlx_tests && ./mlx_tests "[PerStreamReside
 git format-patch <B.1-commit>..HEAD --stdout -- \
   mlx/backend/metal/device.h mlx/backend/metal/device.cpp \
   mlx/backend/metal/resident.h mlx/tests/ \
-  > /Volumes/WorkSSD/repos/personal/llamactl/docs/upstream-patches/mlx-per-stream-residency-set.patch
+  > $DEV_STORAGE/repos/personal/llamactl/docs/upstream-patches/mlx-per-stream-residency-set.patch
 ```
 
 Integration: see B.4 benchmark before committing artifact to llamactl.
@@ -726,7 +726,7 @@ This test FAILS today (per-process workaround is required at mcr=4).
 the oMLX process on mac-mini in single-process mode (not per-process), run the matrix bench:
 
 ```bash
-ssh macmini.ai "cd /Volumes/AI-DATA/repos/personal/llamactl && \
+ssh macmini.ai "cd ~/DevStorage/repos/personal/llamactl && \
   llamactl workload apply templates/workloads/mlx-fleet-L-single-process.yaml && \
   sleep 30"
 llamactl matrix run \
@@ -778,7 +778,7 @@ risk_class: schema-aware
 request failed (return a 500 with the Metal error text), retry the remaining requests in the batch
 at `batch_size - 1`, and keep the process running.
 
-**Failing test** — new `tests/test_recovery.py` in `/Volumes/WorkSSD/src/omlx`:
+**Failing test** — new `tests/test_recovery.py` in `$DEV_STORAGE/src/omlx`:
 
 ```python
 import pytest
@@ -817,7 +817,7 @@ def test_non_metal_error_propagates():
 **Verify (red):**
 
 ```bash
-cd /Volumes/WorkSSD/src/omlx && python -m pytest tests/test_recovery.py -v
+cd $DEV_STORAGE/src/omlx && python -m pytest tests/test_recovery.py -v
 ```
 
 Expected: `ImportError` or `AttributeError` because `_generate_with_recovery` doesn't exist.
@@ -857,7 +857,7 @@ python -m pytest tests/test_recovery.py -v
 
 ```bash
 git diff origin/main -- omlx/engine/batched.py omlx/scheduler.py tests/ \
-  > /Volumes/WorkSSD/repos/personal/llamactl/docs/upstream-patches/omlx-recovery-on-metal-error.patch
+  > $DEV_STORAGE/repos/personal/llamactl/docs/upstream-patches/omlx-recovery-on-metal-error.patch
 ```
 
 Integration: commit to llamactl; PR description must note the retry semantics (fail-first, retry-tail)
@@ -909,7 +909,7 @@ def test_per_model_cap_limits_admission():
     assert sched.can_admit("granite-3b")
 ```
 
-**Implementation** — in `/Volumes/WorkSSD/src/omlx`:
+**Implementation** — in `$DEV_STORAGE/src/omlx`:
 
 1. `omlx/settings.py` — add `per_model_max_concurrent: dict[str, int] = {}` to `SchedulerConfig`.
 2. `omlx/cli.py` — add `--per-model-max-concurrent` flag with a custom `key=value,...` parser.
@@ -926,7 +926,7 @@ python -m pytest tests/test_per_model_caps.py -v
 
 ```bash
 git diff origin/main -- omlx/settings.py omlx/cli.py omlx/scheduler.py tests/ \
-  > /Volumes/WorkSSD/repos/personal/llamactl/docs/upstream-patches/omlx-per-model-concurrency-caps.patch
+  > $DEV_STORAGE/repos/personal/llamactl/docs/upstream-patches/omlx-per-model-concurrency-caps.patch
 ```
 
 Integration: commit artifact to llamactl. Dispatch C.3 only if B.4 failed.

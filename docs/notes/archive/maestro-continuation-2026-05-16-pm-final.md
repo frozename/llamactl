@@ -4,7 +4,7 @@
 
 ---
 
-You are taking over as maestro in `/Volumes/WorkSSD/repos/personal/llamactl`.
+You are taking over as maestro in `$DEV_STORAGE/repos/personal/llamactl`.
 
 If `AGENTS.md` is present, follow it. Use Penumbra MCP for chain state; do not query sqlite directly except for forensics. Keep commits/PR descriptions neutral with no AI/tool authorship. Delegate substantive code via `chain_start`; hand-code only when the worker won't boot, when a dispatch has structurally failed twice, or when the fix is a single small inline edit.
 
@@ -27,7 +27,7 @@ Two of the High findings were on this session's code; the rest were carry-overs.
 
 **`6a23551`** `chore(train): syntax-check tier + drop dead package.json script` — finding #4. Dispatched to codex-acp-fast (handoff `7bad5c90`), 80s, committed cleanly. Adds `packages/train/scripts/check-syntax.sh` and wires it into `test/run-all.zsh` as a new fail-fast tier between core and cli. Replaces the stale `spike` script with `test:bridge` + `check:syntax` in package.json.
 
-**`5186498`** `refactor(train): extract scripts/lib.sh + env-ref template binary path` — findings #8, #9. Same dispatch as above. Pulls `kill_port` + `wait_for_health` + `wait_port_bindable` into `packages/train/scripts/lib.sh`; the 3 callers source it. Templates `templates/workloads/qwen3{,5}-8b-mac-mini.yaml` switched to `binary: ${env:LLAMA_SERVER_BIN}` instead of hardcoded `/Volumes/AI-DATA/`. Dispatch noted that `zsh test/run-all.zsh` hit pre-existing core failures before reaching the new tier 2 — see Live state.
+**`5186498`** `refactor(train): extract scripts/lib.sh + env-ref template binary path` — findings #8, #9. Same dispatch as above. Pulls `kill_port` + `wait_for_health` + `wait_port_bindable` into `packages/train/scripts/lib.sh`; the 3 callers source it. Templates `templates/workloads/qwen3{,5}-8b-mac-mini.yaml` switched to `binary: ${env:LLAMA_SERVER_BIN}` instead of a hardcoded path on the mac-mini data volume. Dispatch noted that `zsh test/run-all.zsh` hit pre-existing core failures before reaching the new tier 2 — see Live state.
 
 **`3b88bb2`** `fix(core): refuse non-loopback --host bind without explicit opt-in` — finding #6. Dispatched to codex-acp-fast (handoff `1fc962a0`), 2m, committed cleanly. Adds `allowExternalBind?: boolean` to `packages/remote/src/workload/schema.ts` and threads it through `packages/remote/src/router.ts` + `apply.ts`. `packages/core/src/server.ts` scans `--host` value in `launchBackground` + `startServer` and throws unless value is in {127.0.0.1, localhost, ::1} OR `allowExternalBind === true`. New tests in `packages/core/test/server.test.ts` cover deny/allow/loopback.
 

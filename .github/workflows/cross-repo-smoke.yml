@@ -1,16 +1,22 @@
 name: cross-repo-smoke
 
-# Cross-repo schema + integration smoke. Checks out llamactl and its
-# three runtime siblings (nova, sirius-gateway, embersynth) side by
-# side and runs scripts/smoke-cross-repo.sh. Catches the class of bug
-# where a nova contracts schema field gets renamed and only one of the
-# three consumers notices — the seam test in each repo fails loudly
-# instead of silent drift making it to operator-visible behavior.
+# Cross-repo integration smoke. Checks out llamactl at the triggering
+# ref (main on the schedule, the dispatched branch on
+# workflow_dispatch) and its three runtime siblings (nova,
+# sirius-gateway, embersynth) at main, and runs each repo's suite on
+# macOS: scripts/smoke-cross-repo.sh runs the nova, sirius-gateway and
+# embersynth tiers, then the steps below run the llamactl tier package
+# by package.
 #
-# llamactl resolves @novaproto/* from npm (exact pins) and never reads
-# ../nova. sirius-gateway and embersynth still consume nova through
-# `file:../nova/packages/*` under the old @nova/* names, so the nova
-# checkout stays, pinned for them.
+# llamactl, sirius-gateway and embersynth all resolve nova from the
+# published @novaproto/* packages on npm (exact pins) and never read
+# ../nova. The nova checkout exists only for the nova tier's own tests.
+# Each consumer tier therefore tests that consumer against the nova
+# release it pins, and the nova tier runs nova main's own suite. A
+# contracts change on nova main reaches no consumer here: each one
+# meets it when it bumps its pin, in its own CI (in llamactl,
+# packages/remote/test/cross-repo-seam.test.ts pins the contracts
+# shapes llamactl uses).
 
 on:
   schedule:
@@ -24,7 +30,9 @@ concurrency:
 jobs:
   smoke:
     runs-on: macos-latest
-    timeout-minutes: 15
+    # The llamactl tier alone runs about 20 minutes on macos-latest (the same
+    # package test commands as check.yml), so the job gets check.yml's budget.
+    timeout-minutes: 45
     steps:
       - name: Checkout llamactl
         uses: actions/checkout@v4
@@ -36,10 +44,11 @@ jobs:
         with:
           repository: frozename/nova
           path: nova
-          # Pinned to the nova commit that sirius-gateway's and embersynth's file: @nova/*
-          # dependencies are built against; nova main ships the renamed @novaproto/* packages
-          # with dist entry points. Unpin after both move to the published packages.
-          ref: e1a65bd77710afb4b3cf67909bd1984bf80837b1
+          # main, as the other siblings. The other tiers already test the released
+          # packages, so the nova tier is where nova's unreleased work runs before a
+          # release. A release tag would rerun tests that passed when it was cut, and
+          # would need a bump here after every release.
+          ref: main
 
       - name: Checkout sirius-gateway
         uses: actions/checkout@v4
@@ -62,10 +71,11 @@ jobs:
         with:
           bun-version: 1.4.3
 
-      # `file:` deps in sirius-gateway and embersynth point at
-      # ../nova/packages/*. GitHub's actions/checkout parks each repo
-      # at ${{ github.workspace }}/<name>, which IS sibling layout —
-      # the file: URLs resolve correctly without symlinks.
+      # Only the nova tier reads the nova checkout; the other tiers install the
+      # published @novaproto/* packages. nova's packages resolve each other
+      # through their dist/ entry points, so the nova tier in
+      # scripts/smoke-cross-repo.sh builds nova before its tests run, as nova's
+      # own check.yml does.
       - name: Install nova
         working-directory: nova
         run: bun install --frozen-lockfile || bun install

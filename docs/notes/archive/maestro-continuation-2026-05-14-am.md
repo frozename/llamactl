@@ -4,7 +4,7 @@
 
 ---
 
-You are taking over as maestro in `/Volumes/WorkSSD/repos/personal/llamactl`.
+You are taking over as maestro in `$DEV_STORAGE/repos/personal/llamactl`.
 
 `AGENTS.md` is the source of truth. Use Penumbra MCP for chain state (`handoff_list_pending`, `chain_status`, `chain_wait`); do not query sqlite directly except for forensics. Keep commits and repo-facing text neutral — no AI/tool attribution. Delegate substantive code via `chain_start`; hand-code only when the worker/daemon won't boot **or when the user explicitly says "do it by hand"** (which they did this session for the entire memory-efficacy bench harness work — see notes below).
 
@@ -19,7 +19,7 @@ This session ran two threads end-to-end: **(A) Gemma 4 E4B re-eval** and **(B) G
 - **`5867c4b bench(e4b): append mac-mini sweep — ub 256 composite 0.767 (stable)`** — Ran `tools/eval/tune-gemma-e4b.sh` (existing script). Mac-mini agentic-eval composite stayed at 0.767 (vs 0.766 prior — within noise). Production :8090 not restarted because it currently hosts Granite (the task-#2 subject).
 
 **Two dispatches in this thread, both `claude-acp-sonnet`:**
-1. First (`22d2e967`) stopped pre-flight with a partially-correct premise objection — they correctly flagged that the 2026-05-08 E4B baseline was on mac-mini not M4 Pro, but they were wrong that the fused `-mtp.gguf` doesn't exist locally (they searched only `/Volumes/WorkSSD/ai-models/`, missing `~/.llamactl/ai-models/` which is a separate store). Cost ~$0.89; useful — saved us hours of running the wrong workload.
+1. First (`22d2e967`) stopped pre-flight with a partially-correct premise objection — they correctly flagged that the 2026-05-08 E4B baseline was on mac-mini not M4 Pro, but they were wrong that the fused `-mtp.gguf` doesn't exist locally (they searched only `$DEV_STORAGE/ai-models/`, missing `~/.llamactl/ai-models/` which is a separate store). Cost ~$0.89; useful — saved us hours of running the wrong workload.
 2. Second (`dd2e30a6`) ran a nested sub-dispatch to `codex-acp-fast` for the actual bench work; that completed Phase 1 (committing `0c748c6`) but the maestro stalled with `stdio-acp: no wire activity for 300000ms` waiting for the result. We canceled the stuck parent and finished by hand.
 
 ### B. Granite mac-mini tuning + memory-efficacy bench
@@ -46,10 +46,10 @@ This was the bigger thread. Hand-implemented entirely after the user said "do it
 - **SSH tunnels**: `ssh -fN -L 18090:127.0.0.1:8090 macmini.ai` PID 19736 still alive — tunnel into mac-mini :8090 from M4 Pro :18090. Safe to leave or kill.
 - **Git**: 14 commits ahead of `origin/main`. Nothing pushed. One uncommitted file: `docs/notes/session-summary-2026-05-13-pm.md` (modified at session start from a prior session, not by me — leave it for the previous session's author).
 - **New downloads on disk** (gitignored — ~20 GB):
-  - `/Volumes/WorkSSD/ai-models/llama.cpp/models/gemma-4-E4B-it-assistant-GGUF/gemma-4-E4B-it-assistant.Q4_K_M.gguf` (79 MB)
+  - `$DEV_STORAGE/ai-models/llama.cpp/models/gemma-4-E4B-it-assistant-GGUF/gemma-4-E4B-it-assistant.Q4_K_M.gguf` (79 MB)
   - `granite-4.1-3b-GGUF/granite-4.1-3b-{Q5_K_M,Q6_K,Q8_0}.gguf`
   - `granite-4.1-8b-GGUF/granite-4.1-8b-{Q5_K_M,Q6_K,Q8_0}.gguf`
-  - `mac-mini:/Volumes/AI-MODELS/llama.cpp/models/granite-4.1-8b-GGUF/granite-4.1-8b-UD-Q4_K_XL.gguf` (5.1 GB)
+  - `mac-mini:/Volumes/<models-volume>/llama.cpp/models/granite-4.1-8b-GGUF/granite-4.1-8b-UD-Q4_K_XL.gguf` (5.1 GB)
 
 ## Open follow-ups
 
@@ -65,12 +65,12 @@ Ordered by value × actionability:
 
 ## Memories worth reading
 
-These are in `~/.claude/projects/-Volumes-WorkSSD-repos-personal-llamactl/memory/`:
+These are in `~/.claude/projects/<llamactl project dir>/memory/`:
 
 - `project_granite_efficacy_bench_2026-05-13.md` — full picture of this session's Granite findings + parallel-batch win
 - `project_e4b_reval_2026-05-13.md` — E4B vanilla vs MTP regression
 - `feedback_maestro_prompt_form.md` — v2 compacted prompt convention used in maestro-bench
-- `reference_swa_full_cache_reuse_fix.md` — atomic fork SWA fix (corrected in this session: lives at `/Volumes/WorkSSD/src/llama.cpp-atomic`, not the GitHub repo name)
+- `reference_swa_full_cache_reuse_fix.md` — atomic fork SWA fix (corrected in this session: lives at `$DEV_STORAGE/src/llama.cpp-atomic`, not the GitHub repo name)
 - `reference_llamacpp_mtp_binaries.md` — which build for which model
 - `reference_penumbra_dispatch_routing.md` — `use_worktree: false` + explicit cd from llamactl dispatches
 

@@ -8,11 +8,12 @@ import {
   SANDBOX_EXEC_DISABLED,
   type SandboxExecDeps,
 } from "../src/commands/agent-sandbox-exec.js";
-import { mkdtempSync, rmSync, writeFileSync } from "../src/safe-fs.js";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "../src/safe-fs.js";
 
 let dir: string;
-const commandEnv = { SSH_ORIGINAL_COMMAND: "hello" };
 const backendLine = "@@SANDBOX-ERR unavailable Backend unavailable@@\n";
+const reissueLine =
+  "@@SANDBOX-ERR unavailable Forced command has no agent directory; re-issue its authorized_keys line@@\n";
 const disabledLine = "@@SANDBOX-ERR unavailable Sandbox disabled@@\n";
 const headerLine = "@@SANDBOX-ERR reject Invalid request header@@\n";
 const leaseLine = "@@SANDBOX-ERR lease_invalid Invalid lease@@\n";
@@ -21,8 +22,15 @@ function digest(): string {
   return randomBytes(32).toString("hex");
 }
 
-function enabledSandbox(): Record<string, unknown> {
-  const cellRoot = join(dir, "c");
+function commandEnv(): NodeJS.ProcessEnv {
+  return { SSH_ORIGINAL_COMMAND: "hello" };
+}
+
+function argv(client = "ci"): string[] {
+  return ["--dir", dir, "--client", client];
+}
+
+function enabledSandbox(cellRoot = join(dir, "c")): Record<string, unknown> {
   return {
     enabled: true,
     cellRoot,
@@ -44,9 +52,9 @@ function enabledSandbox(): Record<string, unknown> {
   };
 }
 
-function writeConfig(sandbox: unknown): void {
+function writeConfig(sandbox: unknown, agentDir = dir): void {
   writeFileSync(
-    join(dir, "agent.yaml"),
+    join(agentDir, "agent.yaml"),
     JSON.stringify({
       apiVersion: "llamactl/v1",
       kind: "AgentConfig",
@@ -60,7 +68,6 @@ function writeConfig(sandbox: unknown): void {
 }
 
 function instrument(env: NodeJS.ProcessEnv): {
-  agentDir: string;
   env: NodeJS.ProcessEnv;
   stdin: ReturnType<typeof mock<SandboxExecDeps["stdin"]>>;
   writeOut: ReturnType<typeof mock<SandboxExecDeps["writeOut"]>>;
@@ -68,7 +75,6 @@ function instrument(env: NodeJS.ProcessEnv): {
   relay: ReturnType<typeof mock<SandboxExecDeps["relay"]>>;
 } {
   return {
-    agentDir: dir,
     env,
     stdin: mock(() => new ReadableStream<Uint8Array>()),
     writeOut: mock(),
@@ -99,30 +105,48 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-const invalidArgs: [string, string[]][] = [
-  ["absent flag", []],
-  ["missing value", ["--client"]],
-  ["empty inline value", ["--client="]],
-  ["space in id", ["--client", "a b"]],
-  ["leading dash", ["--client", "-x"]],
-  ["overlong id", ["--client", "a".repeat(129)]],
-  ["duplicate flag", ["--client", "ci", "--client=ops"]],
-  ["extra positional", ["--client", "ci", "ops"]],
-  ["directory override", ["--client", "ci", "--dir=elsewhere"]],
+const invalidArgs: [string, () => string[]][] = [
+  ["absent flags", (): string[] => []],
+  ["missing client value", (): string[] => ["--dir", dir, "--client"]],
+  ["missing client", (): string[] => ["--dir", dir]],
+  ["empty inline client", (): string[] => ["--dir", dir, "--client="]],
+  ["space in id", (): string[] => argv("a b")],
+  ["leading dash", (): string[] => argv("-x")],
+  ["overlong id", (): string[] => argv("a".repeat(129))],
+  ["duplicate client", (): string[] => [...argv(), "--client=ops"]],
+  ["extra positional", (): string[] => [...argv(), "ops"]],
+  ["relative directory", (): string[] => ["--dir", "agent", "--client", "ci"]],
+  ["empty directory", (): string[] => ["--dir", "", "--client", "ci"]],
+  ["unnormalized directory", (): string[] => ["--dir", `${dir}/../x`, "--client", "ci"]],
+  ["inline directory", (): string[] => [`--dir=${dir}`, "--client", "ci"]],
+  ["directory after client", (): string[] => ["--client", "ci", "--dir", dir]],
+  ["legacy form with an invalid id", (): string[] => ["--client", "a b"]],
 ];
 
 test.each(invalidArgs)("rejects argv with %s", async (_label, args) => {
   writeConfig(enabledSandbox());
-  await expectRefusal(args, commandEnv, 69, backendLine);
+  await expectRefusal(args(), commandEnv(), 69, backendLine);
 });
 
+// Kills: resolving the agent directory from the session environment for an old line.
+test.each([
+  ["split", ["--client", "ci"]],
+  ["inline", ["--client=ci"]],
+])(
+  "asks for a forced command without --dir in the %s form to be re-issued",
+  async (_label, args) => {
+    writeConfig(enabledSandbox());
+    await expectRefusal(args, { ...commandEnv(), LLAMACTL_AGENT_DIR: dir }, 69, reissueLine);
+  },
+);
+
 test("reports an unavailable config", async () => {
-  await expectRefusal(["--client", "ci"], commandEnv, 69, backendLine);
+  await expectRefusal(argv(), commandEnv(), 69, backendLine);
 });
 
 test("reports an unparseable agent config", async () => {
   writeFileSync(join(dir, "agent.yaml"), "broken: [");
-  await expectRefusal(["--client", "ci"], commandEnv, 69, backendLine);
+  await expectRefusal(argv(), commandEnv(), 69, backendLine);
 });
 
 test.each([
@@ -134,7 +158,7 @@ test.each([
   async (_label, sandbox) => {
     writeConfig(sandbox);
     expect(SANDBOX_EXEC_DISABLED).toBe("disabled");
-    await expectRefusal(["--client", "ci"], {}, 69, disabledLine);
+    await expectRefusal(argv(), {}, 69, disabledLine);
   },
 );
 
@@ -149,23 +173,18 @@ test.each([
 ])("rejects malformed command %j before checking client membership", async (command) => {
   writeConfig(enabledSandbox());
   const env = command === undefined ? {} : { SSH_ORIGINAL_COMMAND: command };
-  await expectRefusal(["--client", "ghost"], env, 65, headerLine);
+  await expectRefusal(argv("ghost"), env, 65, headerLine);
 });
 
 test("refuses an undeclared argv client", async () => {
   writeConfig(enabledSandbox());
-  await expectRefusal(["--client", "ghost"], commandEnv, 65, leaseLine);
+  await expectRefusal(argv("ghost"), commandEnv(), 65, leaseLine);
 });
 
-const validArgs: [string, string[]][] = [
-  ["split", ["--client", "ci"]],
-  ["inline", ["--client=ci"]],
-];
-
-test.each(validArgs)("relays the argv identity from the %s form", async (_label, args) => {
+test("relays the argv identity", async () => {
   writeConfig(enabledSandbox());
-  const deps = instrument({ ...commandEnv, SSH_CLIENT: "ops", SSH_CLIENT_ID: "ops" });
-  expect(await runSandboxExec(args, deps)).toBe(17);
+  const deps = instrument({ ...commandEnv(), SSH_CLIENT: "ops", SSH_CLIENT_ID: "ops" });
+  expect(await runSandboxExec(argv(), deps)).toBe(17);
   expect(deps.stdin).toHaveBeenCalledTimes(1);
   expect(deps.relay).toHaveBeenCalledTimes(1);
   expect(deps.relay).toHaveBeenCalledWith({
@@ -178,4 +197,41 @@ test.each(validArgs)("relays the argv identity from the %s form", async (_label,
   });
   expect(deps.writeErr).not.toHaveBeenCalled();
   expect(deps.writeOut).not.toHaveBeenCalled();
+});
+
+// Kills: letting LLAMACTL_AGENT_DIR or HOME pick another agent.yaml and its relay socket.
+test("reads agent.yaml from the argv directory and ignores the session environment", async () => {
+  writeConfig(enabledSandbox());
+  const other = join(dir, "other");
+  mkdirSync(other);
+  writeConfig(enabledSandbox(join(other, "c")), other);
+  const read: PropertyKey[] = [];
+  const env = new Proxy<NodeJS.ProcessEnv>(
+    { ...commandEnv(), LLAMACTL_AGENT_DIR: other, LLAMACTL_HOME: other, HOME: other },
+    {
+      get(target, key, receiver): unknown {
+        read.push(key);
+        return Reflect.get(target, key, receiver) as unknown;
+      },
+    },
+  );
+  const deps = instrument(env);
+  expect(await runSandboxExec(argv(), deps)).toBe(17);
+  expect(deps.relay.mock.calls[0]?.[0].socketPath).toBe(join(dir, "c", "run", "dp.sock"));
+  expect(read).toEqual(["SSH_ORIGINAL_COMMAND"]);
+});
+
+// Kills: leaving session variables in place for the relay and anything it loads.
+test("clears the session environment before it relays", async () => {
+  writeConfig(enabledSandbox());
+  const env = { ...commandEnv(), HOME: dir, BUN_OPTIONS: "--preload=x", PATH: "/usr/bin" };
+  const deps = instrument(env);
+  const seen: string[][] = [];
+  deps.relay.mockImplementation(() => {
+    seen.push(Object.keys(env));
+    return Promise.resolve(17);
+  });
+  expect(await runSandboxExec(argv(), deps)).toBe(17);
+  expect(seen).toEqual([[]]);
+  expect(deps.relay.mock.calls[0]?.[0].originalCommand).toBe("hello");
 });
