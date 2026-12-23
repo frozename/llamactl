@@ -5,6 +5,7 @@ import type { InferenceObservations } from "../src/workload/inference-observatio
 import {
   createDecodeGuard,
   type DecodeGuard,
+  GUARD_BASELINE_STALE_MS,
   GUARD_BLIND_TICKS,
   GUARD_SAMPLE_INTERVAL_MS,
   type GuardHistoryTick,
@@ -22,6 +23,7 @@ type Harness = {
   preempted: string[];
   history: GuardHistoryTick[];
   now(): number;
+  skip(ms: number): void;
   setLeases(value: readonly GuardLease[]): void;
   advance(ticks: number): Promise<void>;
 };
@@ -29,6 +31,7 @@ type Harness = {
 function harness(
   observe: () => Promise<PassiveReading>,
   minDecodeTps?: Record<string, number>,
+  probe: () => Promise<number | undefined> = () => Promise.resolve(undefined),
 ): Harness {
   let now = 0;
   let leases: readonly GuardLease[] = [];
@@ -44,7 +47,7 @@ function harness(
     cpuQuotaPct: 400,
     throttleEnabled: true,
     observe,
-    probe: () => Promise.resolve(undefined),
+    probe,
     setQuota: () => Promise.resolve(true),
     nowMs: () => now,
     schedule: () => (): void => {
@@ -68,6 +71,9 @@ function harness(
     preempted,
     history,
     now: () => now,
+    skip: (ms): void => {
+      now += ms;
+    },
     setLeases: (value): void => {
       leases = value;
     },
@@ -217,4 +223,86 @@ test("a held band reports its missing ratio", async () => {
   });
   expect(h.history.at(-1)?.conditions).toContainEqual({ name: "closed-no-ratio", value: 10 });
   expect(h.preempted).toEqual([]);
+});
+
+function closedOnChat(probe?: () => Promise<number | undefined>): {
+  h: Harness;
+  setValue(value: number | undefined): void;
+  setTraffic(value: boolean): void;
+} {
+  let value: number | undefined = 100;
+  let traffic = true;
+  const h = harness(
+    () =>
+      Promise.resolve({
+        samples: value === undefined ? [] : [{ source: "chat", decodeTps: value }],
+        traffic,
+      }),
+    undefined,
+    probe,
+  );
+  return {
+    h,
+    setValue: (next): void => {
+      value = next;
+    },
+    setTraffic: (next): void => {
+      traffic = next;
+    },
+  };
+}
+
+async function closeOnChat(f: ReturnType<typeof closedOnChat>): Promise<void> {
+  await f.h.advance(3);
+  f.h.setLeases([lease]);
+  f.setValue(70);
+  await f.h.advance(4);
+  expect(f.h.guard.band()).toBe("closed");
+  f.setValue(undefined);
+}
+
+test("a vanished baseline source does not stick closed forever under leased load", async () => {
+  const f = closedOnChat();
+  await closeOnChat(f);
+  const lastSample = f.h.now() - GUARD_SAMPLE_INTERVAL_MS;
+  f.h.skip(lastSample + GUARD_BASELINE_STALE_MS - f.h.now());
+  await f.h.advance(1);
+  expect(f.h.guard.band()).toBe("closed");
+  await f.h.advance(1);
+  expect(f.h.guard.band()).toBe("throttled");
+  expect(f.h.guard.probes()).toContainEqual(
+    expect.objectContaining({ workload: "guard:blind:no-reference", ok: false }),
+  );
+  f.h.setLeases([]);
+  await f.h.advance(1);
+  expect(f.h.guard.band()).toBe("open");
+  expect(f.h.preempted).toEqual([]);
+});
+
+test("a vanished baseline source reopens a closed band once no lease is active", async () => {
+  const f = closedOnChat();
+  await closeOnChat(f);
+  f.h.setLeases([]);
+  f.h.skip(thresholds.windowS * 1000);
+  await f.h.advance(1);
+  expect(f.h.guard.band()).toBe("closed");
+  expect(f.h.history.at(-1)?.conditions).toEqual([{ name: "closed-no-ratio", value: 65 }]);
+  f.h.skip(GUARD_BASELINE_STALE_MS);
+  await f.h.advance(1);
+  expect(f.h.guard.band()).toBe("open");
+  expect(f.h.history.at(-1)).toMatchObject({ postBand: "open", ratio: null, conditions: [] });
+});
+
+test("a closed band re-measures with the probe once no lease is active and inference is idle", async () => {
+  let probes = 0;
+  const f = closedOnChat(() => {
+    probes++;
+    return Promise.resolve(100);
+  });
+  await closeOnChat(f);
+  f.h.setLeases([]);
+  f.setTraffic(false);
+  await f.h.advance(13);
+  expect(probes).toBeGreaterThanOrEqual(3);
+  expect(f.h.guard.band()).toBe("open");
 });
