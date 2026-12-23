@@ -227,18 +227,20 @@ test("the guard's engine reads send the resolved credential only to the probed r
   expect(withoutKey?.credentialFor?.(route("127.0.0.1", 8080))).toBeUndefined();
 });
 
+const twoEngines = (): LocalInferenceRoute[] => [
+  { workload: "chat", host: "127.0.0.1", port: 8080, model: "chat" },
+  { workload: "embed", host: "127.0.0.1", port: 8081, model: "embed" },
+];
+
 // The warnings one guard read logs when the named workloads' engines refuse it.
 async function refusalWarnings(
   guard: Record<string, unknown>,
   refused: readonly string[],
+  routes: () => readonly LocalInferenceRoute[] = twoEngines,
 ): Promise<string[]> {
-  const routes = [
-    { workload: "chat", host: "127.0.0.1", port: 8080, model: "chat" },
-    { workload: "embed", host: "127.0.0.1", port: 8081, model: "embed" },
-  ];
   const signals = quietly(() =>
     createGuardSignals(settingsWith({ cgroupParent: "llsbx.slice", guard }), {
-      routes: () => routes,
+      routes,
       resolveCredential: () => "fixture-engine-key",
       observations: () =>
         Promise.resolve({
@@ -276,4 +278,18 @@ test("a refused read of any other workload says that its engine must answer with
     expect(await refusalWarnings(guard, ["embed"])).toEqual([
       "[sandbox] guard reads of workload embed were refused as unauthorized; the guard reads this workload without credentials, so its engine must answer /slots and /metrics without a key",
     ]);
+});
+
+test("a refused read while no route holds the probe says to set the probe credential and address", async () => {
+  const elsewhere = (): LocalInferenceRoute[] => [
+    { workload: "chat", host: "127.0.0.1", port: 8081, model: "chat" },
+  ];
+  const unreadable = (): LocalInferenceRoute[] => {
+    throw new Error("routes unreadable");
+  };
+  for (const routes of [elsewhere, unreadable])
+    for (const guard of [{ probe: { apiKeyRef: "env:KEY" } }, {}])
+      expect(await refusalWarnings(guard, ["chat"], routes)).toEqual([
+        "[sandbox] guard reads of workload chat were refused as unauthorized; set guard.probe.apiKeyRef to its API key and guard.probe.url to its address",
+      ]);
 });
