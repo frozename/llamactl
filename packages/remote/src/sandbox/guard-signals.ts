@@ -132,9 +132,9 @@ type ObserverState = {
 };
 
 // The guard sends the probe credential only on its reads of the probed workload,
-// so repointing guard.probe.url at any other workload would unkey the probed one.
-function refusalHint(probeTarget: boolean): string {
-  return probeTarget
+// so repointing guard.probe.url at another workload would unkey the probed one.
+function refusalHint(probeCanKey: boolean): string {
+  return probeCanKey
     ? "set guard.probe.apiKeyRef to its API key and guard.probe.url to its address"
     : "the guard reads this workload without credentials, so its engine must answer /slots and /metrics without a key";
 }
@@ -143,7 +143,7 @@ function refusalHint(probeTarget: boolean): string {
 function noteRefusal(
   workload: Workload,
   refused: Set<string>,
-  isProbeTarget: (workload: string) => boolean,
+  probeCanKey: (workload: string) => boolean,
 ): boolean {
   if (workload.unauthorized !== true) {
     refused.delete(workload.workload);
@@ -151,7 +151,7 @@ function noteRefusal(
   }
   if (!refused.has(workload.workload))
     console.warn(
-      `[sandbox] guard reads of workload ${workload.workload} were refused as unauthorized; ${refusalHint(isProbeTarget(workload.workload))}`,
+      `[sandbox] guard reads of workload ${workload.workload} were refused as unauthorized; ${refusalHint(probeCanKey(workload.workload))}`,
     );
   refused.add(workload.workload);
   return true;
@@ -175,11 +175,11 @@ function observeWorkload(
   return !quiet;
 }
 
-// isProbeTarget says whether a workload is the one guard.probe.url points at.
+// The default load sends no credentials, so no probe setting can key its reads.
 export function createPassiveObserver(
   load: () => Promise<InferenceObservations> = () =>
     inferenceObservations({ engineCounters: true }),
-  isProbeTarget: (workload: string) => boolean = () => false,
+  probeCanKey: (workload: string) => boolean = () => false,
 ): () => Promise<PassiveReading> {
   const state: ObserverState = {
     seen: new Map(),
@@ -199,7 +199,7 @@ export function createPassiveObserver(
       for (const workload of observation.workloads) {
         present.add(workload.workload);
         traffic = observeWorkload(workload, state, read, samples) || traffic;
-        if (noteRefusal(workload, state.refused, isProbeTarget)) unauthorized++;
+        if (noteRefusal(workload, state.refused, probeCanKey)) unauthorized++;
       }
       for (const map of [state.counters, state.quietAt, state.refused])
         for (const name of map.keys()) if (!present.has(name)) map.delete(name);
@@ -427,28 +427,22 @@ export function createGuardSignals(
         "[sandbox] guard probe credential could not be resolved; the probe runs without it",
       );
   }
-  let routes: readonly LocalInferenceRoute[] = [];
-  try {
-    routes = io.routes();
-  } catch {
-    routes = [];
-  }
-  if (matchProbeRoute(url, routes) === undefined)
+  const routes = (): readonly LocalInferenceRoute[] => {
+    try {
+      return io.routes();
+    } catch {
+      return [];
+    }
+  };
+  if (matchProbeRoute(url, routes()) === undefined)
     console.warn(
       "[sandbox] guard probe URL matches no local inference route; the probe sends nothing until one serves it",
     );
-  // A workload is the probe target when a route of it matches guard.probe.url,
-  // the same rule that decides which reads carry the credential.
-  const isProbeTarget = (workload: string): boolean => {
-    try {
-      return io
-        .routes()
-        .some(
-          (route) => route.workload === workload && matchProbeRoute(url, [route]) !== undefined,
-        );
-    } catch {
-      return false;
-    }
+  // Repointing the probe keys a workload's reads by credentialFor's rule. That
+  // unkeys no other workload when this one holds the probe or no route does.
+  const probeCanKey = (workload: string): boolean => {
+    const held = routes().filter((route) => matchProbeRoute(url, [route]) !== undefined);
+    return held.length === 0 || held.some((route) => route.workload === workload);
   };
   return {
     throttleEnabled: throttle.enabled,
@@ -463,7 +457,7 @@ export function createGuardSignals(
               ? credential
               : undefined,
         }),
-      isProbeTarget,
+      probeCanKey,
     ),
     probe: createDecodeProbe({ url, tokens, credential, routes: () => io.routes() }),
     setQuota: createSliceThrottle(),
