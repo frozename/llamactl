@@ -1,3 +1,16 @@
+/**
+ * Normalises one completion's engine-reported counters into a record whose
+ * fields are each `ok` with a source path or `unavailable` with a reason,
+ * never a guessed zero.
+ *
+ * Input is the engine-side payload: the OpenAI chat-completions body or SSE
+ * stream an engine returns (usage, llama.cpp timings, gufo and kapitsa draft
+ * fields), before core translates it for /v1/messages or /v1/responses.
+ * `ingress` records the client API only; it does not change which keys are
+ * read. Client-facing Anthropic or Responses usage (input_tokens,
+ * output_tokens) is not mapped and reads as unavailable.
+ */
+
 export type TelemetryRuntime =
   | "llamacpp"
   | "gufo"

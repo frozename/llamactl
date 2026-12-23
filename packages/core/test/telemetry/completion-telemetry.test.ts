@@ -108,6 +108,15 @@ describe("normaliseCompletionTelemetry token fields", () => {
     });
   });
 
+  test("client-facing Anthropic usage keys are not read", () => {
+    const record = normalise(
+      { usage: { input_tokens: 9, output_tokens: 4 } },
+      { ingress: "messages" },
+    );
+    expect(record.promptTokens.status).toBe("unavailable");
+    expect(record.completionTokens.status).toBe("unavailable");
+  });
+
   test("cached prompt tokens fall back to usage prompt_tokens_details cached_tokens", () => {
     const record = normalise({
       usage: { prompt_tokens_details: { cached_tokens: 4 } },
