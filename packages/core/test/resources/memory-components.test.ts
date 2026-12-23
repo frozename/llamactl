@@ -25,7 +25,7 @@ function componentFixture(overrides: Partial<MemoryComponentsV1> = {}): MemoryCo
   return {
     schemaVersion: 1,
     weights: known(1000),
-    expertResidency: known({ residentFraction: 0.5, streamedBytes: 200 }),
+    expertResidency: known({ totalBytes: 400, residentFraction: 0.5 }),
     embeddingTable: known({ bytes: 300, placement: "resident" }),
     draftWeights: known(40),
     visionEncoder: known(0),
@@ -157,6 +157,39 @@ describe("estimateResidentBytes", () => {
     expect(result.known).toBe(true);
     if (result.known) {
       expect(result.breakdown).toContainEqual({ component: "attentionKv", bytes: 5120 });
+    }
+  });
+
+  test("only the resident fraction of expert bytes counts; streamed experts count as zero", () => {
+    for (const [residentFraction, expertBytes, total] of [
+      [0, 0, 6783],
+      [0.25, 100, 6883],
+      [1, 400, 7183],
+    ] as const) {
+      const result = estimateResidentBytes(
+        componentFixture({ expertResidency: known({ totalBytes: 400, residentFraction }) }),
+        estimateShape(),
+      );
+
+      expect(result.known).toBe(true);
+      if (result.known) {
+        expect(result.bytes).toBe(total);
+        expect(result.breakdown).toContainEqual({
+          component: "expertResidency",
+          bytes: expertBytes,
+        });
+      }
+    }
+  });
+
+  test("an expert residentFraction outside [0, 1] refuses the estimate", () => {
+    for (const residentFraction of [-0.1, 1.5, Number.NaN]) {
+      const result = estimateResidentBytes(
+        componentFixture({ expertResidency: known({ totalBytes: 400, residentFraction }) }),
+        estimateShape(),
+      );
+
+      expect(result).toEqual({ known: false, missing: ["expertResidency"] });
     }
   });
 

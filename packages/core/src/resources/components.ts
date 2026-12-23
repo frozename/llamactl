@@ -50,10 +50,18 @@ export type AllocationPolicy =
   | NonSparseAllocationPolicy
   | { kind: "sparse-attention"; base: NonSparseAllocationPolicy };
 
+// Routed-expert weights, counted apart from `weights`. Only residentFraction
+// of totalBytes stays resident; the rest is streamed from SSD on demand and,
+// like an ssd-offloaded embedding table, charges no resident bytes.
+export interface ExpertResidency {
+  totalBytes: number;
+  residentFraction: number;
+}
+
 export interface MemoryComponentsV1 {
   schemaVersion: 1;
   weights: Component<number>;
-  expertResidency: Component<{ residentFraction: number; streamedBytes: number }>;
+  expertResidency: Component<ExpertResidency>;
   embeddingTable: Component<{ bytes: number; placement: "resident" | "ssd-offloaded" }>;
   draftWeights: Component<number>;
   visionEncoder: Component<number>;
@@ -116,20 +124,18 @@ function scaledNumber(component: Component<number>, scale: number): number | nul
   return validBytes(bytes) ? bytes : null;
 }
 
-function expertResidencyBytes(
-  component: Component<{ residentFraction: number; streamedBytes: number }>,
-): number | null {
+function expertResidencyBytes(component: Component<ExpertResidency>): number | null {
   if (!component.known) return null;
-  const { residentFraction, streamedBytes } = component.value;
+  const { totalBytes, residentFraction } = component.value;
   if (
     !Number.isFinite(residentFraction) ||
     residentFraction < 0 ||
     residentFraction > 1 ||
-    !validBytes(streamedBytes)
+    !validBytes(totalBytes)
   ) {
     return null;
   }
-  return streamedBytes;
+  return totalBytes * residentFraction;
 }
 
 function embeddingTableBytes(
