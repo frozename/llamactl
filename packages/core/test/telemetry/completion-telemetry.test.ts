@@ -152,6 +152,23 @@ describe("normaliseCompletionTelemetry draft fields", () => {
     });
   });
 
+  test("an accepted-only earlier source falls through to a later valid source", () => {
+    const record = normalise({
+      timings: { draft_n_accepted: 6 },
+      usage: { draft_tokens: 10, draft_tokens_accepted: 5 },
+    });
+    expect(record.draftProposed).toEqual({
+      status: "ok",
+      value: 10,
+      source: "usage.draft_tokens",
+    });
+    expect(record.draftAccepted).toEqual({
+      status: "ok",
+      value: 5,
+      source: "usage.draft_tokens_accepted",
+    });
+  });
+
   test("acceptance of exactly one remains ok", () => {
     const record = normalise({ timings: { draft_n: 8, draft_n_accepted: 8 } });
     expect(record.draftProposed).toEqual({
@@ -244,6 +261,59 @@ describe("normaliseCompletionTelemetry draft fields", () => {
         usage: { kapitsa: { draft_tokens: 8 } },
       },
       "engine reported -1 drafted tokens; a drafted token count must be a non-negative integer",
+    ],
+    [
+      "timings accepted tokens without a drafted count",
+      { timings: { draft_n_accepted: 6 } },
+      "engine reported 6 accepted draft tokens but no drafted token count",
+    ],
+    [
+      "a null timings drafted count",
+      { timings: { draft_n: null, draft_n_accepted: 6 } },
+      "engine reported 6 accepted draft tokens but no drafted token count",
+    ],
+    [
+      "usage accepted tokens without a drafted count",
+      { usage: { draft_tokens_accepted: 7 } },
+      "engine reported 7 accepted draft tokens but no drafted token count",
+    ],
+    [
+      "gufo accepted tokens without a drafted count",
+      { usage: { gufo: { draft_tokens_accepted: 9 } } },
+      "engine reported 9 accepted draft tokens but no drafted token count",
+    ],
+    [
+      "kapitsa accepted tokens without a drafted count",
+      { usage: { kapitsa: { draft_tokens_accepted: 4 } } },
+      "engine reported 4 accepted draft tokens but no drafted token count",
+    ],
+    [
+      "an accepted-only source winning over a later partial source",
+      { timings: { draft_n_accepted: 6 }, usage: { kapitsa: { draft_tokens: 8 } } },
+      "engine reported 6 accepted draft tokens but no drafted token count",
+    ],
+    [
+      "an earlier malformed source winning over a later accepted-only source",
+      { timings: { draft_n: -1, draft_n_accepted: 0 }, usage: { draft_tokens_accepted: 5 } },
+      "engine reported -1 drafted tokens; a drafted token count must be a non-negative integer",
+    ],
+    [
+      "a later zero-drafted source winning over an earlier accepted-only source",
+      { timings: { draft_n_accepted: 6 }, usage: { draft_tokens: 0 } },
+      "no draft tokens proposed",
+    ],
+    [
+      "a later impossible ratio winning over an earlier accepted-only source",
+      {
+        timings: { draft_n_accepted: 6 },
+        usage: { draft_tokens: 10, draft_tokens_accepted: 11 },
+      },
+      "engine reported 11 accepted draft tokens of 10 drafted; acceptance cannot exceed 1",
+    ],
+    [
+      "a non-numeric accepted count with no drafted count",
+      { timings: { draft_n_accepted: "6" } },
+      "engine reports no draft acceptance",
     ],
   ];
 

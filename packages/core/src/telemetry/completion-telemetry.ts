@@ -171,6 +171,7 @@ function reasoningTokens(usage: Record<string, unknown> | null): TelemetryField 
 
 interface DraftSource {
   proposed: number | null;
+  proposedAbsent: boolean;
   accepted: number | null;
   proposedSource: string;
   acceptedSource: string;
@@ -183,8 +184,10 @@ function draftSource(
   proposedSource: string,
   acceptedSource: string,
 ): DraftSource {
+  const rawProposed = parent?.[proposedKey];
   return {
-    proposed: finiteNumber(parent?.[proposedKey]),
+    proposed: finiteNumber(rawProposed),
+    proposedAbsent: rawProposed === undefined || rawProposed === null,
     accepted: finiteNumber(parent?.[acceptedKey]),
     proposedSource,
     acceptedSource,
@@ -237,6 +240,10 @@ function unavailableDraftCounts(
   };
 }
 
+function acceptedOnlyProblem(accepted: number): string {
+  return `engine reported ${String(accepted)} accepted draft tokens but no drafted token count`;
+}
+
 function malformedDraftProblem(draft: number): string {
   return `engine reported ${String(draft)} drafted tokens; a drafted token count must be a non-negative integer`;
 }
@@ -256,7 +263,12 @@ type DraftEvaluation =
 
 function evaluateDraftSource(source: DraftSource): DraftEvaluation {
   const draft = source.proposed;
-  if (draft === null) return { kind: "skip" };
+  if (draft === null) {
+    if (source.proposedAbsent && source.accepted !== null) {
+      return { kind: "problem", reason: acceptedOnlyProblem(source.accepted) };
+    }
+    return { kind: "skip" };
+  }
   if (draft === 0) {
     return { kind: "done", ...unavailableDraftCounts("no draft tokens proposed") };
   }
@@ -296,8 +308,9 @@ function normaliseDraftCounts(
   // unavailable. ASSUMPTION: an engine-reported ratio above 1 is impossible
   // and is recorded as unavailable, never clamped to 1. A partial or
   // malformed source is skipped for later sources; when none yields a ratio,
-  // the first such problem is the reason. A later source that reports zero
-  // drafted tokens or a ratio above 1 still returns at once.
+  // the first such problem is the reason. An accepted-only source (drafted
+  // field absent or null) is skipped with a named reason. A later source
+  // that reports zero drafted tokens or a ratio above 1 still returns at once.
   let firstProblem: string | undefined;
   for (const source of draftSources(root)) {
     const evaluation = evaluateDraftSource(source);
