@@ -395,6 +395,84 @@ describe("createCompletionTelemetryAccumulator", () => {
     expect(record.termination).toEqual({ reason: "length" });
   });
 
+  test("a usage frame split across two pushes is still read", () => {
+    const frame = sse({
+      choices: [{ finish_reason: "stop" }],
+      usage: { prompt_tokens: 9, completion_tokens: 4 },
+    });
+    const accumulator = createCompletionTelemetryAccumulator(chatCtx);
+    accumulator.push(frame.slice(0, 20));
+    accumulator.push(frame.slice(20));
+
+    const record = accumulator.finish();
+    expect(record.completionTokens).toEqual({
+      status: "ok",
+      value: 4,
+      source: "usage.completion_tokens",
+    });
+    expect(record.termination).toEqual({ reason: "stop" });
+  });
+
+  test("a chunk boundary inside a CRLF frame separator keeps both frames", () => {
+    const accumulator = createCompletionTelemetryAccumulator(chatCtx);
+    accumulator.push(`data: ${JSON.stringify({ usage: { completion_tokens: 3 } })}\r\n\r`);
+    accumulator.push(
+      `\ndata: ${JSON.stringify({ choices: [{ finish_reason: "length" }] })}\r\n\r\n`,
+    );
+
+    const record = accumulator.finish();
+    expect(record.completionTokens).toEqual({
+      status: "ok",
+      value: 3,
+      source: "usage.completion_tokens",
+    });
+    expect(record.termination).toEqual({ reason: "length" });
+  });
+
+  test("a last frame without a trailing blank line is read at finish", () => {
+    const accumulator = createCompletionTelemetryAccumulator(chatCtx);
+    accumulator.push(
+      `data: ${JSON.stringify({ choices: [{ finish_reason: "stop" }], usage: { completion_tokens: 2 } })}`,
+    );
+
+    const record = accumulator.finish();
+    expect(record.completionTokens).toEqual({
+      status: "ok",
+      value: 2,
+      source: "usage.completion_tokens",
+    });
+    expect(record.termination).toEqual({ reason: "stop" });
+  });
+
+  test("an oversized frame is dropped whole and later frames are still read", () => {
+    const oversized = `: ${"x".repeat(2 * 1024 * 1024)}\n${sse({ choices: [{ finish_reason: "length" }] })}`;
+    const accumulator = createCompletionTelemetryAccumulator(chatCtx);
+    for (let offset = 0; offset < oversized.length; offset += 64 * 1024) {
+      accumulator.push(oversized.slice(offset, offset + 64 * 1024));
+    }
+    accumulator.push(sse({ usage: { completion_tokens: 5 } }));
+
+    const record = accumulator.finish();
+    expect(record.completionTokens).toEqual({
+      status: "ok",
+      value: 5,
+      source: "usage.completion_tokens",
+    });
+    expect(record.termination).toEqual({ reason: "unknown" });
+  });
+
+  test("a separator that straddles an oversized-frame drop still ends that frame", () => {
+    const accumulator = createCompletionTelemetryAccumulator(chatCtx);
+    accumulator.push(`: ${"x".repeat(2 * 1024 * 1024)}\n`);
+    accumulator.push(`\n${sse({ usage: { completion_tokens: 5 } })}`);
+
+    expect(accumulator.finish().completionTokens).toEqual({
+      status: "ok",
+      value: 5,
+      source: "usage.completion_tokens",
+    });
+  });
+
   test("finish abort classifies client cancellation and preemption", () => {
     const client = createCompletionTelemetryAccumulator(chatCtx);
     client.push(sse({ choices: [{ finish_reason: "stop" }] }));

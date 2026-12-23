@@ -59,7 +59,8 @@ export interface CompletionTelemetryRecord {
 }
 
 export interface CompletionTelemetryAccumulator {
-  push(frameText: string): void;
+  /** Takes decoded SSE text in any chunking; a frame may span several pushes. */
+  push(chunk: string): void;
   finish(abort?: TelemetryAbort): CompletionTelemetryRecord;
 }
 
@@ -406,6 +407,16 @@ export function normaliseCompletionTelemetry(
   };
 }
 
+const SSE_FRAME_SEPARATOR = /\r?\n\r?\n/;
+
+// Matches the worker RPC's 1 MiB per-event cap. A telemetry-bearing frame is
+// a few KiB; this bounds what an engine that never ends a frame can make the
+// accumulator hold.
+const MAX_PENDING_FRAME_CHARS = 1024 * 1024;
+
+// "\r\n\r" is the longest prefix of a separator that one chunk can end on.
+const PARTIAL_SEPARATOR_CHARS = 3;
+
 function sseFrameData(frameText: string): string | null {
   const dataLines = frameText
     .split(/\r?\n/)
@@ -466,6 +477,10 @@ export function createCompletionTelemetryAccumulator(
   let usage: Record<string, unknown> | null = null;
   let timings: Record<string, unknown> | null = null;
   let finishReason: string | null = null;
+  let pending = "";
+  // Set once an oversized frame is dropped, so its tail, which arrives
+  // before the next separator, is dropped too.
+  let discarding = false;
 
   const captureEvent = (event: Record<string, unknown> | null): void => {
     if (event === null) return;
@@ -474,14 +489,33 @@ export function createCompletionTelemetryAccumulator(
     finishReason = eventFinishReason(event) ?? finishReason;
   };
 
+  const captureFrame = (frame: string): void => {
+    if (discarding) {
+      discarding = false;
+      return;
+    }
+    captureEvent(parseSseFrame(frame));
+  };
+
   return {
-    push(frameText: string): void {
-      for (const frame of frameText.split(/\r?\n\r?\n/)) {
-        captureEvent(parseSseFrame(frame));
+    push(chunk: string): void {
+      const frames = (pending + chunk).split(SSE_FRAME_SEPARATOR);
+      pending = frames.pop() ?? "";
+      for (const frame of frames) captureFrame(frame);
+      if (pending.length > MAX_PENDING_FRAME_CHARS) {
+        // Keep the end so a separator split across this push and the next is
+        // still found; the kept characters go with the dropped tail.
+        pending = pending.slice(-PARTIAL_SEPARATOR_CHARS);
+        discarding = true;
       }
     },
 
     finish(abort?: TelemetryAbort): CompletionTelemetryRecord {
+      // An engine may close the stream without the last frame's blank line;
+      // a truncated JSON object never parses, so reading the remainder is safe.
+      captureFrame(pending);
+      pending = "";
+      discarding = false;
       const payload: Record<string, unknown> = {};
       if (usage !== null) payload["usage"] = usage;
       if (timings !== null) payload["timings"] = timings;
