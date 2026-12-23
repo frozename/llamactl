@@ -64,15 +64,12 @@ jobs:
 
       # Only the nova tier reads the nova checkout; the other tiers install the
       # published @novaproto/* packages. nova's packages resolve each other
-      # through their dist/ entry points, so nova is built before its tests run,
-      # as nova's own check.yml does.
+      # through their dist/ entry points, so the nova tier in
+      # scripts/smoke-cross-repo.sh builds nova before its tests run, as nova's
+      # own check.yml does.
       - name: Install nova
         working-directory: nova
         run: bun install --frozen-lockfile || bun install
-
-      - name: Build nova
-        working-directory: nova
-        run: bun run build
 
       - name: Install sirius-gateway
         working-directory: sirius-gateway
