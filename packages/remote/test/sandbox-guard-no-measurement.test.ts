@@ -1,0 +1,220 @@
+import { expect, test } from "bun:test";
+
+import type { InferenceObservations } from "../src/workload/inference-observations.js";
+
+import {
+  createDecodeGuard,
+  type DecodeGuard,
+  GUARD_BLIND_TICKS,
+  GUARD_SAMPLE_INTERVAL_MS,
+  type GuardHistoryTick,
+  type GuardLease,
+  type PassiveReading,
+} from "../src/sandbox/decode-guard.js";
+import { createPassiveObserver } from "../src/sandbox/guard-signals.js";
+
+const thresholds = { windowS: 60, openAtOrAbove: 0.92, closedBelow: 0.85, preemptAfterS: 120 };
+const lease: GuardLease = { leaseId: "a", client: "c", preemptible: true };
+const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 10));
+
+type Harness = {
+  guard: DecodeGuard;
+  preempted: string[];
+  history: GuardHistoryTick[];
+  now(): number;
+  setLeases(value: readonly GuardLease[]): void;
+  advance(ticks: number): Promise<void>;
+};
+
+function harness(
+  observe: () => Promise<PassiveReading>,
+  minDecodeTps?: Record<string, number>,
+): Harness {
+  let now = 0;
+  let leases: readonly GuardLease[] = [];
+  const preempted: string[] = [];
+  const history: GuardHistoryTick[] = [];
+  const guard = createDecodeGuard({
+    thresholds: minDecodeTps === undefined ? thresholds : { ...thresholds, minDecodeTps },
+    history: {
+      record: (tick) => {
+        history.push(tick);
+      },
+    },
+    cpuQuotaPct: 400,
+    throttleEnabled: true,
+    observe,
+    probe: () => Promise.resolve(undefined),
+    setQuota: () => Promise.resolve(true),
+    nowMs: () => now,
+    schedule: () => (): void => {
+      return;
+    },
+  });
+  guard.start({
+    wake: (): void => {
+      return;
+    },
+    leases: {
+      active: () => Promise.resolve(leases),
+      preempt: (value) => {
+        preempted.push(value.leaseId);
+        return Promise.resolve();
+      },
+    },
+  });
+  return {
+    guard,
+    preempted,
+    history,
+    now: () => now,
+    setLeases: (value): void => {
+      leases = value;
+    },
+    async advance(ticks): Promise<void> {
+      for (let i = 0; i < ticks; i++) {
+        await guard.tick();
+        await flush();
+        now += GUARD_SAMPLE_INTERVAL_MS;
+      }
+    },
+  };
+}
+
+function modelRun(
+  counters: { predictedTokens: number; predictedSeconds: number } | null,
+  slots: "busy" | "unavailable",
+): InferenceObservations {
+  return {
+    sampledAt: "",
+    nodeMemory: {} as InferenceObservations["nodeMemory"],
+    workloads: [
+      {
+        workload: "chat",
+        runs: null,
+        capacity: null,
+        slots:
+          slots === "busy"
+            ? [{ id: 0, state: 1, processing: true, nPast: null, nDecoded: null }]
+            : null,
+        queued: counters === null ? null : 0,
+        ...(counters === null ? {} : { engineCounters: { ...counters, processing: 1 } }),
+      },
+    ],
+  };
+}
+
+const blind = (workload: string): { workload: string; ok: false } => ({
+  workload: `guard:blind:${workload}`,
+  ok: false,
+});
+
+test("a busy ModelRun with leases reaches closed and preempts", async () => {
+  let tokens = 0;
+  let seconds = 0;
+  let rate = 100;
+  const observe = createPassiveObserver(() => {
+    tokens += (rate * GUARD_SAMPLE_INTERVAL_MS) / 1000;
+    seconds += GUARD_SAMPLE_INTERVAL_MS / 1000;
+    return Promise.resolve(
+      modelRun({ predictedTokens: tokens, predictedSeconds: seconds }, "busy"),
+    );
+  });
+  const h = harness(observe);
+  await h.advance(4);
+  expect(h.guard.band()).toBe("open");
+  h.setLeases([lease]);
+  rate = 70;
+  await h.advance(4);
+  expect(h.guard.band()).toBe("closed");
+  expect(h.guard.probes()).toContainEqual({ workload: "chat", value: 70, ok: false });
+  await h.advance(thresholds.preemptAfterS / (GUARD_SAMPLE_INTERVAL_MS / 1000) - 1);
+  expect(h.preempted).toEqual([]);
+  await h.advance(1);
+  expect(h.preempted).toEqual(["a"]);
+});
+
+test("slots and metrics unavailable do not leave the band open", async () => {
+  const h = harness(createPassiveObserver(() => Promise.resolve(modelRun(null, "unavailable"))));
+  h.setLeases([lease]);
+  await h.advance(GUARD_BLIND_TICKS - 1);
+  expect(h.guard.band()).toBe("open");
+  expect(h.guard.probes()).toContainEqual(
+    expect.objectContaining({ ...blind("no-reference"), value: GUARD_BLIND_TICKS - 1 }),
+  );
+  await h.advance(1);
+  expect(h.guard.band()).toBe("throttled");
+  expect(h.history.at(-1)).toMatchObject({
+    postBand: "throttled",
+    ratio: null,
+    conditions: [
+      { name: "blind:no-reference", value: GUARD_BLIND_TICKS },
+      { name: "throttled-no-ratio", value: 25 },
+    ],
+  });
+  await h.advance(60);
+  expect(h.guard.band()).toBe("throttled");
+  expect(h.preempted).toEqual([]);
+});
+
+test("an observer failure under a lease counts as no measurement", async () => {
+  const h = harness(createPassiveObserver(() => Promise.reject(new Error("unavailable"))));
+  h.setLeases([lease]);
+  await h.advance(GUARD_BLIND_TICKS);
+  expect(h.guard.band()).toBe("throttled");
+});
+
+test("contention present before the first sample still trips", async () => {
+  const contended = (): Promise<PassiveReading> =>
+    Promise.resolve({ samples: [{ source: "chat", decodeTps: 50 }], traffic: true });
+  const h = harness(contended);
+  h.setLeases([lease]);
+  await h.advance(GUARD_BLIND_TICKS);
+  expect(h.guard.band()).toBe("throttled");
+  expect(h.guard.probes()).toContainEqual(expect.objectContaining(blind("no-reference")));
+
+  const floored = harness(contended, { chat: 80 });
+  floored.setLeases([lease]);
+  await floored.advance(1);
+  expect(floored.guard.band()).toBe("closed");
+});
+
+test("a throttled band without a reference holds while inference pauses under a lease", async () => {
+  let traffic = true;
+  const h = harness(() => Promise.resolve({ samples: [], traffic }));
+  h.setLeases([lease]);
+  await h.advance(GUARD_BLIND_TICKS);
+  expect(h.guard.band()).toBe("throttled");
+  traffic = false;
+  await h.advance(2);
+  expect(h.guard.band()).toBe("throttled");
+  h.setLeases([]);
+  await h.advance(1);
+  expect(h.guard.band()).toBe("open");
+  expect(h.guard.probes().filter((p) => /^guard:(blind|.*-no-ratio)/.test(p.workload))).toEqual([]);
+});
+
+test("a held band reports its missing ratio", async () => {
+  let value: number | undefined = 100;
+  const h = harness(() =>
+    Promise.resolve({
+      samples: value === undefined ? [] : [{ source: "chat", decodeTps: value }],
+      traffic: true,
+    }),
+  );
+  await h.advance(3);
+  h.setLeases([lease]);
+  value = 70;
+  await h.advance(4);
+  expect(h.guard.band()).toBe("closed");
+  value = undefined;
+  await h.advance(14);
+  expect(h.guard.band()).toBe("closed");
+  expect(h.guard.probes()).toContainEqual({
+    workload: "guard:closed-no-ratio",
+    value: 10,
+    ok: false,
+  });
+  expect(h.history.at(-1)?.conditions).toContainEqual({ name: "closed-no-ratio", value: 10 });
+  expect(h.preempted).toEqual([]);
+});

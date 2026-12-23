@@ -8,7 +8,12 @@ import { join } from "node:path";
 
 import { router } from "../src/router.js";
 import { mkdtempSync, rmSync, writeFileSync } from "../src/safe-fs.js";
-import { createDecodeGuard, type GuardPorts } from "../src/sandbox/decode-guard.js";
+import {
+  createDecodeGuard,
+  GUARD_BLIND_TICKS,
+  GUARD_SAMPLE_INTERVAL_MS,
+  type GuardPorts,
+} from "../src/sandbox/decode-guard.js";
 import { createGuardLeases } from "../src/sandbox/guard-leases.js";
 import { createMeasuredHostFacts } from "../src/sandbox/host-facts.js";
 import { createSandboxService } from "../src/sandbox/node.js";
@@ -157,6 +162,71 @@ test("closed guard reaches InferenceGuardClosed and guardProbes in offer", async
       expect(offer.guard).toEqual({
         state: "closed",
         probes: [{ workload: "work", value: 80, ok: false }],
+      });
+    } finally {
+      restore();
+      await service.close();
+    }
+  });
+});
+test("a guard without a measurement under a lease reports throttled and why in the offer", async () => {
+  await withService(async (settings) => {
+    let now = 0;
+    const guard = createDecodeGuard({
+      thresholds: settings.guard,
+      cpuQuotaPct: 400,
+      throttleEnabled: false,
+      observe: () => Promise.resolve({ samples: [], traffic: true }),
+      probe: () => Promise.resolve(undefined),
+      setQuota: () => Promise.resolve(true),
+      nowMs: () => now,
+      schedule: () => (): void => {
+        return;
+      },
+    });
+    const service = await createSandboxService({
+      settings,
+      liveSettings: () => settings,
+      liveClients: () => settings.clients,
+      nodeName: "fixture-node",
+      platform: "linux",
+      backends: [backend],
+      hostFacts: createMeasuredHostFacts({
+        ...healthy,
+        guardBand: () => guard.band(),
+        guardProbes: () => guard.probes(),
+      }),
+      guard: {
+        start: (ports) => {
+          guard.start({
+            ...ports,
+            leases: {
+              active: () => Promise.resolve([{ leaseId: "a", client: "ci", preemptible: true }]),
+              preempt: () => Promise.resolve(),
+            },
+          });
+        },
+        stop: () => guard.stop(),
+      },
+      listContainerNames: () => [],
+      epochSeconds: () => 100,
+    });
+    const restore = publishSandboxService(service.service);
+    try {
+      for (let i = 0; i < GUARD_BLIND_TICKS; i++) {
+        await guard.tick();
+        now += GUARD_SAMPLE_INTERVAL_MS;
+      }
+      expect(await client.acquire(acquire)).toMatchObject({
+        ok: false,
+        reason: "InferenceGuardClosed",
+      });
+      const offer = await client.offer(undefined);
+      expect(offer.guard.state).toBe("throttled");
+      expect(offer.guard.probes).toContainEqual({
+        workload: "guard:blind:no-reference",
+        value: GUARD_BLIND_TICKS,
+        ok: false,
       });
     } finally {
       restore();
