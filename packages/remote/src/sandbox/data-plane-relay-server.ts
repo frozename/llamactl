@@ -46,7 +46,15 @@ export interface RelayLimits {
   postExitDrainMs: number;
   maxConnectionMs: number;
   maxPendingOutputBytes: number;
+  maxTotalPendingOutputBytes: number;
   maxConnectionsPerClient: number;
+}
+
+// Output every connection still holds, summed across the relay so the
+// total stays under maxTotalPendingOutputBytes (see createOutputBudget).
+interface OutputBudget {
+  change(bytes: number): void;
+  enforce(): void;
 }
 
 const maxConnections = 32;
@@ -71,6 +79,9 @@ const defaultLimits: RelayLimits = {
   // Sits above the largest sandbox output limit (16 MiB) plus framing;
   // liveness is enforced by the drain deadline, not by this cap.
   maxPendingOutputBytes: 18 * 1024 * 1024,
+  // 32 connections at the per-connection cap would hold 576 MiB of agent
+  // heap; the shared budget keeps the total to a fraction of that.
+  maxTotalPendingOutputBytes: 128 * 1024 * 1024,
   maxConnectionsPerClient: 8,
 };
 const utf8 = new TextDecoder("utf-8", { fatal: true });
@@ -172,6 +183,7 @@ class RelayConnection {
     private readonly limits: RelayLimits,
     private readonly admit: (clientId: string) => boolean,
     private readonly release: (clientId: string) => void,
+    private readonly budget: OutputBudget,
   ) {
     this.stdin = new ReadableStream<Uint8Array>(
       {
@@ -194,6 +206,14 @@ class RelayConnection {
     this.lifetime = setTimeout(() => {
       this.terminate();
     }, limits.maxConnectionMs);
+  }
+
+  get clientId(): string | undefined {
+    return this.admittedClientId;
+  }
+
+  get pendingOutputBytes(): number {
+    return this.outboxBytes;
   }
 
   onData(chunk: Uint8Array): void {
@@ -237,6 +257,7 @@ class RelayConnection {
     clearTimeout(this.drainWatchdog);
     clearTimeout(this.postExitDeadline);
     clearTimeout(this.endGrace);
+    this.discardOutbox();
     if (this.admittedClientId !== undefined) {
       const clientId = this.admittedClientId;
       this.admittedClientId = undefined;
@@ -246,12 +267,25 @@ class RelayConnection {
     this.controller?.error(new Error("Data-plane relay disconnected"));
   }
 
-  private terminate(): void {
+  terminate(): void {
     if (this.closed) {
       return;
     }
     this.closed = true;
+    this.discardOutbox();
     this.socket.terminate();
+  }
+
+  private discardOutbox(): void {
+    this.budget.change(-this.outboxBytes);
+    this.outbox.length = 0;
+    this.outboxBytes = 0;
+  }
+
+  private queue(frame: Uint8Array): void {
+    this.outbox.push(frame);
+    this.outboxBytes += frame.length;
+    this.budget.change(frame.length);
   }
 
   private drain(): void {
@@ -360,6 +394,7 @@ class RelayConnection {
       this.terminate();
       return;
     }
+    this.budget.enforce();
     this.maybeEnd();
   }
 
@@ -384,6 +419,7 @@ class RelayConnection {
     }
     this.acceptedBytes += written;
     this.outboxBytes -= written;
+    this.budget.change(-written);
     if (written < frame.length) {
       this.outbox[0] = frame.subarray(written);
       this.outboxBlocked = true;
@@ -420,9 +456,7 @@ class RelayConnection {
   private write(type: typeof STDOUT | typeof STDERR, bytes: Uint8Array): void {
     try {
       for (let offset = 0; offset < bytes.length && !this.closed; offset += MAX_FRAME_BYTES) {
-        const frame = encodeFrame(type, bytes.subarray(offset, offset + MAX_FRAME_BYTES));
-        this.outbox.push(frame);
-        this.outboxBytes += frame.length;
+        this.queue(encodeFrame(type, bytes.subarray(offset, offset + MAX_FRAME_BYTES)));
         this.flushOutbox();
       }
       this.trackPendingOutput();
@@ -450,9 +484,7 @@ class RelayConnection {
       if (!this.closed) {
         // The EXIT frame goes through the outbox so it cannot overtake
         // stdout/stderr frames still queued behind backpressure.
-        const frame = encodeFrame(EXIT, Uint8Array.of(code));
-        this.outbox.push(frame);
-        this.outboxBytes += frame.length;
+        this.queue(encodeFrame(EXIT, Uint8Array.of(code)));
         this.endRequested = true;
         // The drain watchdog only needs some progress per window, so on its
         // own a slowly read backlog could hold the slot long after the
@@ -468,6 +500,54 @@ class RelayConnection {
       this.terminate();
     }
   }
+}
+
+// Over budget, the client holding the most output pays: its largest
+// backlog is dropped, so another client's write crossing the line does not
+// cost that client its session.
+function largestBacklog(sockets: ReadonlySet<RelaySocket>): RelayConnection | undefined {
+  const held = new Map<string, number>();
+  for (const { data } of sockets) {
+    if (data?.clientId !== undefined) {
+      held.set(data.clientId, (held.get(data.clientId) ?? 0) + data.pendingOutputBytes);
+    }
+  }
+  let client: string | undefined;
+  let most = 0;
+  for (const [id, bytes] of held) {
+    if (bytes > most) {
+      client = id;
+      most = bytes;
+    }
+  }
+  if (client === undefined) {
+    return undefined;
+  }
+  let largest: RelayConnection | undefined;
+  for (const { data } of sockets) {
+    if (data?.clientId === client && data.pendingOutputBytes > (largest?.pendingOutputBytes ?? 0)) {
+      largest = data;
+    }
+  }
+  return largest;
+}
+
+function createOutputBudget(sockets: ReadonlySet<RelaySocket>, limit: number): OutputBudget {
+  let pending = 0;
+  return {
+    change(bytes): void {
+      pending += bytes;
+    },
+    enforce(): void {
+      while (pending > limit) {
+        const victim = largestBacklog(sockets);
+        if (victim === undefined) {
+          return;
+        }
+        victim.terminate();
+      }
+    },
+  };
 }
 
 export async function startDataPlaneRelay({
@@ -504,6 +584,7 @@ export async function startDataPlaneRelay({
     }
   };
   const sockets = new Set<RelaySocket>();
+  const budget = createOutputBudget(sockets, resolved.maxTotalPendingOutputBytes);
   let notifyDrained: (() => void) | undefined;
   const finish = (socket: RelaySocket): void => {
     socket.data?.onClose();
@@ -526,7 +607,7 @@ export async function startDataPlaneRelay({
           return;
         }
         sockets.add(socket);
-        socket.data = new RelayConnection(socket, handle, resolved, admit, release);
+        socket.data = new RelayConnection(socket, handle, resolved, admit, release, budget);
       },
       data(socket, chunk): void {
         socket.data?.onData(chunk);

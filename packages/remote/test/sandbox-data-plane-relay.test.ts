@@ -698,7 +698,7 @@ test("the shared output budget drops the largest backlog of the client holding t
     drainTimeoutMs: 60000,
     maxPendingOutputBytes: 64 * MAX_FRAME_BYTES,
     maxTotalPendingOutputBytes: 8 * MAX_FRAME_BYTES,
-  };
+  } satisfies Partial<RelayLimits>;
   const sizes: Record<string, number> = { light: 2 * MAX_FRAME_BYTES, heavy: 5 * MAX_FRAME_BYTES };
   const gate = Promise.withResolvers<undefined>();
   let wrote = Promise.withResolvers<undefined>();
