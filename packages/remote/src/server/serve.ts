@@ -224,6 +224,12 @@ export interface StartAgentOptions {
   sandbox?: () => SandboxSettings;
   sandboxServiceFactory?: SandboxServiceFactory;
   /**
+   * The sandbox settings already read once at startup. The managed bootstrap passes the snapshot
+   * its pool carve-out used, so the service starts from the same pool. Without it the service
+   * reads `sandbox` once itself.
+   */
+  sandboxStartupSettings?: SandboxSettings;
+  /**
    * Per-request audit hook (#218), called once for each request the
    * bearer gate admits, with the matched token's name ('default' for
    * the primary, 'named:default' for a legacy named entry called
@@ -1785,7 +1791,7 @@ async function loadSandboxFactory(): Promise<SandboxServiceFactory> {
 
 function maybeStartSandbox(opts: StartAgentOptions, nodeName: string): SandboxServing | null {
   // Enabling a disabled block or changing structural settings requires an agent restart.
-  const settings = readSandboxSettings(opts);
+  const settings = opts.sandboxStartupSettings ?? readSandboxSettings(opts);
   if (!settings.enabled) return null;
 
   const handle: SandboxServing = { settled: Promise.resolve(), closing: false };
