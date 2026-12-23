@@ -466,13 +466,16 @@ async function until(condition: () => boolean): Promise<void> {
   }
 }
 
+type LiveBlock = () => EnabledSettings | { enabled: false } | undefined;
+
 async function startLeasing(
   cleanup: () => Promise<void>,
-  liveBlock: () => EnabledSettings | { enabled: false } | undefined,
+  liveBlock: LiveBlock,
+  liveSettings: () => EnabledSettings | { enabled: false } = () => settings,
 ): Promise<{ service: NonNullable<typeof started>["service"]; leaseId: string }> {
   started = await createSandboxService({
     settings,
-    liveSettings: () => settings,
+    liveSettings,
     liveClients: () => clients,
     liveBlock,
     nodeName: "default-node",
@@ -533,4 +536,23 @@ test("the sweep keeps every lease while agent.yaml cannot be read", async () => 
     input: {},
   });
   expect(listed).toMatchObject({ ok: true, data: [{ leaseId, state: "active" }] });
+}, 10_000);
+
+// Kills: `enabled: false`, the live kill path, leaving every client's leases to run on.
+test("the sweep releases every lease once the block is disabled", async () => {
+  const cleanup = mock(() => Promise.resolve());
+  let enabled = true;
+  const live = (): EnabledSettings | { enabled: false } =>
+    enabled ? { ...settings, clients } : { enabled: false };
+  const { service, leaseId } = await startLeasing(cleanup, live, live);
+  enabled = false;
+  clients = [];
+  await until(() => cleanup.mock.calls.length > 0);
+  enabled = true;
+  clients = [initialClient];
+  const listed = await service.control.list({
+    bearer: service.clientBearer("ci", "sandbox.list"),
+    input: {},
+  });
+  expect(listed).toMatchObject({ ok: true, data: [{ leaseId, state: "released" }] });
 }, 10_000);
