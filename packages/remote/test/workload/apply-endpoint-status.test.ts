@@ -4,7 +4,9 @@ import { join } from "node:path";
 
 import type { ModelRun } from "../../src/workload/schema.js";
 
-import { mkdtempSync, rmSync } from "../../src/safe-fs.js";
+import { envForTemp, makeTempRuntime } from "../../../core/test/helpers.js";
+import { router } from "../../src/router.js";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "../../src/safe-fs.js";
 import { applyOne, type WorkloadClient } from "../../src/workload/apply.js";
 
 type StatusInput = Parameters<WorkloadClient["serverStatus"]["query"]>[0];
@@ -28,7 +30,7 @@ function tempWorkloadsDir(): string {
   return dir;
 }
 
-function manifest(name: string): ModelRun {
+function manifest(name: string, endpoint: { host: string; port: number } = ENDPOINT): ModelRun {
   return {
     apiVersion: "llamactl/v1",
     kind: "ModelRun",
@@ -41,7 +43,7 @@ function manifest(name: string): ModelRun {
       workers: [],
       restartPolicy: "Always",
       resources: { expectedMemoryGiB: 1 },
-      endpoint: { ...ENDPOINT },
+      endpoint: { ...endpoint },
       timeoutSeconds: 5,
       gateway: false,
       allowExternalBind: false,
@@ -156,4 +158,80 @@ test("managed apply still refuses replacement when the manifest endpoint is held
   expect(result.statusSection.endpoint).toBe(DESIRED_ENDPOINT);
   expect(statusInputs[0]?.endpoint).toEqual(ENDPOINT);
   expect(startInputs).toHaveLength(0);
+});
+
+test("managed apply refuses replacement when another workload's recorded server holds the manifest endpoint", async () => {
+  const temp = makeTempRuntime();
+  const originalEnv = { ...process.env };
+  const holder = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => new Response("ok"),
+  });
+  try {
+    const heldPort = holder.port;
+    if (heldPort === undefined) throw new Error("holder did not bind a port");
+    for (const [key, value] of Object.entries(envForTemp(temp))) {
+      if (value !== undefined) process.env[key] = value;
+    }
+    process.env["LLAMA_CPP_HOST"] = "127.0.0.1";
+    process.env["LLAMA_CPP_PORT"] = "1";
+    // The holder was started imperatively and has no stored manifest, so the
+    // PortCollision check cannot see it; the status probe at the manifest
+    // endpoint is the only guard. It serves the very rel this apply wants.
+    const holderDir = join(temp.runtimeDir, "workloads", "imperative-holder");
+    mkdirSync(holderDir, { recursive: true });
+    writeFileSync(join(holderDir, "llama-server.pid"), `${String(process.pid)}\n`);
+    writeFileSync(
+      join(holderDir, "llama-server.state"),
+      JSON.stringify({
+        rel: "acme/model.gguf",
+        extraArgs: [],
+        host: "127.0.0.1",
+        port: String(heldPort),
+        binary: "/opt/bin/llama-server",
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+        tunedProfile: null,
+      }),
+    );
+    const caller = router.createCaller({});
+    const stopInputs: string[] = [];
+    const { client: base, startInputs } = makeEndpointProbeClient("down");
+    const client: WorkloadClient = {
+      ...base,
+      serverStatus: { query: (input) => caller.serverStatus(input) },
+      serverStop: {
+        mutate: (input): Promise<{ stopped: boolean }> => {
+          stopInputs.push(input.workload);
+          return Promise.resolve({ stopped: true });
+        },
+      },
+    };
+
+    const result = await applyOne(
+      manifest("endpoint-held-by-recorded", { host: "127.0.0.1", port: heldPort }),
+      () => client,
+      undefined,
+      undefined,
+      {
+        workloadsDir: tempWorkloadsDir(),
+        managedBudget: { ok: true, budget: 8, reservedAfter: 1 },
+      },
+    );
+
+    expect(result.action).toBe("unchanged");
+    expect(result.error).toContain("ManagedReplacementRequiresProfile");
+    expect(result.statusSection.serverPid).toBeNull();
+    expect(result.statusSection.conditions[0]?.status).toBe("False");
+    expect(result.statusSection.endpoint).toBe(`http://127.0.0.1:${String(heldPort)}`);
+    expect(startInputs).toHaveLength(0);
+    expect(stopInputs).toHaveLength(0);
+    expect(existsSync(join(holderDir, "llama-server.pid"))).toBe(true);
+    expect(existsSync(join(holderDir, "llama-server.state"))).toBe(true);
+  } finally {
+    await holder.stop(true);
+    process.env = originalEnv;
+    temp.cleanup();
+  }
 });

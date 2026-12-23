@@ -1,12 +1,20 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { join } from "node:path";
 
+import type { PidIdentityDeps } from "../src/pidIdentity.js";
 import type { ResolvedEnv } from "../src/types.js";
 
 import { resolveEnv } from "../src/env.js";
+import { mkdirSync, writeFileSync } from "../src/safe-fs.js";
 import { serverStatus } from "../src/server.js";
 import { envForTemp, makeTempRuntime } from "./helpers.js";
 
 const KEY = { name: "endpoint-status" };
+const OTHER_KEY = { name: "endpoint-status-other" };
+const LIVE_IDENTITY: PidIdentityDeps = {
+  probe: () => undefined,
+  processStartMs: () => Date.now() - 60_000,
+};
 
 async function unusedLoopbackPort(excluding: number): Promise<number> {
   for (;;) {
@@ -91,6 +99,55 @@ describe("serverStatus workload endpoint override", () => {
       expect(status.health.reachable).toBe(true);
     } finally {
       await squatter.stop(true);
+    }
+  });
+
+  test("does not adopt another workload's recorded server that holds the supplied endpoint", async () => {
+    const holder = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response("ok"),
+    });
+    const heldPort = holder.port;
+    if (heldPort === undefined) throw new Error("holder did not bind a port");
+    process.env["LLAMA_CPP_PORT"] = "1";
+    resolved = resolveEnv();
+    const otherDir = join(temp.runtimeDir, "workloads", OTHER_KEY.name);
+    mkdirSync(otherDir, { recursive: true });
+    writeFileSync(join(otherDir, "llama-server.pid"), `${String(process.pid)}\n`);
+    writeFileSync(
+      join(otherDir, "llama-server.state"),
+      JSON.stringify({
+        rel: "acme/model.gguf",
+        extraArgs: [],
+        host: "127.0.0.1",
+        port: String(heldPort),
+        binary: "/opt/bin/llama-server",
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+        tunedProfile: null,
+      }),
+    );
+
+    try {
+      const other = await serverStatus(OTHER_KEY, resolved, LIVE_IDENTITY);
+      expect(other.pid).toBe(process.pid);
+      expect(other.rel).toBe("acme/model.gguf");
+      expect(other.foreign).toBe(false);
+
+      const status = await serverStatus(KEY, resolved, LIVE_IDENTITY, {
+        host: "127.0.0.1",
+        port: heldPort,
+      });
+
+      expect(status.state).toBe("up");
+      expect(status.endpoint).toBe(`http://127.0.0.1:${String(heldPort)}`);
+      expect(status.pid).toBeNull();
+      expect(status.rel).toBeNull();
+      expect(status.port).toBeNull();
+      expect(status.foreign).toBe(true);
+    } finally {
+      await holder.stop(true);
     }
   });
 
