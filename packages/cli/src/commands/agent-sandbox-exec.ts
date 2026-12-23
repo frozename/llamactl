@@ -1,14 +1,10 @@
-// DEC-10 keeps lease state and recovery in the agent. Only argv supplies the
-// forced-command identity, and the agent backend owns the container child's environment.
+// DEC-10 keeps lease state and recovery in the agent. Only argv supplies the forced-command
+// identity and agent directory, and the agent backend owns the container child's environment.
 import type { relayDataPlane } from "@llamactl/remote/sandbox/relay-client";
 
-import {
-  defaultAgentDir,
-  loadAgentConfig,
-  otherCredentialHashes,
-} from "@llamactl/core/config/agent-config";
+import { loadAgentConfig, otherCredentialHashes } from "@llamactl/core/config/agent-config";
 import { resolveSandboxBlock } from "@llamactl/core/config/agent-sandbox-config";
-import { join } from "node:path";
+import { isAbsolute, join, normalize } from "node:path";
 
 import { writeSync } from "../safe-fs.js";
 
@@ -16,14 +12,24 @@ export const SANDBOX_EXEC_DISABLED = "disabled" as const;
 
 export interface SandboxExecDeps {
   env: NodeJS.ProcessEnv;
-  agentDir: string;
   stdin: () => ReadableStream<Uint8Array>;
   writeOut: (bytes: Uint8Array) => void;
   writeErr: (bytes: Uint8Array) => void;
   relay: typeof relayDataPlane;
 }
 
-function clientArg(args: string[]): string | undefined {
+function pinnedArgs(args: string[]): { agentDir: string; clientId: string } | undefined {
+  const [dirFlag, agentDir = "", clientFlag, clientId = ""] = args;
+  if (args.length !== 4 || dirFlag !== "--dir" || clientFlag !== "--client") {
+    return undefined;
+  }
+  return isAbsolute(agentDir) && normalize(agentDir) === agentDir
+    ? { agentDir, clientId }
+    : undefined;
+}
+
+/** The client of a line written before forced commands carried --dir. */
+function unpinnedClient(args: string[]): string | undefined {
   const [flag, value] = args;
   if (args.length === 2 && flag === "--client") {
     return value;
@@ -56,6 +62,12 @@ export async function runSandboxExec(
   args: string[],
   deps: Partial<SandboxExecDeps> = {},
 ): Promise<number> {
+  const env = deps.env ?? process.env;
+  const originalCommand = env["SSH_ORIGINAL_COMMAND"];
+  // sshd may pass variables the client chose, so nothing after this reads the session environment.
+  for (const key of Object.keys(env)) {
+    Reflect.deleteProperty(env, key);
+  }
   const { CLIENT_ID_PATTERN, COMMAND_PATTERN, dataPlaneSocketPath, relayDataPlane, relayError } =
     await import("@llamactl/remote/sandbox/relay-client");
   const writeErr =
@@ -69,19 +81,24 @@ export async function runSandboxExec(
     return exit;
   }
 
-  const clientId = clientArg(args);
-  if (clientId === undefined || !CLIENT_ID_PATTERN.test(clientId)) {
+  const pinned = pinnedArgs(args);
+  if (pinned === undefined) {
+    const unpinned = unpinnedClient(args);
+    return refuse(
+      unpinned !== undefined && CLIENT_ID_PATTERN.test(unpinned) ? "reissue" : "backend",
+    );
+  }
+  const { agentDir, clientId } = pinned;
+  if (!CLIENT_ID_PATTERN.test(clientId)) {
     return refuse("backend");
   }
-  const env = deps.env ?? process.env;
-  const settings = readSettings(deps.agentDir ?? defaultAgentDir(env));
+  const settings = readSettings(agentDir);
   if (settings === undefined) {
     return refuse("backend");
   }
   if (!settings.enabled) {
     return refuse(SANDBOX_EXEC_DISABLED);
   }
-  const originalCommand = env["SSH_ORIGINAL_COMMAND"];
   if (originalCommand === undefined || !COMMAND_PATTERN.test(originalCommand)) {
     return refuse("header");
   }

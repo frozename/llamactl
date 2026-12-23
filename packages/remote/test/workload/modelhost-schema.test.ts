@@ -35,7 +35,7 @@ const valid = {
     engine: "omlx",
     node: "local",
     enabled: true,
-    binary: "/Volumes/WorkSSD/src/omlx/.venv/bin/omlx",
+    binary: "/opt/omlx/.venv/bin/omlx",
     resources: { expectedMemoryGiB: 12 },
     endpoint: { host: "127.0.0.1", port: 8094 },
     hostedModels: [{ rel: "mlx-community/Qwen3-8B-MLX-4bit" }],
@@ -665,7 +665,7 @@ describe("engine=libosmos (#557)", () => {
       spec: {
         engine: "llamacpp",
         node: "local",
-        binary: "/home/alex/strix-halo-bench/gufo/bin/llama-server-fork-pristine",
+        binary: "/opt/gufo/bin/llama-server-fork-pristine",
         endpoint: { host: "127.0.0.1", port: 8080 },
         hostedModels: [{ rel: "Qwen3.8-Flash-Next-GGUF/Qwen3.8-Flash-Next-Q4_K_M.gguf" }],
         extraArgs: ["--served-model-name", "Qwen3.8-Flash-Next-Q4_K_M.gguf", "--context", "131072"],
@@ -678,7 +678,7 @@ describe("engine=libosmos (#557)", () => {
       },
     });
     expect(computeModelHostSpecHash(specForHash(manifest.spec))).toBe(
-      '{"engine":"llamacpp","binary":"/home/alex/strix-halo-bench/gufo/bin/llama-server-fork-pristine","endpoint":{"host":"127.0.0.1","port":8080},"hostedModels":[{"rel":"Qwen3.8-Flash-Next-GGUF/Qwen3.8-Flash-Next-Q4_K_M.gguf"}],"extraArgs":["--served-model-name","Qwen3.8-Flash-Next-Q4_K_M.gguf","--context","131072"],"resources":{"expectedMemoryGiB":60},"restartPolicy":"Always","timeoutSeconds":600,"env":{"ROCBLAS_USE_HIPBLASLT":"1"}}',
+      '{"engine":"llamacpp","binary":"/opt/gufo/bin/llama-server-fork-pristine","endpoint":{"host":"127.0.0.1","port":8080},"hostedModels":[{"rel":"Qwen3.8-Flash-Next-GGUF/Qwen3.8-Flash-Next-Q4_K_M.gguf"}],"extraArgs":["--served-model-name","Qwen3.8-Flash-Next-Q4_K_M.gguf","--context","131072"],"resources":{"expectedMemoryGiB":60},"restartPolicy":"Always","timeoutSeconds":600,"env":{"ROCBLAS_USE_HIPBLASLT":"1"}}',
     );
   });
 });

@@ -50,7 +50,7 @@ bun install
 bun test
 (cd ../sirius-gateway && bun install && bun test)
 (cd ../embersynth && bun install && bun test)
-(cd ../nova && bun test)
+(cd ../nova && bun run build && bun run test)
 ```
 
 Baseline: llamactl ≥ 638 tests + sirius ≥ 250 + embersynth ≥ 129 +

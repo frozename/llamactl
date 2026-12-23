@@ -1,4 +1,4 @@
-import type { IsolationBackend } from "@cell/executor";
+import type { IsolationBackend, IsolationUnit } from "@cell/executor";
 
 import { AcquireResponseSchema } from "@cell/contract";
 import { resolveSandboxBlock } from "@llamactl/core/config/agent-sandbox-config";
@@ -8,8 +8,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { router } from "../src/router.js";
-import { mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "../src/safe-fs.js";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "../src/safe-fs.js";
 import { readExecTokenKey } from "../src/sandbox/exec-token-key.js";
+import { createMeasuredHostFacts } from "../src/sandbox/host-facts.js";
 import { listPodmanContainerNames, liveLeaseIds } from "../src/sandbox/inventory.js";
 import { createSandboxService, startSandboxSweep } from "../src/sandbox/node.js";
 import { publishSandboxService } from "../src/sandbox/procedures.js";
@@ -459,3 +467,128 @@ test("the sweep timer serializes work and close waits for the final sweep", asyn
     jest.useRealTimers();
   }
 });
+
+function leasingBackend(cleanup: () => Promise<void>): IsolationBackend {
+  const workspaces = join(root, "workspaces");
+  mkdirSync(workspaces);
+  const unit: IsolationUnit = {
+    workspaceApplier: {
+      inspect: () => Promise.resolve([]),
+      removeEntries: () => Promise.resolve(),
+      installEntries: () => Promise.resolve(),
+    },
+    kill: () => Promise.resolve(),
+    cleanup,
+    spawn: () => Promise.reject(new Error("unexpected spawn")),
+  };
+  return {
+    ...backend,
+    createWorkspace(id): Promise<string> {
+      const path = join(workspaces, id);
+      mkdirSync(path);
+      return Promise.resolve(path);
+    },
+    createLease: () => Promise.resolve(unit),
+    measureWorkspaceTree: () => Promise.resolve({ bytes: 0, inodes: 1 }),
+    removeWorkspaceTree: () => Promise.resolve(),
+  };
+}
+
+async function until(condition: () => boolean): Promise<void> {
+  const deadline = Date.now() + 3000;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error("condition not reached");
+    await Bun.sleep(10);
+  }
+}
+
+type LiveBlock = () => EnabledSettings | { enabled: false } | undefined;
+
+async function startLeasing(
+  cleanup: () => Promise<void>,
+  liveBlock: LiveBlock,
+  liveSettings: () => EnabledSettings | { enabled: false } = () => settings,
+): Promise<{ service: NonNullable<typeof started>["service"]; leaseId: string }> {
+  started = await createSandboxService({
+    settings,
+    liveSettings,
+    liveClients: () => clients,
+    liveBlock,
+    nodeName: "default-node",
+    backends: [leasingBackend(cleanup)],
+    platform: "linux",
+    epochSeconds,
+    listContainerNames: () => [],
+    sweepIntervalMs: 10,
+    hostFacts: createMeasuredHostFacts({
+      platform: "linux",
+      diskPaths: [root],
+      readMeminfo: () => "MemAvailable: 33554432 kB\nSwapTotal: 400 kB\nSwapFree: 400 kB\n",
+      loadavg: () => [1, 1, 1],
+      statfs: () => ({ bsize: 4096, bavail: 26_214_400, files: 100, ffree: 50 }),
+      guardBand: () => "open",
+    }),
+  });
+  const { service } = started;
+  const granted = await service.control.acquire({
+    bearer: service.clientBearer("ci", "sandbox.acquire"),
+    input: acquire,
+  });
+  expect(granted).toMatchObject({ ok: true, data: { ok: true } });
+  return { service, leaseId: granted.ok && granted.data.ok ? granted.data.leaseId : "" };
+}
+
+// Kills: a revoked client's lease keeping its unit and pool slot until the lease expires.
+test("the sweep releases the leases of a client that stays out of the live client list", async () => {
+  const cleanup = mock(() => Promise.resolve());
+  const ops = { ...initialClient, id: "ops", tokenHash: hashToken("ops") };
+  clients = [initialClient, ops];
+  const { service, leaseId } = await startLeasing(cleanup, () => ({ ...settings, clients }));
+  await Bun.sleep(50);
+  expect(cleanup).not.toHaveBeenCalled();
+
+  clients = [ops];
+  await until(() => cleanup.mock.calls.length > 0);
+  clients = [initialClient, ops];
+  const listed = await service.control.list({
+    bearer: service.clientBearer("ci", "sandbox.list"),
+    input: {},
+  });
+  expect(listed).toMatchObject({ ok: true, data: [{ leaseId, state: "released" }] });
+}, 10_000);
+
+// Kills: an unparseable agent.yaml, which empties the live client list, ending every lease.
+test("the sweep keeps every lease while agent.yaml cannot be read", async () => {
+  const cleanup = mock(() => Promise.resolve());
+  const { service, leaseId } = await startLeasing(cleanup, () =>
+    clients.length === 0 ? undefined : { ...settings, clients },
+  );
+  clients = [];
+  await Bun.sleep(200);
+  expect(cleanup).not.toHaveBeenCalled();
+  clients = [initialClient];
+  const listed = await service.control.list({
+    bearer: service.clientBearer("ci", "sandbox.list"),
+    input: {},
+  });
+  expect(listed).toMatchObject({ ok: true, data: [{ leaseId, state: "active" }] });
+}, 10_000);
+
+// Kills: `enabled: false`, the live kill path, leaving every client's leases to run on.
+test("the sweep releases every lease once the block is disabled", async () => {
+  const cleanup = mock(() => Promise.resolve());
+  let enabled = true;
+  const live = (): EnabledSettings | { enabled: false } =>
+    enabled ? { ...settings, clients } : { enabled: false };
+  const { service, leaseId } = await startLeasing(cleanup, live, live);
+  enabled = false;
+  clients = [];
+  await until(() => cleanup.mock.calls.length > 0);
+  enabled = true;
+  clients = [initialClient];
+  const listed = await service.control.list({
+    bearer: service.clientBearer("ci", "sandbox.list"),
+    input: {},
+  });
+  expect(listed).toMatchObject({ ok: true, data: [{ leaseId, state: "released" }] });
+}, 10_000);

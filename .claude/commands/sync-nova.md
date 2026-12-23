@@ -2,9 +2,9 @@
 description: Move llamactl to newly released @novaproto/* versions + verify the cross-repo fleet.
 ---
 
-Use after Nova releases a `@novaproto/*` package to npm. llamactl
-consumes Nova only through exact npm pins; sirius-gateway and
-embersynth still consume it through `file:../nova/packages/*`.
+Use after Nova releases a `@novaproto/*` package to npm. llamactl,
+sirius-gateway and embersynth all consume Nova only through exact npm
+pins (the two siblings under `@nova/*` aliases).
 
 Sequence:
 
@@ -33,8 +33,20 @@ Sequence:
    bun test
    ```
 
-4. **Refresh the file:-dep consumers** (sirius-gateway, embersynth)
-   when the Nova change also matters to them:
+4. **Move the other consumers** (sirius-gateway, embersynth) when
+   the Nova change also matters to them. They pin `@novaproto/*`
+   exactly in their own repos, under `@nova/*` aliases
+   (`"@nova/contracts": "npm:@novaproto/contracts@<version>"`), so
+   the release reaches them only through a pin bump there. Testing a
+   consumer before its bump only re-tests the release it already
+   pins. First bump every alias pin to the new version, exact, in
+   every package that declares one:
+
+   ```bash
+   (cd ../<consumer> && git grep -n '"npm:@novaproto/' -- '*package.json')
+   ```
+
+   Then refresh and verify:
 
    ```bash
    (cd ../<consumer> && bun install && bun test)
