@@ -164,8 +164,10 @@ function attentionKvBytes(
   const basePerToken = component.value[kvType];
   if (basePerToken === undefined || !validBytes(basePerToken)) return null;
 
-  // Colon-qualified rows are additive state in the selected deployment (for
-  // example mtp:f16); unqualified rows are alternative base encodings.
+  // Unqualified rows are alternative base encodings; only the shape's kvType is
+  // charged. Every colon-qualified row (for example mtp:f16) is charged on top,
+  // whatever its suffix, so a component must list only the qualified rows its
+  // deployment runs: alternative encodings of one state would both be charged.
   let perToken = basePerToken;
   for (const [key, value] of Object.entries(component.value)) {
     if (key === kvType || !key.includes(":")) continue;
