@@ -153,7 +153,8 @@ await mock.module("../../src/workload/observed-models.js", () => ({
   readObservedModels: readObservedModelsMock,
 }));
 
-const { inferenceObservations } = await import("../../src/workload/inference-observations.js");
+const { inferenceObservations, localInferenceRoutes } =
+  await import("../../src/workload/inference-observations.js");
 
 afterAll(() => {
   void mock.module("@llamactl/core/env", () => envReal);
@@ -1339,4 +1340,57 @@ test("F2: libosmos capacity keeps plain integer literals and float budgets", asy
     slots: 2,
     context: 65536,
   });
+});
+
+test("engine counters are attached only when the decode guard asks for them", async () => {
+  useTempRuntime();
+  fixture.routes = [routeFor("chat-run", { engine: "llamacpp", kind: "ModelRun" })];
+  fixture.metrics = {
+    available: true,
+    metrics: {
+      promptTokensTotal: 10,
+      predictedTokensTotal: 1000,
+      predictedSecondsTotal: 10,
+      requestsProcessing: 2,
+      requestsDeferred: 0,
+    },
+  };
+
+  const plain = requireWorkload(await inferenceObservations(), "chat-run");
+  const guarded = requireWorkload(
+    await inferenceObservations({ engineCounters: true }),
+    "chat-run",
+  );
+
+  expect(plain).not.toHaveProperty("engineCounters");
+  expect(guarded.engineCounters).toEqual({
+    predictedTokens: 1000,
+    predictedSeconds: 10,
+    processing: 2,
+  });
+});
+
+test("engine counters are absent when the engine has no metrics endpoint", async () => {
+  useTempRuntime();
+  fixture.routes = [routeFor("chat-run", { engine: "llamacpp", kind: "ModelRun" })];
+
+  const observed = requireWorkload(
+    await inferenceObservations({ engineCounters: true }),
+    "chat-run",
+  );
+
+  expect(observed).not.toHaveProperty("engineCounters");
+});
+
+test("local inference routes expose only the probe-relevant address and model", () => {
+  useTempRuntime();
+  fixture.routes = [
+    routeFor("chat-run", { kind: "ModelRun", port: 18101, model: "chat" }),
+    routeFor("ipv6-host", { host: "::1", port: 18102, model: "other" }),
+  ];
+
+  expect(localInferenceRoutes()).toEqual([
+    { host: "127.0.0.1", port: 18101, model: "chat" },
+    { host: "::1", port: 18102, model: "other" },
+  ]);
 });
