@@ -412,7 +412,8 @@ test("revoke refuses the last enabled client even without a control key", async 
   await refuses(["revoke", "ops"], "revoke ops --disable");
 });
 
-// Kills: leaving no single command that revokes a lone client and stops sandbox use.
+// Kills: leaving no single command that revokes a lone client and stops sandbox use, and a
+// message that says re-enabling needs a restart when a live disable leaves the service running.
 test("revoke --disable revokes the last client and disables the sandbox in one write", async () => {
   fixture({ ...enabledSandbox(), clients: [OPS], controlKeys: [] });
   const read = agentConfigMod.sandboxConfigReader(configPath);
@@ -424,7 +425,7 @@ test("revoke --disable revokes the last client and disables the sandbox in one w
   expect(result).toBe(0);
   expect(stdout).toBe("");
   expect(stderr).toBe(
-    "revoked sandbox client and disabled the sandbox; a running agent stops sandbox use without a restart, but enabling it again needs one\n",
+    "revoked sandbox client and disabled the sandbox; a running agent stops sandbox use without a restart, and enabling it again needs a restart only if the agent started with the sandbox disabled\n",
   );
   expect(phases).toEqual(["before", "after"]);
   expect(read()).toEqual({ enabled: false });
