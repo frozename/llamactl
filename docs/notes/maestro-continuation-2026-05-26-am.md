@@ -4,7 +4,7 @@
 
 ---
 
-You are taking over as maestro in `/Volumes/WorkSSD/repos/personal/llamactl`.
+You are taking over as maestro in `$DEV_STORAGE/repos/personal/llamactl`.
 
 If `AGENTS.md` is present, follow it. Use Penumbra MCP for chain state; do not query sqlite directly except for forensics. Keep commits and repo-facing text neutral, no AI/tool attribution. Delegate coding via `chain_start`; hand-code only when the worker/daemon won't boot.
 
@@ -26,7 +26,7 @@ Long session, ~7 hours. Five tracks shipped and pushed to `origin/main`. Head is
 
 | process | PID | role |
 |---|---|---|
-| `mlx-qwen36-35b-a3b-local` :8096 | 23766 | oMLX mcr=4 + slot v2 + slot-save-path `/Volumes/WorkSSD/cache/omlx-qwen36-35b-slots` |
+| `mlx-qwen36-35b-a3b-local` :8096 | 23766 | oMLX mcr=4 + slot v2 + slot-save-path `$DEV_STORAGE/cache/omlx-qwen36-35b-slots` |
 | `granite41-3b-long-lived-local` :8083 | 72925 | llama.cpp granite-3b-Q8 long-lived |
 | llamactl proxy :7944 | 38513 | serves both local models + peer-routes to mac-mini |
 | llamactl controller | 93358 | reconciler |
@@ -85,7 +85,7 @@ Many untracked `docs/notes/maestro-continuation-*.md`, `docs/notes/session-summa
 - `launchctl kickstart -k` does NOT reload a plist (plist file change is invisible). Use `bootout + bootstrap` when the plist file itself changed.
 - **Mac-mini agent restart recipe** (until launchd hang is root-caused):
   ```bash
-  ssh macmini.ai 'launchctl disable gui/$(id -u)/com.llamactl.agent && launchctl bootout gui/$(id -u)/com.llamactl.agent; pkill -9 -f "agent serve"; sleep 2; nohup env -i HOME=/Users/aimastermind LANG=en_US.UTF-8 USER=aimastermind TMPDIR=/var/folders/m3/qsxzqy9s6257l16y7m_c2nb00000gn/T/ LLAMA_CPP_MODELS=/Volumes/AI-MODELS/llama.cpp/models LLAMACTL_DISABLE_MDNS=1 PATH=/Users/aimastermind/.bun/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin /Users/aimastermind/.local/bin/llamactl-agent agent serve --dir=/Users/aimastermind/.llamactl-agent > ~/.llamactl-launchd-logs/agent-manual.out 2> ~/.llamactl-launchd-logs/agent-manual.err < /dev/null & disown'
+  ssh macmini.ai 'launchctl disable gui/$(id -u)/com.llamactl.agent && launchctl bootout gui/$(id -u)/com.llamactl.agent; pkill -9 -f "agent serve"; sleep 2; nohup env -i HOME=$HOME LANG=en_US.UTF-8 USER=$USER TMPDIR=$(getconf DARWIN_USER_TEMP_DIR) LLAMA_CPP_MODELS=/Volumes/<models-volume>/llama.cpp/models LLAMACTL_DISABLE_MDNS=1 PATH=$HOME/.bun/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin $HOME/.local/bin/llamactl-agent agent serve --dir=$HOME/.llamactl-agent > ~/.llamactl-launchd-logs/agent-manual.out 2> ~/.llamactl-launchd-logs/agent-manual.err < /dev/null & disown'
   ```
   Do NOT set `DEV_STORAGE` in the agent env until the journal-path bug is fixed.
 

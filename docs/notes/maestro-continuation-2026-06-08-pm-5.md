@@ -1,7 +1,7 @@
 # Maestro continuation — 2026-06-08 pm (part 5)
 
 > Paste into the next session. You are taking over as maestro in
-> `/Volumes/WorkSSD/repos/personal/llamactl`. Follow `AGENTS.md`. Repo text is
+> `$DEV_STORAGE/repos/personal/llamactl`. Follow `AGENTS.md`. Repo text is
 > neutral (no AI-tool attribution). Use Penumbra MCP for chain/state; never query
 > the live sqlite directly. Delegate coding via `chain_start`; hand-code for
 > correctness-critical / live-infra work (this session was almost entirely live
@@ -22,7 +22,7 @@ gains. Plus the original pm-3 stability items (1 + 2) at the start.
 ## What shipped (commits since `cef3bb4`, all hand-coded)
 - `cdf582b` + `bc0527c` — **ModelRun server adoption** in `core/src/server.ts`.
   The mac-mini node-agent's native llama-server spawn is **TCC-blocked**
-  (launchd-reparented, can't read `/Volumes/AI-MODELS`), so the fix is: hand-start
+  (launchd-reparented, can't read the models volume), so the fix is: hand-start
   the server (interactive-session TCC) and the node-agent **adopts** it on the
   controller's `serverStart` (writes pid+state instead of erroring "foreign
   process"). `bc0527c` fixes the lsof lookup to find `--host 0.0.0.0` listeners
@@ -90,7 +90,7 @@ gains. Plus the original pm-3 stability items (1 + 2) at the start.
   fleet-supervisor 39444, penumbra daemon 17296. All up.
 - mac-mini: granite :8086 ✅, bge-m3 :8098 ✅, supervisor ✅, node-agent :7843 ✅,
   ~56 % free RAM.
-- Cluster token (kubeconfig `/Users/acordeiro/DevStorage/config`, user `me`):
+- Cluster token (kubeconfig `~/DevStorage/config`, user `me`):
   `<redacted>`. mac-mini cert pinned in that config +
   at `~/.llamactl/certs/mac-mini.pem`.
 - Tree clean except untracked `docs/notes/*`. `main == origin` was true at session
@@ -110,7 +110,7 @@ gains. Plus the original pm-3 stability items (1 + 2) at the start.
    orphan-on-stop in `packages/eval/src/matrix/lifecycle.ts` (process-group
    teardown); items 5/6 stale atomic-fork refs in `packages/eval/specs/*.json` +
    `templates/workloads/gemma4-e4b-vanilla-local.yaml` + `AGENTS.md`
-   (re-point to `/Volumes/WorkSSD/src/llama.cpp/build/bin/llama-server`; note
+   (re-point to `$DEV_STORAGE/src/llama.cpp/build/bin/llama-server`; note
    system `grep` is `ugrep` — use `rg` or explicit file lists); item 7 cost-quota
    false positives; item 8 gemma QAT ARC/GSM8K.
 
@@ -122,7 +122,7 @@ gains. Plus the original pm-3 stability items (1 + 2) at the start.
 - `reference_mac_mini_ssh_alias` — `ssh macmini.ai`, paths.
 
 ## First moves
-1. `git -C /Volumes/WorkSSD/repos/personal/llamactl log --oneline -1` (8b3c142);
+1. `git -C "$DEV_STORAGE/repos/personal/llamactl" log --oneline -1` (8b3c142);
    `git status --short`; `launchctl list | grep -E 'llamactl|penumbra'`;
    `mcp__penumbra__handoff_list_pending`.
 2. mac-mini health + routing through the proxy:

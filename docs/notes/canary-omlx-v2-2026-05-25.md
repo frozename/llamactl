@@ -1,6 +1,6 @@
 # oMLX Slot v2 Canary — 2026-05-25
 
-Live canary against real MLX runtime on mac-mini. Workload `mlx-granite-3b-slot-canary-mac-mini` (granite-4.1-3b-4bit, port 8197, `--max-concurrent-requests 1`, `--slot-save-path /Volumes/AI-DATA/cache/omlx-slot-canary-slots`). Drove `/v1/slots/capabilities`, `/slots/0?action=save`, `/slots/0?action=restore`, `/v1/chat/completions` directly via curl (skipping llamactl proxy — see Phase 5 note).
+Live canary against real MLX runtime on mac-mini. Workload `mlx-granite-3b-slot-canary-mac-mini` (granite-4.1-3b-4bit, port 8197, `--max-concurrent-requests 1`, `--slot-save-path $DEV_STORAGE/cache/omlx-slot-canary-slots`). Drove `/v1/slots/capabilities`, `/slots/0?action=save`, `/slots/0?action=restore`, `/v1/chat/completions` directly via curl (skipping llamactl proxy — see Phase 5 note).
 
 ## Positive validations
 
@@ -91,5 +91,5 @@ Workload `mlx-granite-3b-slot-canary-mac-mini` still running on mac-mini pid 431
 ## Artifacts
 
 - Canary workload manifest: `templates/workloads/mlx-granite-3b-slot-canary-mac-mini.yaml`
-- Slot save dir: `mac-mini:/Volumes/AI-DATA/cache/omlx-slot-canary-slots` (empty — no successful saves)
-- Spec hash: see `/Volumes/AI-DATA/ai-models/local-ai/workloads/mlx-granite-3b-slot-canary-mac-mini/modelhost.state` on mac-mini
+- Slot save dir: `mac-mini:$DEV_STORAGE/cache/omlx-slot-canary-slots` (empty — no successful saves)
+- Spec hash: see `$DEV_STORAGE/ai-models/local-ai/workloads/mlx-granite-3b-slot-canary-mac-mini/modelhost.state` on mac-mini
