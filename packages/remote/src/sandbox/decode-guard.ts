@@ -28,6 +28,8 @@ export const GUARD_BASELINE_QUANTILE = 0.9;
 export const GUARD_MIN_BASELINE_SAMPLES = 3;
 // Bound memory used by measurements.
 export const GUARD_MAX_SAMPLES = 512;
+// Accumulate this much engine generation time before deriving a decode rate.
+export const GUARD_COUNTER_MIN_SECONDS = 1;
 // Halve sandbox CPU while inference is impaired.
 export const GUARD_THROTTLE_FACTOR = 0.5;
 // Restrict quota changes to the sandbox slice.

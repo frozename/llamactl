@@ -6,6 +6,7 @@ import {
   type InferenceObservations,
 } from "../workload/inference-observations.js";
 import {
+  GUARD_COUNTER_MIN_SECONDS,
   GUARD_PROBE_MAX_BYTES,
   GUARD_PROBE_PATH,
   GUARD_PROBE_PROMPT,
@@ -15,17 +16,49 @@ import {
   type PassiveReading,
 } from "./decode-guard.js";
 
-function hasTraffic(workload: InferenceObservations["workloads"][number]): boolean {
+type Workload = InferenceObservations["workloads"][number];
+type Counters = { tokens: number; seconds: number };
+
+function hasTraffic(workload: Workload): boolean {
+  const processing = workload.engineCounters?.processing ?? null;
   return (
-    (workload.slots === null && workload.queued === null) ||
+    (workload.slots === null && workload.queued === null && processing === null) ||
     (workload.queued ?? 0) > 0 ||
     (workload.waiting ?? 0) > 0 ||
+    (processing ?? 0) > 0 ||
     (workload.slots?.some((slot) => slot.processing !== false) ?? false)
   );
 }
 
+// llama-server adds a request's tokens and generation time to its counters when
+// the request finishes, so the delta is the decode rate of the requests that
+// finished in between, measured while inference was busy.
+function collectCounters(
+  workload: Workload,
+  seen: Map<string, Counters>,
+  samples: PassiveReading["samples"],
+): void {
+  const tokens = workload.engineCounters?.predictedTokens ?? null;
+  const seconds = workload.engineCounters?.predictedSeconds ?? null;
+  if (tokens === null || seconds === null) {
+    seen.delete(workload.workload);
+    return;
+  }
+  const previous = seen.get(workload.workload);
+  if (previous === undefined || tokens < previous.tokens || seconds < previous.seconds) {
+    seen.set(workload.workload, { tokens, seconds });
+    return;
+  }
+  const elapsed = seconds - previous.seconds;
+  if (elapsed < GUARD_COUNTER_MIN_SECONDS) return;
+  seen.set(workload.workload, { tokens, seconds });
+  const decodeTps = (tokens - previous.tokens) / elapsed;
+  if (Number.isFinite(decodeTps) && decodeTps > 0)
+    samples.push({ source: workload.workload, decodeTps });
+}
+
 function collectRuns(
-  workload: InferenceObservations["workloads"][number],
+  workload: Workload,
   seen: Map<string, Set<string>>,
   samples: PassiveReading["samples"],
 ): void {
@@ -50,19 +83,28 @@ function collectRuns(
 }
 
 export function createPassiveObserver(
-  read: () => Promise<InferenceObservations> = inferenceObservations,
+  read: () => Promise<InferenceObservations> = () =>
+    inferenceObservations({ engineCounters: true }),
 ): () => Promise<PassiveReading> {
   const seen = new Map<string, Set<string>>();
+  const counters = new Map<string, Counters>();
   return async () => {
     try {
       const observation = await read();
       const samples: PassiveReading["samples"] = [];
       let traffic = observation.workloads.length === 0;
+      const present = new Set<string>();
       for (const workload of observation.workloads) {
+        present.add(workload.workload);
         traffic ||= hasTraffic(workload);
+        // Engine logs are the finer signal; counters stand in where no run is logged.
+        if (workload.runs === null || workload.runs.length === 0)
+          collectCounters(workload, counters, samples);
+        else counters.delete(workload.workload);
         if (workload.runs === null) continue;
         collectRuns(workload, seen, samples);
       }
+      for (const name of counters.keys()) if (!present.has(name)) counters.delete(name);
       return { samples, traffic };
     } catch {
       return { samples: [], traffic: true };
