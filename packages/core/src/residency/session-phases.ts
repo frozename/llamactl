@@ -48,14 +48,16 @@ export type SessionRuntimeCapability = Readonly<{
 
 export type SessionRuntimeCapabilities = Readonly<Record<string, SessionRuntimeCapability>>;
 
+// Each entry is frozen too: a shallow freeze would let a cast-away-Readonly
+// write turn idle spill on for every caller sharing these defaults.
 export const DEFAULT_SESSION_RUNTIME_CAPABILITIES: SessionRuntimeCapabilities = Object.freeze({
-  gufo: { idleSpill: false },
-  kapitsa: { idleSpill: false },
-  libosmos: { idleSpill: false },
-  llamacpp: { idleSpill: false },
-  omlx: { idleSpill: false },
-  strata: { idleSpill: false },
-  unknown: { idleSpill: false },
+  gufo: Object.freeze({ idleSpill: false }),
+  kapitsa: Object.freeze({ idleSpill: false }),
+  libosmos: Object.freeze({ idleSpill: false }),
+  llamacpp: Object.freeze({ idleSpill: false }),
+  omlx: Object.freeze({ idleSpill: false }),
+  strata: Object.freeze({ idleSpill: false }),
+  unknown: Object.freeze({ idleSpill: false }),
 });
 
 export interface SessionPreemptionCandidate {

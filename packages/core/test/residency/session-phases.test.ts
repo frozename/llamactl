@@ -193,6 +193,19 @@ test("default capabilities disable idle spill for every runtime including gufo",
   });
 });
 
+test("default capabilities are frozen so idle spill cannot be enabled process-wide at runtime", () => {
+  expect(Object.isFrozen(DEFAULT_SESSION_RUNTIME_CAPABILITIES)).toBe(true);
+  for (const [runtime, capability] of Object.entries(DEFAULT_SESSION_RUNTIME_CAPABILITIES)) {
+    expect({ runtime, frozen: Object.isFrozen(capability) }).toEqual({ runtime, frozen: true });
+  }
+
+  const gufo = DEFAULT_SESSION_RUNTIME_CAPABILITIES["gufo"] as { idleSpill: boolean };
+  expect(() => {
+    gufo.idleSpill = true;
+  }).toThrow(TypeError);
+  expect(DEFAULT_SESSION_RUNTIME_CAPABILITIES["gufo"]?.idleSpill).toBe(false);
+});
+
 test("runtimes without an idle-spill capability are never victims", () => {
   const capabilities: SessionRuntimeCapabilities = { gufo: { idleSpill: true } };
   const sessions = [
