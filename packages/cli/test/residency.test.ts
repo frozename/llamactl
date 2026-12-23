@@ -593,6 +593,8 @@ describe("llamactl residency status", () => {
       darwinAvailability: { mode: "free", defaulted: true },
     });
     expect(defaulted).toContain("Darwin availability: free (default)");
+    // A non-Darwin serving node omits the section, so no line is printed.
+    expect(residency.renderResidencyStatus(OK_STATUS)).not.toContain("Darwin availability");
   });
 
   test("renderResidencyStatus covers absent policy and store error states", async () => {

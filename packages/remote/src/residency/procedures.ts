@@ -619,6 +619,8 @@ export type ResidencyStatus = {
   // Optional like ranking so older payloads and fixtures still type;
   // buildResidencyStatus always sets it (Part of #519).
   effectivePolicy?: ResidencyStatusEffectivePolicy;
+  // Omitted when the process answering serves `node` and is not Darwin: only
+  // Darwin managed admission reads the mode.
   darwinAvailability?: ResidencyStatusDarwinAvailability;
   // Omitted when no NodeRun selected by or targeting `node` is mis-scoped,
   // so older payloads and fixtures still type (Part of #519).
@@ -652,6 +654,8 @@ export function buildResidencyStatus(input: {
     | undefined;
   nowMs?: number | undefined;
   servingNode?: string | null | undefined;
+  /** Platform of the process answering; it is the node's only when that process serves `node`. */
+  servingPlatform?: NodeJS.Platform | undefined;
   unifiedProxy?: boolean | undefined;
   nodeRuns?: readonly NodeRun[] | undefined;
   invalidNodeRuns?: readonly InvalidNodeRunFile[] | undefined;
@@ -681,12 +685,17 @@ export function buildResidencyStatus(input: {
   // Only the name-selected NodeRun: those are the knobs admission and the
   // planner actually read (Part of #519).
   const inertWarnings = input.nodeRun !== undefined ? nodeRunInertKnobWarnings(input.nodeRun) : [];
+  const nodePlatform = input.servingNode === input.node ? input.servingPlatform : undefined;
+  const darwinAvailability =
+    nodePlatform === undefined || nodePlatform === "darwin"
+      ? { darwinAvailability: darwinAvailabilityStatus(residency) }
+      : {};
   return {
     node: input.node,
     nodeRun: { present: input.nodeRun !== undefined },
     policy: residency !== undefined ? { present: true, residency } : { present: false },
     effectivePolicy: effectiveResidencyPolicy(residency),
-    darwinAvailability: darwinAvailabilityStatus(residency),
+    ...darwinAvailability,
     budget: { memoryGiB: input.budgetGiB, source: input.budgetSource },
     store: storeWithScope(input.store),
     lifecycle: buildResidencyLifecycleSnapshot(input.store),

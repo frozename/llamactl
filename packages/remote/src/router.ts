@@ -3851,6 +3851,7 @@ export const router = t.router({
         leaseRegistry: auditSource,
         leaseWorkloads,
         servingNode,
+        servingPlatform: process.platform,
         unifiedProxy: unifiedProxyEnabled(),
         omlxNative: await collectOmlxNativeStatus({
           node: input.node,

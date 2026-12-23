@@ -211,6 +211,44 @@ describe("residencyStatus effectivePolicy (#519)", () => {
     ).toEqual({ mode: "reclaimable", defaulted: false });
   });
 
+  test("EP6b: darwinAvailability is omitted only when the node's own serving process is not Darwin", () => {
+    const build = (servingNode: string | undefined, servingPlatform?: NodeJS.Platform): unknown =>
+      (
+        buildResidencyStatus({
+          node: "n",
+          nodeRun: nodeRunManifest({ darwinAvailability: "reclaimable" }),
+          budgetGiB: 10,
+          budgetSource: "computed",
+          store: { path: "/p", present: false },
+          nowMs: 1_000_000,
+          ...(servingNode === undefined ? {} : { servingNode }),
+          ...(servingPlatform === undefined ? {} : { servingPlatform }),
+        }) as { darwinAvailability?: unknown }
+      ).darwinAvailability;
+    const reported = { mode: "reclaimable", defaulted: false };
+    expect(build("n", "linux")).toBeUndefined();
+    expect(build("n", "darwin")).toEqual(reported);
+    // Another node's platform is unknown here, so the section stays.
+    expect(build("other", "linux")).toEqual(reported);
+    expect(build(undefined, "linux")).toEqual(reported);
+    expect(build("n")).toEqual(reported);
+  });
+
+  test("EP6c: the router reports darwinAvailability for its own node only on Darwin", async () => {
+    saveNodeRun(nodeRunManifest({ darwinAvailability: "reclaimable" }), tmp);
+    process.env["LLAMACTL_NODE_NAME"] = NODE;
+    const own = (await router.createCaller({}).residencyStatus({ node: NODE })) as {
+      darwinAvailability?: unknown;
+    };
+    expect(own.darwinAvailability).toEqual(
+      process.platform === "darwin" ? { mode: "reclaimable", defaulted: false } : undefined,
+    );
+    const other = (await router.createCaller({}).residencyStatus({ node: "other" })) as {
+      darwinAvailability?: unknown;
+    };
+    expect(other.darwinAvailability).toEqual({ mode: "free", defaulted: true });
+  });
+
   test("EP7: the router resolves effectivePolicy from the queried node's NodeRun", async () => {
     saveNodeRun(nodeRunManifest({ idleEvictSeconds: 300 }), tmp);
     const res = await router.createCaller({}).residencyStatus({ node: NODE });
