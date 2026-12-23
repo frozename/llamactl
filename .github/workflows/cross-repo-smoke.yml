@@ -1,15 +1,20 @@
 name: cross-repo-smoke
 
-# Cross-repo schema + integration smoke. Checks out llamactl and its
-# three runtime siblings (nova, sirius-gateway, embersynth) side by
-# side and runs scripts/smoke-cross-repo.sh. Catches the class of bug
-# where a nova contracts schema field gets renamed and only one of the
-# three consumers notices — the seam test in each repo fails loudly
-# instead of silent drift making it to operator-visible behavior.
+# Cross-repo integration smoke. Checks out llamactl and its three
+# runtime siblings (nova, sirius-gateway, embersynth) at main and runs
+# each repo's suite on macOS: scripts/smoke-cross-repo.sh runs the
+# nova, sirius-gateway and embersynth tiers, then the steps below run
+# the llamactl tier package by package.
 #
 # llamactl, sirius-gateway and embersynth all resolve nova from the
 # published @novaproto/* packages on npm (exact pins) and never read
 # ../nova. The nova checkout exists only for the nova tier's own tests.
+# Each consumer tier therefore tests that consumer against the nova
+# release it pins, and the nova tier runs nova main's own suite. A
+# contracts change on nova main reaches no consumer here: each one
+# meets it when it bumps its pin, in its own CI (in llamactl,
+# packages/remote/test/cross-repo-seam.test.ts pins the contracts
+# shapes llamactl uses).
 
 on:
   schedule:
