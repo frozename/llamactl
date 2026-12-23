@@ -26,6 +26,7 @@ type Harness = {
   skip(ms: number): void;
   setLeases(value: readonly GuardLease[]): void;
   advance(ticks: number): Promise<void>;
+  step(ticks: number): Promise<void>;
 };
 
 function harness(
@@ -84,6 +85,13 @@ function harness(
         now += GUARD_SAMPLE_INTERVAL_MS;
       }
     },
+    // Ticks without waiting for history delivery, for long runs that assert no history.
+    async step(ticks): Promise<void> {
+      for (let i = 0; i < ticks; i++) {
+        await guard.tick();
+        now += GUARD_SAMPLE_INTERVAL_MS;
+      }
+    },
   };
 }
 
@@ -120,18 +128,22 @@ const entry = (
 ): { workload: string; value: number; ok: boolean } | undefined =>
   guard.probes().find((probe) => probe.workload === workload);
 
-test("a busy ModelRun with leases reaches closed and preempts", async () => {
+// A ModelRun that is never idle, decoding at rate() tok/s over each interval.
+function busyModelRun(rate: () => number): () => Promise<PassiveReading> {
   let tokens = 0;
   let seconds = 0;
-  let rate = 100;
-  const observe = createPassiveObserver(() => {
-    tokens += (rate * GUARD_SAMPLE_INTERVAL_MS) / 1000;
+  return createPassiveObserver(() => {
+    tokens += (rate() * GUARD_SAMPLE_INTERVAL_MS) / 1000;
     seconds += GUARD_SAMPLE_INTERVAL_MS / 1000;
     return Promise.resolve(
       modelRun({ predictedTokens: tokens, predictedSeconds: seconds }, "busy"),
     );
   });
-  const h = harness(observe);
+}
+
+test("a busy ModelRun with leases reaches closed and preempts", async () => {
+  let rate = 100;
+  const h = harness(busyModelRun(() => rate));
   await h.advance(4);
   expect(h.guard.band()).toBe("open");
   h.setLeases([lease]);
@@ -311,4 +323,63 @@ test("a closed band re-measures with the probe once no lease is active and infer
   await f.h.advance(13);
   expect(probes).toBeGreaterThanOrEqual(3);
   expect(f.h.guard.band()).toBe("open");
+});
+
+test("a lease-gap tick adds no reference and the clean reference survives the gaps", async () => {
+  // rate is the decode rate over the interval that ends at the next tick.
+  let rate = 100;
+  const h = harness(busyModelRun(() => rate));
+  await h.step(12);
+  const leaseTicks = 300_000 / GUARD_SAMPLE_INTERVAL_MS;
+  const bands: string[] = [];
+  for (let cycle = 0; cycle < 8; cycle++) {
+    h.setLeases([lease]);
+    await h.step(1);
+    rate = 50;
+    await h.step(leaseTicks - 1);
+    // The gap tick sees no lease, but its counter delta covers leased time.
+    h.setLeases([]);
+    await h.step(1);
+    rate = 100;
+    bands.push(h.guard.band());
+  }
+  expect(bands).toEqual(Array.from({ length: 8 }, () => "closed"));
+  expect(entry(h.guard, "chat")).toEqual({ workload: "chat", value: 50, ok: false });
+  expect(h.guard.probes().filter((p) => p.workload.startsWith("guard:blind"))).toEqual([]);
+});
+
+test("a sample enters the reference only when every tick it spans held no lease", async () => {
+  let spanTicks: number | undefined;
+  let value = 100;
+  const h = harness(() =>
+    Promise.resolve({
+      samples: [
+        { source: "chat", decodeTps: value, ...(spanTicks === undefined ? {} : { spanTicks }) },
+      ],
+      traffic: true,
+    }),
+  );
+  const leasedAt50 = async (): Promise<void> => {
+    h.skip(thresholds.windowS * 1000 + 1000);
+    h.setLeases([lease]);
+    value = 50;
+    await h.advance(1);
+    value = 100;
+    h.setLeases([]);
+  };
+  h.setLeases([lease]);
+  await h.advance(2);
+  h.setLeases([]);
+  // The first zero-lease tick follows a leased one, and a three-tick span reaches back to it.
+  for (const span of [1, 3, 1, 1]) {
+    spanTicks = span;
+    await h.advance(1);
+  }
+  await leasedAt50();
+  expect(h.guard.band()).toBe("open");
+  expect(entry(h.guard, "guard:blind:no-reference")).toMatchObject(blind("no-reference"));
+  spanTicks = 1;
+  await h.advance(2);
+  await leasedAt50();
+  expect(h.guard.band()).toBe("closed");
 });

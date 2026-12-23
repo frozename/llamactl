@@ -248,10 +248,11 @@ test("observer derives a busy-time decode rate from engine counters", async () =
     if (next === undefined) throw new Error("no reading");
     return Promise.resolve(next);
   });
+  // The engine is busy from the first read, so each delta reaches back past it.
   expect(await observe()).toEqual({ samples: [], traffic: true });
-  expect((await observe()).samples).toEqual([{ source: "work", decodeTps: 100 }]);
+  expect((await observe()).samples).toEqual([{ source: "work", decodeTps: 100, spanTicks: 2 }]);
   expect((await observe()).samples).toEqual([]);
-  expect((await observe()).samples).toEqual([{ source: "work", decodeTps: 100 }]);
+  expect((await observe()).samples).toEqual([{ source: "work", decodeTps: 100, spanTicks: 4 }]);
 });
 
 test("observer reseeds engine counters after an engine restart", async () => {
@@ -265,7 +266,7 @@ test("observer reseeds engine counters after an engine restart", async () => {
   );
   await observe();
   expect((await observe()).samples).toEqual([]);
-  expect((await observe()).samples).toEqual([{ source: "work", decodeTps: 100 }]);
+  expect((await observe()).samples).toEqual([{ source: "work", decodeTps: 100, spanTicks: 3 }]);
 });
 
 test("run records take precedence over engine counters", async () => {
@@ -273,7 +274,55 @@ test("run records take precedence over engine counters", async () => {
   const observe = createPassiveObserver(() => Promise.resolve(reading));
   await observe();
   reading = counterObservation(2000, 20, 1, [run("a"), run("b", "completed", 40)]);
-  expect((await observe()).samples).toEqual([{ source: "work", decodeTps: 40 }]);
+  expect((await observe()).samples).toEqual([{ source: "work", decodeTps: 40, spanTicks: 2 }]);
+});
+
+test("an engine counter delta spans back to when the workload was last seen quiet", async () => {
+  const readings = [
+    counterObservation(1000, 10, 1),
+    counterObservation(1500, 15, 1),
+    // Nothing finished and nothing is in flight, so later generation starts after this read.
+    counterObservation(1500, 15, 0),
+    counterObservation(2000, 20, 1),
+    counterObservation(2500, 25, 1),
+  ];
+  const observe = createPassiveObserver(() =>
+    Promise.resolve(readings.shift() ?? observation(null)),
+  );
+  const samples = [];
+  for (let read = 0; read < 5; read++) samples.push((await observe()).samples);
+  expect(samples).toEqual([
+    [],
+    [{ source: "work", decodeTps: 100, spanTicks: 2 }],
+    [],
+    [{ source: "work", decodeTps: 100 }],
+    [{ source: "work", decodeTps: 100, spanTicks: 2 }],
+  ]);
+});
+
+test("a new run spans back to the last quiet read, bounded by its own duration", async () => {
+  const timed = (id: string, durationMs: number): InferenceRun => ({ ...run(id), durationMs });
+  const readings = [
+    observation([run("a")], 1),
+    observation([run("a"), run("b")], 1),
+    observation([run("a"), run("b")], 0),
+    observation([run("a"), run("b"), run("c")], 1),
+    observation([run("a"), run("b"), run("c"), timed("d", 7000)], 1),
+    observation([run("a"), run("b"), run("c"), timed("d", 7000), timed("e", 3000)], 1),
+  ];
+  const observe = createPassiveObserver(() =>
+    Promise.resolve(readings.shift() ?? observation(null)),
+  );
+  const samples = [];
+  for (let read = 0; read < 6; read++) samples.push((await observe()).samples);
+  expect(samples).toEqual([
+    [],
+    [{ source: "work", decodeTps: 50, spanTicks: 2 }],
+    [],
+    [{ source: "work", decodeTps: 50 }],
+    [{ source: "work", decodeTps: 50, spanTicks: 2 }],
+    [{ source: "work", decodeTps: 50, spanTicks: 2 }],
+  ]);
 });
 
 test("processing requests count as traffic when slots are unavailable", async () => {

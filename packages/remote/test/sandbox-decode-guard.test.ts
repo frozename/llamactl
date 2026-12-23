@@ -196,6 +196,19 @@ test("zero-lease probes build the reference and then stop on an idle host", asyn
   expect(f.probes()).toBe(4);
   expect(f.guard.band()).toBe("closed");
 });
+test("a probe in the first zero-lease tick after a lease does not enter the reference", async () => {
+  const f = fixture();
+  f.setTraffic(false);
+  f.setProbe(100);
+  f.setLeases([leaseA]);
+  await f.guard.tick();
+  f.setLeases([]);
+  for (const now of [15000, 30000, 45000, 60000, 75000]) {
+    f.setNow(now);
+    await f.guard.tick();
+  }
+  expect(f.probes()).toBe(5);
+});
 test("traffic prevents probe", async () => {
   const f = fixture();
   f.setLeases([{ leaseId: "a", client: "c", preemptible: true }]);
