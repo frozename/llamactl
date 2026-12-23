@@ -4,7 +4,7 @@ This guide covers the node side of the sandbox: enabling the agent's `sandbox` b
 
 The `sandbox` block is optional and disabled by default. Nothing in this guide changes a default. Values in angle brackets, such as `<agent dir>` or `<agent account>`, are host-specific placeholders. Keep the real values in the operator's private record, not in issues or pull requests.
 
-Some behaviour described here depends on fixes that are still under review. Each such place names the fix, for example "(after the guard fix lands)". Enable the node only on an agent revision that includes all of them.
+Some behaviour described here depends on fixes that have not landed yet. Each such place names the fix, for example "(after the guard fix lands)". Enable the node only on an agent revision that includes all of them.
 
 ## What the agent runs when the block is enabled
 
@@ -281,7 +281,7 @@ Plan an operator window. The agent restarts once. Run the agent commands as the 
      --tag enablement-smoke -- bun --version
    ```
 
-   A `llamactl sandbox: DEFER <reason>` line names the refusal. `ClassUnknown` or `KindNotOffered` means that the client's class request does not match the node's catalogue. Stop and resolve that before going further.
+   A `llamactl sandbox: DEFER <reason>` line names the refusal. `ClassUnknown` or `KindNotOffered` means that the client's class request does not match the node's catalogue. Stop and resolve that before going further. (after the class-id fix lands) Today `llamactl sandbox run` requests class `check-m` for check classes, and the node's catalogue offers only `check-standard`, so this step ends in `DEFER ClassUnknown`. This step, step 6 and the [evidence procedure](#decode-guard-evidence-procedure) need a revision in which the client's class request and the catalogue agree.
 
 6. Check that the guard can measure. With inference idle and no lease active for at least a minute, start an idle run:
 
@@ -397,6 +397,7 @@ Below, `Tw` is `guard.windowS` and `Tp` is `guard.preemptAfterS` (60 s and 120 s
 ### Preconditions
 
 - `cgroupParent: llsbx.slice` and `pool.cpuQuotaPct` above 0, so that the run exercises the throttle.
+- Every [Verify](#verify-the-node-is-serving) step passes, including the smoke run and the guard check (after the class-id fix lands).
 - One enrolled client with `priorityCap` 0, used only for this run, whose worktree holds a small repository. No other sandbox client is active.
 - The evidence client's address is in `PerSourcePenaltyExemptList` (see [sshd settings](#sshd-settings-for-the-data-plane-account)), and `MaxStartups` allows about 6 pending connections per slot. Otherwise the loops' host-key scans can get the client refused, which shows as `DEFER ssh` in the run log.
 - An inference load generator on a machine other than the target. It sends chat completions to the served model at the host's expected peak concurrency, with a fixed prompt and a fixed `max_tokens` (for example 256). For each request it records the end time and the decode rate. llama.cpp returns the rate as `timings.predicted_per_second`; otherwise use completion tokens divided by the time from the first token to the last.
