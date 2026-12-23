@@ -296,6 +296,7 @@ test("production history helpers", async () => {
     tick: () => Promise.resolve(),
     historyLoss: () => 0,
     historyPending: () => false,
+    probeFailures: () => 0,
     start: (): void => {
       return;
     },

@@ -12,6 +12,8 @@ export interface EngineMetrics {
   predictedTokensTotal: number | null;
   requestsProcessing: number | null;
   requestsDeferred: number | null;
+  /** Summed per-request generation time; present only when the engine reports it. */
+  predictedSecondsTotal?: number;
 }
 
 /** A llama.cpp completion `timings` block, camelCased; null when the field is unknown. */
@@ -72,6 +74,7 @@ export type EngineThroughputStats = WorkloadThroughputStats;
 const METRIC_FIELDS: Record<string, keyof EngineMetrics> = {
   "llamacpp:prompt_tokens_total": "promptTokensTotal",
   "llamacpp:tokens_predicted_total": "predictedTokensTotal",
+  "llamacpp:tokens_predicted_seconds_total": "predictedSecondsTotal",
   "llamacpp:requests_processing": "requestsProcessing",
   "llamacpp:requests_deferred": "requestsDeferred",
 };
