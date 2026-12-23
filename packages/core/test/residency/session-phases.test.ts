@@ -165,6 +165,23 @@ test("victim selection never picks decoding or prefill and orders waiting sessio
   }
 });
 
+test("victim selection breaks idle ties by code-unit session id order, not locale collation", () => {
+  const capabilities: SessionRuntimeCapabilities = { gufo: { idleSpill: true } };
+  const sessions = [
+    candidate({ sessionId: "f", idleMs: 100, retainedBytes: 100 }),
+    candidate({ sessionId: "a", idleMs: 100, retainedBytes: 100 }),
+    candidate({ sessionId: "é", idleMs: 100, retainedBytes: 100 }),
+    candidate({ sessionId: "B", idleMs: 100, retainedBytes: 100 }),
+  ];
+
+  const result = selectPreemptionVictims(sessions, 400, capabilities);
+
+  expect("insufficient" in result).toBe(false);
+  if (!("insufficient" in result)) {
+    expect(result.victims.map((victim) => victim.sessionId)).toEqual(["B", "a", "f", "é"]);
+  }
+});
+
 test("victim selection stops once retained bytes cover the need", () => {
   const capabilities: SessionRuntimeCapabilities = { gufo: { idleSpill: true } };
   const sessions = [

@@ -145,7 +145,13 @@ export function selectPreemptionVictims<T extends SessionPreemptionCandidate>(
         capabilities[session.runtime]?.idleSpill === true &&
         usableRetainedBytes(session) > 0,
     )
-    .sort((a, b) => idleMsOf(b) - idleMsOf(a) || a.sessionId.localeCompare(b.sessionId));
+    // Code-unit tie-break: localeCompare would order equally idle sessions
+    // differently on hosts with different collation locales.
+    .sort(
+      (a, b) =>
+        idleMsOf(b) - idleMsOf(a) ||
+        (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0),
+    );
 
   const victims: T[] = [];
   let freedBytes = 0;
