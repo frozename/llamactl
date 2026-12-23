@@ -1,4 +1,4 @@
-import type { IsolationBackend } from "@cell/executor";
+import type { IsolationBackend, IsolationUnit } from "@cell/executor";
 
 import { resolveSandboxBlock } from "@llamactl/core/config/agent-sandbox-config";
 import { afterEach, beforeEach, expect, jest, mock, spyOn, test } from "bun:test";
@@ -7,8 +7,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { router } from "../src/router.js";
-import { mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "../src/safe-fs.js";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "../src/safe-fs.js";
 import { readExecTokenKey } from "../src/sandbox/exec-token-key.js";
+import { createMeasuredHostFacts } from "../src/sandbox/host-facts.js";
 import { listPodmanContainerNames, liveLeaseIds } from "../src/sandbox/inventory.js";
 import { createSandboxService, startSandboxSweep } from "../src/sandbox/node.js";
 import { publishSandboxService } from "../src/sandbox/procedures.js";
@@ -423,3 +431,81 @@ test("the sweep timer serializes work and close waits for the final sweep", asyn
     jest.useRealTimers();
   }
 });
+
+function leasingBackend(cleanup: () => Promise<void>): IsolationBackend {
+  const workspaces = join(root, "workspaces");
+  mkdirSync(workspaces);
+  const unit: IsolationUnit = {
+    workspaceApplier: {
+      inspect: () => Promise.resolve([]),
+      removeEntries: () => Promise.resolve(),
+      installEntries: () => Promise.resolve(),
+    },
+    kill: () => Promise.resolve(),
+    cleanup,
+    spawn: () => Promise.reject(new Error("unexpected spawn")),
+  };
+  return {
+    ...backend,
+    createWorkspace(id): Promise<string> {
+      const path = join(workspaces, id);
+      mkdirSync(path);
+      return Promise.resolve(path);
+    },
+    createLease: () => Promise.resolve(unit),
+    measureWorkspaceTree: () => Promise.resolve({ bytes: 0, inodes: 1 }),
+    removeWorkspaceTree: () => Promise.resolve(),
+  };
+}
+
+async function until(condition: () => boolean): Promise<void> {
+  const deadline = Date.now() + 3000;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error("condition not reached");
+    await Bun.sleep(10);
+  }
+}
+
+// Kills: a revoked client's lease keeping its unit and pool slot until the lease expires.
+test("the sweep releases the leases of a client that stays out of the live client list", async () => {
+  const cleanup = mock(() => Promise.resolve());
+  const ops = { ...initialClient, id: "ops", tokenHash: hashToken("ops") };
+  clients = [initialClient, ops];
+  started = await createSandboxService({
+    settings,
+    liveSettings: () => settings,
+    liveClients: () => clients,
+    nodeName: "default-node",
+    backends: [leasingBackend(cleanup)],
+    platform: "linux",
+    epochSeconds,
+    listContainerNames: () => [],
+    sweepIntervalMs: 10,
+    hostFacts: createMeasuredHostFacts({
+      platform: "linux",
+      diskPaths: [root],
+      readMeminfo: () => "MemAvailable: 33554432 kB\nSwapTotal: 400 kB\nSwapFree: 400 kB\n",
+      loadavg: () => [1, 1, 1],
+      statfs: () => ({ bsize: 4096, bavail: 26_214_400, files: 100, ffree: 50 }),
+      guardBand: () => "open",
+    }),
+  });
+  const { service } = started;
+  const granted = await service.control.acquire({
+    bearer: service.clientBearer("ci", "sandbox.acquire"),
+    input: acquire,
+  });
+  expect(granted).toMatchObject({ ok: true, data: { ok: true } });
+  const leaseId = granted.ok && granted.data.ok ? granted.data.leaseId : "";
+  await Bun.sleep(50);
+  expect(cleanup).not.toHaveBeenCalled();
+
+  clients = [ops];
+  await until(() => cleanup.mock.calls.length > 0);
+  clients = [initialClient, ops];
+  const listed = await service.control.list({
+    bearer: service.clientBearer("ci", "sandbox.list"),
+    input: {},
+  });
+  expect(listed).toMatchObject({ ok: true, data: [{ leaseId, state: "released" }] });
+}, 10_000);
