@@ -27,6 +27,10 @@ export const ManagedProviderV1 = z
     poolId: managedId,
     generation: z.int().positive(),
     mode: z.enum(["DISABLED", "STRICT_INCLUDED_ONLY", "CONSERVATIVE_INCLUDED_ONLY"]),
+    // Per-pool upstream concurrency read by the gateway; absent means single-flight.
+    maxActive: z.int().min(1).max(16).optional(),
+    // Lets a conservative pool admit up to maxActive instead of staying single-flight.
+    conservativeConcurrency: z.boolean().optional(),
     models: z.array(model).min(1),
   })
   .refine(

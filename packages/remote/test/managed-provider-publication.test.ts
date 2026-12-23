@@ -223,3 +223,21 @@ test("the operations template covers both providers, stays disabled and round-tr
   saveSiriusProviders([]);
   expect(parse(readFileSync(path, "utf8"))).toEqual(parse(source));
 });
+
+test("per-pool concurrency keys are accepted, bounded and preserved across writes", () => {
+  const concurrent = { ...managed, maxActive: 4, conservativeConcurrency: true };
+  writeFileSync(path, stringify({ managedProviders: [concurrent] }));
+  expect(loadSiriusProviders()).toEqual([]);
+  saveSiriusProviders([{ name: "other", kind: "groq" }]);
+  expect(parse(readFileSync(path, "utf8"))).toMatchObject({ managedProviders: [concurrent] });
+  for (const overrides of [
+    { maxActive: 0 },
+    { maxActive: 17 },
+    { maxActive: 1.5 },
+    { conservativeConcurrency: "yes" },
+    { maxConcurrency: 4 },
+  ]) {
+    writeFileSync(path, stringify({ managedProviders: [{ ...managed, ...overrides }] }));
+    expect(() => loadSiriusProviders()).toThrow();
+  }
+});
