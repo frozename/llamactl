@@ -96,14 +96,15 @@ groups at `$DEV_STORAGE` and move on.
 ```sh
 mkdir -p "$DEV_STORAGE/repos/personal"
 cd "$DEV_STORAGE/repos/personal"
-git clone https://github.com/frozename/nova
 git clone https://github.com/frozename/llamactl
 cd llamactl && bun install
 ```
 
-nova is a sibling, not a workspace — llamactl consumes it via
-`file:../../../nova/packages/*`. `bun install` in llamactl resolves
-both.
+llamactl consumes nova from the exact `@novaproto/*` pins on npm
+(`grep -n '"@novaproto/' packages/*/package.json`), so `bun install`
+fetches it with the other dependencies. The host needs no nova
+checkout; one is needed only to work on nova itself (see AGENTS.md,
+"Cross-repo discipline").
 
 ---
 
