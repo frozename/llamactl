@@ -2,6 +2,7 @@ import { type AnyRouter, initTRPC, tracked, TRPCError } from "@trpc/server";
 
 import type { ControlResult, SandboxClientProcedure, SandboxService } from "./service.js";
 
+import { recordSandboxAcquire } from "../server/metrics.js";
 import {
   requireSandboxClaims,
   type SandboxClientClaims,
@@ -60,6 +61,27 @@ function reserve(counts: Map<string, number>, clientId: string): () => void {
   };
 }
 
+/** Counts one acquire under its client: granted, refused with the node's reason, or error. */
+async function countedAcquire<T extends { ok: true } | { ok: false; reason: string }>(
+  clientId: string | undefined,
+  acquire: () => Promise<T>,
+): Promise<T> {
+  try {
+    const response = await acquire();
+    if (clientId !== undefined) {
+      if (response.ok) recordSandboxAcquire(clientId, "granted");
+      else recordSandboxAcquire(clientId, "refused", response.reason);
+    }
+    return response;
+  } catch (error) {
+    if (clientId !== undefined) {
+      const code = error instanceof TRPCError ? error.code : "INTERNAL_SERVER_ERROR";
+      recordSandboxAcquire(clientId, "error", code);
+    }
+    throw error;
+  }
+}
+
 function operatorListClient(input: unknown): string | undefined {
   if (
     input === null ||
@@ -98,15 +120,17 @@ export const sandboxRouter = t.router({
     const { svc, bearer } = clientCall(ctx, "sandbox.offer");
     return unwrap(await svc.control.offer({ bearer, input }));
   }),
-  acquire: procedure.mutation(async ({ ctx, input = {} }) => {
-    const { svc, bearer, clientId } = clientCall(ctx, "sandbox.acquire");
-    const release = reserve(acquires, clientId);
-    try {
-      return unwrap(await svc.control.acquire({ bearer, input }));
-    } finally {
-      release();
-    }
-  }),
+  acquire: procedure.mutation(({ ctx, input = {} }) =>
+    countedAcquire(ctx.sandboxClaims?.clientId, async () => {
+      const { svc, bearer, clientId } = clientCall(ctx, "sandbox.acquire");
+      const release = reserve(acquires, clientId);
+      try {
+        return unwrap(await svc.control.acquire({ bearer, input }));
+      } finally {
+        release();
+      }
+    }),
+  ),
   renew: procedure.mutation(async ({ ctx, input = {} }) => {
     const { svc, bearer } = clientCall(ctx, "sandbox.renew");
     return unwrap(await svc.control.renew({ bearer, input }));
