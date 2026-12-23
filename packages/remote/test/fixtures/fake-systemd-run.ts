@@ -6,25 +6,43 @@
 
 import { dirname, join } from "node:path";
 
+import { guardSh } from "../../../core/test/fake-lifetime-guard.js";
 import { writeFileSync } from "../../src/safe-fs.js";
 
 export type FakeSystemdRunMode = "ok" | "collision" | "hang" | "term-exit-1";
 
-const BODY: Record<FakeSystemdRunMode, string> = {
+// #335: the hanging modes loop only while the owning test runner lives, and
+// for a bounded time, so a runner killed before its afterAll cannot orphan
+// them.
+function body(mode: FakeSystemdRunMode, ownerPid: number): string {
+  switch (mode) {
+    case "hang":
+      return `${guardSh(ownerPid)} sleep 0.05; done\n`;
+    case "term-exit-1":
+      return `trap 'exit 1' TERM\n${guardSh(ownerPid)} sleep 0.05; done\n`;
+    case "ok":
+    case "collision":
+      return BODY[mode];
+  }
+}
+
+const BODY: Record<"ok" | "collision", string> = {
   ok: 'echo "Running scope as unit: ${unit}.scope" >&2\nexec "$@"\n',
   collision:
     'echo "Failed to start transient scope unit: Unit ${unit}.scope was already loaded or has a fragment file." >&2\nexit 1\n',
-  hang: "while :; do sleep 0.05; done\n",
-  "term-exit-1": "trap 'exit 1' TERM\nwhile :; do sleep 0.05; done\n",
 };
 
-export function writeFakeSystemdRun(dir: string, mode: FakeSystemdRunMode): string {
+export function writeFakeSystemdRun(
+  dir: string,
+  mode: FakeSystemdRunMode,
+  ownerPid: number = process.pid,
+): string {
   const script = [
     "#!/bin/bash",
     'if [ -z "$__FAKE_SDRUN" ]; then export __FAKE_SDRUN=1; exec -a systemd-run /bin/bash "$0" "$@"; fi',
     "unset __FAKE_SDRUN",
     'unit=""; while [ $# -gt 0 ]; do case "$1" in --unit=*) unit="${1#--unit=}";; --) shift; break;; esac; shift; done',
-    BODY[mode],
+    body(mode, ownerPid),
   ].join("\n");
   const path = join(dir, `fake-systemd-run-${mode}.sh`);
   writeFileSync(path, script, { mode: 0o755 });

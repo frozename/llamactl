@@ -43,4 +43,15 @@ describe("#557 libosmos asset kind documentation", () => {
     expect(SRC).toContain("libosmos requires --picks to be a regular file");
     expect(SRC).toContain("libosmos requires --dspark to be a directory");
   });
+
+  test("D5: config documentation requires preflight and launch asset checks", () => {
+    expect(flat(configAndLaunchSection())).toContain(
+      "Both are checked with symlinks followed before the manifest is saved or a prior host is reaped, and again at launch before `osmos.json` is replaced.",
+    );
+  });
+
+  test("D6: source no longer exempts asset flags from preflight", () => {
+    expect(SRC).not.toContain("Asset flags are not checked here");
+    expect(SRC.replaceAll(/\n\s*\/\/\s*/g, " ")).not.toContain("Asset flags are not checked here");
+  });
 });

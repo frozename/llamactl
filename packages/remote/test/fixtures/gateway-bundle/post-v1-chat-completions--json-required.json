@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "description": "With a binding configured, a chat POST that is not JSON is refused by the overlay.",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": { "content-type": "text/plain" },
+    "text": "synthetic prompt"
+  },
+  "response": {
+    "status": 415,
+    "headers": { "content-type": "application/json", "cache-control": "no-store" },
+    "body": {
+      "kind": "json",
+      "fields": { "error.type": "managed_profile_demand", "error.code": "json_chat_required" }
+    }
+  }
+}

@@ -24,7 +24,8 @@ interface Workflow {
 }
 
 const REPO_ROOT = join(import.meta.dir, "../../..");
-const TIER_SETUP_STEP = "Setup Bun for the llamactl tier";
+// The llamactl tier is every step after the one that runs the sibling tiers.
+const SIBLING_TIERS_STEP = "Run cross-repo smoke";
 const ROOT_RUN = "llamactl :: bun test ./packages/policy ./scripts ./tests ./tools";
 
 function loadSteps(file: string, job: string): WorkflowStep[] {
@@ -39,11 +40,11 @@ function loadSteps(file: string, job: string): WorkflowStep[] {
 
 function tierSteps(): WorkflowStep[] {
   const steps = loadSteps("cross-repo-smoke.yml", "smoke");
-  const setup = steps.findIndex((step) => step.name === TIER_SETUP_STEP);
-  if (setup < 0) {
-    throw new Error(`cross-repo-smoke.yml has no "${TIER_SETUP_STEP}" step`);
+  const siblings = steps.findIndex((step) => step.name === SIBLING_TIERS_STEP);
+  if (siblings < 0) {
+    throw new Error(`cross-repo-smoke.yml has no "${SIBLING_TIERS_STEP}" step`);
   }
-  return steps.slice(setup + 1);
+  return steps.slice(siblings + 1);
 }
 
 // One "<working-directory> :: <command>" entry per non-empty run line.

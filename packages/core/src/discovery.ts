@@ -17,7 +17,7 @@ import {
   humanSize,
   mmprojFileForRepo,
 } from "./hf.js";
-import { normalizeProfile } from "./profile.js";
+import { normalizeProfile, tuningProfile, type TuningProfile } from "./profile.js";
 import { quantFromRel } from "./quant.js";
 
 export type DiscoveryFilter =
@@ -129,7 +129,7 @@ export function classifyRepo(repo: string, pipeline: string, tags: string): Mode
  * straight to UD-Q4_K_XL (the best all-rounder for plenty of RAM).
  * Matches `_llama_discovery_pick_file` in the shell.
  */
-const QUANT_PREFS: Record<MachineProfile, readonly string[]> = {
+const QUANT_PREFS: Record<TuningProfile, readonly string[]> = {
   "mac-mini-16g": [
     "UD-Q3_K_S.gguf",
     "UD-Q3_K_M.gguf",
@@ -173,7 +173,7 @@ const QUANT_PREFS: Record<MachineProfile, readonly string[]> = {
  */
 export function pickFile(profile: MachineProfile, siblings: readonly string[]): string | null {
   if (siblings.length === 0) return null;
-  const prefs = QUANT_PREFS[profile];
+  const prefs = QUANT_PREFS[tuningProfile(profile)];
   for (const pref of prefs) {
     const hit = siblings.find((s) => s.includes(pref));
     if (hit) return hit;
@@ -240,6 +240,10 @@ const SIZE_TIERS: Record<MachineProfile, { excellent: number; good: number; fair
   "mac-mini-16g": { excellent: 8.5, good: 12.5, fair: 16.5 },
   balanced: { excellent: 20.0, good: 28.0, fair: 36.0 },
   "macbook-pro-48g": { excellent: 30.0, good: 42.0, fair: 52.0 },
+  "small-16g": { excellent: 8.5, good: 12.5, fair: 16.5 },
+  "standard-48g": { excellent: 30, good: 42, fair: 52 },
+  "large-64g": { excellent: 36, good: 48, fair: 56 },
+  "large-96g": { excellent: 54, good: 72, fair: 84 },
   "large-128g": { excellent: 72.0, good: 96.0, fair: 112.0 },
 };
 
@@ -297,7 +301,7 @@ function applyRepoQuantOverrides(
   repoL: string,
   file: string,
 ): DiscoveryFit {
-  switch (profile) {
+  switch (tuningProfile(profile)) {
     case "mac-mini-16g":
       return macMini16gOverrides(base, repoL, file);
     case "balanced":
@@ -503,7 +507,7 @@ function applyDeclaredFit(
   profile: MachineProfile,
   repoL: string,
 ): DiscoveryFit {
-  switch (profile) {
+  switch (tuningProfile(profile)) {
     case "macbook-pro-48g":
       return /671b|405b|123b|120b/.test(repoL) ? "poor" : base;
     case "large-128g":

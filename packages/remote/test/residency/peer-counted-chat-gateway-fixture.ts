@@ -1,8 +1,9 @@
 import type { PeerNode } from "@llamactl/core/config/peers";
 import type { PeerSnapshot } from "@llamactl/core/workloadRuntime";
 
+import { atomicWriteFileSync } from "../../src/atomic-write.js";
 import { createProxy } from "../../src/proxy/create-proxy.js";
-import { mkdirSync, readFileSync, writeFileSync } from "../../src/safe-fs.js";
+import { mkdirSync, readFileSync } from "../../src/safe-fs.js";
 import { hashToken } from "../../src/server/auth.js";
 import { startPeerSnapshotPoller } from "../../src/server/peer-snapshot-poller.js";
 import { startAgentServer } from "../../src/server/serve.js";
@@ -74,4 +75,4 @@ const server = Bun.serve({
     return await gateway.handleRequest(req);
   },
 });
-writeFileSync(fixture.resultPath, server.url.origin);
+atomicWriteFileSync(fixture.resultPath, server.url.origin);

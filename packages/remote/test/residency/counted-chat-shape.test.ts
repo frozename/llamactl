@@ -5,6 +5,7 @@ import { countedChatKind, type CountedChatKind } from "../../src/residency/count
 
 const MODEL = "qwen-7b-chat";
 const PROMPT = "hi";
+const REASONING_EFFORTS = ["none", "off", "minimal", "low", "medium", "high", "xhigh"] as const;
 
 function kind(body: Record<string, unknown>): CountedChatKind | undefined {
   return countedChatKind(body);
@@ -180,6 +181,59 @@ describe("counted chat text shape", () => {
     expect(kind(body(true, {}))).toBeUndefined();
     expect(kind(body(true, { include_usage: "yes" }))).toBeUndefined();
     expect(kind(body(true, { include_usage: true, usage: {} }))).toBeUndefined();
+  });
+});
+
+describe("counted chat reasoning controls", () => {
+  const messages = [textMessage("user", PROMPT)];
+  const bounded = (effort: (typeof REASONING_EFFORTS)[number]): Record<string, unknown> => ({
+    reasoning_effort: effort,
+    chat_template_kwargs: { reasoning_effort: effort, enable_thinking: effort !== "off" },
+  });
+
+  test("(r1) bounded reasoning fields count in text bodies", () => {
+    for (const effort of REASONING_EFFORTS) {
+      expect(kind(textRequest(messages, bounded(effort)))).toBe("text");
+    }
+    expect(kind(textRequest(messages, { reasoning_effort: "low" }))).toBe("text");
+    expect(kind(textRequest(messages, { chat_template_kwargs: {} }))).toBe("text");
+    expect(kind(textRequest(messages, { chat_template_kwargs: { enable_thinking: false } }))).toBe(
+      "text",
+    );
+    expect(
+      kind(textRequest(messages, { chat_template_kwargs: { reasoning_effort: "minimal" } })),
+    ).toBe("text");
+  });
+
+  test("(r2) bounded reasoning fields count in streamed tool bodies", () => {
+    for (const effort of REASONING_EFFORTS) {
+      expect(
+        kind(
+          toolRequest(messages, [toolDefinition("lookup")], {
+            stream: true,
+            stream_options: { include_usage: true },
+            ...bounded(effort),
+          }),
+        ),
+      ).toBe("function-tools");
+    }
+  });
+
+  test("(r3) invalid reasoning values are refused in either shape", () => {
+    const invalidControls: Record<string, unknown>[] = [
+      { reasoning_effort: "ultra" },
+      { reasoning_effort: null },
+      { chat_template_kwargs: "low" },
+      { chat_template_kwargs: { reasoning_effort: "ultra" } },
+      { chat_template_kwargs: { reasoning_effort: null } },
+      { chat_template_kwargs: { enable_thinking: "false" } },
+      { chat_template_kwargs: { enable_thinking: null } },
+      { chat_template_kwargs: { foo: 1 } },
+    ];
+    for (const controls of invalidControls) {
+      expect(kind(textRequest(messages, controls))).toBeUndefined();
+      expect(kind(toolRequest(messages, [toolDefinition("lookup")], controls))).toBeUndefined();
+    }
   });
 });
 
@@ -543,14 +597,22 @@ describe("counted chat tool-call history", () => {
     ).toBeUndefined();
   });
 
-  test("(h8) reasoning_content is capped at 65536 characters", () => {
-    const withReasoning = (length: number): Record<string, unknown> => ({
+  // Replayed reasoning is not capped per message; the request body size limit
+  // is the resource bound, so a heavy-thinking turn may exceed 64Ki characters.
+  test("(h8) long reasoning_content counts, but must still be a string", () => {
+    const longToolCall: Record<string, unknown> = {
       role: "assistant",
-      content: "answer",
-      reasoning_content: "r".repeat(length),
-    });
-    expect(kind(toolRequest([withReasoning(65_536)]))).toBe("function-tools");
-    expect(kind(toolRequest([withReasoning(65_537)]))).toBeUndefined();
+      content: null,
+      reasoning_content: "r".repeat(200_000),
+      tool_calls: [callShape("c0")],
+    };
+    expect(kind(toolRequest([longToolCall, resultFor("c0")]))).toBe("function-tools");
+    expect(
+      kind(toolRequest([{ role: "assistant", content: "answer", reasoning_content: 7 }])),
+    ).toBeUndefined();
+    expect(
+      kind(toolRequest([{ role: "assistant", reasoning_content: "because" }])),
+    ).toBeUndefined();
   });
 
   test("(h9) a tool-call message needs between 1 and 16 calls", () => {

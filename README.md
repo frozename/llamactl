@@ -15,6 +15,8 @@ plane, N agent nodes, the same verbs (apply, get, describe, delete)
 across `ModelRun` and `NodeRun` manifests, plus enough imperative
 escape hatches that one-off operations stay trivial.
 
+See [Managed included inference](docs/managed-inference-operations.md) for disabled Sirius registration, credit forecasts and rollback.
+
 ## Chat with a model
 
 Open **Chat** in the web console. Choose a host with the tab's node

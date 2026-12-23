@@ -62,6 +62,8 @@ export type ArtifactFetcher = (
 }>;
 
 const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
+// a non-OK body only feeds a 300-char error message; keep a bounded prefix and release the rest (Part of #367)
+const ARTIFACT_ERROR_BODY_MAX_BYTES = 4 * 1024;
 
 async function defaultFetcher(
   url: string,
@@ -92,14 +94,47 @@ async function defaultFetcher(
   } finally {
     clearTimeout(timeout);
   }
-  const arrayBuffer = await res.arrayBuffer();
-  const body = new Uint8Array(arrayBuffer);
+  let body: Uint8Array;
+  if (res.ok) {
+    body = new Uint8Array(await res.arrayBuffer());
+  } else {
+    body = await readCappedErrorBody(res);
+  }
   return {
     ok: res.ok,
     status: res.status,
     body,
     text: () => new TextDecoder().decode(body),
   };
+}
+
+/** Read at most ARTIFACT_ERROR_BODY_MAX_BYTES from a non-OK response
+ *  body, then cancel so the remainder is released instead of being
+ *  buffered. A null body yields an empty Uint8Array. */
+async function readCappedErrorBody(res: Response): Promise<Uint8Array> {
+  if (!res.body) return new Uint8Array(0);
+  const reader = res.body.getReader();
+  const kept: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const room = ARTIFACT_ERROR_BODY_MAX_BYTES - total;
+      if (room <= 0) break;
+      kept.push(value.byteLength > room ? value.slice(0, room) : value);
+      total += Math.min(value.byteLength, room);
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  const body = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of kept) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return body;
 }
 
 const ALLOWED_TARGETS = new Set(["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"]);

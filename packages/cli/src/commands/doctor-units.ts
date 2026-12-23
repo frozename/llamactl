@@ -9,9 +9,14 @@
  * so the previous value stays). It does NOT read /etc/systemd/user,
  * ~/.config/systemd/user.control or /run drop-ins. EnvironmentFile=
  * paths in the agent check have %h, %u, %U, %t, %i/%I and %% expanded,
- * and a path with any other specifier is skipped. Backslash line
- * continuations are not joined, since llamactl units never use them.
+ * and a path with any other specifier is skipped. It joins backslash
+ * line continuations the way systemd does before parsing keys.
+ * The agent check also reads `systemctl --user show-environment` when
+ * the unit itself leaves LLAMACTL_ENGINE_SCOPE unset. The live agent
+ * cgroup check additionally reads `systemctl --user show` and
+ * cgroup.procs, whose process list is a point-in-time snapshot.
  */
+import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -23,7 +28,17 @@ import {
   expandSpecifiers,
   parseEnvFile,
   parseEnvironmentAssignments,
+  parseSystemctlShow,
+  readCgroupProcs,
+  unitFileLogicalLines,
 } from "./update/services.js";
+
+export interface AgentUnitCgroup {
+  killMode: string | null;
+  mainPid: number | null;
+  cgroup: string;
+  procs: number[];
+}
 
 export interface UnitOomProbeOptions {
   platform: NodeJS.Platform;
@@ -32,10 +47,36 @@ export interface UnitOomProbeOptions {
   env?: NodeJS.ProcessEnv;
   /** uid behind the %U specifier; defaults to process.getuid?.(). */
   uid?: number;
+  /**
+   * systemd user manager environment, i.e. the stdout of
+   * `systemctl --user show-environment`. It is consulted only when the
+   * unit leaves LLAMACTL_ENGINE_SCOPE unset, so leaving it unset keeps
+   * the probe reading nothing but the unit files.
+   */
+  managerEnvironment?: () => string | null;
+  /**
+   * Live agent unit state from `systemctl --user show` plus its
+   * cgroup.procs. When it is left unset, the probe reads only the unit
+   * files. The process list is a point-in-time snapshot of cgroup.procs.
+   */
+  agentUnitCgroup?: () => AgentUnitCgroup | null;
 }
 
 export function defaultUnitDir(env: NodeJS.ProcessEnv = process.env): string {
   return join(env["XDG_CONFIG_HOME"] ?? join(homedir(), ".config"), "systemd", "user");
+}
+
+/** Production probe options: the real unit dir plus the live systemd user manager environment. */
+export function defaultUnitProbeOptions(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv = process.env,
+): UnitOomProbeOptions {
+  return {
+    platform,
+    unitDir: defaultUnitDir(env),
+    managerEnvironment: readManagerEnvironment,
+    agentUnitCgroup: () => readAgentUnitCgroup(DEFAULT_UNITS.systemd.agent),
+  };
 }
 
 function listUnitSources(unitDir: string, unit: string): string[] {
@@ -57,7 +98,7 @@ function listUnitSources(unitDir: string, unit: string): string[] {
 function parseServiceAssignments(text: string, key: string): (string | null)[] {
   const assignments: (string | null)[] = [];
   let section = "";
-  for (const raw of text.split("\n")) {
+  for (const raw of unitFileLogicalLines(text)) {
     const line = raw.trim();
     if (line === "") continue;
     if (line.startsWith("#") || line.startsWith(";")) continue;
@@ -200,6 +241,88 @@ function effectiveKillMode(unitDir: string, sources: string[]): FileAssignment |
 
 const ENGINE_SCOPE_KEY = "LLAMACTL_ENGINE_SCOPE";
 
+const MANAGER_SCOPE_SOURCE = "systemd user manager environment";
+
+/** stdout of `systemctl --user show-environment`, or null when it cannot be read. */
+export function readManagerEnvironment(): string | null {
+  try {
+    const probe = spawnSync("systemctl", ["--user", "show-environment"], {
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    // A zero exit means the process ran, so the utf8 stdout is a string.
+    return probe.status === 0 ? probe.stdout : null;
+  } catch {
+    return null;
+  }
+}
+
+function readFileOrNull(path: string): string | null {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function showAgentUnit(unit: string): Record<string, string> | null {
+  try {
+    const probe = spawnSync(
+      "systemctl",
+      [
+        "--user",
+        "show",
+        "-p",
+        "LoadState",
+        "-p",
+        "KillMode",
+        "-p",
+        "MainPID",
+        "-p",
+        "ControlGroup",
+        unit,
+      ],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    return probe.status === 0 ? parseSystemctlShow(probe.stdout) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readAgentUnitCgroup(
+  unit: string,
+  readFile: (path: string) => string | null = readFileOrNull,
+): AgentUnitCgroup | null {
+  const shown = showAgentUnit(unit);
+  if (shown === null) return null;
+  if (shown["LoadState"] !== "loaded") return null;
+  const cgroup = shown["ControlGroup"] ?? "";
+  if (cgroup === "") return null;
+  const procs = readCgroupProcs(cgroup, readFile);
+  if (procs === null) return null;
+  const pid = Number.parseInt(shown["MainPID"] ?? "", 10);
+  const killMode = shown["KillMode"] ?? "";
+  return {
+    killMode: killMode === "" ? null : killMode,
+    mainPid: Number.isFinite(pid) && pid > 0 ? pid : null,
+    cgroup,
+    procs,
+  };
+}
+
+/** show-environment prints KEY=value lines; a later line replaces an earlier one. */
+function managerEngineScope(text: string): string | undefined {
+  let value: string | undefined;
+  for (const line of text.split("\n")) {
+    const entry = line.endsWith("\r") ? line.slice(0, -1) : line;
+    if (entry.startsWith(`${ENGINE_SCOPE_KEY}=`)) {
+      value = entry.slice(ENGINE_SCOPE_KEY.length + 1);
+    }
+  }
+  return value;
+}
+
 function inlineEnvironmentScope(
   text: string,
   initial: FileAssignment | undefined,
@@ -285,6 +408,32 @@ function effectiveEngineScope(
   return applyEnvironmentFiles(scope, environmentFiles, specifiers);
 }
 
+/**
+ * Unit-level sources win over the user manager environment, which is a
+ * login-time global: read it only when nothing in the unit set chose a
+ * value, so an explicit on stays quiet without spawning systemctl.
+ */
+function effectiveAgentEngineScope(
+  unitDir: string,
+  sources: string[],
+  opts: UnitOomProbeOptions,
+): FileAssignment | undefined {
+  const unitScope = effectiveEngineScope(unitDir, sources, unitSpecifiers(opts));
+  if (unitScope !== undefined) return unitScope;
+  const managerText = opts.managerEnvironment?.();
+  if (managerText === null || managerText === undefined) return undefined;
+  const raw = managerEngineScope(managerText);
+  return raw === undefined ? undefined : { raw, source: MANAGER_SCOPE_SOURCE };
+}
+
+function scopeFix(scope: FileAssignment, unit: string, unitDir: string): string {
+  const killModeFix = `add ${join(unitDir, unit + ".d", "killmode.conf")} with [Service] KillMode=process, then systemctl --user daemon-reload before the next stop or restart`;
+  if (scope.source === MANAGER_SCOPE_SOURCE) {
+    return `run systemctl --user unset-environment ${ENGINE_SCOPE_KEY} (or set ${ENGINE_SCOPE_KEY} in the unit), or add ${killModeFix}`;
+  }
+  return `remove ${ENGINE_SCOPE_KEY}=off (unit, drop-in or EnvironmentFile), or add ${killModeFix} (only ${unitDir} is inspected — drop-ins under /etc/systemd/user and user.control are not read)`;
+}
+
 function agentKillModeEngineScopeCheckResult(
   unit: string,
   killMode: FileAssignment | undefined,
@@ -292,7 +441,7 @@ function agentKillModeEngineScopeCheckResult(
   unitDir: string,
 ): CheckResult {
   const scopeClause = `but LLAMACTL_ENGINE_SCOPE=off (${scope.source}): engines the agent launches are direct spawns inside its cgroup, so stopping or restarting it kills them (#806)`;
-  const fix = `remove LLAMACTL_ENGINE_SCOPE=off (unit, drop-in or EnvironmentFile), or add ${join(unitDir, unit + ".d", "killmode.conf")} with [Service] KillMode=process, then systemctl --user daemon-reload before the next stop or restart (only ${unitDir} is inspected — drop-ins under /etc/systemd/user and user.control are not read)`;
+  const fix = scopeFix(scope, unit, unitDir);
   if (killMode === undefined) {
     return {
       system: "units",
@@ -338,6 +487,43 @@ function killModeCheckResult(
   };
 }
 
+// Must match killsChildren in update/services.ts exactly; the K1 parity
+// test pins this: an unknown mode counts as killing.
+function killsAgentCgroup(killMode: string | null): boolean {
+  return killMode !== null && killMode !== "process" && killMode !== "none";
+}
+
+function agentCgroupStrays(probe: AgentUnitCgroup): number[] {
+  if (!killsAgentCgroup(probe.killMode)) return [];
+  return probe.procs.filter((pid) => probe.mainPid === null || pid !== probe.mainPid);
+}
+
+function agentCgroupCheckResult(
+  unit: string,
+  probe: AgentUnitCgroup,
+  strays: number[],
+  unitDir: string,
+): CheckResult {
+  return {
+    system: "units",
+    status: "warn",
+    message: `${unit} KillMode=${String(probe.killMode)} (systemctl --user show) and its cgroup ${probe.cgroup} holds ${String(strays.length)} process(es) besides its main process (pid ${strays.join(", ")}): stopping or restarting the agent kills them, and 'llamactl update' refuses until they are gone (#806)`,
+    fix: `stop those workloads and start them again so each engine relaunches in its own systemd scope (an unchanged re-apply adopts the running engine and does not move it; check LLAMACTL_ENGINE_SCOPE and the user bus first), or add ${join(unitDir, unit + ".d", "killmode.conf")} with [Service] KillMode=process, then systemctl --user daemon-reload before the next stop or restart; this is a point-in-time read of cgroup.procs, so re-run llamactl doctor to confirm before acting`,
+  };
+}
+
+export function checkAgentUnitCgroup(opts: UnitOomProbeOptions): CheckResult[] {
+  if (opts.platform !== "linux") return [];
+  const unitDir = opts.unitDir;
+  const unit = DEFAULT_UNITS.systemd.agent;
+  if (listUnitSources(unitDir, unit).length === 0) return [];
+  const probe = opts.agentUnitCgroup?.();
+  if (probe === null || probe === undefined) return [];
+  const strays = agentCgroupStrays(probe);
+  if (strays.length === 0) return [];
+  return [agentCgroupCheckResult(unit, probe, strays, unitDir)];
+}
+
 export function checkUnitOomScores(opts: UnitOomProbeOptions): CheckResult[] {
   if (opts.platform !== "linux") return [];
   const results: CheckResult[] = [];
@@ -368,7 +554,7 @@ export function checkAgentKillModeEngineScope(opts: UnitOomProbeOptions): CheckR
   if (sources.length === 0) return [];
   const killMode = effectiveKillMode(unitDir, sources);
   if (killMode !== undefined && (killMode.raw === "process" || killMode.raw === "none")) return [];
-  const scope = effectiveEngineScope(unitDir, sources, unitSpecifiers(opts));
+  const scope = effectiveAgentEngineScope(unitDir, sources, opts);
   if (scope?.raw !== "off") return [];
   return [agentKillModeEngineScopeCheckResult(unit, killMode, scope, unitDir)];
 }

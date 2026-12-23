@@ -45,6 +45,8 @@ writeFileSync(join(modelsDir, REL), "");
 mkdirSync(join(modelsDir, "picks", "as-dir"), { recursive: true });
 writeFileSync(join(modelsDir, "picks", "picks.bin"), "");
 mkdirSync(join(modelsDir, "dspark", "dspark-iq2xs"), { recursive: true });
+writeFileSync(join(modelsDir, "dspark", "dspark-iq2xs", "dspark.json"), "");
+writeFileSync(join(modelsDir, "dspark", "dspark-iq2xs", "dspark.bin"), "");
 writeFileSync(join(modelsDir, "dspark", "drafter.gguf"), "");
 mkdirSync(join(modelsDir, "links"), { recursive: true });
 symlinkSync(join("..", "picks", "as-dir"), join(modelsDir, "links", "picks-dir-link"));

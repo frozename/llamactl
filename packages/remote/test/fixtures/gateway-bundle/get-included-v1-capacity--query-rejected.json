@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "description": "Any query on the capacity route is a route miss with an empty body.",
+  "request": {
+    "method": "GET",
+    "path": "/included/v1/capacity?view=synthetic",
+    "credential": "included-client"
+  },
+  "response": { "status": 404, "body": { "kind": "empty" } }
+}

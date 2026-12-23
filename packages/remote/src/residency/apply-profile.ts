@@ -157,6 +157,7 @@ export type ResidencyCancelOperationResult = {
 };
 
 export interface ProfileExecutionGuard {
+  claimBeforeMs?: number;
   signal: AbortSignal;
   check: () => string | undefined;
   trackActuator: (actuator: Promise<ProfileSwitchStepOutcome>) => void;
@@ -532,6 +533,15 @@ function refusedProfileReservation(
   registry: ResidencyLeases | null,
   refusal: Extract<ReturnType<ResidencyOperationStore["claimAndBeginOperation"]>, { ok: false }>,
 ): ResidencyApplyProfileResult {
+  if (refusal.reason === "reservation-deadline-exceeded") {
+    return residencyApplyProfileRefusal({
+      node: plan.node,
+      from: plan.from,
+      to: plan.to,
+      reason: "ReservationDeadlineExceeded",
+      detail: "the switch cutoff elapsed before the durable claim",
+    });
+  }
   if (refusal.reason === "profile-selection-changed") {
     return residencyApplyProfileRefusal({
       node: plan.node,
@@ -577,6 +587,9 @@ async function runWet(
         nowMs: Date.now(),
         ...(nodeBudgetGiB === undefined ? {} : { nodeBudgetGiB }),
         expectedManagedProfileOperationId: args.expectedManagedProfileOperationId,
+        ...(args.guard?.claimBeforeMs === undefined
+          ? {}
+          : { claimBeforeMs: args.guard.claimBeforeMs }),
       });
     } catch (error: unknown) {
       const detail = error instanceof Error ? error.message : String(error);
@@ -788,6 +801,20 @@ function unavailableApplyModelRun(): Promise<unknown> {
   throw new Error("applyModelRun is required for a wet profile switch");
 }
 
+function artifactPrefetchTarget(
+  workloadsDir: string,
+  replacements: readonly string[],
+): string | undefined {
+  return replacements.find((workload) => {
+    try {
+      const manifest = loadWorkloadByNameAny(workload, workloadsDir);
+      return manifest.kind === "ModelHost" && manifest.spec.artifactPrefetch !== undefined;
+    } catch {
+      return false;
+    }
+  });
+}
+
 function withKnobWarnings(
   result: ResidencyApplyProfileResult,
   knobScopeWarnings: readonly string[] | undefined,
@@ -832,6 +859,26 @@ export async function applyResidencyProfile(
       plan.inertKnobWarnings,
     );
   }
+  const prefetchRefusal = (): string | undefined => {
+    const target = artifactPrefetchTarget(args.workloadsDir, plan.replacements);
+    return target === undefined
+      ? undefined
+      : `ModelHost ${target} requires direct activation for artifact prefetch`;
+  };
+  const unsupported = prefetchRefusal();
+  if (unsupported !== undefined) {
+    return withKnobWarnings(
+      residencyApplyProfileRefusal({
+        reason: "ArtifactPrefetchRequiresDirectStart",
+        detail: unsupported,
+        node: plan.node,
+        to: plan.to,
+        from: plan.from,
+      }),
+      plan.knobScopeWarnings,
+      plan.inertKnobWarnings,
+    );
+  }
   const stale = checkDesiredProfile(plan, args);
   if (stale !== null) {
     return withKnobWarnings(
@@ -853,7 +900,7 @@ export async function applyResidencyProfile(
       if (lost !== undefined) return lost;
       if (args.registry === null) return "managed profiles require a target lease registry";
       if (managed.preflightProfile === undefined) return "managed profile preflight is unavailable";
-      return managed.preflightProfile(plan);
+      return prefetchRefusal() ?? managed.preflightProfile(plan);
     };
     const refusal = preflight();
     if (refusal !== undefined) {
@@ -876,7 +923,14 @@ export async function applyResidencyProfile(
     );
   }
   return withKnobWarnings(
-    await runWet(plan, steps, args),
+    await runWet(
+      plan,
+      {
+        ...steps,
+        beforeTeardown: () => prefetchRefusal() ?? steps.beforeTeardown?.(),
+      },
+      args,
+    ),
     plan.knobScopeWarnings,
     plan.inertKnobWarnings,
   );

@@ -313,7 +313,7 @@ describe("llamactl bench schedule — subprocess", () => {
         "--kind",
         "suite",
         "--suite",
-        "my-perf-suite",
+        "perf-full",
       ],
       env,
     );
@@ -324,7 +324,7 @@ describe("llamactl bench schedule — subprocess", () => {
     expect(rows).toHaveLength(1);
     const s = scheduleById(rows, "perf-suite");
     expect(s["kind"]).toBe("suite");
-    expect(s["suite"]).toBe("my-perf-suite");
+    expect(s["suite"]).toBe("perf-full");
   });
 
   test("add with --kind preset rejects --suite", () => {
@@ -1136,6 +1136,98 @@ describe("#521 scheduled suite engine", () => {
     );
     expect(result).toBe(0);
     expect(stdout).toContain("--engine <llamacpp|omlx|gufo|kapitsa>");
+  });
+});
+
+describe("#521 scheduled suite id", () => {
+  afterEach(() => {
+    resetGlobals();
+    resetBenchScheduleSeams();
+  });
+
+  function installSuiteAddCaller(): CallerCalls {
+    const { caller, calls } = installFakeCaller({});
+    setBenchScheduleSeams({ caller });
+    setGlobals({ ...getGlobals(), nodeName: "gpu1" });
+    return calls;
+  }
+
+  test("add refuses an unknown perf suite before calling benchScheduleAdd", async () => {
+    const calls = installSuiteAddCaller();
+    const { result, stderr } = await captureProcessStreams(() =>
+      benchCmd.runBench([...ADD_PREFIX, "--kind", "suite", "--suite", "perf-bogus"]),
+    );
+    expect(result).toBe(1);
+    expect(stderr).toContain(
+      "bench schedule add: unknown perf suite 'perf-bogus' (known: perf-quick, perf-full)",
+    );
+    expect(calls.add).toHaveLength(0);
+  });
+
+  test("add refuses constructor as an unknown perf suite", async () => {
+    const calls = installSuiteAddCaller();
+    const { result, stderr } = await captureProcessStreams(() =>
+      benchCmd.runBench([...ADD_PREFIX, "--kind", "suite", "--suite", "constructor"]),
+    );
+    expect(result).toBe(1);
+    expect(stderr).toContain(
+      "bench schedule add: unknown perf suite 'constructor' (known: perf-quick, perf-full)",
+    );
+    expect(calls.add).toHaveLength(0);
+  });
+
+  test("add checks the suite id before engine validity", async () => {
+    const calls = installSuiteAddCaller();
+    const { result, stderr } = await captureProcessStreams(() =>
+      benchCmd.runBench([
+        ...ADD_PREFIX,
+        "--kind",
+        "suite",
+        "--suite",
+        "perf-bogus",
+        "--engine",
+        "nope",
+      ]),
+    );
+    expect(result).toBe(1);
+    expect(stderr).toContain(
+      "bench schedule add: unknown perf suite 'perf-bogus' (known: perf-quick, perf-full)",
+    );
+    expect(stderr).not.toContain("unknown engine");
+    expect(calls.add).toHaveLength(0);
+  });
+
+  test("add accepts each known perf suite id", async () => {
+    for (const suite of ["perf-quick", "perf-full"] as const) {
+      const calls = installSuiteAddCaller();
+      const { result, stderr } = await captureProcessStreams(() =>
+        benchCmd.runBench([...ADD_PREFIX, "--kind", "suite", "--suite", suite]),
+      );
+      expect(result, stderr).toBe(0);
+      expect(calls.add).toHaveLength(1);
+      expect(requireRecord(calls.add[0])["suite"]).toBe(suite);
+    }
+  });
+
+  test("add kind preset rejects --suite before suite-id validation", async () => {
+    const calls = installSuiteAddCaller();
+    const { result, stderr } = await captureProcessStreams(() =>
+      benchCmd.runBench([...ADD_PREFIX, "--kind", "preset", "--suite", "perf-bogus"]),
+    );
+    expect(result).toBe(1);
+    expect(stderr).toContain("bench schedule add: --suite is only valid when kind is 'suite'");
+    expect(stderr).not.toContain("unknown perf suite");
+    expect(calls.add).toHaveLength(0);
+  });
+
+  test("add kind preset refuses an empty --suite= before calling benchScheduleAdd", async () => {
+    const calls = installSuiteAddCaller();
+    const { result, stderr } = await captureProcessStreams(() =>
+      benchCmd.runBench([...ADD_PREFIX, "--kind", "preset", "--suite="]),
+    );
+    expect(result).toBe(1);
+    expect(stderr).toContain("bench schedule add: --suite is only valid when kind is 'suite'");
+    expect(calls.add).toHaveLength(0);
   });
 });
 

@@ -181,7 +181,7 @@ describe("#522 adopting an unchanged engine", () => {
       "const aliases = new Set([firstHostedModel.rel, basename(firstHostedModel.rel)]);",
       "if (!isProcessAlive(priorState.pid)) return null;",
       "if (JSON.stringify(refreshed) !== JSON.stringify(priorState)) {",
-      "writeFileSync(modelhostStateFile(resolved, opts.key)",
+      "writeModelHostStateSidecar(refreshed, opts.key, resolved)",
     ]);
     expect(adopt).not.toContain("modelhostPidFile");
     const reap = enclosingBody(mhSrc, "async function reapOrAdoptPriorHost(");
@@ -233,7 +233,8 @@ describe("#522 adopting an unchanged engine", () => {
       orphan.indexOf("confirmRecordedTeardown("),
     );
     const reap = enclosingBody(mhSrc, "async function reapOrAdoptPriorHost(");
-    const marker = "return await reapStartingOrphan(manifest, opts, resolved, engine);";
+    const marker =
+      "return await reapStartingOrphan(manifest, opts, resolved, engine, prepareArtifacts);";
     expect(reap.split(marker).length - 1).toBe(2);
     expect(s).not.toContain("when the probe times out or the engine has not yet loaded");
     expectPins(s, "starting-record adopt", [STARTING_RECORD, STARTING_WRAPPER]);
