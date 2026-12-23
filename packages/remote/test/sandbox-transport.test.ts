@@ -100,7 +100,7 @@ function start(overrides: Partial<StartAgentOptions> = {}): RunningAgent {
     sandbox,
     sandboxServiceFactory: () => Promise.reject(new Error("fixture has no sandbox service")),
     ...overrides,
-  } as StartAgentOptions);
+  });
 }
 
 async function withAgent(

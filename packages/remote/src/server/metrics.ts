@@ -160,6 +160,15 @@ export const agentBearerLastUsedSeconds = new Gauge({
   registers: [registry],
 });
 
+// Sandbox client ids are operator-chosen and regex-bounded like token names;
+// a bearer that matches no live client is counted without a client label.
+export const sandboxClientRequestsTotal = new Counter({
+  name: "llamactl_sandbox_client_requests_total",
+  help: "Requests carrying a sandbox client bearer, by client id, outcome (authenticated or refused) and refusal reason; never the token or its hash.",
+  labelNames: ["client", "outcome", "reason"] as const,
+  registers: [registry],
+});
+
 export const llamaServerUp = new Gauge({
   name: "llamactl_llama_server_up",
   help: "1 when this agent tracks a running llama-server, 0 when down or absent.",

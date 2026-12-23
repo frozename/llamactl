@@ -11,6 +11,8 @@ import { generateToken, hashToken } from "../src/server/auth.js";
 import { registry } from "../src/server/metrics.js";
 import {
   type RunningAgent,
+  type SandboxAuditRecord,
+  type SandboxRefusalReason,
   type StartAgentOptions,
   startAgentServer,
 } from "../src/server/serve.js";
@@ -109,10 +111,8 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-type AuditRecord = Record<string, unknown>;
-
 // No sandbox service is published, so an admitted sandbox call answers 412.
-function start(overrides: Record<string, unknown> = {}): RunningAgent {
+function start(overrides: Partial<StartAgentOptions> = {}): RunningAgent {
   return startAgentServer({
     tokenHash: operator.hash,
     advertiseMdns: false,
@@ -120,11 +120,11 @@ function start(overrides: Record<string, unknown> = {}): RunningAgent {
     sandbox,
     sandboxServiceFactory: () => Promise.reject(new Error("fixture has no sandbox service")),
     ...overrides,
-  } as StartAgentOptions);
+  });
 }
 
 async function withAgent(
-  overrides: Record<string, unknown>,
+  overrides: Partial<StartAgentOptions>,
   run: (agent: RunningAgent) => Promise<void>,
 ): Promise<void> {
   const agent = start(overrides);
@@ -181,11 +181,11 @@ async function captureStderr(fn: () => Promise<void>): Promise<string> {
 }
 
 test("an authenticated sandbox request is audited under its client id and counted", async () => {
-  const records: AuditRecord[] = [];
+  const records: SandboxAuditRecord[] = [];
   const labels = { client: clientId, outcome: "authenticated" };
   const before = await counter(labels);
   await withAgent(
-    { onSandboxAudit: (record: AuditRecord) => records.push(record) },
+    { onSandboxAudit: (record: SandboxAuditRecord) => records.push(record) },
     async (agent) => {
       const response = await call(agent, "/trpc/sandbox.offer,sandbox.list?batch=1", sandboxToken);
       expect([401, 403]).not.toContain(response.status);
@@ -222,7 +222,7 @@ const refusals: readonly {
   path: string;
   token: string;
   peer: typeof loopback;
-  reason: string;
+  reason: SandboxRefusalReason;
   audited: string | null;
 }[] = [
   {
@@ -261,14 +261,14 @@ const refusals: readonly {
 
 for (const refusal of refusals) {
   test(`${refusal.name} is refused, counted by reason and audited only when the client is known`, async () => {
-    const records: AuditRecord[] = [];
-    const labels =
+    const records: SandboxAuditRecord[] = [];
+    const labels: Record<string, string> =
       refusal.audited === null
         ? { outcome: "refused", reason: refusal.reason }
         : { client: clientId, outcome: "refused", reason: refusal.reason };
     const before = await counter(labels);
     await withAgent(
-      { onSandboxAudit: (record: AuditRecord) => records.push(record) },
+      { onSandboxAudit: (record: SandboxAuditRecord) => records.push(record) },
       async (agent) => {
         const response = await call(agent, refusal.path, refusal.token, refusal.peer);
         expect([401, 403]).toContain(response.status);
@@ -292,7 +292,7 @@ for (const refusal of refusals) {
   });
 }
 
-const unavailable: readonly [string, Record<string, unknown>, string][] = [
+const unavailable: readonly [string, Partial<StartAgentOptions>, SandboxRefusalReason][] = [
   ["a disabled sandbox block", { sandbox: () => ({ enabled: false }) }, "sandbox_disabled"],
   [
     "a throwing sandbox reader",
@@ -312,11 +312,11 @@ const unavailable: readonly [string, Record<string, unknown>, string][] = [
 
 for (const [name, overrides, reason] of unavailable) {
   test(`${name} refuses sandbox credentials with reason ${reason}`, async () => {
-    const records: AuditRecord[] = [];
+    const records: SandboxAuditRecord[] = [];
     const labels = { outcome: "refused", reason };
     const before = await counter(labels);
     await withAgent(
-      { ...overrides, onSandboxAudit: (record: AuditRecord) => records.push(record) },
+      { ...overrides, onSandboxAudit: (record: SandboxAuditRecord) => records.push(record) },
       async (agent) => {
         expect((await call(agent, "/trpc/sandbox.offer", sandboxToken)).status).toBe(401);
       },

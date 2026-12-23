@@ -161,6 +161,7 @@ import {
   openaiRequestDurationSeconds,
   openaiRequestsTotal,
   openaiUpstreamErrorsTotal,
+  sandboxClientRequestsTotal,
   setAgentRuntimeIdentity,
   setModelHostMetricsNode,
   setOwnerAdmissionMetricsReader,
@@ -188,6 +189,25 @@ import { loadCert } from "./tls.js";
 import { handleTunnelRelay } from "./tunnel-relay.js";
 import { prepareUnmanagedPeerInventory } from "./unmanaged-peer-inventory.js";
 
+export type SandboxRefusalReason =
+  | "insecure_transport"
+  | "non_sandbox_path"
+  | "sandbox_disabled"
+  | "clients_unavailable"
+  | "unknown_client";
+
+type SandboxOutcome =
+  | { outcome: "authenticated" }
+  | { outcome: "refused"; reason: SandboxRefusalReason };
+
+export type SandboxAuditRecord = {
+  clientId: string;
+  method: string;
+  /** The comma-joined sandbox procedures, or the request path when it names none. */
+  procedure: string;
+  remote: string;
+} & SandboxOutcome;
+
 export interface StartAgentOptions {
   bindHost?: string; // default '127.0.0.1'
   port?: number; // default 0 (let OS pick)
@@ -213,6 +233,15 @@ export interface StartAgentOptions {
    * the hook replaces that line.
    */
   onAuthenticated?: (record: { tokenName: string; method: string; pathname: string }) => void;
+  /**
+   * Sandbox audit hook, called once for each request whose sandbox client
+   * bearer names a live client, admitted or refused. It never receives the
+   * token or its hash. When omitted, the agent writes one stderr line per
+   * such request; passing the hook replaces that line. A bearer that names
+   * no live client is only counted, so unidentified traffic cannot flood
+   * the log.
+   */
+  onSandboxAudit?: (record: SandboxAuditRecord) => void;
   /**
    * The persisted per-token last-use store (#218), wired by `agent serve`
    * beside agent.yaml. Every bearer the gate admits is handed to `record`
@@ -1174,11 +1203,66 @@ function directReservedProfileApply(
     return apply;
 }
 
-function sandboxRequestClaims(opts: StartAgentOptions, token: string): SandboxClientClaims | null {
+type SandboxAuthentication =
+  | { claims: SandboxClientClaims }
+  | { claims: null; reason: "sandbox_disabled" | "clients_unavailable" | "unknown_client" };
+
+function authenticateSandbox(opts: StartAgentOptions, token: string): SandboxAuthentication {
+  const settings = readSandboxSettings(opts);
+  if (!settings.enabled) return { claims: null, reason: "sandbox_disabled" };
   try {
-    return sandboxClientFor(token, currentSandboxClients(opts));
+    // An enabled block always lists clients, so an empty live set means a collision.
+    const clients = liveSandboxClients(settings, sandboxLiveHashes(opts));
+    if (clients.length === 0) return { claims: null, reason: "clients_unavailable" };
+    const claims = sandboxClientFor(token, clients);
+    return claims === null ? { claims: null, reason: "unknown_client" } : { claims };
   } catch {
-    return null;
+    return { claims: null, reason: "clients_unavailable" };
+  }
+}
+
+function sandboxAuditLine(record: SandboxAuditRecord): string {
+  const verdict =
+    record.outcome === "authenticated"
+      ? `auth client=${record.clientId}`
+      : `refused client=${record.clientId} reason=${record.reason}`;
+  return `[agent] sandbox ${verdict} ${record.method} ${record.procedure} from ${record.remote}\n`;
+}
+
+/**
+ * Counts a request that carried a sandbox client bearer, then audits it
+ * when the bearer named a live client: `onSandboxAudit` when given, else
+ * one stderr line, mirroring `recordBearerUse`. A throwing sink never
+ * fails the request; a note without any token is written instead.
+ */
+function recordSandboxRequest(
+  req: Request,
+  procedure: string,
+  peer: ClientAddress | null,
+  opts: StartAgentOptions,
+  clientId: string | null,
+  result: SandboxOutcome,
+): void {
+  sandboxClientRequestsTotal.inc({
+    ...(clientId === null ? {} : { client: clientId }),
+    outcome: result.outcome,
+    ...(result.outcome === "refused" ? { reason: result.reason } : {}),
+  });
+  if (clientId === null) return;
+  const record: SandboxAuditRecord = {
+    clientId,
+    method: req.method,
+    procedure,
+    remote: formatClientAddress(peer),
+    ...result,
+  };
+  try {
+    if (opts.onSandboxAudit) opts.onSandboxAudit(record);
+    else process.stderr.write(sandboxAuditLine(record));
+  } catch {
+    process.stderr.write(
+      `[agent] sandbox audit sink failed for client=${clientId} ${req.method} ${procedure}\n`,
+    );
   }
 }
 
@@ -1249,7 +1333,15 @@ export function handleSandboxRequest(
   router: AnyRouter = agentTrpcRouter,
 ): Promise<Response> | Response {
   const procedures = sandboxPathElements(url.pathname, endpoint);
+  // The credential is matched first so a refusal is attributed to its client.
+  const authentication = authenticateSandbox(opts, token);
+  const clientId = authentication.claims?.clientId ?? null;
+  const record = (result: SandboxOutcome): void => {
+    const procedure = procedures?.join(",") ?? url.pathname;
+    recordSandboxRequest(req, procedure, peer, opts, clientId, result);
+  };
   if (sandboxTransportRefused(opts, peer)) {
+    record({ outcome: "refused", reason: "insecure_transport" });
     return procedures === null
       ? Response.json(
           { error: { code: "FORBIDDEN", message: SANDBOX_TRANSPORT_REFUSED.message } },
@@ -1257,9 +1349,16 @@ export function handleSandboxRequest(
         )
       : sandboxRefusalResponse(url, procedures, SANDBOX_TRANSPORT_REFUSED);
   }
-  if (procedures === null) return unauthorizedResponse();
-  const claims = sandboxRequestClaims(opts, token);
-  if (claims === null) return sandboxRefusalResponse(url, procedures, SANDBOX_UNAUTHORIZED);
+  if (procedures === null) {
+    record({ outcome: "refused", reason: "non_sandbox_path" });
+    return unauthorizedResponse();
+  }
+  if (authentication.claims === null) {
+    record({ outcome: "refused", reason: authentication.reason });
+    return sandboxRefusalResponse(url, procedures, SANDBOX_UNAUTHORIZED);
+  }
+  const { claims } = authentication;
+  record({ outcome: "authenticated" });
   return fetchRequestHandler({
     req,
     endpoint,
