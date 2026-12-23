@@ -17,7 +17,7 @@ Some behaviour described here depends on fixes that are still under review. Each
 ## Host prerequisites
 
 - Linux with cgroup v2, and an OpenSSH server. `PerSourcePenalties` needs OpenSSH 9.8 or later.
-- The agent serves TLS. Sandbox clients pin the agent's SPKI and refuse plain HTTP. (after the serve fix lands) The agent also refuses sandbox bearers sent over plain HTTP from peers that are not on loopback.
+- The agent serves TLS. Sandbox clients pin the agent's SPKI and refuse plain HTTP. (after the serve fix lands) The agent also refuses, with 403, sandbox bearers sent over plain HTTP from peers that are not on loopback.
 - Rootless Podman works for the agent account. That needs subordinate uid and gid ranges, a running user manager (`loginctl enable-linger <agent account>`), `/run/user/<uid>`, and delegation of the cpu, memory and pids controllers to that user manager.
 - A user slice unit for the agent account, so that `llsbx.slice` exists before the first lease and the throttle can set its quota. Create `~/.config/systemd/user/llsbx.slice` for the agent account, then run `systemctl --user daemon-reload` as that account:
 
@@ -44,7 +44,7 @@ What that means: one uid holds `agent.yaml` (credential hashes and worker creden
 
 Rules for the account:
 
-1. Its authorized keys hold only lines printed by `llamactl agent sandbox-credential authorized-keys-line`, one per client key, of the form `restrict,from="<client address>",command="<agent binary> agent sandbox-exec --client <client id>" ssh-ed25519 <key>`. Remove every other key. Any other key, or a line that lacks `restrict`, `from=` or `command=`, gives more than the forced command, up to a full login as the agent.
+1. Its authorized keys hold only lines printed by `llamactl agent sandbox-credential authorized-keys-line`, one per client key, of the form `restrict,from="<client address>",command="<agent binary> agent sandbox-exec --client <client id>" ssh-ed25519 <key>`. (after the cli fix lands) The command also carries the agent directory: `agent sandbox-exec --dir <agent dir> --client <client id>`. Remove every other key. Any other key, or a line that lacks `restrict`, `from=` or `command=`, gives more than the forced command, up to a full login as the agent.
 2. Keep the authorized keys out of the account's own reach. Point `AuthorizedKeysFile` for the account at a root-owned file, for example `/etc/ssh/authorized_keys/%u` (owner root, mode `0644`), so that nothing running as the agent account can add a login key for itself.
 3. Nothing else runs as this uid: no other services, scheduled jobs or user workloads. Operators do not log in as the account. They run agent commands from their own accounts with `sudo -u <agent account>`.
 4. The account has no usable password. Lock it, and allow only public-key logins for it in sshd.
@@ -106,7 +106,7 @@ The forced command must not take settings from the client. An SSH client can ask
     | grep -E '^(acceptenv|permituserenvironment|maxsessions|maxstartups|persourcepenalties|permittty|disableforwarding|authorizedkeysfile) '
   ```
 
-Today the forced command finds `agent.yaml` in the account's default agent directory, which it resolves from the session environment: `LLAMACTL_AGENT_DIR`, then `DEV_STORAGE`, then `~/.llamactl`. Run the agent with that directory, or set it on the server side with `SetEnv LLAMACTL_AGENT_DIR=<agent dir>` in the `Match` block. (after the cli fix lands) The generated line names the agent directory explicitly, and the forced command no longer reads the directory from the environment. Regenerate the lines then.
+Today the forced command finds `agent.yaml` in the account's default agent directory, which it resolves from the session environment: `LLAMACTL_AGENT_DIR`, then `DEV_STORAGE`, then `~/.llamactl`. Run the agent with that directory, or set it on the server side with `SetEnv LLAMACTL_AGENT_DIR=<agent dir>` in the `Match` block. (after the cli fix lands) The generated line names the agent directory with `--dir`, and the forced command clears its environment before it reads `agent.yaml`. A line without `--dir` is then refused with a data-plane error that asks for the line to be issued again, so regenerate every line when that fix is deployed.
 
 ## Configuration
 
@@ -167,7 +167,7 @@ sandbox:
 Notes on individual keys:
 
 - **`priorityCap`.** A lease's effective priority is the lower of the client's cap and the priority it requests. `llamactl sandbox run` requests priority 3 for check classes and 2 for `build`. While the guard is `throttled`, it refuses effective priorities below 2. While it is `closed`, it refuses every lease. Keep the cap at 0 (the default) for CI-style clients, so that a throttled guard refuses them. A cap of 2 or 3 lets that client's leases through while the guard is throttled.
-- **`repoAllowlist` and `controlKeys`.** Leave both unset. Today the agent validates them but applies neither: `repoAllowlist` does not limit which repository a client can run, and `controlKeys` adds no issuer. (after the config fix lands) A block that sets either key is refused instead of being accepted with no effect. The node does not restrict repositories, so treat every client as able to run any code within its lease limits.
+- **`repoAllowlist` and `controlKeys`.** Today the agent validates both but applies neither: `repoAllowlist` does not limit which repository a client can run, and `controlKeys` adds no issuer. Leave both unset, and treat every client as able to run any code within its lease limits. (after the config fix lands) A non-empty `repoAllowlist` refuses, with `KindNotOffered`, an acquisition whose repository key is not listed or that has none, and an empty list admits every repository. An enabled block that sets `controlKeys` reads as disabled, with a warning to remove them.
 - **`cgroupParent`.** CPU throttling needs `cgroupParent` set to the slice the throttle drives, `llsbx.slice`, and `pool.cpuQuotaPct` above 0. The agent then runs `systemctl --user set-property --runtime llsbx.slice CPUQuota=<n>%`. It sets `pool.cpuQuotaPct` while the guard is open, half of it while the guard is throttled or closed, and the full value again at shutdown. The setting does not survive a reboot, and the agent applies it again on its first tick. With no `cgroupParent`, or with any other slice name, nothing throttles running leases. A throttled guard then only refuses new low-priority leases, and running leases keep their CPU until the guard closes and preempts them. (after the guard fix lands) The agent logs a warning at startup when throttling is off.
 - **`guard.probe.url`.** The probe sends `POST /v1/chat/completions` with model `default`, a fixed short prompt, `max_tokens` set to `guard.probe.tokens` and no `Authorization` header. It reads llama.cpp's `timings.predicted_per_second`. Point it at the loopback port of the engine the guard protects, and check that the engine answers that request without credentials. The default port, 8080, is llama-server's default and may not be yours. A probe that gets an error, times out after 10 seconds or finds no timings gives no sample.
 - **`pool`.** Each `check-standard` lease reserves 6 GiB, 100 % of one CPU and one slot. Make `memGiB` at least `slots` × 6 and `cpuQuotaPct` at least `slots` × 100, or the extra slots never fill.
@@ -177,10 +177,10 @@ Notes on individual keys:
 
 Every 5 seconds the guard collects decode-rate samples, in tokens per second, from two sources:
 
-- **Passive samples.** These are completed runs reported by ModelHost workloads. ModelRun (llama-server) workloads report no runs, so they give no passive samples.
+- **Passive samples.** These are completed runs reported by ModelHost workloads. ModelRun (llama-server) workloads report no runs, so they give no passive samples. (after the guard fix lands) A ModelRun engine that serves its metrics endpoint also gives samples while it is busy, derived from its generation counters.
 - **The probe.** It runs when at least one lease is active and the inference workloads show no traffic (no slot processing, nothing queued), at most once every 15 seconds. Its samples are reported under the source name `decode-probe`.
 
-A sample taken while the band is `open` also counts as a baseline sample for its source. Baseline samples are kept for 30 minutes. For each source that has at least 3 baseline samples and at least one sample in the last `windowS` seconds, the ratio is the median of the window divided by the 90th percentile of the baseline. The guard uses the lowest ratio across sources:
+A sample taken while the band is `open` also counts as a baseline sample for its source. (after the guard fix lands) Only samples taken while no lease is active count as baseline. Baseline samples are kept for 30 minutes. For each source that has at least 3 baseline samples and at least one sample in the last `windowS` seconds, the ratio is the median of the window divided by the 90th percentile of the baseline. The guard uses the lowest ratio across sources:
 
 | Ratio                                        | Band        | Effect                                                                                                                                                                                                                                             |
 | -------------------------------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -266,7 +266,7 @@ Plan an operator window. The agent restarts once. Run the agent commands as the 
 
 6. As the agent account, `systemctl --user show llsbx.slice -p CPUQuotaPerSecUSec` shows `pool.cpuQuotaPct` divided by 100, in seconds (`2s` for 200). The log has no `[sandbox] quota failed` line.
 7. The guard history gains one row every 5 seconds. Read a copy, as described in [the evidence procedure](#collect-the-signals).
-8. (after the serve fix lands) The agent's `/metrics` endpoint shows per-client sandbox authentication counters.
+8. (after the serve fix lands) The agent's `/metrics` endpoint counts sandbox requests, acquisition outcomes and preemptions per client, and the agent log carries one audit line per authenticated sandbox request. Neither contains a token or its hash.
 
 While the node runs, watch the offer's `guard` object, the `refuse` and `preempt` events in the lease database, and these agent log lines: `[sandbox] guard tick failed:`, `[sandbox] quota failed` and `[sandbox] sweep failed:`.
 
@@ -293,7 +293,7 @@ The edit does not take the credential lock, so it works even when a stale lock b
 
 What the edit does not do:
 
-- A data-plane command that is already running continues until it ends or reaches the class timeout (900 s for `check-standard`). (after the relay fix lands) Its relay connection also closes within a bounded time after the command ends, even when the client reads its output slowly.
+- A data-plane command that is already running continues until it ends or reaches the class timeout (900 s for `check-standard`). (after the relay fix lands) Its relay connection also closes within a bounded time after the command ends, even when the client reads its output slowly, and no relay connection outlives the longest lease the catalogue offers.
 - Active leases stay until they expire and are reaped, at most 900 s after they were granted. Renewals now fail. The leases hold their pool slots until then.
 - An open `sandbox.events` stream continues until its credential expires, which takes up to 900 s (after the cli fix lands, a shorter bound).
 - The sandbox service, the guard and the pool carve-out keep running until the agent restarts.
@@ -329,7 +329,7 @@ To clear a stale lock:
 2. Remove the file: `rm <agent dir>/agent.yaml.sandbox-credential.lock`.
 3. Run `llamactl agent sandbox-credential list --dir <agent dir>`, confirm that the client list is what you expect, then retry the command.
 
-(after the cli fix lands) A lock left by a process that has exited no longer blocks `issue` and `revoke`, and the error names the lock's full path.
+(after the cli fix lands) The lock records its owner's process ID. A lock left by a process that has exited no longer blocks `issue` and `revoke`, and the timeout error names the lock's full path and its owner.
 
 ## Rollback
 
@@ -432,14 +432,14 @@ A deferral exits 75, and its last stderr line names the reason, for example `lla
 
 ### Phases
 
-| Phase         | Length | Inference load           | Sandbox load                                               | Purpose                                                                    |
-| ------------- | ------ | ------------------------ | ---------------------------------------------------------- | -------------------------------------------------------------------------- |
-| 0. Preflight  | short  | off                      | the smoke run from [Verify](#verify-the-node-is-serving)   | Confirm that leases are granted and the signals are being collected.       |
-| 1. Reference  | 10 min | on                       | none                                                       | `R` is the median per-request decode rate over the last 5 minutes.         |
-| 2. Baseline   | 5 min  | off                      | one run of `bun -e 'await Bun.sleep(270000)'`              | An idle lease lets the probe take baseline samples without contention.     |
-| 3. Contention | 20 min | on, at the phase 1 level | the load loops, from the start of the phase                | The guard must act. 20 minutes is longer than a lease's 900 s maximum TTL. |
-| 4. Recovery   | 10 min | off                      | the load loops continue                                    | Record how long until the guard reopens and a run is admitted.             |
-| 5. Teardown   | short  | off                      | create `<private dir>/stop` and wait for the loops to exit | `llamactl sandbox list` prints `[]` and the offer shows no slots used.     |
+| Phase         | Length | Inference load           | Sandbox load                                               | Purpose                                                                                                                                                                                                                |
+| ------------- | ------ | ------------------------ | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0. Preflight  | short  | off                      | the smoke run from [Verify](#verify-the-node-is-serving)   | Confirm that leases are granted and the signals are being collected.                                                                                                                                                   |
+| 1. Reference  | 10 min | on                       | none                                                       | `R` is the median per-request decode rate over the last 5 minutes.                                                                                                                                                     |
+| 2. Baseline   | 5 min  | off                      | one run of `bun -e 'await Bun.sleep(270000)'`              | An idle lease lets the probe take baseline samples without contention. (after the guard fix lands) The baseline comes from phase 1, which has no lease; phase 2 then checks that an idle lease leaves the band `open`. |
+| 3. Contention | 20 min | on, at the phase 1 level | the load loops, from the start of the phase                | The guard must act. 20 minutes is longer than a lease's 900 s maximum TTL.                                                                                                                                             |
+| 4. Recovery   | 10 min | off                      | the load loops continue                                    | Record how long until the guard reopens and a run is admitted.                                                                                                                                                         |
+| 5. Teardown   | short  | off                      | create `<private dir>/stop` and wait for the loops to exit | `llamactl sandbox list` prints `[]` and the offer shows no slots used.                                                                                                                                                 |
 
 ### Pass and fail conditions
 
