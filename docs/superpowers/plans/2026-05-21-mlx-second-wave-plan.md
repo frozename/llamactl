@@ -101,7 +101,7 @@ TEST(StreamGeneration, ReusedIndexRaceIsClosed) {
 **Verify:**
 
 ```bash
-cd /Volumes/WorkSSD/src/mlx-fix
+cd "$DEV_STORAGE/src/mlx-fix"
 cmake -S . -B build -DMLX_BUILD_TESTS=ON
 cmake --build build --target tests -j8
 ./build/tests --test-case="*generation*"
