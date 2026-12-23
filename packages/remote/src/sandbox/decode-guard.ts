@@ -20,7 +20,7 @@ export const GUARD_PROBE_SOURCE = "decode-probe";
 export const GUARD_HYSTERESIS = 0.02;
 // Tolerate floating point rounding at band boundaries.
 export const GUARD_RATIO_EPSILON = 1e-9;
-// Keep a source's zero-lease measurements for thirty minutes after its newest one.
+// Keep a source's zero-lease measurements for thirty minutes behind its newest one.
 export const GUARD_BASELINE_WINDOW_MS = 1_800_000;
 // Compare against the upper decile of zero-lease measurements.
 export const GUARD_BASELINE_QUANTILE = 0.9;
@@ -28,7 +28,7 @@ export const GUARD_BASELINE_QUANTILE = 0.9;
 export const GUARD_REFERENCE_REFRESH_MS = GUARD_BASELINE_WINDOW_MS;
 // Forget a source, reference included, once it has produced no sample for this long.
 export const GUARD_BASELINE_STALE_MS = 2 * GUARD_BASELINE_WINDOW_MS;
-// Avoid decisions from an isolated baseline observation.
+// Avoid decisions from an isolated baseline observation; a source always keeps this many.
 export const GUARD_MIN_BASELINE_SAMPLES = 3;
 // Bound memory used by measurements.
 export const GUARD_MAX_SAMPLES = 512;
@@ -170,20 +170,43 @@ function minimumFor(thresholds: GuardThresholds, source: string): number | undef
   return minimums !== undefined && Object.hasOwn(minimums, source) ? minimums[source] : undefined;
 }
 
+// The oldest reference sample time each source keeps: thirty minutes behind its
+// newest one, or its newest few if those reach further back.
+function referenceCutoffs(samples: readonly Sample[]): Map<string, number> {
+  const times = new Map<string, number[]>();
+  for (const s of samples) {
+    if (!s.baseline) continue;
+    const list = times.get(s.source);
+    if (list === undefined) times.set(s.source, [s.at]);
+    else list.push(s.at);
+  }
+  const cutoffs = new Map<string, number>();
+  for (const [source, list] of times) {
+    list.sort((a, b) => b - a);
+    cutoffs.set(
+      source,
+      Math.min(
+        (list[0] ?? 0) - GUARD_BASELINE_WINDOW_MS,
+        list[GUARD_MIN_BASELINE_SAMPLES - 1] ?? -Infinity,
+      ),
+    );
+  }
+  return cutoffs;
+}
+
 // Window samples age out after the window. Baseline samples age out only behind
-// a newer baseline sample of the same source, so a reference learned with no
-// lease active survives any length of sandbox use.
+// newer baseline samples of the same source, and its newest few always stay, so a
+// reference learned with no lease active survives any length of sandbox use and
+// sparse zero-lease samples refresh it instead of erasing it.
 function prune(state: GuardState, now: number, thresholds: GuardThresholds): Sample[] {
   for (const [source, at] of state.lastSeen)
     if (now - at > GUARD_BASELINE_STALE_MS) state.lastSeen.delete(source);
-  const newest = new Map<string, number>();
-  for (const s of state.samples)
-    if (s.baseline) newest.set(s.source, Math.max(newest.get(s.source) ?? s.at, s.at));
+  const cutoffs = referenceCutoffs(state.samples);
   const kept = state.samples.filter(
     (s) =>
       state.lastSeen.has(s.source) &&
       (s.baseline
-        ? (newest.get(s.source) ?? s.at) - s.at <= GUARD_BASELINE_WINDOW_MS
+        ? s.at >= (cutoffs.get(s.source) ?? -Infinity)
         : now - s.at <= thresholds.windowS * 1000),
   );
   // Each kind keeps its newest half of the bound, so neither a busy reference
