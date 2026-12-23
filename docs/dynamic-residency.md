@@ -360,26 +360,65 @@ fences that workload from inference and stop. The CLI and console show the
 hold alongside its memory claim. Preserve both journals for recovery and
 verify the previous engine generation before any manual intervention.
 
-The supported resolution path is:
+The supported resolution path runs on the managed owner. Preview it first
+with `--dry-run` in place of `--yes` (described below), then resolve:
 
 ```sh
-llamactl residency resolve-inference-hold <workload> \
-  --reason <text> --yes --node <node>
+llamactl residency resolve-inference-hold <workload> --reason <text> --yes --node <node> --managed
 ```
 
 The owning agent performs the verification; the CLI only forwards the
 confirmed request. Resolution refuses when the engine is unreachable, when a
 llama.cpp `/slots` read is malformed or any slot is processing on the three
 consecutive reads one second apart, when the recorded engine process identity
-changed without proof that the hold's generation is gone, or when the current
-owner incarnation still has an execution in flight for the workload. On
-success the agent deletes only that workload's prior-incarnation hold rows,
-writes an audit row containing the operator reason, and clears the in-memory
-execution-group fence when no inference hold remains for that group. Rows
-written before group tracking are conservatively treated as group-unknown and
-still block the clear. The fence reason,
-workload, duration and received byte count are also visible in the managed
-`execution` section of `llamactl residency status`.
+changed without proof that the hold's generation is gone, when the current
+owner incarnation still has an execution in flight for the workload, or when
+the workload's engine port belongs to no execution group. On success the
+agent deletes, in one transaction, that workload's prior-incarnation hold
+rows and the current-incarnation holds of its dispatches that already settled
+behind the fence, and writes an audit row containing the operator reason, the
+deleted rows and the verification evidence. It then releases the leases of those settled holds and clears the
+in-memory execution-group fence when no inference hold remains for that group.
+Rows written before group tracking are conservatively treated as
+group-unknown and still block the clear; a resolution that leaves the fence
+active reports `not_cleared` and exits 1. The fence reason, workload,
+duration and received byte count are also visible in the managed `execution`
+section of `llamactl residency status --node <node>`.
+
+`--dry-run`, in place of `--yes`, sends one read-only
+`residencyResolveInferenceHoldPreview` query. The owner runs the same
+verification and returns the same refusals, then reports the hold ids the
+resolution would delete and whether the fence would clear. It deletes no
+rows, releases no leases, clears no fence and writes no audit row. A
+successful preview prints four lines:
+
+```text
+Inference hold resolution preview: <workload> (group <group>, would delete <n> hold(s))
+Would delete: <hold ids or none>
+Would unfence: <group or none>
+Mode: dry-run (no holds deleted, no leases released, no fence cleared, no audit row written)
+```
+
+A refusal, or `would_not_clear` when the fence would stay active, exits 1.
+
+`--managed` sends the resolution, or the `--dry-run` preview, to the named
+authenticated managed agent (pinned HTTPS or tunnel) through
+`getAuthenticatedAgentClientByName`, the owner process whose recovery holds
+the journal and the fence. A node that is not an authenticated managed
+agent, an agent without pinned HTTPS, or an owner that cannot be reached
+refuses with `ManagedOwnerUnavailable`, and the `--yes` refusal still
+applies before any node is contacted. Without `--managed` the request goes
+to the node's ordinary client; an agent without the recovery installed
+refuses with `ManagedInferenceHoldRecoveryUnavailable`.
+
+The MCP `llamactl.residency.resolveInferenceHold` tool takes `workload`,
+`reason`, optional `confirm`, `dryRun`, `managed` and `node`. It refuses
+without `confirm: true` unless `dryRun` is set, sends the preview query with
+`dryRun: true`, routes to the authenticated managed owner with
+`managed: true` and `node`, and audits each managed call. Without `managed`
+it runs in the MCP server's own process, which owns no hold journal, so it
+refuses with `ManagedInferenceHoldRecoveryUnavailable`. It is not in the Ops
+Chat dispatch.
 
 The owner checks the durable memory claim before each engine dial, including
 after a request leaves the queue. A pending or uncertain claim blocks inference

@@ -119,7 +119,8 @@ test("residency resolve-inference-hold routes the confirmed mutation to the requ
   expect(calls).toEqual(["residencyResolveInferenceHold.mutate"]);
   expect(inputs).toEqual([{ workload: "gufo", reason: "verified idle", confirm: true }]);
   expect(stdout).toContain("Resolved inference hold: gufo");
-  expect(stdout).toContain("prior holds deleted 1");
+  expect(stdout).toContain("inference holds deleted 1");
+  expect(stdout).not.toContain("prior holds");
   expect(stdout).toContain("unfenced metal");
 });
 
