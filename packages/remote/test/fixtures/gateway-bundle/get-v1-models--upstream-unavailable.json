@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "description": "The agent behind the gateway refuses the connection; the gateway answers with its own envelope.",
+  "fault": "fallback-refused",
+  "request": { "method": "GET", "path": "/v1/models" },
+  "response": {
+    "status": 502,
+    "headers": { "content-type": "application/json" },
+    "body": {
+      "kind": "json",
+      "fields": { "error.code": "gateway_upstream_unavailable", "error.message": "<absent>" }
+    }
+  }
+}

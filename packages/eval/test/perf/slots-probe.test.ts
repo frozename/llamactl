@@ -85,22 +85,45 @@ describe("#521 probeEngineSlots", () => {
     expect(slotsReason(result)).toContain("GET http://127.0.0.1:9/props failed: ECONNREFUSED");
   });
 
-  const BODIES: readonly (readonly [string, () => Response])[] = [
-    ["total_slots: 0", (): Response => Response.json({ total_slots: 0 })],
-    ["total_slots: -1", (): Response => Response.json({ total_slots: -1 })],
-    ["total_slots: 1.5", (): Response => Response.json({ total_slots: 1.5 })],
-    ["total_slots: '4'", (): Response => Response.json({ total_slots: "4" })],
-    ["no total_slots", (): Response => Response.json({})],
-    ["non-JSON body", (): Response => new Response("x", { status: 200 })],
+  const PROPS_GET = "GET http://127.0.0.1:9/props";
+  const BODIES: readonly (readonly [string, () => Response, string])[] = [
+    [
+      "total_slots: 0",
+      (): Response => Response.json({ total_slots: 0 }),
+      `${PROPS_GET} carried total_slots 0, not a positive integer`,
+    ],
+    [
+      "total_slots: -1",
+      (): Response => Response.json({ total_slots: -1 }),
+      `${PROPS_GET} carried total_slots -1, not a positive integer`,
+    ],
+    [
+      "total_slots: 1.5",
+      (): Response => Response.json({ total_slots: 1.5 }),
+      `${PROPS_GET} carried total_slots 1.5, not a positive integer`,
+    ],
+    [
+      "total_slots: '4'",
+      (): Response => Response.json({ total_slots: "4" }),
+      `${PROPS_GET} carried total_slots "4", not a positive integer`,
+    ],
+    ["no total_slots", (): Response => Response.json({}), `${PROPS_GET} carried no total_slots`],
+    [
+      "non-JSON body",
+      (): Response => new Response("x", { status: 200 }),
+      `${PROPS_GET} returned a non-JSON body: `,
+    ],
   ];
 
-  for (const [label, respond] of BODIES) {
+  for (const [label, respond, reasonNeedle] of BODIES) {
     test(`rejects a /props body with ${label} (kills: a >= 0 check, non-integer acceptance, string coercion)`, async () => {
       const fake = recordingFetch(() => respond());
 
       const result = await probe()("http://127.0.0.1:9/", { fetchImpl: fake.fetchImpl });
 
-      expect(slotsReason(result)).toContain("carried no positive integer total_slots");
+      const reason = slotsReason(result);
+      expect(reason).toContain(reasonNeedle);
+      expect(reason).toContain("engine slot count unknown");
     });
   }
 

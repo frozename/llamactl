@@ -78,7 +78,7 @@ describe("matrix lifecycle - engine dispatch", () => {
     }
   });
 
-  test("omlx ModelSpec without mlx_model_dir falls through to LLAMA_CPP_MODELS", () => {
+  test("omlx ModelSpec without mlx_model_dir uses the per-workload isolated model dir under LOCAL_AI_RUNTIME_DIR", () => {
     const spec: ModelSpec = {
       name: "qwen3-8b-mlx-4bit",
       engine: "omlx",
@@ -93,15 +93,29 @@ describe("matrix lifecycle - engine dispatch", () => {
       start_args: [],
     };
     const prevModels = process.env["LLAMA_CPP_MODELS"];
+    const prevLocalRuntimeDir = process.env["LOCAL_AI_RUNTIME_DIR"];
+    const prevLlamactlRuntimeDir = process.env["LLAMACTL_RUNTIME_DIR"];
+    const root = mkdtempSync(join(tmpdir(), "llamactl-lifecycle-runtime-"));
+    // LLAMA_CPP_MODELS is only the root for the hostedModel escape check and is never written.
     process.env["LLAMA_CPP_MODELS"] = "/tmp/models";
+    process.env["LOCAL_AI_RUNTIME_DIR"] = root;
+    delete process.env["LLAMACTL_RUNTIME_DIR"];
     try {
       const built = buildBootCommandForModelSpec(spec);
       const modelDirIdx = built.args.indexOf("--model-dir");
       expect(modelDirIdx).toBeGreaterThan(-1);
-      expect(built.args[modelDirIdx + 1]).not.toBe("");
+      expect(built.args[modelDirIdx + 1]).toBe(
+        join(root, "workloads", "qwen3-8b-mlx-4bit", ".omlx", "models"),
+      );
+      expect(existsSync(join(root, "workloads", "qwen3-8b-mlx-4bit"))).toBe(true);
     } finally {
       if (prevModels === undefined) delete process.env["LLAMA_CPP_MODELS"];
       else process.env["LLAMA_CPP_MODELS"] = prevModels;
+      if (prevLocalRuntimeDir === undefined) delete process.env["LOCAL_AI_RUNTIME_DIR"];
+      else process.env["LOCAL_AI_RUNTIME_DIR"] = prevLocalRuntimeDir;
+      if (prevLlamactlRuntimeDir === undefined) delete process.env["LLAMACTL_RUNTIME_DIR"];
+      else process.env["LLAMACTL_RUNTIME_DIR"] = prevLlamactlRuntimeDir;
+      rmSync(root, { recursive: true, force: true });
     }
   });
 

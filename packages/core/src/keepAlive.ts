@@ -411,6 +411,8 @@ async function pollHealthUntilDown(
         signal: AbortSignal.timeout(2000),
       });
       ok = res.status === 200;
+      // The status is all /health contributes; cancel the unread body so each poll releases its stream (#367).
+      await res.body?.cancel().catch(() => undefined);
     } catch {
       ok = false;
     }

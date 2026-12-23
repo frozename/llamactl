@@ -195,6 +195,22 @@ function prepareModelSettings(path: string, model: ModelHostHostedModel): string
   return rendered === existing ? undefined : rendered;
 }
 
+// #517: oMLX's argparse resolves unique-prefix abbreviations, so any token
+// that is a proper prefix of --model-dir (e.g. --model-di) still sets it.
+// oMLX keeps the LAST --model-dir while omlx-cache-launch's argvValue reads
+// the FIRST, so a user-supplied override silently desyncs the two. Underscore
+// forms (--model_dir) are not folded: argparse does not fold them either.
+function omlxModelDirOverride(extraArgs: readonly string[] | undefined): string | null {
+  if (extraArgs === undefined) return null;
+  for (const arg of extraArgs) {
+    const flag = arg.split("=", 1)[0] ?? "";
+    if (flag.length > 2 && flag.startsWith("--") && "--model-dir".startsWith(flag)) {
+      return flag;
+    }
+  }
+  return null;
+}
+
 export const omlxEngine: EngineAdapter = {
   name: "omlx",
 
@@ -219,6 +235,13 @@ export const omlxEngine: EngineAdapter = {
     }
     if (!Array.isArray(spec.hostedModels) || spec.hostedModels.length !== 1) {
       return { ok: false, error: "hostedModels must have exactly one entry" };
+    }
+    const modelDirFlag = omlxModelDirOverride(spec.extraArgs);
+    if (modelDirFlag !== null) {
+      return {
+        ok: false,
+        error: `omlx extraArgs cannot set ${modelDirFlag} (argparse reads it as --model-dir): the ModelHost serves spec.hostedModels[0].rel from its own isolated --model-dir, the model the #517 exclusive residency-group gate admits`,
+      };
     }
     return { ok: true };
   },

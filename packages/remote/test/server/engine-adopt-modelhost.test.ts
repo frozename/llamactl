@@ -19,6 +19,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -242,6 +243,74 @@ describe("ModelHost unchanged-spec adopt (#806 phase 2)", () => {
         },
       });
       expect(stop.ok).toBe(true);
+    } finally {
+      engine.teardown = originalTeardown;
+      try {
+        impostor.kill("SIGKILL");
+      } catch {
+        // already gone
+      }
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("refreshes an adopted sidecar atomically without rewriting the pid file", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "llamactl-adopt-atomic-sidecar-"));
+    const engine = ENGINES.llamacpp;
+    const originalTeardown = engine.teardown.bind(engine);
+    const spawn = mock((_command: string): ChildProcess => fakeChild(4321));
+    const tornDown: number[] = [];
+    const impostor = spawnImpostor("/bin/sleep", ["60"], {
+      stdio: "ignore",
+      argv0: "gufo-impostor",
+    });
+    try {
+      if (impostor.pid === undefined) throw new Error("impostor spawn failed");
+      const fx = llamacppFixture(tmp, ["gufo-impostor"]);
+      seedLiveHost(
+        fx.hostDir,
+        impostor.pid,
+        JSON.stringify({
+          kind: "ModelHost",
+          engine: "llamacpp",
+          pid: impostor.pid,
+          host: "127.0.0.1",
+          port: 8080,
+          modelAliases: ["fork/model.gguf", "model.gguf"],
+          startedAt: new Date().toISOString(),
+          slotSavePath: null,
+          specHash: hashOf(fx.manifest),
+        }),
+      );
+      engine.teardown = mock((pid: number) => {
+        tornDown.push(pid);
+        return Promise.resolve();
+      });
+      const statePath = join(fx.hostDir, "modelhost.state");
+      const pidPath = join(fx.hostDir, "modelhost.pid");
+      const stateInoBefore = statSync(statePath).ino;
+      const pidBefore = statSync(pidPath, { bigint: true });
+
+      const result = await startModelHost({
+        key: { name: NAME },
+        manifest: fx.manifest,
+        workloadsDir: fx.workloadsDir,
+        runtimeDir: fx.runtimeDir,
+        env: fx.env,
+        spawn: spawn as typeof nodeSpawn,
+        probeReady: () => Promise.resolve({ ready: true, modelIds: ["model.gguf"] }),
+      });
+
+      expect(result).toEqual({ ok: true, pid: impostor.pid, adopted: true });
+      expect(tornDown).toEqual([]);
+      expect(spawn).not.toHaveBeenCalled();
+      expect(statSync(statePath).ino).not.toBe(stateInoBefore);
+      const state = readFileSync(statePath, "utf8");
+      expect(state).toContain("gufo-impostor");
+      const pidAfter = statSync(pidPath, { bigint: true });
+      expect(pidAfter.ino).toBe(pidBefore.ino);
+      expect(pidAfter.mtimeNs).toBe(pidBefore.mtimeNs);
+      expect(readdirSync(fx.hostDir).filter((name) => name.includes(".tmp-"))).toEqual([]);
     } finally {
       engine.teardown = originalTeardown;
       try {
