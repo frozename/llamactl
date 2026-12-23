@@ -36,6 +36,160 @@ stderr.
 The first source-build swap must add `FLEET_PROFILE_SEATS` and
 `LLAMACTL_INCLUDED_RELAY_FILE` to the launch agent environment.
 
+## Loopback gateway contract
+
+A loopback gateway composed from these libraries keeps one route, header and
+error-envelope contract, whether it is built from this repository or composed
+separately. Synthetic fixtures in `packages/remote/test/fixtures/gateway-bundle/`
+pin it, and a report-only replay checks the repo-built composition against
+them. Bundle hashes, launch commands and supervisor details stay outside this
+repository. Replacing a separately composed gateway with a repo-built unit is
+decision WP-094 (#1670).
+
+The contract comes from the outer handler in
+`packages/remote/src/proxy/managed-profile-gateway-server.ts`, the overlay in
+`packages/remote/src/proxy/managed-profile-demand-gateway.ts`, the agent behind
+the fallback (`packages/remote/src/server/serve.ts` with
+`packages/core/src/openaiProxy.ts`) and `relayIncluded` in
+`packages/remote/src/server/included-relay.ts`. The listener matches routes in
+this order:
+
+1. `GET /health` is answered by the gateway itself.
+2. While the gateway stops, every other route gets 503
+   `{"error":{"code":"gateway_stopping"}}`.
+3. `/included/` goes to `relayIncluded`.
+4. `/v1/` goes to the overlay, which passes everything but mapped chat to the
+   agent unchanged.
+5. Anything else gets 404 with an empty body.
+
+Per route:
+
+- `GET /health`: 200 JSON with `status: "ok"` and the `bindings` count, or 503
+  with `status: "stopping"` while the gateway stops.
+- `GET /v1/models`: 200 with the agent's serving catalog and its
+  `x-llamactl-route-readiness` header unchanged; mapped aliases are not
+  listed. An unreachable agent gives 502 `gateway_upstream_unavailable`; agent
+  errors such as 503 `route_discovery_unavailable` pass through.
+- `POST /v1/chat/completions`: for an unmapped model, the agent's JSON or
+  `text/event-stream` response unchanged, a stream ending with `data: [DONE]`;
+  for a mapped alias, the owner's response after the readiness checks. With
+  any binding configured the overlay refuses with 415 `json_chat_required`, 400
+  `invalid_chat_request`, 413 `chat_request_too_large`, 408
+  `chat_body_read_timed_out`, 400 `unsupported_managed_chat`, 503
+  `managed_profile_*` and 429 `managed_profile_busy`. The agent refuses with 404
+  `model_not_routed` and 502 `llamactl_upstream_error`. An unreachable agent
+  gives 502 `gateway_upstream_unavailable`.
+- `GET /included/v1/capacity`: 200 with the upstream projection and
+  `cache-control: no-store`; only `content-type`, `retry-after` and
+  `x-request-id` cross back. Without exactly one scoped credential it is 401,
+  and with any query 404, both with empty bodies. Missing or invalid relay
+  settings or an unreachable upstream give 503 `included_unavailable`.
+
+Envelopes differ by layer. The overlay answers
+`{"error":{"type":"managed_profile_demand","code":"..."}}` (type
+`overloaded_error` for 429) with `cache-control: no-store` and no message, and
+sends `Retry-After` only on retryable refusals such as `managed_profile_warming`
+and `managed_profile_busy`. The gateway's own errors carry `error.code` only.
+The agent proxy answers OpenAI-style `error.message`, `error.type` and
+`error.code`, plus `error.param` and `error.known_models` for an unrouted
+model. The included relay answers 401, 403, 404, 413 and 415 with empty bodies,
+503 with `error.code` only, and passes upstream statuses and bodies through
+otherwise.
+
+`/health` is in scope because supervisors probe it. The included POST routes
+and `/included/v1/models` are not: `included-relay.test.ts` and
+`included-relay-tools.test.ts` already pin them, and replaying a captured POST
+would mean an inference send.
+
+### Fixtures
+
+Each fixture is one JSON file named `<method>-<path>--<case>.json`, where
+`<path>` is the request path without its query, leading slash removed and `/`
+replaced by `-`, for example `post-v1-chat-completions--model-not-routed.json`.
+Each file has `schemaVersion: 1` and these fields:
+
+- `description`: what the case pins.
+- `fault`: optional. `fallback-refused` points the gateway's fallback hop at a
+  closed loopback port for that request; `included-unconfigured` unsets the
+  relay settings for it.
+- `request`: `method`, `path` (with any query), optional lower-case `headers`,
+  `json` or `text` for the body, and `credential: "included-client"` to send a
+  scoped included credential that the replay mints at run time.
+- `response`: `status`, optional `headers` (`content-type` is compared by media
+  type), optional `absentHeaders`, and a `body` of kind `empty`, `text`, `json`
+  or `sse`. `json` and `sse` bodies list `fields` by dotted path, with array
+  indexes as segments; `sse` checks them on every data event but the last,
+  which must equal `last`.
+
+Field and header values match exactly, or by placeholder: `<string>`,
+`<number>`, `<boolean>`, `<array>`, `<object>`, `<present>` and `<absent>`.
+
+### Sanitising captured fixtures
+
+Fixtures derived from a running process follow the same rules as hand-written
+ones:
+
+- Record the path and query only. Drop hosts, addresses and ports, and drop
+  headers that carry them, such as `host`, `origin`, `location` and
+  `forwarded`.
+- Never record a credential. Name the role in `request.credential`.
+- Rename model ids, aliases, profiles, workloads and resource names to
+  consistent `synthetic-` names.
+- Replace request and response ids, timestamps, token counts, generated text
+  and free-form error messages with placeholders. Keep `error.code`,
+  `error.type` and `error.param`.
+
+The fixture tests reject URLs, IP addresses, host names, host and port pairs,
+local paths, email addresses, bearer and token shapes, long hex strings and
+UUIDs, and any model, resource, alias or group name without the `synthetic-`
+prefix.
+
+### Replay
+
+```sh
+bun test packages/remote/test/gateway-bundle-replay.test.ts
+```
+
+The test composes `createManagedProfileGatewayServer` on a loopback port with
+one resident-only binding whose stub owner reports no selected profile. Its
+fallback is an `agent serve --no-auth` equivalent (`startAgentServer` with
+`noAuth`) whose only route is a fake engine with canned replies, and its
+included relay points at a fake upstream. State lives in a temporary
+directory; nothing reaches a real service and no inference runs.
+
+The replay is report-only. It prints a difference table and writes it to
+`differences.md` and `differences.json` in a new `llamactl-gateway-replay-*`
+directory under the system temporary directory, whose path it prints. A
+difference never fails the test; a malformed or unsanitised fixture, a route
+without both a success and an error fixture, or a composition that cannot
+start does.
+
+### Known differences
+
+- `/health` on the gateway is JSON with a bindings count. The agent answers
+  `/health` and `/healthz` with plain `ok` unless the request accepts JSON. The
+  gateway has no `/healthz`.
+- A route miss on the gateway is 404 with an empty body; on the agent it is
+  404 `not found`, and the agent's tRPC and metrics routes need its bearer
+  even in no-auth mode.
+- With at least one binding, malformed or non-JSON chat is refused by the
+  overlay. With no bindings it reaches the agent unchanged, whose envelope
+  differs. The fixtures assume at least one binding.
+- An unreachable agent gives the gateway's 502 `gateway_upstream_unavailable`
+  with a code only. An unreachable engine behind a reachable agent gives the
+  agent's 502 `llamactl_upstream_error` with a message.
+- The agent refuses `/included/` from non-loopback callers with 403 unless TLS
+  is on. The gateway listens on loopback only and has no such check.
+- The gateway caps request bodies at 4 MiB and allows 960 seconds on `/v1/` and
+  105 seconds on `/included/`. The agent allows its upstream timeout plus 60
+  seconds on proxied `/v1/` routes. The relay caps included POST bodies at 1 MiB.
+
+The replay showed no differences against the repo-built composition when the
+fixtures were written. Differences against a separately composed gateway stay
+unknown until sanitised captured fixtures land; capturing them is an operator
+step outside this repository, as is checking whether the gateway in front of a
+deployed agent is the repo's `agent serve --no-auth` proxy.
+
 ## Compose on the gateway
 
 Resolve each named owner's direct HTTPS endpoint and pinned certificate from the

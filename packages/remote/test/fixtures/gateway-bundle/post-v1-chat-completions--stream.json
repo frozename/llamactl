@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "description": "Streaming chat for an unmapped served model is relayed as server-sent events ending in [DONE]; shape only.",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": { "content-type": "application/json" },
+    "json": {
+      "model": "synthetic-served-model",
+      "messages": [{ "role": "user", "content": "synthetic prompt" }],
+      "max_tokens": 8,
+      "stream": true
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": { "content-type": "text/event-stream" },
+    "body": {
+      "kind": "sse",
+      "fields": {
+        "id": "<string>",
+        "object": "chat.completion.chunk",
+        "model": "synthetic-served-model",
+        "choices.0.delta": "<object>"
+      },
+      "last": "[DONE]"
+    }
+  }
+}

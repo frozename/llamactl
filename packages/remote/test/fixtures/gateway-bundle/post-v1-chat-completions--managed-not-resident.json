@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "description": "A resident-only mapped alias whose profile is not selected on its owner is refused without Retry-After.",
+  "request": {
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": { "content-type": "application/json" },
+    "json": {
+      "model": "synthetic-mapped-model",
+      "messages": [{ "role": "user", "content": "synthetic prompt" }]
+    }
+  },
+  "response": {
+    "status": 503,
+    "headers": { "content-type": "application/json", "cache-control": "no-store" },
+    "absentHeaders": ["retry-after"],
+    "body": {
+      "kind": "json",
+      "fields": {
+        "error.type": "managed_profile_demand",
+        "error.code": "managed_profile_not_resident"
+      }
+    }
+  }
+}

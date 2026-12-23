@@ -110,6 +110,8 @@ Header policy, decided for #1664: keep the current drop. The relay forwards exac
 
 The resident-only deployment has a separate outer Bun handler that rejects non-`/v1/` routes before invoking the profile dispatcher. Updating `startAgentServer` alone leaves this ingress unchanged. At the loopback-only listener, after its shutdown check and before that guard, dispatch `/included/` to `relayIncluded(request, url)` with a 105-second connection timeout. Keep `/health`, the 960-second local timeout, fallback URL, bindings, parking and handoff guards unchanged. Import the relay lazily and ship its reviewed sibling bundle with the wrapper. No additional public listener. Never pass a client bearer through the generic local fallback. Keep network clients on the authenticated TLS agent.
 
+The route, header and error-envelope contract this ingress keeps, and its known differences from the agent, are in [Loopback gateway contract](managed-profile-demand-gateway.md#loopback-gateway-contract).
+
 See Sirius `docs/contracts/managed-inference/v1/offline/mini` for the digest-pinned rehearsal against a copy of the installed wrapper. This rehearsal has zero worker bindings and uses synthetic provider traffic only. For deployment verify the installed artifact, inspect active handoffs and parking, drain both ingress and in-flight operations, verify reversion to the previous wrapper and its listener identity on failure, then confirm all prior bindings and local outcomes. Do not stop a busy worker.
 
 ## Protect interactive capacity
