@@ -110,9 +110,12 @@ export interface ResidentBytesShape {
   kvType: string;
 }
 
+export type ResidentBytesShapeCount = Exclude<keyof ResidentBytesShape, "kvType">;
+
 export type ResidentBytesEstimate =
   | { known: true; bytes: number; breakdown: ResidentBytesBreakdownEntry[] }
-  | { known: false; missing: string[] };
+  | { known: false; reason: "missing-components"; missing: string[] }
+  | { known: false; reason: "invalid-shape"; invalid: ResidentBytesShapeCount[] };
 
 function validBytes(bytes: number): boolean {
   return Number.isFinite(bytes) && bytes >= 0;
@@ -178,6 +181,11 @@ export function estimateResidentBytes(
   components: MemoryComponentsV1,
   shape: ResidentBytesShape,
 ): ResidentBytesEstimate {
+  const invalid = (["ctxPerSequence", "sequences"] as const).filter(
+    (field) => !Number.isSafeInteger(shape[field]) || shape[field] < 0,
+  );
+  if (invalid.length > 0) return { known: false, reason: "invalid-shape", invalid };
+
   const tokenSequences = shape.ctxPerSequence * shape.sequences;
   const breakdown: ResidentBytesBreakdownEntry[] = [];
   const missing: string[] = [];
@@ -205,7 +213,7 @@ export function estimateResidentBytes(
   add("perSequenceOverhead", scaledNumber(components.perSequenceOverhead, shape.sequences));
   add("generationHeadroom", scaledNumber(components.generationHeadroom, 1));
 
-  if (missing.length > 0) return { known: false, missing };
+  if (missing.length > 0) return { known: false, reason: "missing-components", missing };
 
   let bytes = 0;
   for (const row of breakdown) {

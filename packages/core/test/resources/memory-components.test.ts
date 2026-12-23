@@ -110,7 +110,11 @@ describe("estimateResidentBytes", () => {
       estimateShape(),
     );
 
-    expect(result).toEqual({ known: false, missing: ["recurrentState"] });
+    expect(result).toEqual({
+      known: false,
+      reason: "missing-components",
+      missing: ["recurrentState"],
+    });
     expect("bytes" in result).toBe(false);
   });
 
@@ -120,8 +124,8 @@ describe("estimateResidentBytes", () => {
       estimateShape(),
     );
 
-    expect(result.known).toBe(false);
-    if (!result.known) {
+    expect(result).toMatchObject({ known: false, reason: "missing-components" });
+    if (!result.known && result.reason === "missing-components") {
       expect(result.missing).toContain("npuWorkspace");
     }
   });
@@ -145,7 +149,11 @@ describe("estimateResidentBytes", () => {
       estimateShape(),
     );
 
-    expect(result).toEqual({ known: false, missing: ["attentionKv"] });
+    expect(result).toEqual({
+      known: false,
+      reason: "missing-components",
+      missing: ["attentionKv"],
+    });
   });
 
   test("additive attention entries count without summing alternative base types", () => {
@@ -189,7 +197,11 @@ describe("estimateResidentBytes", () => {
         estimateShape(),
       );
 
-      expect(result).toEqual({ known: false, missing: ["expertResidency"] });
+      expect(result).toEqual({
+        known: false,
+        reason: "missing-components",
+        missing: ["expertResidency"],
+      });
     }
   });
 
@@ -205,6 +217,33 @@ describe("estimateResidentBytes", () => {
     if (result.known) {
       expect(result.bytes).toBe(6683);
       expect(result.breakdown).toContainEqual({ component: "embeddingTable", bytes: 0 });
+    }
+  });
+});
+
+describe("estimateResidentBytes shape validation", () => {
+  test("a non-count shape is refused as invalid-shape, not as missing components", () => {
+    for (const [overrides, invalid] of [
+      [{ ctxPerSequence: -1 }, ["ctxPerSequence"]],
+      [{ ctxPerSequence: 1.5 }, ["ctxPerSequence"]],
+      [{ sequences: Number.NaN }, ["sequences"]],
+      [{ sequences: Number.POSITIVE_INFINITY }, ["sequences"]],
+      [{ ctxPerSequence: -1, sequences: -1 }, ["ctxPerSequence", "sequences"]],
+    ] as const) {
+      const result = estimateResidentBytes(componentFixture(), estimateShape(overrides));
+
+      expect(result).toEqual({ known: false, reason: "invalid-shape", invalid: [...invalid] });
+    }
+  });
+
+  test("a zero-token shape is valid and charges no per-token bytes", () => {
+    const result = estimateResidentBytes(componentFixture(), estimateShape({ ctxPerSequence: 0 }));
+
+    expect(result.known).toBe(true);
+    if (result.known) {
+      expect(result.bytes).toBe(1863);
+      expect(result.breakdown).toContainEqual({ component: "attentionKv", bytes: 0 });
+      expect(result.breakdown).toContainEqual({ component: "sparseIndex", bytes: 0 });
     }
   });
 });
