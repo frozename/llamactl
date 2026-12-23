@@ -28,6 +28,16 @@ export interface InferenceHoldResolution {
   deletedHoldIds: readonly string[];
 }
 
+export interface InferenceHoldResolutionPreview {
+  holdIds: readonly string[];
+  groupClearAfter: boolean;
+}
+
+export interface InferenceHoldResolutionPreviewInput {
+  currentIncarnationHoldIds?: readonly string[] | undefined;
+  group?: string | undefined;
+}
+
 export interface InferenceHoldResolutionInput {
   currentIncarnationHoldIds?: readonly string[] | undefined;
   verification?:
@@ -52,6 +62,10 @@ export interface InferenceHolds {
     reason: string,
     input?: InferenceHoldResolutionInput,
   ): InferenceHoldResolution | undefined;
+  previewPrior?(
+    workload: string,
+    input?: InferenceHoldResolutionPreviewInput,
+  ): InferenceHoldResolutionPreview | undefined;
   allClear?(group?: string): boolean;
 }
 
@@ -315,6 +329,54 @@ function recordedDurableHolds(
   });
 }
 
+function settledHoldIds(ids: readonly string[] | undefined): ReadonlySet<string> {
+  return new Set((ids ?? []).filter((id) => id.length > 0));
+}
+
+// The rows a resolution deletes: every prior-incarnation row of the workload
+// plus the current-incarnation rows of dispatches that already settled.
+function resolvableRows(
+  db: Database,
+  incarnation: string,
+  workload: string,
+  settledCurrent: ReadonlySet<string>,
+): HoldRow[] {
+  return readHoldRows(db, workload).filter(
+    (row) => row.incarnation !== incarnation || settledCurrent.has(row.hold_id),
+  );
+}
+
+function previewPriorDurableHold(
+  withJournal: JournalAccess,
+  incarnation: string,
+  workload: string,
+  input: InferenceHoldResolutionPreviewInput | undefined,
+): InferenceHoldResolutionPreview | undefined {
+  if (workload.trim().length === 0) return undefined;
+  const settledCurrent = settledHoldIds(input?.currentIncarnationHoldIds);
+  return withJournal((db) => {
+    const holdIds = resolvableRows(db, incarnation, workload, settledCurrent).map(
+      (row) => row.hold_id,
+    );
+    const deleting = new Set(holdIds);
+    const group = input?.group;
+    // Same scope as allClear: rows written before group tracking block every group.
+    const remaining =
+      group === undefined
+        ? db.query<{ hold_id: string }, []>("SELECT hold_id FROM inference_holds").all()
+        : db
+            .query<
+              { hold_id: string },
+              [string]
+            >("SELECT hold_id FROM inference_holds WHERE group_name = ? OR group_name IS NULL")
+            .all(group);
+    return {
+      holdIds,
+      groupClearAfter: remaining.every((row) => deleting.has(row.hold_id)),
+    };
+  });
+}
+
 function resolvePriorDurableHold(
   withJournal: JournalAccess,
   incarnation: string,
@@ -323,16 +385,12 @@ function resolvePriorDurableHold(
   input: InferenceHoldResolutionInput | undefined,
 ): InferenceHoldResolution | undefined {
   if (workload.trim().length === 0 || reason.trim().length === 0) return undefined;
-  const settledCurrent = new Set(
-    (input?.currentIncarnationHoldIds ?? []).filter((id) => id.length > 0),
-  );
+  const settledCurrent = settledHoldIds(input?.currentIncarnationHoldIds);
   return withJournal((db) => {
     ensureAuditTable(db);
     let resolution: InferenceHoldResolution | undefined;
     db.transaction(() => {
-      const rows = readHoldRows(db, workload).filter(
-        (row) => row.incarnation !== incarnation || settledCurrent.has(row.hold_id),
-      );
+      const rows = resolvableRows(db, incarnation, workload, settledCurrent);
       let deleted = 0;
       const deletedHoldIds: string[] = [];
       for (const row of rows) {
@@ -419,6 +477,8 @@ export function createDurableInferenceHolds(opts: DurableInferenceHoldOptions): 
     recordedHolds: (workload) => recordedDurableHolds(withJournal, workload),
     resolvePrior: (workload, reason, input) =>
       resolvePriorDurableHold(withJournal, incarnation, workload, reason, input),
+    previewPrior: (workload, input) =>
+      previewPriorDurableHold(withJournal, incarnation, workload, input),
     allClear: (group) => durableHoldsAllClear(withJournal, group),
     state: (workload) => durableHoldState(withJournal, incarnation, workload),
   };

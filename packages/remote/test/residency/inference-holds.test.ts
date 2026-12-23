@@ -358,3 +358,73 @@ test("hold columns are migrated once per journal, not on every hold access", () 
     cleanup();
   }
 });
+
+function auditRows(path: string): number {
+  const db = new Database(path, { readonly: true });
+  try {
+    const table = db
+      .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'inference_hold_audit'")
+      .get();
+    if (table === null) return 0;
+    return (
+      db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM inference_hold_audit").get()?.n ?? 0
+    );
+  } finally {
+    db.close();
+  }
+}
+
+test("a resolution preview names the rows resolution would delete and changes nothing", () => {
+  const { path, open, cleanup } = fixture();
+  try {
+    const first = open();
+    expect(first.begin("victim", "metal")).toBeDefined();
+    const reopened = open();
+    const settled = reopened.begin("other", "metal");
+    if (settled === undefined) throw new Error("fixture hold refused");
+    const priorIds = reopened.previewPrior?.("victim", { group: "metal" });
+    expect(priorIds?.holdIds).toHaveLength(1);
+    expect(priorIds?.groupClearAfter).toBe(false);
+    expect(
+      reopened.previewPrior?.("other", {
+        currentIncarnationHoldIds: [settled.holdId],
+        group: "metal",
+      }),
+    ).toEqual({ holdIds: [settled.holdId], groupClearAfter: false });
+    expect(reopened.previewPrior?.("other", { group: "metal" })).toEqual({
+      holdIds: [],
+      groupClearAfter: false,
+    });
+    expect(reopened.state("victim")).toBe("prior");
+    expect(reopened.state("other")).toBe("current");
+    expect(auditRows(path)).toBe(0);
+
+    const resolution = reopened.resolvePrior?.("victim", "operator verified idle");
+    expect(resolution?.deletedHoldIds).toEqual(priorIds?.holdIds ?? []);
+    expect(
+      reopened.previewPrior?.("other", {
+        currentIncarnationHoldIds: [settled.holdId],
+        group: "metal",
+      }),
+    ).toEqual({ holdIds: [settled.holdId], groupClearAfter: true });
+    expect(reopened.state("other")).toBe("current");
+    expect(auditRows(path)).toBe(1);
+  } finally {
+    cleanup();
+  }
+});
+
+test("a resolution preview treats group-unknown legacy rows as blocking the group", () => {
+  const { path, open, cleanup } = fixture();
+  try {
+    const first = open();
+    expect(first.begin("victim", "metal")).toBeDefined();
+    expect(first.begin("legacy")).toBeDefined();
+    const reopened = open();
+    expect(reopened.previewPrior?.("victim", { group: "metal" })?.groupClearAfter).toBe(false);
+    expect(reopened.previewPrior?.("legacy")?.groupClearAfter).toBe(false);
+    expect(auditRows(path)).toBe(0);
+  } finally {
+    cleanup();
+  }
+});

@@ -81,6 +81,18 @@ export interface InferenceHoldRecoveryResult {
   error?: string;
 }
 
+export interface InferenceHoldRecoveryPreview {
+  ok: boolean;
+  outcome: "would_resolve" | "would_not_clear" | "refused" | "failed";
+  workload: string;
+  group?: string;
+  wouldDeleteHoldIds?: string[];
+  wouldClearFence?: boolean;
+  verification?: InferenceHoldRecoveryResult["verification"];
+  refusal?: InferenceHoldRecoveryResult["refusal"];
+  error?: string;
+}
+
 type ReadSlots = (
   read: number,
   endpoint: InferenceHoldEngineEndpoint,
@@ -94,6 +106,8 @@ export interface InferenceHoldRecovery {
   resolve(
     input: InferenceHoldRecoveryInput & { reason: string },
   ): Promise<InferenceHoldRecoveryResult>;
+  /** Runs resolve's verification and reports what it would delete and clear, changing nothing. */
+  preview(input: InferenceHoldRecoveryInput): Promise<InferenceHoldRecoveryPreview>;
   verify(input: InferenceHoldRecoveryInput): Promise<boolean>;
   handleFenced(group: string, workload: string | undefined): void;
 }
@@ -189,7 +203,7 @@ function selectGroup(
 
 type RecoveryHolds = Pick<
   InferenceHolds,
-  "state" | "recordedGenerations" | "resolvePrior" | "allClear"
+  "state" | "recordedGenerations" | "resolvePrior" | "previewPrior" | "allClear"
 >;
 type RecoveryOwner = Pick<
   OwnerAdmission,
@@ -378,6 +392,12 @@ function verificationDetails(verified: VerifiedWorkload): {
   };
 }
 
+function settledHoldIdsFor(verified: VerifiedWorkload, workload: string): string[] {
+  return verified.group.settledHolds
+    .filter((hold) => hold.workload === workload)
+    .map((hold) => hold.holdId);
+}
+
 function resolveVerifiedHold(
   deps: RecoveryDeps,
   workload: string,
@@ -385,9 +405,7 @@ function resolveVerifiedHold(
   verified: VerifiedWorkload,
 ): InferenceHoldRecoveryResult {
   const resolution = deps.holds.resolvePrior?.(workload, reason, {
-    currentIncarnationHoldIds: verified.group.settledHolds
-      .filter((hold) => hold.workload === workload)
-      .map((hold) => hold.holdId),
+    currentIncarnationHoldIds: settledHoldIdsFor(verified, workload),
     verification: {
       engineGeneration: verified.evidence,
       idleReads: verified.idleReads,
@@ -434,6 +452,87 @@ function resolveVerifiedHold(
     fenceCleared,
     verification: verificationDetails(verified),
   };
+}
+
+// Mirrors resolveVerifiedHold without deleting rows, releasing leases,
+// clearing the fence or writing the audit row.
+function previewVerifiedHold(
+  deps: RecoveryDeps,
+  workload: string,
+  verified: VerifiedWorkload,
+): InferenceHoldRecoveryPreview {
+  const group = verified.group.group;
+  const preview = deps.holds.previewPrior?.(workload, {
+    currentIncarnationHoldIds: settledHoldIdsFor(verified, workload),
+    group,
+  });
+  if (preview === undefined) {
+    return {
+      ok: false,
+      outcome: "failed",
+      workload,
+      error: "the durable inference-hold journal could not be read",
+      verification: verificationDetails(verified),
+    };
+  }
+  const current = deps.owner.recoverySnapshot().find((candidate) => candidate.group === group);
+  const requiresClear = current?.fenced === true;
+  const wouldClearFence =
+    requiresClear &&
+    preview.groupClearAfter &&
+    !current.stopping &&
+    current.queued === 0 &&
+    current.executing === 0;
+  const shape = {
+    workload,
+    group,
+    wouldDeleteHoldIds: [...preview.holdIds],
+    wouldClearFence,
+    verification: verificationDetails(verified),
+  };
+  return requiresClear && !wouldClearFence
+    ? {
+        ok: false,
+        outcome: "would_not_clear",
+        ...shape,
+        error: "the execution group fence would remain active",
+      }
+    : { ok: true, outcome: "would_resolve", ...shape };
+}
+
+async function previewInferenceHold(
+  deps: RecoveryDeps,
+  input: InferenceHoldRecoveryInput,
+): Promise<InferenceHoldRecoveryPreview> {
+  const workload = input.workload.trim();
+  if (workload.length === 0) {
+    return {
+      ok: false,
+      outcome: "refused",
+      workload: input.workload,
+      refusal: { reason: "invalid_input", detail: "workload is required" },
+    };
+  }
+  const verified = await verifyWorkload(deps, { ...input, workload }).catch(
+    (error: unknown): InferenceHoldRecoveryResult =>
+      refusal(
+        workload,
+        "verification_failed",
+        error instanceof Error ? error.message : "verification failed",
+      ),
+  );
+  if ("outcome" in verified) {
+    const { outcome, refusal: refused, verification, error } = verified;
+    return {
+      ok: false,
+      outcome: outcome === "refused" ? "refused" : "failed",
+      workload,
+      ...(refused === undefined ? {} : { refusal: refused }),
+      ...(verification === undefined ? {} : { verification }),
+      ...(error === undefined ? {} : { error }),
+    };
+  }
+  return previewVerifiedHold(deps, workload, verified);
 }
 
 async function resolveInferenceHold(
@@ -573,6 +672,7 @@ export function createInferenceHoldRecovery(
   };
   return {
     resolve: (input) => resolveInferenceHold(deps, input),
+    preview: (input) => previewInferenceHold(deps, input),
     verify: (input) => verifyInferenceHold(deps, input),
     handleFenced: (group, workload): void => {
       handleFencedWorkload(deps, group, workload);

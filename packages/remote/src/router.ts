@@ -4927,6 +4927,26 @@ export const router = t.router({
       });
     }),
 
+  // Read-only counterpart of residencyResolveInferenceHold: the same
+  // verification, then the hold ids it would delete and whether the fence
+  // would clear. It deletes, releases, clears and audits nothing.
+  residencyResolveInferenceHoldPreview: t.procedure
+    .input(
+      z.object({
+        workload: z.string().trim().min(1),
+        reason: z.string().trim().min(1).max(500),
+      }),
+    )
+    .query(async ({ ctx, input }) => {
+      if (ctx.inferenceHoldRecovery === undefined) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: "ManagedInferenceHoldRecoveryUnavailable",
+        });
+      }
+      return await ctx.inferenceHoldRecovery.preview({ workload: input.workload });
+    }),
+
   // DF-05 (#278): explicit operator override of the stop fence. Unlike
   // serverStop/modelHostStop this never routes through fenceWorkloadStop: it
   // revokes held leases via the fencing drain token instead of refusing.

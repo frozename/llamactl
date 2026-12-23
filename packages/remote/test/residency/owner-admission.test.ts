@@ -1329,6 +1329,7 @@ test("the agent procedure delegates confirmed hold resolution to the installed r
       calls.push(input);
       return Promise.resolve(payload);
     },
+    preview: (): Promise<never> => Promise.reject(new Error("resolve must not preview")),
     verify: (): Promise<boolean> => Promise.resolve(false),
     handleFenced: (): void => undefined,
   };
@@ -2069,6 +2070,189 @@ test("inference-hold recovery refuses a workload whose engine port no group serv
   } finally {
     owner.stop();
   }
+});
+
+test("a resolution preview verifies like resolve and deletes, releases and unfences nothing", async () => {
+  const previous = getResidencyLeaseRegistry();
+  const leases = createResidencyLeases();
+  setResidencyLeaseRegistry(leases);
+  const fixture = durableHoldsFixture();
+  const owner = createOwnerAdmission([group(18200, 18210)], {
+    inferenceHolds: fixture.holds,
+  });
+  let reads = 0;
+  const recovery = createInferenceHoldRecovery(
+    fixture.holds,
+    owner,
+    { inspectInferenceHoldGeneration: () => "unchanged" },
+    {
+      readSlots: () => {
+        reads++;
+        return Promise.resolve([{ id: 0, isProcessing: false }]);
+      },
+      sleep: () => Promise.resolve(),
+    },
+  );
+  try {
+    const held = heldResponse();
+    const response = await owner.forward(
+      dispatch(18200, () => Promise.resolve(held.response), { workload: "granite" }),
+    );
+    expect(response?.status).toBe(200);
+    const reading = response!.text().catch(() => undefined);
+    held.fail();
+    await reading;
+    for (let i = 0; i < 50 && owner.recoverySnapshot()[0]?.settledHolds.length !== 1; i++) {
+      await Bun.sleep(1);
+    }
+    const holdId = owner.recoverySnapshot()[0]?.settledHolds[0]?.holdId;
+    if (typeof holdId !== "string") throw new Error("expected a settled granite hold id");
+
+    const preview = await recovery.preview({ workload: "granite", endpointPort: 18200 });
+    expect(preview).toEqual({
+      ok: true,
+      outcome: "would_resolve",
+      workload: "granite",
+      group: "metal",
+      wouldDeleteHoldIds: [holdId],
+      wouldClearFence: true,
+      verification: { idleReads: 3, engineGeneration: "unchanged" },
+    });
+    expect(reads).toBe(3);
+    expect(fixture.holds.state("granite")).toBe("current");
+    expect(leases.active("granite")).toHaveLength(1);
+    expect(owner.recoverySnapshot()[0]?.settledHolds).toEqual([{ workload: "granite", holdId }]);
+    expect(owner.snapshot()).toMatchObject([{ fenced: true }]);
+    const db = new Database(fixture.path, { readonly: true });
+    try {
+      const auditTable = db
+        .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'inference_hold_audit'")
+        .get();
+      if (auditTable !== null) {
+        expect(db.query("SELECT 1 FROM inference_hold_audit LIMIT 1").get()).toBeNull();
+      }
+    } finally {
+      db.close();
+    }
+
+    const resolved = await recovery.resolve({
+      workload: "granite",
+      reason: "operator verified idle",
+      endpointPort: 18200,
+    });
+    expect(resolved).toMatchObject({
+      ok: true,
+      outcome: "resolved",
+      holdsDeleted: 1,
+      fenceCleared: true,
+    });
+    expect(leases.active("granite")).toHaveLength(0);
+  } finally {
+    owner.stop();
+    fixture.cleanup();
+    setResidencyLeaseRegistry(previous);
+  }
+});
+
+test("a resolution preview reports would_not_clear when another hold keeps the group fenced", async () => {
+  const previous = getResidencyLeaseRegistry();
+  const leases = createResidencyLeases();
+  setResidencyLeaseRegistry(leases);
+  const fixture = durableHoldsFixture();
+  const owner = createOwnerAdmission([group(18200, 18210)], {
+    inferenceHolds: fixture.holds,
+  });
+  const recovery = createInferenceHoldRecovery(
+    fixture.holds,
+    owner,
+    { inspectInferenceHoldGeneration: () => "unchanged" },
+    {
+      readSlots: () => Promise.resolve([{ id: 0, isProcessing: false }]),
+      sleep: () => Promise.resolve(),
+    },
+  );
+  try {
+    await fenceOwner(owner);
+    expect(fixture.holds.begin("kapitsa", "metal")).toBeDefined();
+    const preview = await recovery.preview({ workload: "granite", endpointPort: 18200 });
+    expect(preview).toMatchObject({
+      ok: false,
+      outcome: "would_not_clear",
+      group: "metal",
+      wouldClearFence: false,
+    });
+    expect(preview.wouldDeleteHoldIds).toHaveLength(1);
+    expect(fixture.holds.state("granite")).toBe("current");
+    expect(owner.snapshot()).toMatchObject([{ fenced: true }]);
+  } finally {
+    owner.stop();
+    fixture.cleanup();
+    setResidencyLeaseRegistry(previous);
+  }
+});
+
+test("a resolution preview returns the refusals resolve returns", async () => {
+  const holds = recoveryHolds();
+  const owner = createOwnerAdmission([group(18200, 18210)]);
+  const recovery = createInferenceHoldRecovery(
+    holds,
+    owner,
+    { inspectInferenceHoldGeneration: () => "unchanged" },
+    {
+      readSlots: () => Promise.resolve([{ id: 0, isProcessing: true }]),
+      sleep: () => Promise.resolve(),
+    },
+  );
+  try {
+    await fenceOwner(owner);
+    const preview = await recovery.preview({ workload: "granite", endpointPort: 18200 });
+    expect(preview).toMatchObject({
+      ok: false,
+      outcome: "refused",
+      refusal: { reason: "slot_processing" },
+    });
+    expect(holds.resolveCalls).toEqual([]);
+    expect(owner.snapshot()).toMatchObject([{ fenced: true }]);
+  } finally {
+    owner.stop();
+  }
+});
+
+test("the agent preview procedure delegates to the installed recovery", async () => {
+  const calls: unknown[] = [];
+  const payload = {
+    ok: true,
+    outcome: "would_resolve" as const,
+    workload: "granite",
+    group: "metal",
+    wouldDeleteHoldIds: ["hold-1"],
+    wouldClearFence: true,
+  };
+  const recovery = {
+    resolve: (): Promise<never> => Promise.reject(new Error("the preview must not resolve")),
+    preview: (input: unknown): Promise<typeof payload> => {
+      calls.push(input);
+      return Promise.resolve(payload);
+    },
+    verify: (): Promise<boolean> => Promise.resolve(false),
+    handleFenced: (): void => undefined,
+  };
+  const caller = router.createCaller({ inferenceHoldRecovery: recovery });
+  const previewed = await caller.residencyResolveInferenceHoldPreview({
+    workload: "granite",
+    reason: "operator verified idle",
+  });
+  expect(previewed).toBe(payload);
+  expect(calls).toEqual([{ workload: "granite" }]);
+  const missingRecovery = await rejectionOf(
+    router.createCaller({}).residencyResolveInferenceHoldPreview({
+      workload: "granite",
+      reason: "operator verified idle",
+    }),
+  );
+  expect(missingRecovery instanceof Error ? missingRecovery.message : undefined).toBe(
+    "ManagedInferenceHoldRecoveryUnavailable",
+  );
 });
 
 for (const policy of ["baseline", "cutoff"] as const) {
