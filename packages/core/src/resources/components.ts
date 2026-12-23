@@ -179,6 +179,11 @@ function attentionKvBytes(
   return validBytes(bytes) ? bytes : null;
 }
 
+// Charges exactly the shape it is given and does not read
+// components.allocation. A static-per-session runtime preallocates
+// sessions x ctxPerSession and a shared-paged one holds poolBytes whatever
+// the live shape, so admission must size the shape from the allocation
+// policy first or it will under-charge.
 export function estimateResidentBytes(
   components: MemoryComponentsV1,
   shape: ResidentBytesShape,
