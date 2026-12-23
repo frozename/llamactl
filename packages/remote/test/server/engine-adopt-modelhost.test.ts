@@ -322,48 +322,6 @@ describe("ModelHost unchanged-spec adopt (#806 phase 2)", () => {
     }
   });
 
-  test("adopts a live host that advertises the model under its declared --alias", async () => {
-    const tmp = mkdtempSync(join(tmpdir(), "llamactl-adopt-alias-"));
-    const engine = ENGINES.omlx;
-    const originalTeardown = engine.teardown.bind(engine);
-    const spawn = mock((_command: string): ChildProcess => fakeChild(4321));
-    const tornDown: number[] = [];
-    const impostor = spawnImpostor("/bin/sleep", ["60"], { stdio: "ignore", argv0: "omlx" });
-    try {
-      if (impostor.pid === undefined) throw new Error("impostor spawn failed");
-      const fx = fixture(tmp, { extraArgs: ["--alias", "golden-alias"] });
-      seedLiveHost(fx.hostDir, impostor.pid, sidecarFor(impostor.pid, hashOf(fx.manifest)));
-      // A teardown stub that resolves without releasing: if the adopt wrongly
-      // refuses an aliased engine, the confirmed-gone check defers the restart.
-      engine.teardown = mock((pid: number) => {
-        tornDown.push(pid);
-        return Promise.resolve();
-      });
-
-      const result = await startModelHost({
-        key: { name: NAME },
-        manifest: fx.manifest,
-        workloadsDir: fx.workloadsDir,
-        runtimeDir: fx.runtimeDir,
-        env: fx.env,
-        spawn: spawn as typeof nodeSpawn,
-        probeReady: () => Promise.resolve({ ready: true, modelIds: ["golden-alias"] }),
-      });
-
-      expect(result).toEqual({ ok: true, pid: impostor.pid, adopted: true });
-      expect(tornDown).toEqual([]);
-      expect(spawn).not.toHaveBeenCalled();
-    } finally {
-      engine.teardown = originalTeardown;
-      try {
-        impostor.kill("SIGKILL");
-      } catch {
-        // already gone
-      }
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
   test("an unchanged adopt refreshes a legacy sidecar with its served-model ids", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "llamactl-adopt-served-ids-"));
     const spawn = mock((_command: string): ChildProcess => fakeChild(4321));
@@ -1126,4 +1084,186 @@ describe("ModelHost unchanged-spec adopt (#806 phase 2)", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+});
+
+// Adoption ownership must accept exactly the ids the proxy routes
+// (modelHostServedModelIds): served-name flags count only for the llama.cpp
+// family. Otherwise a host of another engine that answers with a flag id is
+// adopted as owning an id that is never advertised, routed or claimed.
+describe("ModelHost adoption accepts only the ids the proxy routes", () => {
+  const DEAD_PID = 2 ** 31 - 1;
+  const SERVED_NAME = "golden-alias";
+
+  interface EngineCase {
+    engine: "llamacpp" | "omlx";
+    argv0: string;
+    port: number;
+    adopts: boolean;
+    build: (tmp: string) => Fixture;
+  }
+
+  const cases: EngineCase[] = [
+    {
+      engine: "llamacpp",
+      argv0: "gufo-impostor",
+      port: 8080,
+      adopts: true,
+      build: (tmp): Fixture => {
+        const fx = llamacppFixture(tmp, ["gufo-impostor"]);
+        fx.manifest.spec.extraArgs = ["--alias", SERVED_NAME];
+        return fx;
+      },
+    },
+    {
+      engine: "omlx",
+      argv0: "omlx",
+      port: 8094,
+      adopts: false,
+      build: (tmp) => fixture(tmp, { extraArgs: ["--alias", SERVED_NAME] }),
+    },
+  ];
+
+  function sidecar(c: EngineCase, fx: Fixture, pid: number): string {
+    return JSON.stringify({
+      kind: "ModelHost",
+      engine: c.engine,
+      pid,
+      host: "127.0.0.1",
+      port: c.port,
+      modelAliases: [fx.manifest.spec.hostedModels[0]?.rel ?? ""],
+      startedAt: new Date().toISOString(),
+      slotSavePath: null,
+      specHash: hashOf(fx.manifest),
+    });
+  }
+
+  async function withImpostor(
+    c: EngineCase,
+    prefix: string,
+    body: (fx: Fixture, pid: number, tornDown: number[]) => Promise<void>,
+  ): Promise<void> {
+    const tmp = mkdtempSync(join(tmpdir(), prefix));
+    const engine = ENGINES[c.engine];
+    const originalTeardown = engine.teardown.bind(engine);
+    const tornDown: number[] = [];
+    const impostor = spawnImpostor("/bin/sleep", ["60"], { stdio: "ignore", argv0: c.argv0 });
+    try {
+      if (impostor.pid === undefined) throw new Error("impostor spawn failed");
+      const kill = killTeardown(impostor);
+      engine.teardown = mock((pid: number) => {
+        tornDown.push(pid);
+        return kill(pid);
+      });
+      await body(c.build(tmp), impostor.pid, tornDown);
+    } finally {
+      engine.teardown = originalTeardown;
+      try {
+        impostor.kill("SIGKILL");
+      } catch {
+        // already gone
+      }
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  test.each(cases)(
+    "unchanged sidecar host of engine $engine answering only with an --alias id",
+    async (c) => {
+      await withImpostor(c, "llamactl-adopt-served-sidecar-", async (fx, pid, tornDown) => {
+        const spawn = mock((_command: string): ChildProcess => fakeChild(4321));
+        seedLiveHost(fx.hostDir, pid, sidecar(c, fx, pid));
+
+        const result = await startModelHost({
+          key: { name: NAME },
+          manifest: fx.manifest,
+          workloadsDir: fx.workloadsDir,
+          runtimeDir: fx.runtimeDir,
+          env: fx.env,
+          spawn: spawn as typeof nodeSpawn,
+          probeReady: () => Promise.resolve({ ready: true, modelIds: [SERVED_NAME] }),
+        });
+
+        if (c.adopts) {
+          expect(result).toEqual({ ok: true, pid, adopted: true });
+          expect(tornDown).toEqual([]);
+          expect(spawn).not.toHaveBeenCalled();
+        } else {
+          expect(result).toEqual({ ok: true, pid: 4321 });
+          expect(tornDown).toEqual([pid]);
+          expect(spawn).toHaveBeenCalledTimes(1);
+        }
+      });
+    },
+  );
+
+  test.each(cases)(
+    "same-hash starting record of engine $engine answering only with an --alias id",
+    async (c) => {
+      await withImpostor(c, "llamactl-adopt-served-starting-", async (fx, pid, tornDown) => {
+        const spawn = mock((_command: string): ChildProcess => fakeChild(4321));
+        seedStartingRecord(fx.hostDir, {
+          kind: "ModelHostStarting",
+          engine: c.engine,
+          pid,
+          startedAt: new Date().toISOString(),
+          specHash: hashOf(fx.manifest),
+        });
+
+        const result = await startModelHost({
+          key: { name: NAME },
+          manifest: fx.manifest,
+          workloadsDir: fx.workloadsDir,
+          runtimeDir: fx.runtimeDir,
+          env: fx.env,
+          spawn: spawn as typeof nodeSpawn,
+          probeReady: () => Promise.resolve({ ready: true, modelIds: [SERVED_NAME] }),
+        });
+
+        if (c.adopts) {
+          expect(result).toEqual({ ok: true, pid, adopted: true });
+          expect(tornDown).toEqual([]);
+          expect(spawn).not.toHaveBeenCalled();
+        } else {
+          expect(result).toEqual({ ok: true, pid: 4321 });
+          expect(tornDown).toEqual([pid]);
+          expect(spawn).toHaveBeenCalledTimes(1);
+        }
+      });
+    },
+  );
+
+  test.each(cases)(
+    "out-of-band listener of engine $engine answering only with an --alias id",
+    async (c) => {
+      await withImpostor(c, "llamactl-adopt-served-listener-", async (fx, pid, tornDown) => {
+        const spawn = mock((_command: string): ChildProcess => fakeChild(4321));
+        seedLiveHost(fx.hostDir, DEAD_PID, sidecar(c, fx, DEAD_PID));
+
+        const result = await startModelHost({
+          key: { name: NAME },
+          manifest: fx.manifest,
+          workloadsDir: fx.workloadsDir,
+          runtimeDir: fx.runtimeDir,
+          env: fx.env,
+          spawn: spawn as typeof nodeSpawn,
+          probeReady: () => Promise.resolve({ ready: true, modelIds: [SERVED_NAME] }),
+          findListenerPid: () => Promise.resolve(pid),
+          readProcessCommand: () => null,
+        });
+
+        expect(tornDown).toEqual([]);
+        expect(spawn).not.toHaveBeenCalled();
+        if (c.adopts) {
+          expect(result).toEqual({ ok: true, pid });
+          const state = JSON.parse(readFileSync(join(fx.hostDir, "modelhost.state"), "utf8")) as {
+            modelAliases: string[];
+          };
+          expect(state.modelAliases).toEqual(["fork/model.gguf", "model.gguf", SERVED_NAME]);
+        } else {
+          expect(result.ok).toBe(false);
+          expect(result.error).toContain("not yet adoptable");
+        }
+      });
+    },
+  );
 });

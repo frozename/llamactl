@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import {
   modelHostServedModelIds,
   servedModelFlagValuesFromExtraArgs,
-} from "../../src/engines/index.js";
+} from "../../src/engines/served-model-ids.js";
 
 describe("servedModelFlagValuesFromExtraArgs", () => {
   test("reads --alias, -a and repeatable --served-model-name in both forms", () => {
