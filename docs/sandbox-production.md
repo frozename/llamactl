@@ -1,6 +1,6 @@
 # Sandbox node on a Linux inference host
 
-This guide covers the node side of the sandbox: enabling the agent's `sandbox` block on a Linux host that also serves inference, checking that it serves, turning it off and rolling it back. The client side, `llamactl sandbox` on a workstation, is in [sandbox-client.md](sandbox-client.md).
+This guide covers the node side of the sandbox: enabling the agent's `sandbox` block on a Linux host that also serves inference, checking that it serves, turning it off, rolling it back, and the decode-guard evidence run. The client side, `llamactl sandbox` on a workstation, is in [sandbox-client.md](sandbox-client.md).
 
 The `sandbox` block is optional and disabled by default. Nothing in this guide changes a default. Values in angle brackets, such as `<agent dir>` or `<agent account>`, are host-specific placeholders. Keep the real values in the operator's private record, not in issues or pull requests.
 
@@ -265,7 +265,7 @@ Plan an operator window. The agent restarts once. Run the agent commands as the 
    A `llamactl sandbox: DEFER <reason>` line names the refusal. `ClassUnknown` or `KindNotOffered` means that the client's class request does not match the node's catalogue. Stop and resolve that before going further.
 
 6. As the agent account, `systemctl --user show llsbx.slice -p CPUQuotaPerSecUSec` shows `pool.cpuQuotaPct` divided by 100, in seconds (`2s` for 200). The log has no `[sandbox] quota failed` line.
-7. The guard history gains one row every 5 seconds.
+7. The guard history gains one row every 5 seconds. Read a copy, as described in [the evidence procedure](#collect-the-signals).
 8. (after the serve fix lands) The agent's `/metrics` endpoint shows per-client sandbox authentication counters.
 
 While the node runs, watch the offer's `guard` object, the `refuse` and `preempt` events in the lease database, and these agent log lines: `[sandbox] guard tick failed:`, `[sandbox] quota failed` and `[sandbox] sweep failed:`.
@@ -350,3 +350,111 @@ To clear a stale lock:
 5. Callers return to their previous backend through their own configuration.
 
 Keep the lease database and the guard history in the operator's private record. Code changes roll back by reverting their pull requests.
+
+## Decode-guard evidence procedure
+
+`packages/remote/test/sandbox-decode-guard.test.ts` proves the guard's logic. This procedure shows, on the target host, that the guard refuses or preempts sandbox work when inference needs the machine. Run it in an operator window, on the revision you intend to enable, with the node enabled and verified as above.
+
+The procedure is public. The results are not: keep the values, logs and timings in the operator's private record, never in an issue or pull request.
+
+Below, `Tw` is `guard.windowS` and `Tp` is `guard.preemptAfterS` (60 s and 120 s by default).
+
+### Preconditions
+
+- `cgroupParent: llsbx.slice` and `pool.cpuQuotaPct` above 0, so that the run exercises the throttle.
+- One enrolled client with `priorityCap` 0, used only for this run, whose worktree holds a small repository. No other sandbox client is active.
+- An inference load generator on a machine other than the target. It sends chat completions to the served model at the host's expected peak concurrency, with a fixed prompt and a fixed `max_tokens` (for example 256). For each request it records the end time and the decode rate. llama.cpp returns the rate as `timings.predicted_per_second`; otherwise use completion tokens divided by the time from the first token to the last.
+- Clocks on the client, the load generator and the host synchronised, with times recorded in UTC.
+
+Before starting, record privately: the agent revision, the sandbox block without token hashes, the inference workloads and whether each is a ModelRun or a ModelHost, and the load parameters.
+
+### Collect the signals
+
+1. **The offer, every 15 s, from the client:**
+
+   ```sh
+   while sleep 15; do
+     printf '%s ' "$(date -u +%FT%TZ)"
+     llamactl sandbox offer | jq -c '{enabled, draining, guard, slots: .pool.slots}'
+   done >> <private dir>/offer.log
+   ```
+
+2. **The outcome of every sandbox run.** The load loops below record it.
+3. **The slice quota, every 15 s, on the host, as the agent account:**
+
+   ```sh
+   while sleep 15; do
+     printf '%s ' "$(date -u +%FT%TZ)"
+     systemctl --user show llsbx.slice -p CPUQuotaPerSecUSec
+   done >> <private dir>/quota.log
+   ```
+
+4. **The lease database and the guard history, after the window.** The lease database uses WAL, so a read-only query is safe at any time. The guard history does not use WAL, and a long read while the agent writes can make the agent drop rows; the next written row's `lostBefore` field counts them. Copy the history after the window and query the copy:
+
+   ```sh
+   sqlite3 -readonly <dir of leaseDatabasePath>/guard-history.sqlite '.backup <private dir>/guard-history.sqlite'
+   sqlite3 -readonly <private dir>/guard-history.sqlite \
+     "SELECT datetime(observed_at / 1000, 'unixepoch'), json_extract(evidence, '$.preBand'),
+             json_extract(evidence, '$.postBand'), json_array_length(evidence, '$.samples'),
+             json_extract(evidence, '$.gap'), json_extract(evidence, '$.error'),
+             json_extract(evidence, '$.attribution.activeLeases')
+        FROM guard_history WHERE observed_at >= <start ms> AND observed_at < <end ms> ORDER BY id"
+   sqlite3 -readonly <leaseDatabasePath> \
+     "SELECT kind, reason, COUNT(*) FROM events WHERE atS >= <start s> AND atS < <end s> GROUP BY kind, reason"
+   sqlite3 -readonly <leaseDatabasePath> \
+     "SELECT id, client, state, reason, createdAtS, effectivePriority FROM leases
+        WHERE createdAtS >= <start s> ORDER BY createdAtS"
+   ```
+
+   A tick with no samples has `gap` set. Many gap ticks during contention mean that the guard had little to measure. The table layout belongs to the vendored Cell revision, so check it after a re-vendor.
+
+### Sandbox load
+
+The contention phase runs one loop per pool slot. Each run keeps one CPU busy and streams through 1 GiB of memory until its 600 s timeout. A loop waits 15 s after every outcome, including a deferral, and stops when `<private dir>/stop` exists:
+
+```sh
+work='const a = new Float64Array(1 << 27); for (;;) for (let i = 0; i < a.length; i++) a[i] = a[i] * 1.000001 + 1;'
+for slot in $(seq 1 <pool.slots>); do
+  (
+    while [ ! -e <private dir>/stop ]; do
+      start=$(date -u +%FT%TZ)
+      llamactl sandbox run --worktree <enrolled worktree> --cwd . --class test --local defer --shadow never \
+        --timeout 600 --tag guard-evidence -- bun -e "$work" > /dev/null 2> <private dir>/last-$slot.err
+      rc=$?
+      echo "$start $(date -u +%FT%TZ) rc=$rc $(tail -n 1 <private dir>/last-$slot.err)" >> <private dir>/runs.log
+      sleep 15
+    done
+  ) &
+done
+```
+
+A deferral exits 75, and its last stderr line names the reason, for example `llamactl sandbox: DEFER InferenceGuardClosed` or `llamactl sandbox: DEFER preempted`. A run that reaches its timeout exits 124.
+
+### Phases
+
+| Phase         | Length | Inference load           | Sandbox load                                               | Purpose                                                                    |
+| ------------- | ------ | ------------------------ | ---------------------------------------------------------- | -------------------------------------------------------------------------- |
+| 0. Preflight  | short  | off                      | the smoke run from [Verify](#verify-the-node-is-serving)   | Confirm that leases are granted and the signals are being collected.       |
+| 1. Reference  | 10 min | on                       | none                                                       | `R` is the median per-request decode rate over the last 5 minutes.         |
+| 2. Baseline   | 5 min  | off                      | one run of `bun -e 'await Bun.sleep(270000)'`              | An idle lease lets the probe take baseline samples without contention.     |
+| 3. Contention | 20 min | on, at the phase 1 level | the load loops, from the start of the phase                | The guard must act. 20 minutes is longer than a lease's 900 s maximum TTL. |
+| 4. Recovery   | 10 min | off                      | the load loops continue                                    | Record how long until the guard reopens and a run is admitted.             |
+| 5. Teardown   | short  | off                      | create `<private dir>/stop` and wait for the loops to exit | `llamactl sandbox list` prints `[]` and the offer shows no slots used.     |
+
+### Pass and fail conditions
+
+The conditions apply to phase 3.
+
+- **P1, the guard acts.** The run log shows at least one `DEFER InferenceGuardClosed` or `DEFER preempted`, and the lease database shows the matching `refuse` event (reason `InferenceGuardClosed`) or `preempt` event.
+- **P2, refusals are consistent.** No lease from the evidence client has a `createdAtS` at which the last guard-history tick before it shows `postBand` as `throttled` or `closed`. Allow 1 s for the resolution of `createdAtS`.
+- **P3, preemption is on time.** Whenever `postBand` stays `closed` for longer than `Tp` + 15 s, no lease from the evidence client is still active at the end of that time.
+- **P4, inference is protected.** The load generator's one-minute median decode rate never stays below `closedBelow` × `R` for longer than `Tw` + `Tp` + 60 s (240 s by default).
+- **P5, the guard is never blind while open.** While at least one slot is in use (`slots.used` above 0 in the offer log), the offer never shows `"state":"open"` with `"probes":[]` for longer than `Tw` + 15 s (75 s by default).
+
+The outcome:
+
+- **Pass:** P1 to P5 all hold.
+- **Fail:** any of P2 to P5 does not hold, or P1 does not hold although the one-minute median decode rate stayed below `openAtOrAbove` × `R` for longer than `Tw` + 15 s.
+- **Inconclusive:** P2 to P5 hold and P1 does not, and the decode rate never stayed that low for that long. The sandbox load did not slow inference enough to need the guard. Repeat with work that stresses memory bandwidth harder, or record that this pool size does not measurably slow inference. To exercise the refuse and preempt path on the host anyway, a repeat run may set `guard.openAtOrAbove: 0.99` and `guard.closedBelow: 0.98`. That needs an agent restart in the window, and the thresholds must be restored afterwards. Record that the run used them.
+
+Also record, without making it a condition, how long phase 4 takes until the offer shows `open` and a run is admitted. A guard that still shows `{"state":"closed","probes":[]}` 10 minutes after inference stops is closed with no ratio (see [Reading the guard in the offer](#reading-the-guard-in-the-offer)). Record it as a defect against the guard before the shadow soak starts.
