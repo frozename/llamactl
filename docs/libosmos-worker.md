@@ -224,7 +224,7 @@ spec:
   engine: libosmos
   node: z13
   enabled: false
-  binary: /home/alex/strix-halo-bench/runtimes/libosmos-934b51b932be/src/bin/osmos-api
+  binary: <runtimes dir>/libosmos-934b51b932be/src/bin/osmos-api
   endpoint:
     host: 127.0.0.1
     port: 8085

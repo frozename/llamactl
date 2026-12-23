@@ -362,7 +362,7 @@ describe("computeModelHostSpecHash", () => {
     expect(
       computeModelHostSpecHash({
         engine: "llamacpp",
-        binary: "/home/alex/strix-halo-bench/gufo/bin/llama-server-fork-pristine",
+        binary: "/opt/gufo/bin/llama-server-fork-pristine",
         endpoint: { host: "127.0.0.1", port: 8080 },
         hostedModels: [{ rel: "Qwen3.8-Flash-Next-GGUF/Qwen3.8-Flash-Next-Q4_K_M.gguf" }],
         extraArgs: ["--served-model-name", "Qwen3.8-Flash-Next-Q4_K_M.gguf", "--context", "131072"],
@@ -372,7 +372,7 @@ describe("computeModelHostSpecHash", () => {
         env: { ROCBLAS_USE_HIPBLASLT: "1" },
       }),
     ).toBe(
-      '{"engine":"llamacpp","binary":"/home/alex/strix-halo-bench/gufo/bin/llama-server-fork-pristine","endpoint":{"host":"127.0.0.1","port":8080},"hostedModels":[{"rel":"Qwen3.8-Flash-Next-GGUF/Qwen3.8-Flash-Next-Q4_K_M.gguf"}],"extraArgs":["--served-model-name","Qwen3.8-Flash-Next-Q4_K_M.gguf","--context","131072"],"resources":{"expectedMemoryGiB":60},"restartPolicy":"Always","timeoutSeconds":600,"env":{"ROCBLAS_USE_HIPBLASLT":"1"}}',
+      '{"engine":"llamacpp","binary":"/opt/gufo/bin/llama-server-fork-pristine","endpoint":{"host":"127.0.0.1","port":8080},"hostedModels":[{"rel":"Qwen3.8-Flash-Next-GGUF/Qwen3.8-Flash-Next-Q4_K_M.gguf"}],"extraArgs":["--served-model-name","Qwen3.8-Flash-Next-Q4_K_M.gguf","--context","131072"],"resources":{"expectedMemoryGiB":60},"restartPolicy":"Always","timeoutSeconds":600,"env":{"ROCBLAS_USE_HIPBLASLT":"1"}}',
     );
   });
 });

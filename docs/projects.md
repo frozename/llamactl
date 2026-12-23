@@ -78,7 +78,7 @@ kind: Project
 metadata:
   name: novaflow
 spec:
-  path: /Users/alex/DevStorage/repos/work/novaflow # absolute; validated as non-empty
+  path: /Users/<user>/DevStorage/repos/work/novaflow # absolute; validated as non-empty
   purpose: "at-home diagnostic services platform" # free-form; injected into chat system prompt
   stack: [nestjs, nextjs, prisma, bullmq] # informational tags
 
@@ -154,7 +154,7 @@ clusters:
         cli:
           - name: claude-pro # becomes mac-mini.claude-pro
             preset: claude # canned argv + stream: true
-            subscription: claude-pro-alex
+            subscription: claude-pro-personal
             advertisedModels: [claude-sonnet-4-5]
             defaultModel: claude-sonnet-4-5
             capabilities: [reasoning]

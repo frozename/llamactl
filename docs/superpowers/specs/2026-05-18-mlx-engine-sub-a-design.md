@@ -137,7 +137,7 @@ spec:
   engine: omlx # required; enum: 'omlx' for Sub A
   node: local # same node concept as ModelRun
   enabled: true
-  binary: /Volumes/WorkSSD/src/omlx/.venv/bin/omlx # required (no PATH fallback)
+  binary: ${env:DEV_STORAGE}/src/omlx/.venv/bin/omlx # required (no PATH fallback)
   resources:
     expectedMemoryGiB: 12
   endpoint:
@@ -149,7 +149,7 @@ spec:
     - --max-concurrent-requests
     - "4"
     - --paged-ssd-cache-dir
-    - /Volumes/WorkSSD/cache/omlx
+    - ${env:DEV_STORAGE}/cache/omlx
   restartPolicy: Always
   timeoutSeconds: 60
 ```
@@ -177,10 +177,10 @@ tighten this to a per-host scratch directory for cleaner isolation.
 ### 4.1 Install — built from source
 
 Pattern mirrors the atomic llama.cpp fork at
-`/Volumes/WorkSSD/src/llama.cpp-atomic/`:
+`$DEV_STORAGE/src/llama.cpp-atomic/`:
 
-- Clone target: `/Volumes/WorkSSD/src/omlx/` on M4 Pro,
-  `/Volumes/AI-DATA/src/omlx/` on mac-mini (deferred to Sub C).
+- Clone target: `$DEV_STORAGE/src/omlx/` on each host (M4 Pro now,
+  mac-mini deferred to Sub C).
 - Build (Python venv, editable install):
   ```bash
   git clone https://github.com/jundot/omlx $OMLX_SRC
@@ -327,6 +327,9 @@ worth it for one new engine. Clean up if/when a third engine arrives.
 
 Pilot bench spec — `packages/eval/specs/mlx-pilot.json`:
 
+The `<...>` values are placeholders: the spec loader does no variable
+expansion, so a real spec needs absolute paths there.
+
 ```json
 [
   {
@@ -337,8 +340,8 @@ Pilot bench spec — `packages/eval/specs/mlx-pilot.json`:
     "size_params": "8B",
     "host": "127.0.0.1",
     "port": 8094,
-    "binary": "/Volumes/WorkSSD/src/omlx/.venv/bin/omlx",
-    "mlx_model_dir": "/Volumes/WorkSSD/ai-models/llama.cpp/models",
+    "binary": "<data-volume>/src/omlx/.venv/bin/omlx",
+    "mlx_model_dir": "<models-dir>",
     "managed": true,
     "extra_args": ["--max-concurrent-requests", "1"],
     "start_args": []
@@ -412,7 +415,7 @@ Not a CI test — runs once at PR review time on M4 Pro.
   We expose `llamactl host load / unload / pin` as CLI verbs POSTing
   to those endpoints. Auth via `--api-key` if we ever leave localhost.
 - **Mac-mini (C)**: source build needs a separate atomic-fork-style
-  binary at `/Volumes/AI-DATA/src/omlx/.venv/bin/omlx`. mDNS
+  binary at `$DEV_STORAGE/src/omlx/.venv/bin/omlx`. mDNS
   advertisement + RAM-admission tuning are mac-mini-specific.
 - **Train-loop adapter (D)**: oMLX adapter loading is the unknown.
   Worst case we serve base via oMLX and apply adapter via
