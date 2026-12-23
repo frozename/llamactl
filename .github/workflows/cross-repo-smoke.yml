@@ -28,7 +28,9 @@ concurrency:
 jobs:
   smoke:
     runs-on: macos-latest
-    timeout-minutes: 15
+    # The llamactl tier alone runs about 20 minutes on macos-latest (the same
+    # package test commands as check.yml), so the job gets check.yml's budget.
+    timeout-minutes: 45
     steps:
       - name: Checkout llamactl
         uses: actions/checkout@v4
