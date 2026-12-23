@@ -14,10 +14,12 @@ import { existsSync, readdirSync, readFileSync } from "../src/safe-fs.js";
  * Also pins the nova tier (#1695). Every consumer resolves nova from npm, so
  * the nova checkout serves only nova's own tests, at main like the other
  * siblings. nova's packages resolve each other through their dist/ entry
- * points, so nova must be built before its tests run. The build also emits
- * compiled test copies under dist/test without their fixtures, so the tier
- * runs nova's own `test` script, which names the source test directories,
- * rather than a bare `bun test`. Pure file reads: no clock, process or network.
+ * points, so the tier builds nova before its tests run. The build sits in the
+ * script, not the workflow, so a local run never tests a stale dist/. The
+ * build also emits compiled test copies under dist/test without their
+ * fixtures, so the tier runs nova's own `test` script, which names the source
+ * test directories, rather than a bare `bun test`. Pure file reads: no clock,
+ * process or network.
  */
 
 interface WorkflowStep {
@@ -37,7 +39,7 @@ const REPO_ROOT = join(import.meta.dir, "../../..");
 const SIBLING_TIERS_STEP = "Run cross-repo smoke";
 const ROOT_RUN = "llamactl :: bun test ./packages/policy ./scripts ./tests ./tools";
 const SIBLINGS = ["frozename/nova", "frozename/sirius-gateway", "frozename/embersynth"];
-const NOVA_TIER = /^run_tier 'NOVA'\s+"\$NOVA_DIR"\s+1 bun run test$/m;
+const NOVA_TIER = /^run_tier 'NOVA'\s+"\$NOVA_DIR"\s+1 bash -c 'bun run build && bun run test'$/m;
 
 function loadSteps(file: string, job: string): WorkflowStep[] {
   const text = readFileSync(join(REPO_ROOT, ".github/workflows", file), "utf8");
@@ -146,14 +148,12 @@ describe("cross-repo-smoke nova tier", () => {
     expect(refs).toEqual(SIBLINGS.map((repository) => `${repository}@main`));
   });
 
-  test("builds nova after installing it and before the sibling tiers run", () => {
+  test("installs nova before the sibling tiers run", () => {
     const setup = commands(setupSteps());
-    const install = setup.findIndex((command) => command.startsWith("nova :: bun install"));
-    expect(install).toBeGreaterThanOrEqual(0);
-    expect(setup.indexOf("nova :: bun run build")).toBeGreaterThan(install);
+    expect(setup.filter((command) => command.startsWith("nova :: bun install"))).toHaveLength(1);
   });
 
-  test("runs nova's own test script, not a bare bun test", () => {
+  test("builds nova in its tier, then runs nova's own test script, not a bare bun test", () => {
     const script = readFileSync(join(REPO_ROOT, "scripts/smoke-cross-repo.sh"), "utf8");
     expect(script).toMatch(NOVA_TIER);
   });
