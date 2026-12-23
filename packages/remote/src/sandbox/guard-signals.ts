@@ -131,15 +131,27 @@ type ObserverState = {
   refused: Set<string>;
 };
 
+// The guard sends the probe credential only on its reads of the probed workload,
+// so repointing guard.probe.url at any other workload would unkey the probed one.
+function refusalHint(probeTarget: boolean): string {
+  return probeTarget
+    ? "set guard.probe.apiKeyRef to its API key and guard.probe.url to its address"
+    : "the guard reads this workload without credentials, so its engine must answer /slots and /metrics without a key";
+}
+
 // Warns once per workload when its engine starts refusing the guard's reads.
-function noteRefusal(workload: Workload, refused: Set<string>): boolean {
+function noteRefusal(
+  workload: Workload,
+  refused: Set<string>,
+  isProbeTarget: (workload: string) => boolean,
+): boolean {
   if (workload.unauthorized !== true) {
     refused.delete(workload.workload);
     return false;
   }
   if (!refused.has(workload.workload))
     console.warn(
-      `[sandbox] guard reads of workload ${workload.workload} were refused as unauthorized; set guard.probe.apiKeyRef to its API key and guard.probe.url to its address`,
+      `[sandbox] guard reads of workload ${workload.workload} were refused as unauthorized; ${refusalHint(isProbeTarget(workload.workload))}`,
     );
   refused.add(workload.workload);
   return true;
@@ -163,9 +175,11 @@ function observeWorkload(
   return !quiet;
 }
 
+// isProbeTarget says whether a workload is the one guard.probe.url points at.
 export function createPassiveObserver(
   load: () => Promise<InferenceObservations> = () =>
     inferenceObservations({ engineCounters: true }),
+  isProbeTarget: (workload: string) => boolean = () => false,
 ): () => Promise<PassiveReading> {
   const state: ObserverState = {
     seen: new Map(),
@@ -185,7 +199,7 @@ export function createPassiveObserver(
       for (const workload of observation.workloads) {
         present.add(workload.workload);
         traffic = observeWorkload(workload, state, read, samples) || traffic;
-        if (noteRefusal(workload, state.refused)) unauthorized++;
+        if (noteRefusal(workload, state.refused, isProbeTarget)) unauthorized++;
       }
       for (const map of [state.counters, state.quietAt, state.refused])
         for (const name of map.keys()) if (!present.has(name)) map.delete(name);
@@ -423,18 +437,33 @@ export function createGuardSignals(
     console.warn(
       "[sandbox] guard probe URL matches no local inference route; the probe sends nothing until one serves it",
     );
+  // A workload is the probe target when a route of it matches guard.probe.url,
+  // the same rule that decides which reads carry the credential.
+  const isProbeTarget = (workload: string): boolean => {
+    try {
+      return io
+        .routes()
+        .some(
+          (route) => route.workload === workload && matchProbeRoute(url, [route]) !== undefined,
+        );
+    } catch {
+      return false;
+    }
+  };
   return {
     throttleEnabled: throttle.enabled,
     ...(throttle.enabled ? {} : { throttleDisabled: throttle.reason }),
     // An engine started with an API key wants it on /slots and /metrics as well.
-    observe: createPassiveObserver(() =>
-      (io.observations ?? inferenceObservations)({
-        engineCounters: true,
-        credentialFor: (route) =>
-          credential !== undefined && matchProbeRoute(url, [route]) !== undefined
-            ? credential
-            : undefined,
-      }),
+    observe: createPassiveObserver(
+      () =>
+        (io.observations ?? inferenceObservations)({
+          engineCounters: true,
+          credentialFor: (route) =>
+            credential !== undefined && matchProbeRoute(url, [route]) !== undefined
+              ? credential
+              : undefined,
+        }),
+      isProbeTarget,
     ),
     probe: createDecodeProbe({ url, tokens, credential, routes: () => io.routes() }),
     setQuota: createSliceThrottle(),
