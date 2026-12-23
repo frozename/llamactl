@@ -37,7 +37,7 @@ Hand-implementation. After committing `7e0bfcf` I deployed it to mac-mini and th
 
 1. **bonjour-service v1.3.0** synchronously `console.log(new Error("Service name is already in use"))` from inside a dgram data handler when a stale mDNS announcement is still on the LAN. Bun upgrades that to a fatal that wedges the event loop WITH the TCP socket still LISTENing — apply requests "connect but never respond." The existing service-level `error` listener doesn't catch it because the library bypasses event emission. Fixed by adding `LLAMACTL_DISABLE_MDNS=1` env-var escape hatch in `packages/remote/src/server/serve.ts`.
 
-2. **mac-mini launchd plist** was missing USER, TMPDIR, LANG, and `~/.bun/bin` in PATH for the bun runtime to make it past its startup file-open phase. `sample`-on-stuck-process showed main thread parked at `openat$NOCANCEL` before `startAgentServer` even ran. Patched plist via PlistBuddy on mac-mini (live edit, not in repo).
+2. **mac-mini launchd plist** was missing USER, TMPDIR, LANG, and `/Users/<user>/.bun/bin` in PATH for the bun runtime to make it past its startup file-open phase. `sample`-on-stuck-process showed main thread parked at `openat$NOCANCEL` before `startAgentServer` even ran. Patched plist via PlistBuddy on mac-mini (live edit, not in repo).
 
 End-to-end verified: `llamactl apply -f templates/workloads/qwen3-8b-mac-mini.yaml` spawns clean; `llamactl disable/enable` swaps in place; new `templates/workloads/qwen35-4b-mac-mini.yaml` ships as the swap target.
 
@@ -60,8 +60,8 @@ Verified live: home-mgmt prefill **30,581 → 13,765 tokens** (-55%, recovering 
 - Workloads running: `gemma4-26b-a4b-mtp-warmup-on-local` (:8181, PID was 21567 at start), no other long-lived servers.
 
 **mac-mini:**
-- node-agent at PID **13199** running source-via-bun (`launchctl kickstart -k gui/$(id -u)/com.llamactl.agent` brought it up after a plist switch from compiled binary). Plist still has `--dir=~/.llamactl-agent`.
-- Plist now sets `USER=<user>`, `TMPDIR=<per-user temp dir>`, `LANG=en_US.UTF-8`, `LLAMACTL_DISABLE_MDNS=1`, plus prepends `~/.bun/bin` to PATH.
+- node-agent at PID **13199** running source-via-bun (`launchctl kickstart -k gui/$(id -u)/com.llamactl.agent` brought it up after a plist switch from compiled binary). Plist still has `--dir=/Users/<user>/.llamactl-agent`.
+- Plist now sets `USER=<user>`, `TMPDIR=<per-user temp dir>`, `LANG=en_US.UTF-8`, `LLAMACTL_DISABLE_MDNS=1`, plus prepends `/Users/<user>/.bun/bin` to PATH.
 - :8090 served by **daemon-managed `qwen3-8b-mac-mini`** (PID 3455 last I checked) — Qwen3-8B Q4_K_M, ctx 65536 -np 2, atomic-fork May-13 binary. Disabled twin `qwen35-4b-mac-mini` ready for future swap via `llamactl enable/disable`.
 - penumbra agentchat-worker at PID **13199** (kickstarted after the stdio-acp.ts edit).
 

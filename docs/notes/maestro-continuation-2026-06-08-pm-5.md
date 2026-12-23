@@ -22,7 +22,7 @@ gains. Plus the original pm-3 stability items (1 + 2) at the start.
 ## What shipped (commits since `cef3bb4`, all hand-coded)
 - `cdf582b` + `bc0527c` — **ModelRun server adoption** in `core/src/server.ts`.
   The mac-mini node-agent's native llama-server spawn is **TCC-blocked**
-  (launchd-reparented, can't read `/Volumes/AI-MODELS`), so the fix is: hand-start
+  (launchd-reparented, can't read the models volume), so the fix is: hand-start
   the server (interactive-session TCC) and the node-agent **adopts** it on the
   controller's `serverStart` (writes pid+state instead of erroring "foreign
   process"). `bc0527c` fixes the lsof lookup to find `--host 0.0.0.0` listeners

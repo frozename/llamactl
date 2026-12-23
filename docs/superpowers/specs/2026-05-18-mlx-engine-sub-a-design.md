@@ -327,6 +327,9 @@ worth it for one new engine. Clean up if/when a third engine arrives.
 
 Pilot bench spec — `packages/eval/specs/mlx-pilot.json`:
 
+The `<...>` values are placeholders: the spec loader does no variable
+expansion, so a real spec needs absolute paths there.
+
 ```json
 [
   {
@@ -337,8 +340,8 @@ Pilot bench spec — `packages/eval/specs/mlx-pilot.json`:
     "size_params": "8B",
     "host": "127.0.0.1",
     "port": 8094,
-    "binary": "$DEV_STORAGE/src/omlx/.venv/bin/omlx",
-    "mlx_model_dir": "$LLAMA_CPP_MODELS",
+    "binary": "<data-volume>/src/omlx/.venv/bin/omlx",
+    "mlx_model_dir": "<models-dir>",
     "managed": true,
     "extra_args": ["--max-concurrent-requests", "1"],
     "start_args": []

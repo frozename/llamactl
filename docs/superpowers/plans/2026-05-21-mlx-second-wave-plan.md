@@ -299,7 +299,7 @@ not already present; wire parsed value into `StreamGate` construction.
   ```bash
   ssh macmini.ai
   MLX_METAL_MAX_INFLIGHT_PER_STREAM=1 \
-    omlx serve --model-dir /Volumes/AI-MODELS/omlx-fleet \
+    omlx serve --model-dir /Volumes/<models-volume>/omlx-fleet \
     --max-concurrent-requests 4 --port 8200
   # From M4 Pro: run matrix bench against :8200 vs baseline :8190
   ```

@@ -36,8 +36,8 @@ Five commits across two repos, plus live config and one workload swap.
   - `granite-mini-8b` → renamed to `granite-mini-3b`; model id `granite41-8b-q4` → `granite-4.1-3b-GGUF/granite-4.1-3b-Q8_0.gguf`; caPath `/tmp/llamactl-mac-mini-ca.pem` → `~/.llamactl/certs/mac-mini.pem`; `roles:` cycled through `[memory-refiner]` → `[]` (dormant) → `[memory-refiner]` again.
 - `~/DevStorage/workloads/granite41-3b-judge-mac-mini.yaml` — new workload manifest (also committed at `templates/workloads/`). Granite-4.1-3B Q8_0 on mac-mini :8086 with `--alias granite-mini-3b --host 0.0.0.0`.
 - `llamactl disable qwen3-8b-mac-mini` — mac-mini was RAM-bound (Qwen3-8B holding 10 GB of 16 GB → granite mid-load OOM'd silently). User approved the swap on the grounds the Qwen3-8B slot is up for benchmark-driven replacement anyway. **Home-mgmt's chat-completions wire (model=`Qwen3-8B-…`) is currently rerouted via the new multi-workload proxy to granite-3b** on model omission. Untested behavior — may want re-eval.
-- `rsync` `$DEV_STORAGE/ai-models/llama.cpp/models/granite-4.1-3b-GGUF/granite-4.1-3b-Q8_0.gguf` (3.6 GB) → `macmini.ai:$LLAMA_CPP_MODELS/granite-4.1-3b-GGUF/` (34 s @ 100 MB/s).
-- `rsync` `packages/core/` + `packages/remote/` from local repo → `macmini.ai:$DEV_STORAGE/repos/personal/llamactl/` so the mac-mini agent picks up `c2ee627`. Mac-mini's git is otherwise stale (still at `e87202e` from 2026-05-14).
+- `rsync` `$DEV_STORAGE/ai-models/llama.cpp/models/granite-4.1-3b-GGUF/granite-4.1-3b-Q8_0.gguf` (3.6 GB) → `macmini.ai:/Volumes/<models-volume>/llama.cpp/models/granite-4.1-3b-GGUF/` (34 s @ 100 MB/s).
+- `rsync` `packages/core/` + `packages/remote/` from local repo → `macmini.ai:~/DevStorage/repos/personal/llamactl/` so the mac-mini agent picks up `c2ee627`. Mac-mini's git is otherwise stale (still at `e87202e` from 2026-05-14).
 - `~/Library/LaunchAgents/com.llamactl.agent.plist` on mac-mini — `LLAMA_CPP_PORT` flipped 8090 → 8086 (was the single-workload fallback target; now the back-compat fallback for model-omitted requests).
 
 ## 2. Live state
@@ -61,7 +61,7 @@ Five commits across two repos, plus live config and one workload swap.
 
 ## 4. Memories worth reading first
 
-- `reference_penumbra_dispatch_routing.md` — daemon defaults to penumbra repo; for llamactl dispatches use `caller_cwd:$DEV_STORAGE/repos/personal/llamactl` (confirmed working this session — `c2ee627` landed on llamactl main).
+- `reference_penumbra_dispatch_routing.md` — daemon defaults to penumbra repo; for llamactl dispatches use `caller_cwd:<llamactl checkout>` (confirmed working this session — `c2ee627` landed on llamactl main).
 - `reference_llamacpp_mtp_binaries.md` — mac-mini's atomic llama.cpp binary lives at `$DEV_STORAGE/src/llama.cpp-atomic/build-shared-cache/bin/llama-server`; this is what `LLAMA_SERVER_BIN` must point to at apply time.
 - `project_multi_workload_shipped_2026-05-13.md` — soft RAM admission docs. Mac-mini's `expectedMemoryGiB: 4` for granite-3b did NOT actually prevent OOM when Qwen3-8B's 10 GB resident left only 116 MB free. The soft-admit threshold may need tightening.
 - `feedback_decision_contract_pattern.md` — informs the M-track / B-instr direction.

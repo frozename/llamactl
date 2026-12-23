@@ -68,7 +68,7 @@ Penumbra `f96d435d` added a contract test that locks the correct behavior for `m
 
 ### B) `chain_start project_id: "penumbra"` rejected with HTTP 400 from llamactl session
 
-Workaround in this session: use `caller_cwd: "$DEV_STORAGE/repos/personal/penumbra"` + `task_type: implement_small` (not `implement_substantial`). Could be cost-gate composite (anthropic still happy though), routing-guard mismatch (the project_id name doesn't match what the daemon expects), or both. Worth investigating because cross-repo dispatches are common.
+Workaround in this session: use `caller_cwd: "<penumbra checkout>"` + `task_type: implement_small` (not `implement_substantial`). Could be cost-gate composite (anthropic still happy though), routing-guard mismatch (the project_id name doesn't match what the daemon expects), or both. Worth investigating because cross-repo dispatches are common.
 
 ### C) mcr (`max_concurrent_requests`) still persisted in `~/.omlx/settings.json`
 

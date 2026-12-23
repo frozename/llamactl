@@ -49,7 +49,7 @@ This was the bigger thread. Hand-implemented entirely after the user said "do it
   - `/Volumes/WorkSSD/ai-models/llama.cpp/models/gemma-4-E4B-it-assistant-GGUF/gemma-4-E4B-it-assistant.Q4_K_M.gguf` (79 MB)
   - `granite-4.1-3b-GGUF/granite-4.1-3b-{Q5_K_M,Q6_K,Q8_0}.gguf`
   - `granite-4.1-8b-GGUF/granite-4.1-8b-{Q5_K_M,Q6_K,Q8_0}.gguf`
-  - `mac-mini:/Volumes/AI-MODELS/llama.cpp/models/granite-4.1-8b-GGUF/granite-4.1-8b-UD-Q4_K_XL.gguf` (5.1 GB)
+  - `mac-mini:/Volumes/<models-volume>/llama.cpp/models/granite-4.1-8b-GGUF/granite-4.1-8b-UD-Q4_K_XL.gguf` (5.1 GB)
 
 ## Open follow-ups
 
