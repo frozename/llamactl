@@ -115,11 +115,11 @@ function connect(): Socket {
   return socket;
 }
 
-async function openPaused(): Promise<Socket> {
+async function openPaused(clientId: string = header.clientId): Promise<Socket> {
   const socket = connect();
   socket.on("error", () => undefined);
   await once(socket, "connect");
-  socket.write(frameHeader());
+  socket.write(frameHeader({ ...header, clientId }));
   socket.write(encodeFrame(STDIN_EOF, new Uint8Array()));
   socket.pause();
   return socket;
@@ -146,6 +146,17 @@ async function readSlowly(
     ended: socket.destroyed || socket.readableEnded,
     frames: [...new FrameDecoder().read(Buffer.concat(received))],
   };
+}
+
+// Flowing mode hands each chunk over as soon as it is read, so nothing is
+// left in the socket's own buffer when the relay closes the connection.
+async function readToClose(socket: Socket): Promise<{ type: number; payload: Uint8Array }[]> {
+  const received: Buffer[] = [];
+  const closed = once(socket, "close");
+  socket.on("data", (chunk: Buffer) => received.push(chunk));
+  socket.resume();
+  await closed;
+  return [...new FrameDecoder().read(Buffer.concat(received))];
 }
 
 async function listenRaw(onConnect: (socket: Socket) => void): Promise<Server> {
@@ -676,6 +687,48 @@ test("the lifetime bound ends sessions whose handlers still run and frees their 
     stopped = true;
   }
 });
+
+test("the shared output budget drops the largest backlog of the client holding the most", async () => {
+  // light (2 MiB) and heavyA (5 MiB) fit the 8 MiB budget; heavyB's write
+  // pushes past it. The "heavy" client then holds the most, and heavyA is
+  // its largest backlog, so heavyA is dropped while light and heavyB (the
+  // connection whose write crossed the budget) both complete.
+  const budgetLimits = {
+    ...fastLimits,
+    drainTimeoutMs: 60000,
+    maxPendingOutputBytes: 64 * MAX_FRAME_BYTES,
+    maxTotalPendingOutputBytes: 8 * MAX_FRAME_BYTES,
+  };
+  const sizes: Record<string, number> = { light: 2 * MAX_FRAME_BYTES, heavy: 5 * MAX_FRAME_BYTES };
+  const gate = Promise.withResolvers<undefined>();
+  let wrote = Promise.withResolvers<undefined>();
+  await listen(async ({ clientId, stdout }) => {
+    stdout(new Uint8Array(sizes[clientId] ?? 0));
+    wrote.resolve(undefined);
+    await gate.promise;
+    return 0;
+  }, budgetLimits);
+  const open = async (clientId: string): Promise<Socket> => {
+    wrote = Promise.withResolvers<undefined>();
+    const socket = await openPaused(clientId);
+    await wrote.promise;
+    return socket;
+  };
+  const light = await open("light");
+  const heavyA = await open("heavy");
+  const heavyB = await open("heavy");
+  gate.resolve(undefined);
+  const replies = await Promise.all([light, heavyA, heavyB].map(readToClose));
+  const outcome = replies.map((frames) => ({
+    exit: frames.at(-1)?.type === EXIT,
+    stdout: frames
+      .filter((frame) => frame.type === STDOUT)
+      .reduce((sum, frame) => sum + frame.payload.length, 0),
+  }));
+  expect(outcome[0]).toEqual({ exit: true, stdout: 2 * MAX_FRAME_BYTES });
+  expect(outcome[1]?.exit).toBe(false);
+  expect(outcome[2]).toEqual({ exit: true, stdout: 5 * MAX_FRAME_BYTES });
+}, 20000);
 
 test("uses a 0700 directory and 0600 socket and unlinks on idempotent close", async () => {
   const started = await listen();
