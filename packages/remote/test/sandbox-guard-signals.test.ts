@@ -1,10 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 
 import type {
   InferenceObservations,
   InferenceRun,
 } from "../src/workload/inference-observations.js";
 
+import { createDecodeGuard, type GuardHistoryTick } from "../src/sandbox/decode-guard.js";
 import {
   createDecodeProbe,
   createPassiveObserver,
@@ -80,7 +81,7 @@ test("probe supplies a signal, bounds the body, and accepts IPv6 loopback", asyn
       );
     },
   });
-  expect(await probe()).toBeUndefined();
+  expect(await probe()).toEqual({ failure: "invalid-body" });
   expect(signal).toBeInstanceOf(AbortSignal);
   expect(target).toBe("http://[::1]:19001/v1/chat/completions");
 });
@@ -162,18 +163,18 @@ test("probe rejects remote and failed requests", async () => {
   };
   expect(
     await createDecodeProbe({ url: "https://example.com", tokens: 32, fetch: fetcher })(),
-  ).toBeUndefined();
+  ).toEqual({ failure: "not-loopback" });
   expect(calls).toBe(0);
   expect(
     await createDecodeProbe({ url: "http://127.0.0.1:19001", tokens: 32, fetch: fetcher })(),
-  ).toBeUndefined();
+  ).toEqual({ failure: "http-500" });
 });
 test("probe requires timings", async () => {
   const fetcher: NonNullable<Parameters<typeof createDecodeProbe>[0]["fetch"]> = () =>
     Promise.resolve(Response.json({}));
   expect(
     await createDecodeProbe({ url: "http://127.0.0.1:19001", tokens: 32, fetch: fetcher })(),
-  ).toBeUndefined();
+  ).toEqual({ failure: "no-timings" });
 });
 test("quota command is exact and validates integers", () => {
   expect(sliceQuotaArgv(200)).toEqual([
@@ -282,4 +283,139 @@ test("processing requests count as traffic when slots are unavailable", async ()
   expect(
     (await createPassiveObserver(() => Promise.resolve(counterObservation(1, 1, 0)))()).traffic,
   ).toBe(false);
+});
+
+type Fetcher = NonNullable<Parameters<typeof createDecodeProbe>[0]["fetch"]>;
+const timings = (): Promise<Response> =>
+  Promise.resolve(Response.json({ timings: { predicted_per_second: 42 } }));
+
+test("probe names the reason a request failed", async () => {
+  const reasons = [];
+  for (const respond of [
+    (): Promise<Response> => Promise.resolve(new Response("", { status: 401 })),
+    (): Promise<Response> => Promise.resolve(new Response("", { status: 403 })),
+    (): Promise<Response> => Promise.resolve(new Response("", { status: 404 })),
+    (): Promise<Response> => Promise.resolve(new Response("not json")),
+    (): Promise<Response> => Promise.reject(new DOMException("slow", "TimeoutError")),
+    (): Promise<Response> => Promise.reject(new TypeError("connection refused")),
+  ])
+    reasons.push(
+      await createDecodeProbe({ url: "http://127.0.0.1:19001", tokens: 32, fetch: respond })(),
+    );
+  expect(reasons).toEqual([
+    { failure: "unauthorized" },
+    { failure: "unauthorized" },
+    { failure: "http-404" },
+    { failure: "invalid-body" },
+    { failure: "timeout" },
+    { failure: "unreachable" },
+  ]);
+});
+
+test("probe sends the configured engine credential and nothing else", async () => {
+  const seen: (string | null)[] = [];
+  const fetcher: Fetcher = (_url, init) => {
+    seen.push(new Headers(init.headers).get("authorization"));
+    return timings();
+  };
+  await createDecodeProbe({ url: "http://127.0.0.1:19001", tokens: 32, fetch: fetcher })();
+  await createDecodeProbe({
+    url: "http://127.0.0.1:19001",
+    tokens: 32,
+    fetch: fetcher,
+    credential: "fixture-engine-key",
+  })();
+  expect(seen).toEqual([null, "Bearer fixture-engine-key"]);
+});
+
+test("probe sends nothing to an address no local inference route serves", async () => {
+  const bodies: unknown[] = [];
+  const fetcher: Fetcher = (_url, init) => {
+    bodies.push(JSON.parse(typeof init.body === "string" ? init.body : "null"));
+    return timings();
+  };
+  let routes = [{ host: "127.0.0.1", port: 19002, model: "other" }];
+  const probe = createDecodeProbe({
+    url: "http://127.0.0.1:19001",
+    tokens: 32,
+    fetch: fetcher,
+    routes: () => routes,
+  });
+  expect(await probe()).toEqual({ failure: "no-route" });
+  expect(bodies).toEqual([]);
+  routes = [{ host: "127.0.0.1", port: 19001, model: "chat-model" }];
+  expect(await probe()).toBe(42);
+  routes = [{ host: "0.0.0.0", port: 19001, model: "wide-model" }];
+  expect(await probe()).toBe(42);
+  expect(bodies).toMatchObject([{ model: "chat-model" }, { model: "wide-model" }]);
+  const ipv6 = createDecodeProbe({
+    url: "http://[::1]:19001",
+    tokens: 32,
+    fetch: fetcher,
+    routes: () => [{ host: "::1", port: 19001, model: "six" }],
+  });
+  expect(await ipv6()).toBe(42);
+});
+
+test("a probe 401 is surfaced in the offer, the history and a warning", async () => {
+  const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    let status = 401;
+    let now = 0;
+    const history: GuardHistoryTick[] = [];
+    const guard = createDecodeGuard({
+      thresholds: { windowS: 60, openAtOrAbove: 0.92, closedBelow: 0.85, preemptAfterS: 120 },
+      history: {
+        record: (tick) => {
+          history.push(tick);
+        },
+      },
+      cpuQuotaPct: 400,
+      throttleEnabled: false,
+      observe: () => Promise.resolve({ samples: [], traffic: false }),
+      probe: createDecodeProbe({
+        url: "http://127.0.0.1:19001",
+        tokens: 32,
+        fetch: () => (status === 200 ? timings() : Promise.resolve(new Response("", { status }))),
+      }),
+      setQuota: () => Promise.resolve(true),
+      nowMs: () => now,
+      schedule: () => (): void => {
+        return;
+      },
+    });
+    guard.start({
+      wake: (): void => {
+        return;
+      },
+      leases: {
+        active: () => Promise.resolve([{ leaseId: "a", client: "c", preemptible: true }]),
+        preempt: () => Promise.resolve(),
+      },
+    });
+    await guard.tick();
+    now = 15000;
+    await guard.tick();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(guard.probeFailures()).toBe(2);
+    expect(guard.probes()).toContainEqual({
+      workload: "guard:probe-failed:unauthorized",
+      value: 2,
+      ok: false,
+    });
+    expect(history.at(-1)?.conditions).toContainEqual({
+      name: "probe-failed:unauthorized",
+      value: 2,
+    });
+    expect(history.at(-1)?.probeFailures).toBe(2);
+    const warnings = warn.mock.calls.map((call) => call.join(" "));
+    expect(warnings.filter((line) => line.includes("unauthorized"))).toHaveLength(1);
+    status = 200;
+    now = 30000;
+    await guard.tick();
+    expect(guard.probes().some((p) => p.workload.startsWith("guard:probe-failed"))).toBe(false);
+    expect(guard.probeFailures()).toBe(2);
+  } finally {
+    warn.mockRestore();
+  }
 });
