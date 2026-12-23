@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "description": "No scoped credential: refused with an empty body and no upstream call.",
+  "request": { "method": "GET", "path": "/included/v1/capacity" },
+  "response": { "status": 401, "body": { "kind": "empty" } }
+}

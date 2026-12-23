@@ -44,7 +44,12 @@ let tmp = "";
 let binDir = "";
 let runtimeDir = "";
 
-function manifest(name: string, rel: string, port: number): Record<string, unknown> {
+function manifest(
+  name: string,
+  rel: string,
+  port: number,
+  extraArgs: string[] = ["--max-context", "65536"],
+): Record<string, unknown> {
   return {
     apiVersion: "llamactl/v1",
     kind: "ModelHost",
@@ -55,7 +60,7 @@ function manifest(name: string, rel: string, port: number): Record<string, unkno
       binary: join(binDir, "osmos-api"),
       endpoint: { host: "127.0.0.1", port },
       hostedModels: [{ rel }],
-      extraArgs: ["--max-context", "65536"],
+      extraArgs,
       restartPolicy: "Never",
       timeoutSeconds: 30,
     },
@@ -373,6 +378,46 @@ test("R5: a forced restart is gated by the model preflight", async () => {
   );
 
   writeFileSync(join(ctx.modelsDir, REL), "");
+  const stopped = await stopHost(name);
+  expect(stopped.ok).toBe(true);
+  await waitDead(pid);
+}, 60_000);
+
+test("R6: drift to a missing --picks asset leaves the prior host and desired state intact", async () => {
+  const name = "libosmos-pf-r6";
+  const ctx = await setupCase(name);
+
+  const started = await startHost({
+    key: { name },
+    runtimeDir,
+    workloadsDir: ctx.workloadsDir,
+    env: ctx.env,
+    manifest: manifest(name, REL, ctx.port),
+  });
+  expect(started.ok).toBe(true);
+  if (started.pid === null) throw new Error("startModelHost returned no pid");
+  const pid = started.pid;
+  expect(isProcessAlive(pid)).toBe(true);
+
+  const drifted = await startHost({
+    key: { name },
+    runtimeDir,
+    workloadsDir: ctx.workloadsDir,
+    env: ctx.env,
+    manifest: manifest(name, REL, ctx.port, ["--max-context", "65536", "--picks", "absent.picks"]),
+  });
+
+  expect(drifted.ok).toBe(false);
+  expect(drifted.error).toBe("libosmos requires an existing --picks path: absent.picks");
+  expect(isProcessAlive(pid)).toBe(true);
+  expect(readModelHostState({ name }, resolveEnv({ LOCAL_AI_RUNTIME_DIR: runtimeDir }))?.pid).toBe(
+    pid,
+  );
+  expect(loadModelHostByName(name, ctx.workloadsDir).spec.extraArgs).toEqual([
+    "--max-context",
+    "65536",
+  ]);
+
   const stopped = await stopHost(name);
   expect(stopped.ok).toBe(true);
   await waitDead(pid);

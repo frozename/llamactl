@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "description": "Liveness of the loopback gateway itself, answered without calling the agent behind it.",
+  "request": { "method": "GET", "path": "/health" },
+  "response": {
+    "status": 200,
+    "headers": { "content-type": "application/json" },
+    "body": { "kind": "json", "fields": { "status": "ok", "bindings": "<number>" } }
+  }
+}

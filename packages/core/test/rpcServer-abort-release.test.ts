@@ -7,6 +7,7 @@ import { resolveEnv } from "../src/env.js";
 import { processStartMs } from "../src/pidIdentity.js";
 import { startRpcServer, stopRpcServer } from "../src/rpcServer.js";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "../src/safe-fs.js";
+import { guardJs } from "./fake-lifetime-guard.js";
 import { reapFakeProcesses } from "./fake-process-reaper.js";
 
 setDefaultTimeout(15000);
@@ -29,11 +30,11 @@ while [ "$#" -gt 0 ]; do
 done
 export FAKE_HOST="$HOST"
 export FAKE_PORT="$PORT"
-exec -a rpc-server bun -e "const s=Bun.listen({hostname:process.env.FAKE_HOST,port:Number(process.env.FAKE_PORT),socket:{data(){},open(){},close(){},error(){}}});process.on('SIGTERM',()=>{s.stop();process.exit(0);});process.on('SIGINT',()=>{s.stop();process.exit(0);});await new Promise(()=>{});"
+exec -a rpc-server bun -e "${guardJs()}const s=Bun.listen({hostname:process.env.FAKE_HOST,port:Number(process.env.FAKE_PORT),socket:{data(){},open(){},close(){},error(){}}});process.on('SIGTERM',()=>{s.stop();process.exit(0);});process.on('SIGINT',()=>{s.stop();process.exit(0);});await new Promise(()=>{});"
 `;
 
 const IDLE_RPC_SCRIPT = `#!/bin/bash
-exec -a rpc-server bun -e "process.env.FAKE_IDLE;process.on('SIGTERM',()=>process.exit(0));await new Promise(()=>{})"
+exec -a rpc-server bun -e "${guardJs()}process.env.FAKE_IDLE;process.on('SIGTERM',()=>process.exit(0));await new Promise(()=>{})"
 `;
 
 const startedPids = new Set<number>();

@@ -20,7 +20,10 @@
  *                 the agent unit warns when a KillMode that kills its
  *                 cgroup (mixed or the control-group default) meets
  *                 LLAMACTL_ENGINE_SCOPE=off, including the systemd user
- *                 manager environment (#806)
+ *                 manager environment (#806); the agent unit also warns
+ *                 when its live KillMode (systemctl --user show) kills
+ *                 its cgroup and cgroup.procs lists any process besides
+ *                 its main one (#806)
  */
 import type { KubernetesClient } from "@llamactl/remote";
 
@@ -34,6 +37,7 @@ import { existsSync, readdirSync, readFileSync } from "../safe-fs.js";
 import { checkUnitSecrets, defaultUnitSecretOptions } from "./doctor-unit-secrets.js";
 import {
   checkAgentKillModeEngineScope,
+  checkAgentUnitCgroup,
   checkControllerKillMode,
   checkUnitOomScores,
   defaultUnitProbeOptions,
@@ -164,6 +168,7 @@ export async function runDoctor(argv: string[], deps: DoctorDeps = {}): Promise<
           ...checkUnitOomScores(units),
           ...checkControllerKillMode(units),
           ...checkAgentKillModeEngineScope(units),
+          ...checkAgentUnitCgroup(units),
         );
       },
       (err) =>
@@ -594,7 +599,9 @@ Checks:
                 LLAMACTL_ENGINE_SCOPE=off (#806); when the unit
                 leaves that key unset, the systemd user manager
                 environment (systemctl --user show-environment) is
-                read
+                read; the agent unit also warns when its live KillMode
+                (systemctl --user show) kills its cgroup and cgroup.procs
+                lists any process besides its main one (#806)
 
 Exit 0 when every probe is ✓ or ℹ; exit 1 on ⚠ / ✗.
 `;

@@ -4,10 +4,12 @@ import { dirname, join } from "node:path";
 import {
   DEFAULT_UNITS,
   expandSpecifiers,
+  isIgnoredUnitLine,
   parseEnvFile,
   parseEnvironmentAssignments,
   parseSystemctlShow,
   readCgroupProcs,
+  unitFileLogicalLines,
 } from "../update/services.js";
 import {
   type BinarySource,
@@ -35,6 +37,27 @@ a local bun build --compile, or a caller-supplied path.
 
 Flags (all --key=value):
   --kill-mode=process|mixed    default: process (keep engines alive across restart)
+                                mixed has systemd kill every other process in
+                                the agent cgroup on stop or restart, so it is
+                                refused with --scope=system, with
+                                LLAMACTL_ENGINE_SCOPE=off (from --env, an
+                                --env-file, a drop-in or the systemd user
+                                manager environment), when the agent cgroup
+                                holds a process besides the main one, when a
+                                drop-in EnvironmentFile= uses a systemd
+                                specifier it cannot resolve (only %U, %h, %u,
+                                %t, %i, %I and %% are supported), or when a
+                                drop-in, the systemd user manager environment
+                                or the agent cgroup cannot be read. An
+                                unreadable --env-file or drop-in
+                                EnvironmentFile= (with or without a leading
+                                "-") is skipped, not refused. --dry-run skips
+                                the drop-in, manager environment and cgroup
+                                checks. Once the checks pass, both --dry-run
+                                and live installs warn unless
+                                LLAMACTL_ENGINE_SCOPE is exactly "require"; add
+                                --env=LLAMACTL_ENGINE_SCOPE=require to refuse
+                                unscoped engine launches instead.
   --scope=user|system          default: user
   --binary=<path>              use an existing binary at this path
   --from-release=<tag>         fetch from GitHub Release vX.Y.Z
@@ -641,10 +664,6 @@ interface DropInServiceSettings {
   environmentFileValues: string[];
 }
 
-function isIgnoredUnitLine(line: string): boolean {
-  return line === "" || line.startsWith("#") || line.startsWith(";");
-}
-
 /** systemd.syntax(7): whitespace immediately before or after the "=" is ignored. */
 function splitUnitAssignment(line: string): { key: string; value: string } | null {
   const eq = line.indexOf("=");
@@ -659,36 +678,10 @@ function addDropInServiceSetting(settings: DropInServiceSettings, line: string):
   if (assignment.key === "EnvironmentFile") settings.environmentFileValues.push(assignment.value);
 }
 
-function endsWithContinuation(line: string): boolean {
-  let slashes = 0;
-  while (line.charAt(line.length - 1 - slashes) === "\\") slashes += 1;
-  return slashes % 2 === 1;
-}
-
-// systemd.syntax(7): a line ending in an odd number of backslashes continues on the next
-// physical line, and comment lines drop out even mid-continuation (#806).
-function dropInLogicalLines(text: string): string[] {
-  const lines: string[] = [];
-  let pending = "";
-  for (const raw of text.split("\n")) {
-    const physical = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-    const trimmed = physical.trim();
-    if (trimmed !== "" && isIgnoredUnitLine(trimmed)) continue;
-    if (endsWithContinuation(physical)) {
-      pending += `${physical.slice(0, -1)} `;
-      continue;
-    }
-    lines.push(pending + physical);
-    pending = "";
-  }
-  if (pending !== "") lines.push(pending);
-  return lines;
-}
-
 function parseDropInServiceSettings(text: string): DropInServiceSettings {
   const settings: DropInServiceSettings = { environmentValues: [], environmentFileValues: [] };
   let inService = false;
-  for (const raw of dropInLogicalLines(text)) {
+  for (const raw of unitFileLogicalLines(text)) {
     const line = raw.trim();
     if (isIgnoredUnitLine(line)) continue;
     if (/^\[[^\]]+\]$/.test(line)) {
@@ -882,8 +875,8 @@ function checkKillModeEnvFiles(
   parsed: InstallSystemdFlags,
   dropIns: KillModeDropIn[],
   managerBase: EngineScopeSetting | undefined,
-): string | null {
-  if (parsed.killMode !== "mixed") return null;
+): { problem: string | null; scope: EngineScopeSetting | undefined } {
+  if (parsed.killMode !== "mixed") return { problem: null, scope: undefined };
   const parsedDropIns: ParsedKillModeDropIn[] = dropIns.map((dropIn) => ({
     path: dropIn.path,
     settings: parseDropInServiceSettings(dropIn.text),
@@ -892,14 +885,60 @@ function checkKillModeEnvFiles(
     resolveEnvironmentFiles(parsed, parsedDropIns),
     dropInSpecifiers(deps),
   );
-  if (!files.ok) return unresolvedEnvironmentFileRefusal(files.raw, files.dropInPath);
+  if (!files.ok) {
+    return {
+      problem: unresolvedEnvironmentFileRefusal(files.raw, files.dropInPath),
+      scope: undefined,
+    };
+  }
   const scope = applyEnvironmentFiles(
     deps,
     resolveEnvironmentScope(parsed, parsedDropIns, managerBase),
     files.files,
   );
-  if (scope?.value !== "off" || scope.source.kind === "env-flag") return null;
-  return engineScopeRefusal(scope.source);
+  if (scope?.value !== "off" || scope.source.kind === "env-flag") {
+    return { problem: null, scope };
+  }
+  return { problem: engineScopeRefusal(scope.source), scope };
+}
+
+// #806: how the warning names where the resolved LLAMACTL_ENGINE_SCOPE came from.
+function engineScopeSourceLabel(source: EngineScopeSource): string {
+  switch (source.kind) {
+    case "env-flag":
+      return "--env";
+    case "manager-environment":
+      return "systemd user manager environment";
+    case "env-file":
+      return `--env-file ${source.path}`;
+    case "drop-in-environment":
+      return `drop-in ${source.path}`;
+    case "drop-in-environment-file":
+      return `EnvironmentFile ${source.file} from drop-in ${source.dropInPath}`;
+  }
+}
+
+// #806: --kill-mode=mixed only protects engines when scopes are required; a
+// value that is not exactly "require" (mirroring engineScopeOptIn in
+// commands/agent.ts — no trim, no case folding) still lets a failed scope
+// fall back to a direct spawn the unit's next stop, restart or crash kills.
+function warnEngineScopeNotRequired(
+  deps: InstallLaunchdDeps,
+  parsed: InstallSystemdFlags,
+  scope: EngineScopeSetting | undefined,
+): void {
+  if (parsed.killMode !== "mixed") return;
+  if (scope?.value === "require") return;
+  const state =
+    scope === undefined
+      ? "unset"
+      : `set to ${JSON.stringify(scope.value)} (${engineScopeSourceLabel(scope.source)})`;
+  deps.stderr(
+    `agent install-systemd: warning: --kill-mode=mixed with LLAMACTL_ENGINE_SCOPE ${state} ` +
+      "lets an engine whose systemd scope cannot be set up fall back to a direct spawn inside " +
+      "the agent cgroup, where the unit's next stop, restart or crash kills it; pass " +
+      "--env=LLAMACTL_ENGINE_SCOPE=require to refuse such a launch instead\n",
+  );
 }
 
 interface InstallGuardResult {
@@ -938,17 +977,21 @@ function checkInstallGuard(
           value: managerEnvironmentResult.value,
           source: { kind: "manager-environment" },
         };
-  const envProblem = checkKillModeEnvFiles(deps, parsed, dropInsResult.dropIns, managerBase);
-  if (envProblem !== null) {
-    deps.stderr(`agent install-systemd: ${envProblem}\n`);
+  const envResult = checkKillModeEnvFiles(deps, parsed, dropInsResult.dropIns, managerBase);
+  if (envResult.problem !== null) {
+    deps.stderr(`agent install-systemd: ${envResult.problem}\n`);
     return { exitCode: 1, unitLoaded: false };
   }
-  if (parsed.dryRun) return { exitCode: null, unitLoaded: false };
+  if (parsed.dryRun) {
+    warnEngineScopeNotRequired(deps, parsed, envResult.scope);
+    return { exitCode: null, unitLoaded: false };
+  }
   const guard = checkKillModeCgroup(deps, parsed, targets);
   if (guard.problem !== null) {
     deps.stderr(`agent install-systemd: ${guard.problem}\n`);
     return { exitCode: 1, unitLoaded: guard.loaded };
   }
+  warnEngineScopeNotRequired(deps, parsed, envResult.scope);
   return { exitCode: null, unitLoaded: guard.loaded };
 }
 

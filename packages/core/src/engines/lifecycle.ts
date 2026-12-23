@@ -95,6 +95,40 @@ function signalGenerationMatches(pid: number, identity: SignalIdentity | undefin
   return exact === undefined || exact(pid) === "alive";
 }
 
+function isGroupAlive(target: number): boolean {
+  try {
+    process.kill(target, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+function trySignal(target: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(target, signal);
+  } catch {
+    // Best-effort cleanup; failures are not actionable here.
+  }
+}
+
+function identityGatePasses(pid: number, identity: SignalIdentity | undefined): boolean {
+  if (identity?.recordPath === undefined) return true;
+  const verdict = verifyPidFile(identity.recordPath, pid, {
+    ...identity.deps,
+    ...(identity.expectCommand !== undefined ? { expectCommand: identity.expectCommand } : {}),
+  });
+  return verdict === "alive";
+}
+
+async function awaitGone(gone: () => boolean, deadlineMs: number): Promise<void> {
+  while (!gone()) {
+    const remaining = deadlineMs - Date.now();
+    if (remaining <= 0) return;
+    await sleep(Math.min(POLL_MS, remaining));
+  }
+}
+
 // Resolving a teardown while the pid is still alive would report a shutdown
 // that never confirmed exit: a survivor past the wait is a failed shutdown,
 // not a stopped process.
@@ -150,6 +184,52 @@ export async function gracefulShutdown(
   }
 
   await awaitProcessExit(pid, Date.now() + KILL_WAIT_MS);
+}
+
+/**
+ * #557: like gracefulShutdown, but when `pid` leads its own process group,
+ * the stop is confirmed only once every group member has exited. An engine
+ * whose leader exits at once can leave a forked worker that still holds the
+ * model.
+ *
+ * Assumption: orphaned members are reaped by init/launchd once the leader
+ * dies. A zombie still answers kill(-pgid, 0), the same assumption
+ * `isProcessAlive` already makes for the leader. Under a non-reaping PID 1
+ * or subreaper, it would time out and throw.
+ *
+ * A worker that calls setsid/setpgid leaves the group and is not covered;
+ * such an engine needs a pid-tracked teardown instead.
+ */
+export async function gracefulShutdownGroup(
+  pid: number,
+  graceMs = 10_000,
+  identity?: SignalIdentity,
+): Promise<void> {
+  // Same identity gate as gracefulShutdown: recycled or unverifiable pids are
+  // left running.
+  if (!identityGatePasses(pid, identity)) return;
+  // Decide group-vs-direct once, while the leader is alive: after it dies its
+  // pgid is unreadable, but the group id (== the original pid) stays valid.
+  const target = shutdownSignalTarget(pid);
+  if (!signalGenerationMatches(pid, identity)) return;
+  trySignal(target, "SIGTERM");
+
+  const gone = (): boolean => !isProcessAlive(pid) && (target > 0 || !isGroupAlive(target));
+  await awaitGone(gone, Date.now() + graceMs);
+  if (gone()) return;
+
+  if (isProcessAlive(pid) && !signalGenerationMatches(pid, identity)) return;
+  // If the leader is already dead, the group id cannot be reused while members
+  // remain, so a group SIGKILL is still safe.
+  trySignal(target, "SIGKILL");
+
+  await awaitGone(gone, Date.now() + KILL_WAIT_MS);
+  if (gone()) return;
+
+  if (target < 0) {
+    throw new Error(`process group ${String(pid)} still alive after SIGKILL`);
+  }
+  throw new Error(`process ${String(pid)} still alive after SIGKILL`);
 }
 
 async function fetchModelIds(

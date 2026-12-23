@@ -1,5 +1,7 @@
 import { nodeFacts } from "@llamactl/core";
+import { parseCgroupV2Path } from "@llamactl/core/cgroupOom";
 import { omitUndefined } from "@llamactl/core/object";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 
@@ -44,6 +46,11 @@ import { unauthorizedResponse, verifyBearer } from "./auth.js";
  * of `commit`/`dirty`/`builtAt` is null, or when `commit` is not a 40-hex
  * SHA. Source checkouts and unstamped fallbacks are refused; only a
  * build-stamped compiled binary is accepted.
+ *
+ * #806: on Linux, when systemd started the agent as its unit's main
+ * process, the update and the rollback both refuse with 409 when the
+ * unit's KillMode would kill other processes in the agent cgroup at the
+ * restart, or when that cannot be confirmed.
  */
 
 // ---------------------------------------------------------------------------
@@ -163,6 +170,89 @@ function spawnDetachedWatchdog(config: WatchdogConfig): void {
 }
 
 // ---------------------------------------------------------------------------
+// #806 restart KillMode guard
+// ---------------------------------------------------------------------------
+
+export interface AgentRestartGuardDeps {
+  platform?: NodeJS.Platform;
+  pid?: number;
+  env?: Readonly<Record<string, string | undefined>>;
+  readFile?: (path: string) => string | null;
+  // Method syntax so callers passing `(args: string[]) => ...` stay
+  // assignable (strictFunctionTypes exempts method members).
+  systemctl?(args: readonly string[]): { code: number; stdout: string };
+}
+
+function spawnSystemctl(args: readonly string[]): { code: number; stdout: string } {
+  const result = spawnSync("systemctl", [...args], { encoding: "utf8", timeout: 5000 });
+  if (result.error !== undefined || result.signal !== null) {
+    return { code: -1, stdout: "" };
+  }
+  return { code: result.status ?? -1, stdout: result.stdout };
+}
+
+/**
+ * #806: returns a refusal reason when restarting the agent would kill
+ * other processes in its systemd cgroup, or when that cannot be
+ * confirmed. Null when the restart is safe or when this process is not a
+ * systemd unit's main process.
+ */
+export function agentRestartKillModeProblem(deps: AgentRestartGuardDeps = {}): string | null {
+  const platform = deps.platform ?? process.platform;
+  if (platform !== "linux") return null;
+
+  const pid = deps.pid ?? process.pid;
+  const env = deps.env ?? process.env;
+  if (env["SYSTEMD_EXEC_PID"] !== String(pid)) return null;
+
+  const readFile =
+    deps.readFile ??
+    ((path: string): string | null => {
+      try {
+        return readFileSync(path, "utf8");
+      } catch {
+        return null;
+      }
+    });
+
+  const cgroupFile = readFile("/proc/self/cgroup");
+  const cgroup = cgroupFile === null ? null : parseCgroupV2Path(cgroupFile);
+  if (cgroup === null) {
+    return "this agent runs under systemd but /proc/self/cgroup names no cgroup v2 path, so restarting the agent cannot be confirmed to leave its engines running";
+  }
+
+  const unit = cgroup.split("/").at(-1);
+  if (!unit?.endsWith(".service")) return null;
+
+  const segments = cgroup.split("/");
+  const user = segments.some((segment) => /^user@\d+\.service$/.test(segment));
+
+  const systemctlArgs = [...(user ? ["--user"] : []), "show", "-p", "KillMode", "--value", unit];
+  const shown =
+    deps.systemctl === undefined ? spawnSystemctl(systemctlArgs) : deps.systemctl(systemctlArgs);
+  const km = shown.stdout.trim();
+  if (shown.code !== 0 || km === "") {
+    return `systemd reported no KillMode for ${unit}, so restarting the agent cannot be confirmed to leave its engines running; set KillMode=process on the unit first`;
+  }
+
+  // Matches killsChildren in cli update/services.ts: an unknown mode counts as killing.
+  if (km === "process" || km === "none") return null;
+
+  const procsFile = readFile(`/sys/fs/cgroup${cgroup}/cgroup.procs`);
+  if (procsFile === null) {
+    return `${unit} has KillMode=${km} and its cgroup ${cgroup} cannot be read, so restarting the agent cannot be confirmed to leave its engines running; set KillMode=process on the unit first`;
+  }
+
+  const pids = procsFile
+    .split("\n")
+    .map((line) => Number.parseInt(line, 10))
+    .filter((value) => Number.isFinite(value) && value > 0);
+  const others = pids.filter((other) => other !== pid);
+  if (others.length === 0) return null;
+  return `${unit} has KillMode=${km} and ${String(others.length)} other process(es) in its cgroup (pid ${others.join(", ")}): restarting the agent would kill them; set KillMode=process on the unit first`;
+}
+
+// ---------------------------------------------------------------------------
 // handleAgentUpdate
 // ---------------------------------------------------------------------------
 
@@ -212,6 +302,8 @@ export interface AgentUpdateOptions {
    * never with the token or its hash.
    */
   onAuthenticated?: () => void;
+  /** #806: test-only override for the restart KillMode guard's side effects. */
+  restartGuard?: AgentRestartGuardDeps;
 }
 
 export interface AgentUpdateResult {
@@ -272,6 +364,12 @@ export async function handleAgentUpdate(req: Request, opts: AgentUpdateOptions):
   const refusal = selfUpdateRefusal(opts);
   if (refusal) {
     return jsonError(409, refusal);
+  }
+
+  // #806: refuse a restart whose KillMode would kill other cgroup processes.
+  const restartProblem = agentRestartKillModeProblem(opts.restartGuard);
+  if (restartProblem) {
+    return jsonError(409, `refusing-update: ${restartProblem}`);
   }
 
   const expectedSha = req.headers.get("x-sha256")?.trim().toLowerCase();
@@ -372,6 +470,8 @@ export interface AgentRollbackOptions {
    * never with the token or its hash.
    */
   onAuthenticated?: () => void;
+  /** #806: test-only override for the restart KillMode guard's side effects. */
+  restartGuard?: AgentRestartGuardDeps;
 }
 
 export interface AgentRollbackResult {
@@ -414,6 +514,12 @@ export function handleAgentRollback(req: Request, opts: AgentRollbackOptions): R
   }
   if (!existsSync(previousPath)) {
     return jsonError(409, `no previous binary at ${previousPath} — nothing to roll back to`);
+  }
+
+  // #806: refuse a restart whose KillMode would kill other cgroup processes.
+  const restartProblem = agentRestartKillModeProblem(opts.restartGuard);
+  if (restartProblem) {
+    return jsonError(409, `refusing-rollback: ${restartProblem}`);
   }
 
   const rolledOutSha = sha256OfFile(selfPath);

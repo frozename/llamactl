@@ -251,3 +251,17 @@ async function closedLoopbackPort(): Promise<number> {
   }
   return address.port;
 }
+
+test("#517 evaluation holds a journal row until the failed server exits", async () => {
+  await assertEvalPortFree();
+  const store = openResidencyOperationStore({ path: storePath });
+  try {
+    await captureProcessStreams(() => runEval(["run", GLM_REL]).catch(() => 1));
+    expect(existsSync(markerPath)).toBe(true);
+    expect(store.listResidencyStates()).toMatchObject([
+      { group: GROUP, state: "downloaded", version: 4 },
+    ]);
+  } finally {
+    store.close();
+  }
+});

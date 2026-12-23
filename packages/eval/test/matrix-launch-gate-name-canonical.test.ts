@@ -264,7 +264,7 @@ describe("matrix launch gate canonical name fallback (#517)", () => {
     expect(launchGateRefusal("./custom/x.gguf", linked)).toBe(refusedFor("gguf/a.gguf"));
   });
 
-  test("S1 a name that only reaches a catalogued rel through a symlinked subdirectory stays raw", () => {
+  test("S1 a name that only reaches a catalogued rel through a symlinked subdirectory resolves to that rel", () => {
     const dir = tempDir();
     seedOccupiedStore(dir);
     const gguf = seedNameFallbackFixture(dir);
@@ -273,6 +273,6 @@ describe("matrix launch gate canonical name fallback (#517)", () => {
     writeEmptyFile(join(models, GLM_REL));
     symlinkSync(join(models, top), join(models, "link"));
 
-    expect(launchGateRefusal(`link/${rest.join("/")}`, gguf)).toBeNull();
+    expect(launchGateRefusal(`link/${rest.join("/")}`, gguf)).toBe(refusedFor(GLM_REL));
   });
 });

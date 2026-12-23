@@ -703,6 +703,8 @@ describe("I1: clean install", () => {
       // None is the worker RPC.
       "residency",
       "runbook",
+      // D34: sandbox client CLI.
+      "sandbox",
       "server",
       "sirius",
       "supervisor",
@@ -733,6 +735,10 @@ describe("I1: clean install", () => {
       "rotate-cert",
       "rotate-token",
       "rpc-doctor",
+      // D32: local sandbox client credential management.
+      "sandbox-credential",
+      // D33: sandbox data-plane forced command.
+      "sandbox-exec",
       "serve",
       // `llamactl agent set-token` (#222), not the worker RPC.
       "set-token",
@@ -794,6 +800,9 @@ describe("I1: clean install", () => {
     BASELINE_ENV.add("LLAMACTL_PENUMBRA_TOKEN_FILE");
     // Opt-in capture store shared by the inference ingress and authenticated reader.
     BASELINE_ENV.add("LLAMACTL_REQUEST_CAPTURE_FILE");
+    // #1652 adds optional agent relay and operator reporting paths outside worker RPC.
+    BASELINE_ENV.add("LLAMACTL_INCLUDED_RELAY_FILE");
+    BASELINE_ENV.add("LLAMACTL_SIRIUS_SUPERVISION");
     // #806 phase 4: shell locals of the KillMode=mixed cgroup guard rendered into the
     // install script (renderSystemdKillModeGuard), not environment reads or the worker RPC.
     for (const name of "CG CGROUP_ROOT COUNT LOAD MAIN OTHERS PID PROCS SHOW UNIT".split(" ")) {
