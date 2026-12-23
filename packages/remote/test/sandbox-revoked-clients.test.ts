@@ -3,7 +3,7 @@ import { expect, mock, test } from "bun:test";
 import type { SandboxService } from "../src/sandbox/service.js";
 
 import { createBridgeCredential } from "../src/sandbox/bridge-credential.js";
-import { createRevokedClientReaper } from "../src/sandbox/revoked-clients.js";
+import { createRevokedClientReaper, whileClientLive } from "../src/sandbox/revoked-clients.js";
 
 type Control = Pick<SandboxService["control"], "list" | "release">;
 type Lease = Extract<Awaited<ReturnType<Control["list"]>>, { ok: true }>["data"][number];
@@ -35,7 +35,11 @@ function clients(...ids: string[]): Configured {
 function fixture(initial: Configured): {
   live: { clients: Configured };
   leases: Map<string, Lease[]>;
-  bridge: { clientBearer: (id: string, procedure: string) => string; releasing: Set<string> };
+  bridge: {
+    clientBearer: (id: string, procedure: string) => string;
+    releasing: Set<string>;
+    minted: Set<string>;
+  };
   control: {
     list: ReturnType<typeof mock<Control["list"]>>;
     release: ReturnType<typeof mock<Control["release"]>>;
@@ -44,9 +48,14 @@ function fixture(initial: Configured): {
 } {
   const live = { clients: initial };
   const leases = new Map<string, Lease[]>();
+  const minted = new Set<string>();
   const bridge = {
-    clientBearer: (id: string, procedure: string): string => `${id}:${procedure}`,
+    clientBearer: (id: string, procedure: string): string => {
+      minted.add(id);
+      return `${id}:${procedure}`;
+    },
     releasing: new Set<string>(),
+    minted,
   };
   const control = {
     list: mock<Control["list"]>(({ bearer }) => {
@@ -208,6 +217,111 @@ test("a reaper created while agent.yaml cannot be read learns clients from the n
   ]);
 });
 
+// Kills: `revoke ci && issue ci` leaving the old credential's leases running under the same id.
+test("a credential replaced under the same id has that id's leases released once", async () => {
+  const { live, leases, bridge, control, reaper } = fixture(clients("ci", "ops"));
+  leases.set("ci", [lease("ci", "lease-old")]);
+  live.clients = [
+    { id: "ci", tokenHash: "hash-ci-new" },
+    { id: "ops", tokenHash: "hash-ops" },
+  ];
+  await reaper.reap();
+  expect(control.list).not.toHaveBeenCalled();
+  await reaper.reap();
+  expect(released(control)).toEqual([
+    { bearer: "ci:sandbox.release", input: { leaseId: "lease-old" } },
+  ]);
+  expect(bridge.releasing).toEqual(new Set());
+  leases.get("ci")?.push(lease("ci", "lease-new"));
+  await reaper.reap();
+  await reaper.reap();
+  expect(released(control)).toHaveLength(1);
+});
+
+test("a credential restored before the second pass keeps its leases", async () => {
+  const { live, leases, control, reaper } = fixture(clients("ci", "ops"));
+  leases.set("ci", [lease("ci", "lease-active")]);
+  live.clients = [
+    { id: "ci", tokenHash: "hash-ci-new" },
+    { id: "ops", tokenHash: "hash-ops" },
+  ];
+  await reaper.reap();
+  live.clients = clients("ci", "ops");
+  await reaper.reap();
+  await reaper.reap();
+  expect(control.list).not.toHaveBeenCalled();
+});
+
+test("a client revoked and issued again between two passes has its old leases released", async () => {
+  const { live, leases, bridge, control, reaper } = fixture(clients("ci", "ops"));
+  leases.set("ci", [lease("ci", "lease-old")]);
+  live.clients = clients("ops");
+  await reaper.reap();
+  live.clients = [
+    { id: "ci", tokenHash: "hash-ci-new" },
+    { id: "ops", tokenHash: "hash-ops" },
+  ];
+  await reaper.reap();
+  expect(released(control)).toEqual([
+    { bearer: "ci:sandbox.release", input: { leaseId: "lease-old" } },
+  ]);
+  expect(bridge.releasing).toEqual(new Set());
+});
+
+// Kills: a client configured after one pass and revoked before the next never being reaped.
+test("a client that was only seen through a minted credential is reaped once it is gone", async () => {
+  const { live, leases, bridge, control, reaper } = fixture(clients("ops"));
+  await reaper.reap();
+  live.clients = clients("ci", "ops");
+  bridge.clientBearer("ci", "sandbox.acquire");
+  leases.set("ci", [lease("ci", "lease-brief")]);
+  live.clients = clients("ops");
+  await reaper.reap();
+  expect(control.list).not.toHaveBeenCalled();
+  await reaper.reap();
+  expect(bridge.releasing).toEqual(new Set(["ci"]));
+  expect(released(control)).toEqual([
+    { bearer: "ci:sandbox.release", input: { leaseId: "lease-brief" } },
+  ]);
+});
+
+test("a client seen through a minted credential and still configured is left alone", async () => {
+  const { live, leases, bridge, control, reaper } = fixture(clients("ops"));
+  await reaper.reap();
+  live.clients = clients("ci", "ops");
+  bridge.clientBearer("ci", "sandbox.acquire");
+  leases.set("ci", [lease("ci", "lease-active")]);
+  for (let pass = 0; pass < 3; pass += 1) await reaper.reap();
+  expect(control.list).not.toHaveBeenCalled();
+});
+
+// Kills: an events stream on a replaced credential running on, since its id never leaves the list.
+test("a confirmed revocation or replacement ends only that client's open event streams", async () => {
+  const { live, reaper } = fixture(clients("ci", "ops", "qa"));
+  const ids = (): readonly string[] => ["ci", "ops", "qa"];
+  const ci = whileClientLive(ids, "ci", undefined);
+  const ops = whileClientLive(ids, "ops", undefined);
+  const qa = whileClientLive(ids, "qa", undefined);
+  try {
+    live.clients = [
+      { id: "ci", tokenHash: "hash-ci-new" },
+      { id: "ops", tokenHash: "hash-ops" },
+    ];
+    await reaper.reap();
+    expect([ci.signal.aborted, ops.signal.aborted, qa.signal.aborted]).toEqual([
+      false,
+      false,
+      false,
+    ]);
+    await reaper.reap();
+    expect([ci.signal.aborted, ops.signal.aborted, qa.signal.aborted]).toEqual([true, false, true]);
+  } finally {
+    ci.stop();
+    ops.stop();
+    qa.stop();
+  }
+});
+
 test("the bridge keeps accepting in-process credentials for clients it is releasing", () => {
   let live: readonly string[] = ["ci"];
   const bridge = createBridgeCredential(
@@ -223,4 +337,16 @@ test("the bridge keeps accepting in-process credentials for clients it is releas
   expect(key?.clients).toEqual(["ci"]);
   live = ["ci", "ops"];
   expect(key?.clients).toEqual(["ci", "ops"]);
+});
+
+test("the bridge records each client it mints a credential for", () => {
+  const bridge = createBridgeCredential(
+    "fixture",
+    () => ["ci", "ops"],
+    () => 100,
+  );
+  expect(bridge.minted).toEqual(new Set());
+  bridge.clientBearer("ci", "sandbox.acquire");
+  bridge.clientBearer("ci", "sandbox.events");
+  expect(bridge.minted).toEqual(new Set(["ci"]));
 });
