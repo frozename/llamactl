@@ -3,6 +3,8 @@
  * callers supply idle clocks and retained-byte charges computed elsewhere.
  */
 
+import type { EngineName } from "../engines/types.js";
+
 export const SESSION_PHASES = [
   "QUEUED",
   "PREFILL",
@@ -48,6 +50,11 @@ export type SessionRuntimeCapability = Readonly<{
 
 export type SessionRuntimeCapabilities = Readonly<Record<string, SessionRuntimeCapability>>;
 
+// Every registered engine must have an explicit default, so adding one to
+// EngineName fails typecheck here until its idle-spill stance is chosen.
+// gufo is the eval runtime; unknown covers sessions whose runtime is unresolved.
+type DefaultCapabilityRuntime = EngineName | "gufo" | "unknown";
+
 // Each entry is frozen too: a shallow freeze would let a cast-away-Readonly
 // write turn idle spill on for every caller sharing these defaults.
 export const DEFAULT_SESSION_RUNTIME_CAPABILITIES: SessionRuntimeCapabilities = Object.freeze({
@@ -58,7 +65,7 @@ export const DEFAULT_SESSION_RUNTIME_CAPABILITIES: SessionRuntimeCapabilities = 
   omlx: Object.freeze({ idleSpill: false }),
   strata: Object.freeze({ idleSpill: false }),
   unknown: Object.freeze({ idleSpill: false }),
-});
+} satisfies Record<DefaultCapabilityRuntime, SessionRuntimeCapability>);
 
 export interface SessionPreemptionCandidate {
   sessionId: string;
