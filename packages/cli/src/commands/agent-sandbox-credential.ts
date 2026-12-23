@@ -655,7 +655,7 @@ async function execute(parsed: ParsedCommand, deps: SandboxCredentialDeps): Prom
       });
       process.stderr.write(
         disable
-          ? "revoked sandbox client and disabled the sandbox; a running agent stops sandbox use without a restart, and enabling it again needs a restart only if the agent started with the sandbox disabled\n"
+          ? "revoked sandbox client and disabled the sandbox; a running agent stops sandbox use without a restart, and enabling it again needs a restart unless the sandbox service started when the agent did\n"
           : "revoked sandbox client\n",
       );
       return;
