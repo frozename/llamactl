@@ -118,7 +118,8 @@ test("startup warns when the probe URL matches no local inference route", () => 
       resolveCredential: () => "",
     }),
   );
-  expect(warnings).toEqual([expect.stringContaining("matches no local inference route")]);
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain("matches no local inference route");
 });
 
 test("the probe sends the resolved engine credential to the configured route", async () => {
@@ -171,6 +172,7 @@ test("an unresolvable probe credential warns and the probe runs without it", () 
     ),
   );
   expect(typeof signals.probe).toBe("function");
-  expect(warnings).toEqual([expect.stringContaining("probe credential could not be resolved")]);
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain("probe credential could not be resolved");
   expect(warnings.join("\n")).not.toContain("MISSING");
 });

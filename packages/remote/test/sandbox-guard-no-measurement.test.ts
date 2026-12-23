@@ -114,6 +114,11 @@ const blind = (workload: string): { workload: string; ok: false } => ({
   workload: `guard:blind:${workload}`,
   ok: false,
 });
+const entry = (
+  guard: DecodeGuard,
+  workload: string,
+): { workload: string; value: number; ok: boolean } | undefined =>
+  guard.probes().find((probe) => probe.workload === workload);
 
 test("a busy ModelRun with leases reaches closed and preempts", async () => {
   let tokens = 0;
@@ -145,9 +150,10 @@ test("slots and metrics unavailable do not leave the band open", async () => {
   h.setLeases([lease]);
   await h.advance(GUARD_BLIND_TICKS - 1);
   expect(h.guard.band()).toBe("open");
-  expect(h.guard.probes()).toContainEqual(
-    expect.objectContaining({ ...blind("no-reference"), value: GUARD_BLIND_TICKS - 1 }),
-  );
+  expect(entry(h.guard, "guard:blind:no-reference")).toEqual({
+    ...blind("no-reference"),
+    value: GUARD_BLIND_TICKS - 1,
+  });
   await h.advance(1);
   expect(h.guard.band()).toBe("throttled");
   expect(h.history.at(-1)).toMatchObject({
@@ -177,7 +183,7 @@ test("contention present before the first sample still trips", async () => {
   h.setLeases([lease]);
   await h.advance(GUARD_BLIND_TICKS);
   expect(h.guard.band()).toBe("throttled");
-  expect(h.guard.probes()).toContainEqual(expect.objectContaining(blind("no-reference")));
+  expect(entry(h.guard, "guard:blind:no-reference")).toMatchObject(blind("no-reference"));
 
   const floored = harness(contended, { chat: 80 });
   floored.setLeases([lease]);
@@ -197,7 +203,9 @@ test("a throttled band without a reference holds while inference pauses under a 
   h.setLeases([]);
   await h.advance(1);
   expect(h.guard.band()).toBe("open");
-  expect(h.guard.probes().filter((p) => /^guard:(blind|.*-no-ratio)/.test(p.workload))).toEqual([]);
+  expect(h.guard.probes().filter((p) => /^guard:(?:blind|.*-no-ratio)/.test(p.workload))).toEqual(
+    [],
+  );
 });
 
 test("a held band reports its missing ratio", async () => {
@@ -270,9 +278,7 @@ test("a vanished baseline source does not stick closed forever under leased load
   expect(f.h.guard.band()).toBe("closed");
   await f.h.advance(1);
   expect(f.h.guard.band()).toBe("throttled");
-  expect(f.h.guard.probes()).toContainEqual(
-    expect.objectContaining({ workload: "guard:blind:no-reference", ok: false }),
-  );
+  expect(entry(f.h.guard, "guard:blind:no-reference")).toMatchObject(blind("no-reference"));
   f.h.setLeases([]);
   await f.h.advance(1);
   expect(f.h.guard.band()).toBe("open");
