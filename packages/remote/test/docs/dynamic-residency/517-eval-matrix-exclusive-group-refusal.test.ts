@@ -10,7 +10,7 @@ describe("#517 eval matrix exclusive-group refusal", () => {
   test("doc and source pin the pre-spawn eval matrix exclusive-group refusal", () => {
     const section = flat(sectionBody(sectionRe("direct modelhost start and stop")) ?? "");
     expect(section).toContain(
-      "The eval matrix runner (`packages/eval/src/matrix/cli.ts`) boots managed model and judge engines in the CLI process and records no `residency_states` row, but every managed boot reads the local residency store read-only through `matrixLaunchRefusal` (`packages/eval/src/matrix/launch-gate.ts`) before spawning and records the cell as an error without spawning when the launch's declared-exclusive residency group is occupied (#517).",
+      "The eval matrix runner (`packages/eval/src/matrix/cli.ts`) checks every managed model and judge launch through `matrixLaunchRefusal` (`packages/eval/src/matrix/launch-gate.ts`) before spawning and records the cell as an error without spawning when the launch's declared-exclusive residency group is occupied (#517).",
     );
     expect(section).toContain(
       "`matrixLaunchRefusal` resolves a `gguf_path` under `LLAMA_CPP_MODELS` to the catalog rel beneath that root, falling back to `ModelSpec.name` when the path is outside the root, and takes the group from that rel's catalog row before delegating to `exclusiveGroupLaunchRefusal` (`packages/remote/src/residency/direct-lifecycle.ts`); an uncatalogued model, a model with no group, an undeclared or non-exclusive group, and a node with no store file launch as before.",

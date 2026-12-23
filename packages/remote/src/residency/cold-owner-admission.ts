@@ -337,9 +337,11 @@ class ColdOwnerAdmissionImpl implements ColdOwnerAdmission {
         granted,
         (signal, body, transport) => dispatch.send(target, signal, body, transport),
         countedChat,
+        true,
       );
     }
-    return await (this.opts.warm.forward(granted) ?? ownerRefusal("cold_owner_unavailable"));
+    const forward = this.opts.warm.forward.forwardAccepted ?? this.opts.warm.forward;
+    return await (forward(granted) ?? ownerRefusal("cold_owner_unavailable"));
   }
 
   private resolveDispatchPin(
@@ -375,8 +377,14 @@ class ColdOwnerAdmissionImpl implements ColdOwnerAdmission {
       ...(pin.pretokenizedCompletion === true ? { pretokenizedCompletion: true } : {}),
       clientSignal: AbortSignal.any([dispatch.clientSignal, this.stopped.signal]),
       principal: dispatch.principal,
+      ...(dispatch.pinned === true ? { pinned: true } : {}),
     };
-    const checked = this.opts.warm.preflightCold(request, pin.model, countedChat);
+    const checked = this.opts.warm.preflightCold(
+      request,
+      pin.model,
+      countedChat,
+      declaration.state === "ready",
+    );
     if (checked === undefined) return ownerRefusal("cold_owner_unavailable");
     if ("refusal" in checked) return admissionErrorResponse(checked.refusal);
     const batch = this.getBatch(declaration, pin);

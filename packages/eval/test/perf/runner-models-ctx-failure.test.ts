@@ -180,7 +180,7 @@ describe("#521 perf prefill records why /v1/models gave no context", () => {
     );
   });
 
-  test("G1: several non-matching /v1/models entries keep the plain model-context reason", async () => {
+  test("G1: several non-matching /v1/models entries name the missing model id, not a /v1/models failure", async () => {
     const result = await runWithModelsClient(db, "run-models-list-no-target", () =>
       Promise.resolve({
         object: "list",
@@ -191,10 +191,14 @@ describe("#521 perf prefill records why /v1/models gave no context", () => {
       }),
     );
 
+    const metric = metricOf(result.rows, "prefill_4k_tps");
+    if (metric.status === "unavailable") {
+      expect(metric.reason).not.toContain("/v1/models failed");
+    }
     expectAllPrefill(result.rows, {
       value: null,
       status: "unavailable",
-      reason: "model context unknown",
+      reason: "model context unknown: /v1/models lists 2 models and none has id 'target-model'",
     });
   });
 

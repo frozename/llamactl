@@ -1,0 +1,4 @@
+68b058f40c61cf25752b4b593b3912c8884cc72a9314e52a45fc85dd7cd1a7f9  runtimes/llama.cpp-cf34d311332e/bin/llama-server
+863de196990b5ff70d2ff8dd85491f8a681bf453d7e94be5ddc4419414acd84e  runtimes/llama.cpp-halo-529ac893e754-16da7de2a165/bin/llama-server
+4c35b92c19426a08ee5c5e2bed5c066a4a07205a8d83227a648083ad3173e249  glm-fleet/bin/llama-server-fork-pristine
+e6c0d0750a6f61a0e797ed6be281ce66a5c6885bc51ed405abed8d53b8cc2fe7  glm-fleet/builds/fork-2e499c39-gpu/gufo

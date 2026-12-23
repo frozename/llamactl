@@ -45,7 +45,7 @@ describe("catalogWriter.addCurated (integration)", () => {
     expect(body).toContain("Shim-Test-GGUF/shim-test-Q4.gguf");
   });
 
-  test("derives gemma4 / qwen35 / qwen36 / deepseek families from repo id", async () => {
+  test("derives gemma4 / qwen35 / qwen36 / qwen4 / deepseek families from repo id", async () => {
     const fam = async (repo: string, file: string): Promise<string> => {
       const r = await addCurated({ repo, fileOrRel: file, class: "general" });
       if (!r.ok) throw new Error(r.error);
@@ -54,6 +54,9 @@ describe("catalogWriter.addCurated (integration)", () => {
     expect(await fam("unsloth/gemma-4-X-GGUF", "a.gguf")).toBe("gemma4");
     expect(await fam("unsloth/qwen3.5-X-GGUF", "b.gguf")).toBe("qwen35");
     expect(await fam("unsloth/Qwen3.6-X-GGUF", "c.gguf")).toBe("qwen36");
+    expect(await fam("unsloth/Qwen4-35B-A3B-GGUF", "q4.gguf")).toBe("qwen4");
+    expect(await fam("mlx-community/Qwen4-35B-A3B-oQ4e-mtp", "q4e-mtp")).toBe("qwen4");
+    expect(await fam("unsloth/Qwen3.8-Flash-Next-qwen4exp-GGUF", "q38.gguf")).toBe("custom");
     expect(await fam("unsloth/deepseek-X-GGUF", "d.gguf")).toBe("deepseek");
     // #515 families; filenames stay clear of every builtin rel.
     expect(await fam("aj9o9/GLM-5.3-Flash-GGUF", "g.gguf")).toBe("glm53");

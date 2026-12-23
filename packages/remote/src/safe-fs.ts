@@ -41,6 +41,7 @@ export const {
   realpathSync,
   renameSync,
   rmSync,
+  statfsSync,
   statSync,
   symlinkSync,
   truncateSync,
@@ -52,4 +53,4 @@ export const {
   writeSync,
 } = nodeFs;
 
-export const { open, readFile, realpath } = nodeFs.promises;
+export const { open, readFile, realpath, rename, unlink } = nodeFs.promises;

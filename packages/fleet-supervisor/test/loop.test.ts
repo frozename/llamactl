@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/require-await -- Test doubles implement async probe contracts without artificial scheduling. */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, setSystemTime } from "bun:test";
 
 import type {
   FleetJournalEntry,
@@ -250,7 +250,8 @@ describe("startSupervisorLoop", () => {
       if (url.endsWith("/slots")) return new Response("not found", { status: 404 });
       if (url.endsWith("/v1/chat/completions")) {
         completionCalls++;
-        await Bun.sleep(completionCalls === 6 ? 50 : 10);
+        // Advance the frozen clock by an exact latency so the samples do not depend on scheduler jitter.
+        setSystemTime(new Date(Date.now() + (completionCalls === 6 ? 50 : 10)));
         return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
           status: 200,
         });
@@ -258,42 +259,48 @@ describe("startSupervisorLoop", () => {
       return new Response("", { status: 404 });
     }) as unknown as typeof globalThis.fetch;
 
-    const handle = startSupervisorLoop({
-      node: "local",
-      intervalMs: 1,
-      workloads: [
-        {
-          ...TARGET,
-          endpoint: "http://127.0.0.1:8090",
-          completionProbe: {
-            path: "/v1/chat/completions",
-            prompt: "ping",
-            maxTokens: 1,
-            timeoutMs: 1,
-            everyNTicks: 1,
-            minSamples: 5,
-            k: 3,
+    setSystemTime(new Date(1_700_000_000_000));
+    try {
+      const handle = startSupervisorLoop({
+        node: "local",
+        intervalMs: 1,
+        workloads: [
+          {
+            ...TARGET,
+            endpoint: "http://127.0.0.1:8090",
+            completionProbe: {
+              path: "/v1/chat/completions",
+              prompt: "ping",
+              maxTokens: 1,
+              timeoutMs: 1,
+              everyNTicks: 1,
+              minSamples: 5,
+              k: 3,
+            },
           },
+        ],
+        fetch,
+        probeNodeMem: async () => FAKE_NODE_MEM,
+        writeJournal: (entry) => {
+          void entry;
         },
-      ],
-      fetch,
-      probeNodeMem: async () => FAKE_NODE_MEM,
-      writeJournal: (entry) => {
-        void entry;
-      },
-      onTick: (snapshot) => {
-        snapshots.push(snapshot);
-        if (snapshots.length >= 7) handle.stop();
-      },
-    });
-    await handle.done;
+        onTick: (snapshot) => {
+          snapshots.push(snapshot);
+          if (snapshots.length >= 7) handle.stop();
+        },
+      });
+      await handle.done;
+    } finally {
+      setSystemTime();
+    }
 
     const sixth = snapshots[5]?.workloads[0]?.completionProbe;
     const seventh = snapshots[6]?.workloads[0]?.completionProbe;
     expect(sixth?.ok).toBe(true);
     expect(sixth?.consecutiveFailures).toBe(0);
-    expect(sixth?.effectiveTimeoutMs).toBeGreaterThan(1);
-    expect(seventh?.effectiveTimeoutMs).toBeGreaterThan(sixth?.effectiveTimeoutMs ?? 0);
+    expect(sixth?.latencyMs).toBe(50);
+    expect(sixth?.effectiveTimeoutMs).toBe(30);
+    expect(seventh?.effectiveTimeoutMs).toBe(150);
   });
 
   it("holds a completion network failure in the real loop when /slots is unavailable", async () => {

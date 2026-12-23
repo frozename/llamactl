@@ -118,7 +118,7 @@ describe("#521 perf ctx comes from the model's own /v1/models entry", () => {
     expectAllPrefill(result.rows, { value: 1000, status: "ok" });
   });
 
-  test("C2: no matching entry leaves the model context unknown", async () => {
+  test("C2: no matching entry names the listed ids count and the missing id", async () => {
     const result = await runWithModelsPayload(db, "run-ctx-no-match", [
       { id: "a", context_length: 131072 },
       { id: "b", max_model_len: 131072 },
@@ -127,7 +127,7 @@ describe("#521 perf ctx comes from the model's own /v1/models entry", () => {
     expectAllPrefill(result.rows, {
       value: null,
       status: "unavailable",
-      reason: "model context unknown",
+      reason: "model context unknown: /v1/models lists 2 models and none has id 'target-model'",
     });
     expect(result.tokenizeCalls).toBe(0);
     expect(result.streamCompletionCalls).toBe(0);
@@ -142,7 +142,8 @@ describe("#521 perf ctx comes from the model's own /v1/models entry", () => {
     expectAllPrefill(result.rows, {
       value: null,
       status: "unavailable",
-      reason: "model context unknown",
+      reason:
+        "model context unknown: the /v1/models entry 'target-model' has no positive context_length, max_model_len, meta.n_ctx or meta.n_ctx_train",
     });
   });
 

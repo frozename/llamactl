@@ -8,19 +8,17 @@
 # Binary dir: /home/alex/strix-halo-bench/runtimes/llama.cpp-cf34d311332e/bin/
 #
 # Quant: unsloth/GLM-5.3-Flash-GGUF@a38483c8cd5df544f53d70fb281afe97369d5ab6,
-# arch glm5next, NextN head in shard 4. The models-dir layout is from
-# z13.md (on disk, 4 shards, 95G); the shard-1 file name is from the HF
-# tree at a38483c8.
-# TODO(#557): confirm the on-disk shard-1 file name with ls on z13 before enabling.
+# arch glm5next, NextN head in shard 4. On 2026-12-12 the Z13 had all four
+# numbered shards including the exact first rel below, and the pinned
+# llama-server was executable. Recheck digests before enabling.
 #
-# Loading glm5next on mainline b12206 is unverified and contradicts packages/core/src/catalog.ts:158 ("mainline llama.cpp cannot load"); verify it loads before enabling.
+# W2 and W2b loaded this quant on b12206. G-H1 passed 3/9 coding tasks
+# in W2 at 12.26 verified tasks/h with 3/3 successful restarts.
+# G-H1-T03 is a separate tuned arm. Its W4 result used low4k with the
+# memory guard disabled. See docs/dynamic-fleet-models.md for both runs.
 #
-# The flags are derived and unbenchmarked [D]. b12206 has no
-# --spec-draft-vocab or --spec-draft-ubatch; the MTP knob spellings differ
-# from the halo arm. A/B --load-mode none vs dio when the arm is windowed.
-#
-# No unpatched HIP benchmark exists; the nearest number is halo-on-HIP
-# chat 21.5 t/s [U] (self-reported).
+# These template flags remain derived. b12206 has no --spec-draft-vocab
+# or --spec-draft-ubatch. The MTP flags differ from the halo arm.
 #
 # Resources are derived, not measured: 100 GiB sits in the ~98-100 GiB
 # estimate for this quant.
@@ -30,10 +28,6 @@
 # Catalog row glm53-flash-ud-iq2xxs (packages/core/src/catalog.ts) carries
 # this rel, so the arm inherits that row's experimental stage and its
 # z13-large-gpu residency group (#557).
-#
-# The G-H1-T03 template header (llamacpp-glm53-g-h1-t03-z13.yaml) records that
-# the W2/W2b/W4 windows loaded this quant on b12206, which answers the
-# unverified-load note above.
 apiVersion: llamactl/v1
 kind: ModelHost
 metadata:
