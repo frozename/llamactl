@@ -349,14 +349,19 @@ async function rejectionOf(promise: Promise<unknown> | undefined): Promise<unkno
   throw new Error("expected rejection");
 }
 
+// Patch AbortSignal.prototype itself and restore its own descriptors exactly:
+// another test file may leave an own removeEventListener there, which would
+// shadow a patch made on EventTarget.prototype.
 async function withAbortListenerCount<T>(
   run: (activeListeners: () => number) => Promise<T>,
 ): Promise<T> {
-  const prototypeMethods: EventTargetPrototypeMethods = EventTarget.prototype;
-  const originalAdd = prototypeMethods.addEventListener;
-  const originalRemove = prototypeMethods.removeEventListener;
+  const target = AbortSignal.prototype as unknown as EventTargetPrototypeMethods;
+  const addDescriptor = Object.getOwnPropertyDescriptor(target, "addEventListener");
+  const removeDescriptor = Object.getOwnPropertyDescriptor(target, "removeEventListener");
+  const originalAdd = target.addEventListener;
+  const originalRemove = target.removeEventListener;
   let activeAbortListeners = 0;
-  EventTarget.prototype.addEventListener = function (
+  const add = function (
     this: EventTarget,
     type: string,
     listener: Parameters<typeof originalAdd>[1],
@@ -365,7 +370,7 @@ async function withAbortListenerCount<T>(
     if (this instanceof AbortSignal && type === "abort") activeAbortListeners++;
     originalAdd.call(this, type, listener, options);
   };
-  EventTarget.prototype.removeEventListener = function (
+  const remove = function (
     this: EventTarget,
     type: string,
     listener: Parameters<typeof originalAdd>[1],
@@ -374,11 +379,28 @@ async function withAbortListenerCount<T>(
     if (this instanceof AbortSignal && type === "abort") activeAbortListeners--;
     originalRemove.call(this, type, listener, options);
   };
+  Object.defineProperty(target, "addEventListener", {
+    value: add,
+    writable: true,
+    configurable: true,
+  });
+  Object.defineProperty(target, "removeEventListener", {
+    value: remove,
+    writable: true,
+    configurable: true,
+  });
+  const restore = (
+    name: keyof EventTargetPrototypeMethods,
+    descriptor: PropertyDescriptor | undefined,
+  ): void => {
+    if (descriptor === undefined) Reflect.deleteProperty(target, name);
+    else Object.defineProperty(target, name, descriptor);
+  };
   try {
     return await run(() => activeAbortListeners);
   } finally {
-    EventTarget.prototype.addEventListener = originalAdd;
-    EventTarget.prototype.removeEventListener = originalRemove;
+    restore("addEventListener", addDescriptor);
+    restore("removeEventListener", removeDescriptor);
   }
 }
 
