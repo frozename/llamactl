@@ -9,13 +9,22 @@ import { existsSync, readdirSync, readFileSync } from "../src/safe-fs.js";
  * bun reads bunfig.toml, and with it the storage-sandbox test preload, only
  * from the directory it runs in. The tier must therefore run each package
  * from its own directory, as check.yml does, and never a bare `bun test`
- * from the repo root. Pure file reads: no clock, process or network.
+ * from the repo root.
+ *
+ * Also pins the nova tier (#1695). Every consumer resolves nova from npm, so
+ * the nova checkout serves only nova's own tests, at main like the other
+ * siblings. nova's packages resolve each other through their dist/ entry
+ * points, so nova must be built before its tests run. The build also emits
+ * compiled test copies under dist/test without their fixtures, so the tier
+ * runs nova's own `test` script, which names the source test directories,
+ * rather than a bare `bun test`. Pure file reads: no clock, process or network.
  */
 
 interface WorkflowStep {
   env?: Record<string, string>;
   name?: string;
   run?: string;
+  with?: Record<string, string>;
   "working-directory"?: string;
 }
 
@@ -27,6 +36,8 @@ const REPO_ROOT = join(import.meta.dir, "../../..");
 // The llamactl tier is every step after the one that runs the sibling tiers.
 const SIBLING_TIERS_STEP = "Run cross-repo smoke";
 const ROOT_RUN = "llamactl :: bun test ./packages/policy ./scripts ./tests ./tools";
+const SIBLINGS = ["frozename/nova", "frozename/sirius-gateway", "frozename/embersynth"];
+const NOVA_TIER = /^run_tier 'NOVA'\s+"\$NOVA_DIR"\s+1 bun run test$/m;
 
 function loadSteps(file: string, job: string): WorkflowStep[] {
   const text = readFileSync(join(REPO_ROOT, ".github/workflows", file), "utf8");
@@ -38,13 +49,23 @@ function loadSteps(file: string, job: string): WorkflowStep[] {
   return steps;
 }
 
-function tierSteps(): WorkflowStep[] {
-  const steps = loadSteps("cross-repo-smoke.yml", "smoke");
+function siblingTiersIndex(steps: WorkflowStep[]): number {
   const siblings = steps.findIndex((step) => step.name === SIBLING_TIERS_STEP);
   if (siblings < 0) {
     throw new Error(`cross-repo-smoke.yml has no "${SIBLING_TIERS_STEP}" step`);
   }
-  return steps.slice(siblings + 1);
+  return siblings;
+}
+
+function tierSteps(): WorkflowStep[] {
+  const steps = loadSteps("cross-repo-smoke.yml", "smoke");
+  return steps.slice(siblingTiersIndex(steps) + 1);
+}
+
+// The checkouts, Bun setup and installs that run before the sibling tiers.
+function setupSteps(): WorkflowStep[] {
+  const steps = loadSteps("cross-repo-smoke.yml", "smoke");
+  return steps.slice(0, siblingTiersIndex(steps));
 }
 
 // One "<working-directory> :: <command>" entry per non-empty run line.
@@ -111,5 +132,29 @@ describe("cross-repo-smoke llamactl tier", () => {
       .filter((step) => step.env?.["LLAMACTL_SKIP_MDNS_TESTS"] !== "1")
       .map((step) => step.name);
     expect(unset).toEqual([]);
+  });
+});
+
+describe("cross-repo-smoke nova tier", () => {
+  test("checks nova out at main, as the other siblings", () => {
+    const checkouts = loadSteps("cross-repo-smoke.yml", "smoke").filter(
+      (step) => step.with?.["repository"] !== undefined,
+    );
+    const refs = checkouts.map(
+      (step) => `${step.with?.["repository"] ?? ""}@${step.with?.["ref"] ?? ""}`,
+    );
+    expect(refs).toEqual(SIBLINGS.map((repository) => `${repository}@main`));
+  });
+
+  test("builds nova after installing it and before the sibling tiers run", () => {
+    const setup = commands(setupSteps());
+    const install = setup.findIndex((command) => command.startsWith("nova :: bun install"));
+    expect(install).toBeGreaterThanOrEqual(0);
+    expect(setup.indexOf("nova :: bun run build")).toBeGreaterThan(install);
+  });
+
+  test("runs nova's own test script, not a bare bun test", () => {
+    const script = readFileSync(join(REPO_ROOT, "scripts/smoke-cross-repo.sh"), "utf8");
+    expect(script).toMatch(NOVA_TIER);
   });
 });
