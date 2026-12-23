@@ -105,6 +105,7 @@ describe("top-level residency help projection", () => {
         "unload",
         "cancel-operation",
         "force-unload",
+        "resolve-inference-hold",
         "evict-idle",
         "release-idle",
         "release-session",
