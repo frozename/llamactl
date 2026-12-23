@@ -44,9 +44,11 @@ const USAGE = `Usage: llamactl agent sandbox-credential <subcommand> [--dir <pat
       Show a new token once on stdout and store its hash in an existing sandbox block.
   revoke <client-id> [--disable]
       Remove a client. A running agent refuses it from the next request, ends its
-      event streams within about a second and releases its leases within two
-      sweeps. --disable also sets enabled: false in the same write; the last
-      client of an enabled sandbox needs it.
+      event streams within about a second and releases its leases once two sweeps
+      in a row read agent.yaml without it; a read that fails counts for nothing.
+      --disable also sets enabled: false in the same write; the last client of an
+      enabled sandbox needs it. Issuing the same id again also ends that id's
+      leases, so rotate a credential to a new id.
   list [--json]
       List client IDs, priority caps and maintenance access. Report enabled status on stderr.
   init-exec-key
@@ -653,7 +655,7 @@ async function execute(parsed: ParsedCommand, deps: SandboxCredentialDeps): Prom
       });
       process.stderr.write(
         disable
-          ? "revoked sandbox client and disabled the sandbox; a running agent stops sandbox use without a restart, but enabling it again needs one\n"
+          ? "revoked sandbox client and disabled the sandbox; a running agent stops sandbox use without a restart, and enabling it again needs a restart only if the agent started with the sandbox disabled\n"
           : "revoked sandbox client\n",
       );
       return;
