@@ -2100,6 +2100,8 @@ export function buildServeOptions(
 ): Parameters<typeof startAgentServer>[0] {
   const { dialUrl, dialBearer, tunnelCentralOn, tunnelCentralBearer } = wiring;
   const identity = resolveServeRuntimeIdentity(parsed, env);
+  // One reader backs both sandbox views, so they agree and an ignored block warns once.
+  const sandboxBlock = agentConfigMod.sandboxBlockReader(join(parsed.dir, "agent.yaml"));
   const serverOptions = {
     bindHost: parsed.bindHost ?? cfg.bindHost,
     port: parsed.port ?? cfg.port,
@@ -2112,7 +2114,9 @@ export function buildServeOptions(
     // Named operator bearer tokens (#218), re-read on every request, so
     // 'agent token add' / 'revoke' apply without a restart.
     bearerTokens: agentConfigMod.bearerTokensReader(join(parsed.dir, "agent.yaml")),
-    sandbox: agentConfigMod.sandboxConfigReader(join(parsed.dir, "agent.yaml")),
+    sandbox: (): NonNullable<ReturnType<typeof sandboxBlock>> =>
+      sandboxBlock() ?? { enabled: false },
+    sandboxBlock,
     // #218: when each bearer was last seen, persisted beside agent.yaml so
     // the last-used gauge survives a restart and `agent token list` can
     // show it. Labels only — never a token or a hash.

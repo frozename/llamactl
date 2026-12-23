@@ -29,7 +29,7 @@ import { createDecodeProbe, createPassiveObserver, createSliceThrottle } from ".
 import { resolveHelperEntry } from "./helper-entry.js";
 import { createMeasuredHostFacts, unmeasuredHostFacts } from "./host-facts.js";
 import { liveLeaseIds } from "./inventory.js";
-import { createRevokedClientReaper } from "./revoked-clients.js";
+import { configuredClients, createRevokedClientReaper } from "./revoked-clients.js";
 
 interface SandboxServiceInput extends SandboxServiceOptions {
   platform?: string;
@@ -291,7 +291,7 @@ export async function createSandboxService(
       },
       leases: createGuardLeases(service.control, bridge.clientBearer, clientIds),
     });
-    const revoked = createRevokedClientReaper(service.control, bridge, clientIds);
+    const revoked = createRevokedClientReaper(service.control, bridge, configuredClients(input));
     const closeSweep = startSandboxSweep(
       {
         sweep: async () => {
