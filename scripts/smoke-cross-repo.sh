@@ -58,7 +58,12 @@ run_tier() {
   fi
 }
 
-run_tier 'NOVA'       "$NOVA_DIR"       1 bun test
+# nova must be installed and built first (bun install && bun run build): its
+# packages resolve each other through their dist/ entry points. Its own test
+# script names the source test directories; a bare `bun test` would also
+# collect the compiled copies the build leaves under packages/*/dist/test,
+# which fail without their fixtures.
+run_tier 'NOVA'       "$NOVA_DIR"       1 bun run test
 run_tier 'SIRIUS'     "$SIRIUS_DIR"     2 bun test
 run_tier 'EMBERSYNTH' "$EMBERSYNTH_DIR" 3 bun test
 
