@@ -541,11 +541,11 @@ function createOutputBudget(sockets: ReadonlySet<RelaySocket>, limit: number): O
     },
     enforce(): void {
       while (pending > limit) {
-        const victim = largestBacklog(sockets);
-        if (victim === undefined) {
+        const largest = largestBacklog(sockets);
+        if (largest === undefined) {
           return;
         }
-        victim.terminate();
+        largest.terminate();
       }
     },
   };
