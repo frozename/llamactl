@@ -625,11 +625,13 @@ test("a finished session whose backlog outlives the post-exit deadline is droppe
 test("a reader that drains while the handler runs is not cut by the post-exit deadline", async () => {
   // The reader needs several times the post-exit deadline to drain 2 MiB,
   // but finishes well before the handler returns: the deadline starts at
-  // the exit frame, not at the first backlog.
+  // the exit frame, not at the first backlog. The longer endGrace leaves a
+  // polling reader time to collect the exit frame after our FIN.
   const payload = new Uint8Array(2 * 1024 * 1024);
   const exitLimits = {
     ...fastLimits,
     drainTimeoutMs: 60000,
+    endGraceMs: 2000,
     postExitDrainMs: 200,
     maxPendingOutputBytes: 64 * MAX_FRAME_BYTES,
   } satisfies Partial<RelayLimits>;
@@ -689,17 +691,18 @@ test("the lifetime bound ends sessions whose handlers still run and frees their 
 });
 
 test("the shared output budget drops the largest backlog of the client holding the most", async () => {
-  // light (2 MiB) and heavyA (5 MiB) fit the 8 MiB budget; heavyB's write
-  // pushes past it. The "heavy" client then holds the most, and heavyA is
-  // its largest backlog, so heavyA is dropped while light and heavyB (the
-  // connection whose write crossed the budget) both complete.
+  // solo holds the single largest backlog (4 MiB), but "many" holds the most
+  // in total. The first three sessions (10 MiB) fit the 10.5 MiB budget; m3
+  // pushes past it. One of m1/m2 (3 MiB each) must be dropped: not solo (the
+  // largest connection) and not m3 (whose write crossed the budget). After
+  // that drop the rest fits, so every other session completes.
   const budgetLimits = {
     ...fastLimits,
     drainTimeoutMs: 60000,
     maxPendingOutputBytes: 64 * MAX_FRAME_BYTES,
-    maxTotalPendingOutputBytes: 8 * MAX_FRAME_BYTES,
+    maxTotalPendingOutputBytes: 10.5 * MAX_FRAME_BYTES,
   } satisfies Partial<RelayLimits>;
-  const sizes: Record<string, number> = { light: 2 * MAX_FRAME_BYTES, heavy: 5 * MAX_FRAME_BYTES };
+  const sizes: Record<string, number> = { solo: 4 * MAX_FRAME_BYTES, many: 3 * MAX_FRAME_BYTES };
   const gate = Promise.withResolvers<undefined>();
   let wrote = Promise.withResolvers<undefined>();
   await listen(async ({ clientId, stdout }) => {
@@ -714,20 +717,22 @@ test("the shared output budget drops the largest backlog of the client holding t
     await wrote.promise;
     return socket;
   };
-  const light = await open("light");
-  const heavyA = await open("heavy");
-  const heavyB = await open("heavy");
+  const opened = [];
+  for (const clientId of ["solo", "many", "many", "many"]) {
+    opened.push(await open(clientId));
+  }
   gate.resolve(undefined);
-  const replies = await Promise.all([light, heavyA, heavyB].map(readToClose));
-  const outcome = replies.map((frames) => ({
-    exit: frames.at(-1)?.type === EXIT,
-    stdout: frames
-      .filter((frame) => frame.type === STDOUT)
-      .reduce((sum, frame) => sum + frame.payload.length, 0),
-  }));
-  expect(outcome[0]).toEqual({ exit: true, stdout: 2 * MAX_FRAME_BYTES });
-  expect(outcome[1]?.exit).toBe(false);
-  expect(outcome[2]).toEqual({ exit: true, stdout: 5 * MAX_FRAME_BYTES });
+  const outcome = (await Promise.all(opened.map(readToClose))).map((frames) =>
+    frames.at(-1)?.type === EXIT
+      ? frames
+          .filter((frame) => frame.type === STDOUT)
+          .reduce((sum, frame) => sum + frame.payload.length, 0)
+      : "dropped",
+  );
+  const [solo, m1, m2, m3] = outcome;
+  expect(solo).toBe(4 * MAX_FRAME_BYTES);
+  expect([m1, m2].toSorted()).toEqual([3 * MAX_FRAME_BYTES, "dropped"]);
+  expect(m3).toBe(3 * MAX_FRAME_BYTES);
 }, 20000);
 
 test("uses a 0700 directory and 0600 socket and unlinks on idempotent close", async () => {
