@@ -29,6 +29,7 @@ export function registerResidencyTools(server: McpServer): void {
   registerResidencyApplyProfile(server);
   registerResidencyCancelOperation(server);
   registerResidencyForceUnload(server);
+  registerResidencyResolveInferenceHold(server);
   registerResidencyReleaseSession(server);
 }
 
@@ -830,6 +831,113 @@ function registerResidencyForceUnload(server: McpServer): void {
         dryRun: false,
         result,
       });
+      return { ...toTextContent(result), ...(result.ok ? {} : { isError: true }) };
+    },
+  );
+}
+
+const RESOLVE_INFERENCE_HOLD_TOOL = "llamactl.residency.resolveInferenceHold";
+
+// The resolution (or its dryRun preview) sent to the authenticated managed
+// agent named by `node`, whose recovery owns the hold journal and the fence.
+// Resolution, transport and owner-side errors become ManagedOwnerUnavailable.
+async function managedResolveInferenceHold(
+  node: string | undefined,
+  workload: string,
+  reason: string,
+  dryRun: boolean,
+  signal: AbortSignal,
+): Promise<ReturnType<typeof toTextContent> & { isError?: true }> {
+  let payload: unknown;
+  let isError = true;
+  if (node === undefined) {
+    payload = { reason: "ManagedOwnerUnavailable", detail: "managed: true requires node" };
+  } else {
+    try {
+      const client = getAuthenticatedAgentClientByName(node);
+      const result = dryRun
+        ? await client.residencyResolveInferenceHoldPreview.query({ workload, reason }, { signal })
+        : await client.residencyResolveInferenceHold.mutate(
+            { workload, reason, confirm: true },
+            { signal },
+          );
+      payload = result;
+      isError = !result.ok;
+    } catch (error) {
+      payload = managedOwnerUnavailablePayload(node, error);
+    }
+  }
+  appendAudit({
+    server: SERVER_SLUG,
+    tool: RESOLVE_INFERENCE_HOLD_TOOL,
+    input: { dryRun, workload, reason, managed: true, node },
+    dryRun,
+    result: payload,
+  });
+  return { ...toTextContent(payload), ...(isError ? { isError: true } : {}) };
+}
+
+function registerResidencyResolveInferenceHold(server: McpServer): void {
+  server.registerTool(
+    RESOLVE_INFERENCE_HOLD_TOOL,
+    {
+      title: "Resolve a verified unresolved inference hold",
+      description:
+        "Mirrors the remote residencyResolveInferenceHold mutation. The owning agent verifies that the workload's llama.cpp engine answers /slots with every slot idle on consecutive reads, that the engine generation is unchanged or proven gone, and that nothing is in flight, then deletes the workload's prior-incarnation hold rows and the holds of its settled fenced dispatches in one transaction, writes an audit row with the reason, releases those holds' leases and clears the execution-group fence when no hold remains for the group. Any failed check refuses (isError) and changes nothing; a resolution that leaves the fence active returns outcome not_cleared as isError. Destructive: `confirm: true` is required. `dryRun: true` sends the read-only residencyResolveInferenceHoldPreview query instead (confirm is not required): the same verification, then wouldDeleteHoldIds and wouldClearFence, with the same refusals; it never deletes, releases, clears or audits. With `managed: true` and `node` the call goes to the authenticated managed agent named by `node` through kubeconfig (the confirm refusal still comes first); a missing, non-agent or unreachable node, or any owner-side error, returns isError with reason ManagedOwnerUnavailable and a detail. Without `managed` the call runs inside this MCP server's own process, which owns no hold journal, so it refuses with ManagedInferenceHoldRecoveryUnavailable.",
+      inputSchema: {
+        workload: z.string().trim().min(1).describe("metadata.name of the held workload."),
+        reason: z
+          .string()
+          .trim()
+          .min(1)
+          .max(500)
+          .describe("Why the operator is resolving the hold; audited."),
+        confirm: z.boolean().default(false).describe("Must be true to resolve the hold."),
+        dryRun: z
+          .boolean()
+          .default(false)
+          .describe("Preview the resolution without changing anything; confirm is not required."),
+        managed: z
+          .boolean()
+          .optional()
+          .describe(
+            "Send the resolution (or the dryRun preview) to the authenticated managed owner named by node instead of this MCP process.",
+          ),
+        node: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Authenticated managed agent that owns the hold; required with managed: true."),
+      },
+      annotations: { destructiveHint: true, readOnlyHint: false },
+    },
+    async ({ workload, reason, confirm, dryRun, managed, node }, { signal }) => {
+      if (dryRun) {
+        if (managed === true) {
+          return await managedResolveInferenceHold(node, workload, reason, true, signal);
+        }
+        const preview = await router
+          .createCaller({})
+          .residencyResolveInferenceHoldPreview({ workload, reason });
+        return { ...toTextContent(preview), ...(preview.ok ? {} : { isError: true }) };
+      }
+      if (!confirm) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "refusing without confirm: true; resolving deletes verified inference holds and may clear the execution-group fence",
+            },
+          ],
+        };
+      }
+      if (managed === true) {
+        return await managedResolveInferenceHold(node, workload, reason, false, signal);
+      }
+      const result = await router
+        .createCaller({})
+        .residencyResolveInferenceHold({ workload, reason, confirm: true });
       return { ...toTextContent(result), ...(result.ok ? {} : { isError: true }) };
     },
   );

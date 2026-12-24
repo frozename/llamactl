@@ -68,6 +68,7 @@ import {
   type DeclaredWorkloadPhase,
   listDeclaredModels,
 } from "../residency/catalog.js";
+import { createInferenceHoldRecovery } from "../residency/inference-hold-recovery.js";
 import {
   createOwnerActivity,
   type IdleProfileWindow,
@@ -470,6 +471,7 @@ export interface StartAgentOptions {
   };
   executionAdmission?: ExecutionAdmissionConfig;
   managedInferenceHolds?: InferenceHolds;
+  inferenceHoldRecovery?: ReturnType<typeof createInferenceHoldRecovery>;
   selectManagedEngineTransport?: SelectOwnerTransport | undefined;
   selectManagedEngineReadiness?: Parameters<typeof installLocalEngineForwarder>[1];
   /** Trusted programmatic owner wiring. The host must verify that no ingress bypasses these admissions. */
@@ -1167,6 +1169,9 @@ function requestContext(
   }
   if (opts.managedLaunchAdmission !== undefined) {
     context.managedLaunchAdmission = opts.managedLaunchAdmission;
+  }
+  if (opts.inferenceHoldRecovery !== undefined) {
+    context.inferenceHoldRecovery = opts.inferenceHoldRecovery;
   }
   if (claims !== null) context.inferenceClaims = claims;
   if (sandboxClaims !== undefined) context.sandboxClaims = sandboxClaims;
@@ -2099,6 +2104,9 @@ export function maybePublishEngineScope(
   };
 }
 
+type ExecutionOwnerAdmissionOptions = NonNullable<Parameters<typeof createOwnerAdmission>[1]>;
+type ExecutionRecovery = ReturnType<typeof createInferenceHoldRecovery>;
+
 function prepareOwnerActivity(opts: StartAgentOptions): {
   activity?: OwnerActivity;
   profileCutoff?: OwnerProfileCutoff;
@@ -2112,6 +2120,81 @@ function prepareOwnerActivity(opts: StartAgentOptions): {
   return opts.managedOwnerActivity === undefined ? {} : { activity: createOwnerActivity() };
 }
 
+function executionOwnerAdmissionOptions(
+  opts: StartAgentOptions,
+  ownerActivity: ReturnType<typeof prepareOwnerActivity>,
+  recovery: () => ExecutionRecovery | undefined,
+): ExecutionOwnerAdmissionOptions {
+  const { activity, profileCutoff } = ownerActivity;
+  const allowsProfileServing =
+    activity === undefined ? undefined : opts.managedLaunchAdmission?.allowsProfileServing;
+  const options: ExecutionOwnerAdmissionOptions = {
+    observeWait: (group, sample): void => {
+      observeAdmissionWait("execution", group, sample);
+    },
+    onFenced: (group, workload): void => {
+      recovery()?.handleFenced(group, workload);
+    },
+    noAuth: opts.noAuth === true && isLoopbackAddress(opts.bindHost ?? "127.0.0.1"),
+  };
+  const allowsManagedServing = opts.managedLaunchAdmission?.allowsManagedServing;
+  if (allowsManagedServing !== undefined) options.allowsManagedServing = allowsManagedServing;
+  if (activity !== undefined) options.activity = activity;
+  if (profileCutoff !== undefined) options.profileCutoff = profileCutoff;
+  if (allowsProfileServing !== undefined) options.allowsProfileServing = allowsProfileServing;
+  if (opts.selectManagedEngineTransport !== undefined) {
+    options.selectEngineTransport = opts.selectManagedEngineTransport;
+  }
+  const readGeneration = opts.managedLaunchAdmission?.readInferenceEngineGeneration;
+  if (readGeneration !== undefined) options.readInferenceEngineGeneration = readGeneration;
+  if (opts.managedInferenceHolds !== undefined) options.inferenceHolds = opts.managedInferenceHolds;
+  return options;
+}
+
+function ensureInferenceHoldRecovery(
+  opts: StartAgentOptions,
+  owner: OwnerAdmission,
+): ExecutionRecovery | undefined {
+  let recovery = opts.inferenceHoldRecovery;
+  if (
+    recovery !== undefined ||
+    opts.managedInferenceHolds === undefined ||
+    opts.managedLaunchAdmission === undefined
+  )
+    return recovery;
+  recovery = createInferenceHoldRecovery(
+    opts.managedInferenceHolds,
+    owner,
+    opts.managedLaunchAdmission,
+  );
+  opts.inferenceHoldRecovery = recovery;
+  return recovery;
+}
+
+function executionHooks(
+  opts: StartAgentOptions,
+  scope: ReturnType<typeof maybePublishEngineScope>,
+  owner: OwnerAdmission,
+): NonNullable<ReturnType<typeof maybePublishEngineScope>> {
+  let uninstall: (() => void) | undefined;
+  return {
+    publish: (): void => {
+      scope?.publish();
+      uninstall = installLocalEngineForwarder(owner.forward, opts.selectManagedEngineReadiness);
+      setOwnerAdmissionMetricsReader(owner.snapshot);
+    },
+    restore: (): void => {
+      if (uninstall !== undefined) {
+        owner.stop();
+        uninstall();
+        uninstall = undefined;
+        setOwnerAdmissionMetricsReader(null);
+      }
+      scope?.restore();
+    },
+  };
+}
+
 function prepareExecutionHooks(opts: StartAgentOptions): ReturnType<typeof prepareOwnerActivity> & {
   hooks: ReturnType<typeof maybePublishEngineScope>;
   owner?: OwnerAdmission;
@@ -2121,45 +2204,16 @@ function prepareExecutionHooks(opts: StartAgentOptions): ReturnType<typeof prepa
     return { hooks: scope };
   }
   const ownerActivity = prepareOwnerActivity(opts);
-  const { activity } = ownerActivity;
-  const allowsProfileServing =
-    activity === undefined ? undefined : opts.managedLaunchAdmission?.allowsProfileServing;
-  const allowsManagedServing = opts.managedLaunchAdmission?.allowsManagedServing;
-  const owner = createOwnerAdmission(opts.executionAdmission ?? [], {
-    observeWait: (group, sample): void => {
-      observeAdmissionWait("execution", group, sample);
-    },
-    ...(allowsManagedServing === undefined ? {} : { allowsManagedServing }),
-    ...ownerActivity,
-    ...(allowsProfileServing === undefined ? {} : { allowsProfileServing }),
-    ...(opts.selectManagedEngineTransport === undefined
-      ? {}
-      : { selectEngineTransport: opts.selectManagedEngineTransport }),
-    noAuth: opts.noAuth === true && isLoopbackAddress(opts.bindHost ?? "127.0.0.1"),
-    ...(opts.managedInferenceHolds === undefined
-      ? {}
-      : { inferenceHolds: opts.managedInferenceHolds }),
-  });
-  let uninstall: (() => void) | undefined;
+  let recovery = opts.inferenceHoldRecovery;
+  const owner = createOwnerAdmission(
+    opts.executionAdmission ?? [],
+    executionOwnerAdmissionOptions(opts, ownerActivity, () => recovery),
+  );
+  recovery = ensureInferenceHoldRecovery(opts, owner);
   return {
     owner,
     ...ownerActivity,
-    hooks: {
-      publish: (): void => {
-        scope?.publish();
-        uninstall = installLocalEngineForwarder(owner.forward, opts.selectManagedEngineReadiness);
-        setOwnerAdmissionMetricsReader(owner.snapshot);
-      },
-      restore: (): void => {
-        if (uninstall !== undefined) {
-          owner.stop();
-          uninstall();
-          uninstall = undefined;
-          setOwnerAdmissionMetricsReader(null);
-        }
-        scope?.restore();
-      },
-    },
+    hooks: executionHooks(opts, scope, owner),
   };
 }
 

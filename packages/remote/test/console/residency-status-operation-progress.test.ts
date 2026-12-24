@@ -164,3 +164,46 @@ describe("console residencyStatus operation progress projection (#284)", () => {
     }
   });
 });
+
+test("console residencyStatus preserves execution fence detail", () => {
+  const entry = CONSOLE_ALLOWLIST["residencyStatus"];
+  expect(entry).toBeDefined();
+  const projected = wire(
+    entry!.project({
+      node: "local",
+      managed: {
+        ownerNodeId: "local",
+        ledger: "available",
+        profile: { kind: "unselected" },
+        budgetGiB: null,
+        claims: [],
+        execution: [
+          {
+            group: "metal",
+            executing: 0,
+            queued: 0,
+            fenced: true,
+            fenceReason: "deadline",
+            fenceWorkload: "granite",
+            fenceDurationMs: 12,
+            fenceBytesReceived: 34,
+            operatorOnly: "drop-me",
+          },
+        ],
+      },
+    }),
+  ) as unknown as {
+    managed?: { execution?: Record<string, unknown>[] };
+  };
+
+  expect(projected.managed?.execution?.[0]).toEqual({
+    group: "metal",
+    executing: 0,
+    queued: 0,
+    fenced: true,
+    fenceReason: "deadline",
+    fenceWorkload: "granite",
+    fenceDurationMs: 12,
+    fenceBytesReceived: 34,
+  });
+});

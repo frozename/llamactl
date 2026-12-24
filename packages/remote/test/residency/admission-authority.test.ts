@@ -137,6 +137,31 @@ const openAuthority = (
 // Plain store peeks observe the ledger through a second, non-owning
 // connection; each is wrapped so a not-implemented read is an assertion
 // failure, not a crash.
+test("recorded generation judgment distinguishes live, reused, absent and unobservable processes", () => {
+  const harness = openAuthority();
+  try {
+    const recorded = {
+      pid: 4242,
+      birthId: "linux:boot:100",
+      processGroupId: 4242,
+      processGroupScope: "linux:boot:pid:[1]",
+    };
+    expect(harness.authority.judgeRecordedGeneration(recorded)).toBe("unknown");
+    harness.observations.set(4242, { ...recorded, alive: true });
+    expect(harness.authority.judgeRecordedGeneration(recorded)).toBe("alive");
+    harness.observations.set(4242, {
+      ...recorded,
+      birthId: "linux:boot:200",
+      alive: true,
+    });
+    expect(harness.authority.judgeRecordedGeneration(recorded)).toBe("dead");
+    harness.observations.set(4242, { ...recorded, alive: false });
+    expect(harness.authority.judgeRecordedGeneration(recorded)).toBe("dead");
+  } finally {
+    harness.cleanup();
+  }
+});
+
 const peekStore = (storePath: string): AdmissionStore => {
   let store: AdmissionStore | undefined;
   let threw: unknown;
