@@ -24,7 +24,7 @@ The penumbra memory-efficacy classifier — Granite 4.1 8B Q4_K_M on mac-mini �
 - **Corpus**: 481 findings parsed from 44 of 49 review syntheses at `penumbra/.penumbra/reviews/<ts>/synthesis.md`. Tools: `tools/memory-efficacy-bench/extract-corpus.ts`.
 - **Gold labels**: 470 of 481 findings labeled by `codex-acp-spark` (Claude Opus 4.7 routing) using the exact classifier rubric. Tool: `tools/memory-efficacy-bench/label-corpus.ts`.
 - **Bench harness**: `tools/memory-efficacy-bench/run-bench.ts` — fires real classifier prompts at any OpenAI-compatible endpoint, scores against gold.
-- **Production target**: Granite 4.1 8B Q4_K_M on mac-mini :8090, vanilla llama.cpp at `/Volumes/AI-DATA/src/llama.cpp/build/bin/llama-server`. Workload spec: `templates/workloads/granite41-8b-mac-mini.yaml`.
+- **Production target**: Granite 4.1 8B Q4_K_M on mac-mini :8090, vanilla llama.cpp at `$DEV_STORAGE/src/llama.cpp/build/bin/llama-server`. Workload spec: `templates/workloads/granite41-8b-mac-mini.yaml`.
 
 ## Surprising data observations
 

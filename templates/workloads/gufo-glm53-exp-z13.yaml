@@ -38,8 +38,9 @@ spec:
   hostedModels:
     - rel: GLM-5.3-Flash-AJ-GGUF/AJ-IQ2_XXS/GLM-5.3-Flash-AJ-IQ2_XXS-00001-of-00002.gguf
   extraArgs:
-    # --served-model-name must equal the GGUF basename, because a ModelHost
-    # routes by rel and basename.
+    # --served-model-name adds an exact routable alias alongside the
+    # ModelHost's rel and basename ids. Keeping it equal to the basename
+    # preserves the historical clients without needing a second name.
     - --served-model-name
     - GLM-5.3-Flash-AJ-IQ2_XXS-00001-of-00002.gguf
     - --sessions

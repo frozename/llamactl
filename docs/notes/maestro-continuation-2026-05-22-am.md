@@ -4,7 +4,7 @@
 
 ---
 
-You are taking over as maestro in `/Volumes/WorkSSD/repos/personal/llamactl`.
+You are taking over as maestro in `$DEV_STORAGE/repos/personal/llamactl`.
 
 If `AGENTS.md` is present in this repo, follow it. Use Penumbra MCP for chain state; do not query sqlite directly except for forensics. Keep commits and repo-facing text neutral, with no AI/tool attribution. Delegate coding work via `chain_start`; hand-code only when the worker/daemon won't boot.
 
@@ -42,8 +42,8 @@ Long arc covering MLX/oMLX upstream patches second wave → gains exploration �
 
 ## Mac-mini operational state
 
-- Compiled bun single-file agent binary at `/Users/aimastermind/.local/bin/llamactl-agent` (built via `tools/install-agent-macos.sh`, commit `d1eefff`). Adhoc-signed with proper identifier.
-- Persistent agent runs via Login Item: `/Users/aimastermind/.llamactl-agent/start-agent.sh` (self-detaching, single-instance guard, full env exec). Registered via `REGISTER-LOGIN-ITEM.sh` on the mac-mini Terminal locally.
+- Compiled bun single-file agent binary at `~/.local/bin/llamactl-agent` (built via `tools/install-agent-macos.sh`, commit `d1eefff`). Adhoc-signed with proper identifier.
+- Persistent agent runs via Login Item: `~/.llamactl-agent/start-agent.sh` (self-detaching, single-instance guard, full env exec). Registered via `REGISTER-LOGIN-ITEM.sh` on the mac-mini Terminal locally.
 - Launchd plist `com.llamactl.agent` is **disabled** to prevent it from competing on reboot (`launchctl bootout` + `launchctl disable`).
 - Three iso ModelHosts up + serving expected model_ids:
   - 8194 → `granite-4.1-3b-4bit`
