@@ -340,6 +340,9 @@ binary lands at
 `$LLAMACTL_ARTIFACTS_DIR` / `~/.llamactl/artifacts` depending on
 which env var is set). `build:agent:all` cross-compiles all four
 targets from macOS.
+`--startup=bytecode` opts into the bytecode ESM client build; the
+default stays `standard`. See `docs/sandbox-client.md` for the startup
+report and the first-launch breakdown.
 
 ### Install (macOS)
 
