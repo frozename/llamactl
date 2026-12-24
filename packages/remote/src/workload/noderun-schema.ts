@@ -100,6 +100,7 @@ export const ResidencyPolicySchema = z
     maxQuietSwapMiB: z.number().int().min(0).max(192).optional(),
     /** Managed Darwin admission requires a fresh quiet I/O window on one boot. */
     maxQuietDarwinSwapMiB: z.number().int().min(0).max(3_072).optional(),
+    darwinAvailability: z.enum(["free", "reclaimable"]).optional(),
     /** #519: wired by createSharedUnifiedProxy into
      *  rankRouteCandidates via the unified proxy's residencyPolicy option;
      *  ready residency-store rows feed the resident deploymentIds */

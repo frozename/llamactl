@@ -251,6 +251,7 @@ describe("docs/dynamic-residency.md (#285)", () => {
       safetyMarginRatio: "enforced",
       maxQuietSwapMiB: "enforced",
       maxQuietDarwinSwapMiB: "enforced",
+      darwinAvailability: "enforced",
       minResidencySeconds: "enforced",
       switchCooldownSeconds: "enforced",
       idleEvictSeconds: "operator-only",
@@ -285,6 +286,10 @@ describe("docs/dynamic-residency.md (#285)", () => {
     expect(statusSentence).toContain("operator-only");
     expect(section).not.toContain("no runtime effect until");
     expect(section).toContain("createSharedUnifiedProxy");
+    expect(section).toContain("Pages speculative");
+    expect(section).toContain("Pages purgeable");
+    expect(section).toContain("File-backed pages");
+    expect(section).toContain("free-only");
     expect(section).toContain("LLAMACTL_NODE_NAME");
     expect(section).toContain("#690");
     expect(section).toContain("last succeeded profile switch");
@@ -1368,5 +1373,34 @@ describe("docs/dynamic-residency.md (#285)", () => {
     expect(mcpSrc).toContain('"llamactl.residency.releaseSession"');
     expect(mcpSrc).toContain("caller.residencyReleaseSession(");
     expect(mcpSrc).toContain("llamactl.residency.forceUnload");
+  });
+
+  // Kills: calling min(Pages inactive, File-backed pages) conservative,
+  // claiming the reclaimable mode never counts anonymous pages, or dropping
+  // the gates the optimistic mode relies on.
+  test("case 24: Darwin reclaimable availability reads as an optimistic upper bound", () => {
+    const knobRow =
+      (sectionBody(SECTIONS.knobs) ?? "")
+        .split("\n")
+        .find((line) => line.startsWith("| `darwinAvailability`")) ?? "";
+    const paragraph =
+      doc
+        .split("\n")
+        .find((line) => line.startsWith("Darwin availability accounting is a separate opt-in.")) ??
+      "";
+    for (const [label, text] of [
+      ["knob row", knobRow],
+      ["Darwin availability paragraph", paragraph],
+    ] as const) {
+      expectPins(text, label, ["upper-bound estimate", "optimistic", "pressure", "launch"]);
+      expect(text, label).not.toContain("conservative");
+      expect(text, label).not.toMatch(/never counts? anonymous|anonymous[^.]*never counted/i);
+    }
+    expectPins(paragraph, "Darwin availability paragraph", [
+      "counted twice",
+      "anonymous inactive",
+      "occupied-swap",
+      "swap-I/O",
+    ]);
   });
 });

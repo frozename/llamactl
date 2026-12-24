@@ -14,6 +14,7 @@ import {
   modelHostStore,
   resolveNodeKind,
   router,
+  workloadStatusEndpoint,
   workloadStore,
 } from "@llamactl/remote";
 import { toTextContent } from "@novaproto/mcp-shared";
@@ -110,7 +111,12 @@ export function registerReadTools(server: McpServer): void {
       },
     },
     async ({ workload }) => {
-      const status = await serverMod.serverStatus({ name: workload });
+      const status = await serverMod.serverStatus(
+        { name: workload },
+        undefined,
+        undefined,
+        workloadStatusEndpoint.storedServerEndpoint(workload),
+      );
       const stage =
         status.rel === null
           ? undefined

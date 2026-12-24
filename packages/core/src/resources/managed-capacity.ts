@@ -14,6 +14,27 @@ export type ManagedCapacityScope =
     }
   | { kind: "unknown" };
 
+export type DarwinAvailabilityMode = "free" | "reclaimable";
+
+export interface DarwinAvailabilityBreakdown {
+  mode: DarwinAvailabilityMode;
+  complete: boolean;
+  pageSizeBytes: number | null;
+  observedPages: {
+    free: number | null;
+    speculative: number | null;
+    purgeable: number | null;
+    inactive: number | null;
+    fileBacked: number | null;
+  };
+  countedPages: {
+    free: number | null;
+    speculative: number | null;
+    purgeable: number | null;
+    fileBackedInactive: number | null;
+  };
+}
+
 export interface ManagedCapacitySample {
   source: "darwin-vm" | "linux-procfs" | "unsupported";
   observedAtMs: number;
@@ -23,6 +44,7 @@ export interface ManagedCapacitySample {
   pressure: ManagedMemoryPressure;
   swapUsedBytes: number | null;
   swapIo?: { monotonicAtMs: number; inPages: number; outPages: number; bootSessionId?: string };
+  darwinAvailability?: DarwinAvailabilityBreakdown;
 }
 
 export interface ManagedCapacityOptions {

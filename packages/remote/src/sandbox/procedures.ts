@@ -8,6 +8,7 @@ import {
   type SandboxClientClaims,
   type SandboxRequestContext,
 } from "../server/sandbox-auth.js";
+import { whileClientLive } from "./revoked-clients.js";
 
 export type { SandboxService } from "./service.js";
 
@@ -160,12 +161,12 @@ export const sandboxRouter = t.router({
   events: procedure.subscription(async function* ({ ctx, input = {}, signal }) {
     const { svc, bearer, clientId } = clientCall(ctx, "sandbox.events");
     const release = reserve(streams, clientId);
+    const live = whileClientLive(() => svc.clientIds(), clientId, signal);
     try {
-      const events = unwrap(
-        await svc.control.events({ bearer, input, signal: signal ?? new AbortController().signal }),
-      );
+      const events = unwrap(await svc.control.events({ bearer, input, signal: live.signal }));
       for await (const { id, data } of events) yield tracked(id, data);
     } finally {
+      live.stop();
       release();
     }
   }),

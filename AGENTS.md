@@ -844,8 +844,8 @@ tarballs locally. Never commit tarball paths or overrides.
 # llamactl
 bun test
 
-# nova
-(cd ../nova && bun test)
+# nova (its packages resolve each other through dist/, so build first)
+(cd ../nova && bun run build && bun run test)
 
 # sirius-gateway
 (cd ../sirius-gateway && bun test)
@@ -854,9 +854,10 @@ bun test
 (cd ../embersynth && bun test)
 ```
 
-sirius-gateway and embersynth still consume nova through
-`file:../nova/packages/*`; if the slice changed nova, run `bun install`
-in each before their test run.
+sirius-gateway and embersynth also consume nova through the published
+packages (exact `npm:@novaproto/*` pins under `@nova/*` aliases), so a
+nova change reaches them only after a release and a pin bump in their
+own repos.
 
 Test counts we expect as a baseline (bump as features ship):
 

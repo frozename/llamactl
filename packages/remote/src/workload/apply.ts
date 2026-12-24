@@ -5,7 +5,7 @@ import type { MeasuredEnvelope } from "@llamactl/core/resources/memory";
 import type { spawn as nodeSpawn } from "node:child_process";
 
 import { server as serverMod, target as targetMod } from "@llamactl/core";
-import { ENGINES } from "@llamactl/core/engines";
+import { ENGINES, modelHostServedModelIds } from "@llamactl/core/engines";
 import {
   computeModelHostSpecHash,
   readModelHostState,
@@ -37,7 +37,6 @@ import {
   measuredCalibrationStorePath,
   readMeasuredMemoryCalibration,
 } from "@llamactl/fleet-supervisor/measured-memory";
-import { basename } from "node:path";
 
 import type { BegunEvictionOps, EvictionOperationOpts } from "../residency/eviction-operation.js";
 import type { GatewayDispatch } from "./gateway-handlers/types.js";
@@ -72,6 +71,7 @@ import { saveModelHost } from "./modelhost-store.js";
 import { withNodeLock } from "./node-mutex.js";
 import { listInvalidNodeRuns, listNodeRuns } from "./noderun-store.js";
 import { ModelRunSchema } from "./schema.js";
+import { serverStatusQueryInput } from "./status-endpoint.js";
 import {
   defaultWorkloadsDir,
   listAnyWorkloadsForAdmission,
@@ -143,7 +143,7 @@ type RemoteEvictLastSwitch =
 
 export interface WorkloadClient {
   serverStatus: {
-    query(input: { workload: string }): Promise<{
+    query(input: { workload: string; endpoint?: { host?: string; port?: number } }): Promise<{
       state: string;
       rel: string | null;
       extraArgs: string[];
@@ -880,9 +880,8 @@ function writeModelHostSidecar(
   manifest: ModelHostManifest,
   status: { state: string; pid?: number | null },
   resolved: ReturnType<typeof resolveEnv>,
-  rel: string,
 ): void {
-  const modelAliases = Array.from(new Set([rel, basename(rel)]));
+  const modelAliases = modelHostServedModelIds(manifest.spec);
   const readiness = normalizeReadiness(manifest.spec.readiness);
   const existing = readModelHostState({ name: manifest.metadata.name }, resolved);
   // Only write the local sidecar when this controller owns the process
@@ -976,8 +975,7 @@ async function applyModelHostManifest(
     const started = await startModelHostProcess(client, manifest, opts.managedBudget !== undefined);
     if (!started.ok) return { ok: false, error: started.error };
 
-    if (opts.managedBudget === undefined)
-      writeModelHostSidecar(manifest, started.status, resolved, firstHostedModel.rel);
+    if (opts.managedBudget === undefined) writeModelHostSidecar(manifest, started.status, resolved);
 
     return {
       ok: true,
@@ -1151,7 +1149,7 @@ async function convergeModelHostReplacement(
     );
   }
 
-  writeModelHostSidecar(manifest, started.status, resolved, firstHostedModel.rel);
+  writeModelHostSidecar(manifest, started.status, resolved);
   return {
     ok: true,
     kind: "ModelHost",
@@ -1188,6 +1186,7 @@ async function applyModelHostReplacement(
     now: new Date().toISOString(),
     evictTargets: parseEvictTargets(manifest),
     evictKinds: new Map(),
+    evictEndpoints: new Map(),
     evictionClaims: new Set(),
     evictionOps: new Map(),
     evictionIntentKept: false,
@@ -1646,7 +1645,9 @@ async function stopDisabledWorkload(
   onEvent: ((e: ApplyEvent) => void) | undefined,
 ): Promise<ApplyResult> {
   const now = new Date().toISOString();
-  const status = await client.serverStatus.query({ workload: manifest.metadata.name });
+  const status = await client.serverStatus.query(
+    serverStatusQueryInput(manifest.metadata.name, manifest.spec.endpoint),
+  );
   if (status.state === "up") {
     onEvent?.({ type: "stop", message: `${manifest.metadata.name}: stopping disabled server` });
     const outcome = await client.serverStop.mutate({
@@ -1905,6 +1906,7 @@ const EVICT_VICTIM_OPS: Record<
       client: WorkloadClient,
       target: string,
       remainingMs: () => number,
+      endpoint?: ModelRun["spec"]["endpoint"],
     ): Promise<EvictVictimProbe>;
     stop(
       manifest: EvictOwner,
@@ -1917,14 +1919,18 @@ const EVICT_VICTIM_OPS: Record<
       client: WorkloadClient,
       target: string,
       remainingMs: () => number,
+      endpoint?: ModelRun["spec"]["endpoint"],
     ): Promise<EvictStopFailure | null>;
   }
 > = {
   ModelRun: {
-    probe: async (manifest, client, target, remainingMs) => {
+    probe: async (manifest, client, target, remainingMs, endpoint) => {
       let status: ServerStatusSnapshot;
       try {
-        status = await withDeadline(client.serverStatus.query({ workload: target }), remainingMs());
+        status = await withDeadline(
+          client.serverStatus.query(serverStatusQueryInput(target, endpoint)),
+          remainingMs(),
+        );
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         return {
@@ -1985,9 +1991,9 @@ const EVICT_VICTIM_OPS: Record<
       }
       return null;
     },
-    verify: async (manifest, client, target, remainingMs) => {
+    verify: async (manifest, client, target, remainingMs, endpoint) => {
       const postStatus = await withDeadline(
-        client.serverStatus.query({ workload: target }),
+        client.serverStatus.query(serverStatusQueryInput(target, endpoint)),
         remainingMs(),
       );
       if (postStatus.state === "up" || postStatus.identityUnknown === true) {
@@ -2080,12 +2086,13 @@ async function stopAndVerifyEvictTarget(
   target: string,
   kind: EvictVictimKind,
   remainingMs: () => number,
+  endpoint?: ModelRun["spec"]["endpoint"],
 ): Promise<EvictStopFailure | null> {
   const ops = EVICT_VICTIM_OPS[kind];
   try {
     const stopFailure = await ops.stop(manifest, client, target, remainingMs);
     if (stopFailure !== null) return stopFailure;
-    return await ops.verify(manifest, client, target, remainingMs);
+    return await ops.verify(manifest, client, target, remainingMs, endpoint);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const reason = err instanceof EvictDeadlineError ? "EvictStopTimedOut" : "EvictStopFailed";
@@ -2255,7 +2262,7 @@ async function stopEvictTargets(
   lifecycle: ClaimLifecycle,
   timeoutMs: number,
 ): Promise<EvictStopResult | null> {
-  const { manifest, client, onEvent, opts, now, evictionClaims, evictKinds } = ctx;
+  const { manifest, client, onEvent, opts, now, evictionClaims, evictKinds, evictEndpoints } = ctx;
   const workloadsDir = opts?.workloadsDir ?? defaultWorkloadsDir(opts?.env);
   const graceMs = opts?.evictionGraceMs ?? EVICTION_INTENT_GRACE_MS;
   const beginRefusal = beginVictimOperations(ctx, verifiedTargets);
@@ -2267,7 +2274,13 @@ async function stopEvictTargets(
     const remainingMs = (): number => Math.max(0, deadlineAt - Date.now());
     const kind = evictKinds.get(target) ?? "ModelRun";
     const ops = EVICT_VICTIM_OPS[kind];
-    const probe = await ops.probe(manifest, client, target, remainingMs);
+    const probe = await ops.probe(
+      manifest,
+      client,
+      target,
+      remainingMs,
+      evictEndpoints.get(target),
+    );
     if (probe.kind === "failed") return probe.failure;
     if (probe.kind === "down") {
       onEvent?.({
@@ -2278,7 +2291,14 @@ async function stopEvictTargets(
     }
     onEvent?.({ type: "stop", message: `${manifest.metadata.name}: evicting ${target}` });
     lifecycle.destructive = true;
-    const failure = await stopAndVerifyEvictTarget(manifest, client, target, kind, remainingMs);
+    const failure = await stopAndVerifyEvictTarget(
+      manifest,
+      client,
+      target,
+      kind,
+      remainingMs,
+      evictEndpoints.get(target),
+    );
     if (failure !== null) return failure;
   }
   return null;
@@ -2300,6 +2320,7 @@ interface EvictionStageCtx {
    *  authorizeEvictTargets so the teardown adapter picks the right
    *  status/stop procedures. */
   evictKinds: Map<string, EvictVictimKind>;
+  evictEndpoints: Map<string, ModelRun["spec"]["endpoint"] | undefined>;
   /** Evict victims whose marker this apply persisted or reaffirmed;
    *  failure rollback releases exactly these holds. */
   evictionClaims: Set<string>;
@@ -2507,6 +2528,7 @@ function authorizeEvictTargets(
     if (check.status === "verified") {
       verified.add(target);
       ctx.evictKinds.set(target, check.kind);
+      ctx.evictEndpoints.set(target, check.endpoint);
     }
   }
   return { ok: true, verified };
@@ -2527,7 +2549,11 @@ function checkEvictTarget(
   claimCount: number,
   sameNode: (other: string) => boolean,
 ):
-  | { status: "verified"; kind: "ModelRun" | "ModelHost" }
+  | {
+      status: "verified";
+      kind: "ModelRun" | "ModelHost";
+      endpoint: ModelRun["spec"]["endpoint"];
+    }
   | { status: "skip" }
   | { status: "refused"; refusal: EvictStageRefusal } {
   const { manifest } = ctx;
@@ -2582,7 +2608,11 @@ function checkEvictTarget(
   if (young !== null) return { status: "refused", refusal: young };
   const cooling = checkEvictSwitchCooldown(ctx, target);
   if (cooling !== null) return { status: "refused", refusal: cooling };
-  return { status: "verified", kind: loaded.kind };
+  return {
+    status: "verified",
+    kind: loaded.kind,
+    endpoint: loaded.kind === "ModelRun" ? loaded.spec.endpoint : undefined,
+  };
 }
 
 /** The workloads-dir file that makes the victim node's residency policy
@@ -3656,7 +3686,10 @@ async function teardownFailedReplacement(ctx: ConvergeServerContext): Promise<st
   const expires = Date.now() + timeoutMs;
   const remainingMs = (): number => Math.max(0, expires - Date.now());
   try {
-    const status = await withDeadline(client.serverStatus.query({ workload: name }), remainingMs());
+    const status = await withDeadline(
+      client.serverStatus.query(serverStatusQueryInput(name, manifest.spec.endpoint)),
+      remainingMs(),
+    );
     if (status.identityUnknown === true) return "pid identity unknown before stop";
     if (status.state !== "up") return null;
     if (status.foreign === true) {
@@ -3670,7 +3703,7 @@ async function teardownFailedReplacement(ctx: ConvergeServerContext): Promise<st
     const stopped = (stopResult as { stopped?: boolean } | undefined)?.stopped;
     if (stopped === false) return "refused to stop";
     const postStatus = await withDeadline(
-      client.serverStatus.query({ workload: name }),
+      client.serverStatus.query(serverStatusQueryInput(name, manifest.spec.endpoint)),
       remainingMs(),
     );
     if (postStatus.identityUnknown === true) return "pid identity unknown after stop";
@@ -3974,7 +4007,9 @@ export async function applyOne(
   const collision = checkPortCollision(manifest, opts);
   if (collision) return collision;
 
-  const status = await client.serverStatus.query({ workload: manifest.metadata.name });
+  const status = await client.serverStatus.query(
+    serverStatusQueryInput(manifest.metadata.name, manifest.spec.endpoint),
+  );
 
   const desiredRel = await resolveDesiredRel(manifest.spec.target, client);
   const desiredEndpoint = manifest.spec.endpoint;
@@ -4010,6 +4045,7 @@ export async function applyOne(
       desiredArgs,
       evictTargets,
       evictKinds: new Map(),
+      evictEndpoints: new Map(),
       evictionClaims,
       evictionOps: new Map(),
       evictionIntentKept: false,

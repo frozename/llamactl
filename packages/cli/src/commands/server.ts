@@ -4,7 +4,7 @@ import {
   serverLogs as serverLogsMod,
   workloadRuntime,
 } from "@llamactl/core";
-import { type workloadSchema, workloadStore } from "@llamactl/remote";
+import { type workloadSchema, workloadStatusEndpoint, workloadStore } from "@llamactl/remote";
 
 import {
   getGlobals,
@@ -539,11 +539,14 @@ function consumeStatusArg(
 async function fetchServerStatus(
   workload: string,
 ): Promise<Awaited<ReturnType<typeof server.serverStatus>> | null> {
+  const endpoint = workloadStatusEndpoint.storedServerEndpoint(workload);
   if (isLocalDispatch()) {
-    return await server.serverStatus({ name: workload }, envMod.resolveEnv());
+    return await server.serverStatus({ name: workload }, envMod.resolveEnv(), undefined, endpoint);
   }
   try {
-    return await getNodeClient().serverStatus.query({ workload });
+    return await getNodeClient().serverStatus.query(
+      endpoint === undefined ? { workload } : { workload, endpoint },
+    );
   } catch (err) {
     process.stderr.write(
       `server status: remote call to '${getGlobals().nodeName ?? ""}' failed: ${(err as Error).message}\n`,

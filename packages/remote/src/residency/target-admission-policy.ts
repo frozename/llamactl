@@ -1,4 +1,8 @@
-import type { ManagedCapacitySample } from "@llamactl/core/resources/managed-capacity";
+import type {
+  DarwinAvailabilityBreakdown,
+  DarwinAvailabilityMode,
+  ManagedCapacitySample,
+} from "@llamactl/core/resources/managed-capacity";
 
 import { server } from "@llamactl/core";
 import {
@@ -105,7 +109,10 @@ export interface NodeManagedAdmissionOptions {
   aliases?: readonly string[];
   workloadsDir?: string;
   verifiedCapacity?: () => VerifiedNodeCapacity | undefined;
-  readCapacity?: (includeSwapIo: boolean) => ManagedCapacitySample | undefined;
+  readCapacity?: (
+    includeSwapIo: boolean,
+    darwinAvailability?: DarwinAvailabilityMode,
+  ) => ManagedCapacitySample | undefined;
   /** DEC-3 sandbox pool carved out of the managed model ledger ceiling. */
   sandboxPoolGiB?: number | undefined;
   onCapacityAudit?: (entry: ManagedCapacityAudit) => void;
@@ -201,13 +208,15 @@ export interface ManagedCapacityAudit {
   requiredHeadroomGiB?: number;
   ledgerHeldGiB?: number;
   refusal?: string;
+  darwinAvailability?: DarwinAvailabilityBreakdown;
 }
 
 type CapacityLimits = { ledgerCeilingGiB: number; launchHeadroomGiB: number };
+type CapacityEvidence = { darwinAvailability?: DarwinAvailabilityBreakdown };
 
 type OwnerCapacity =
-  | (CapacityLimits & { observedAtMs: number })
-  | ({ refusal: string } & Partial<CapacityLimits>);
+  | (CapacityLimits & { observedAtMs: number } & CapacityEvidence)
+  | ({ refusal: string } & Partial<CapacityLimits> & CapacityEvidence);
 
 const GiB = 1024 ** 3;
 const MiB = 1024 ** 2;
@@ -216,6 +225,12 @@ export const MANAGED_QUIET_SWAP_PENDING = `ManagedCapacity: ${QUIET_SWAP_PENDING
 
 function capacityRefusal(reason: string): { refusal: string } {
   return { refusal: "ManagedCapacity: " + reason };
+}
+
+function capacityEvidence(sample: ManagedCapacitySample): CapacityEvidence {
+  return sample.darwinAvailability === undefined
+    ? {}
+    : { darwinAvailability: sample.darwinAvailability };
 }
 
 function ceilingWithoutHeadroom(
@@ -243,6 +258,10 @@ function quietSwapEnabled(nodeRun: OwnerNodeRun): boolean {
   return quietSwapLimit(nodeRun, "linux-procfs") > 0 || quietSwapLimit(nodeRun, "darwin-vm") > 0;
 }
 
+function darwinAvailabilityMode(nodeRun: OwnerNodeRun): DarwinAvailabilityMode {
+  return nodeRun?.spec.residency?.darwinAvailability ?? "free";
+}
+
 function capacityPolicyKey(nodeRun: OwnerNodeRun): string {
   return JSON.stringify([
     nodeRun?.spec.node,
@@ -250,6 +269,7 @@ function capacityPolicyKey(nodeRun: OwnerNodeRun): string {
     nodeRun?.spec.residency?.safetyMarginRatio,
     quietSwapLimit(nodeRun, "linux-procfs"),
     quietSwapLimit(nodeRun, "darwin-vm"),
+    darwinAvailabilityMode(nodeRun),
   ]);
 }
 
@@ -315,8 +335,11 @@ function physicalCapacity(
     return capacityRefusal(reason);
   };
   if (nodeRun === undefined) return invalidate("NodeBudgetUnknown");
-  const sample = readDesired(() => opts.readCapacity?.(quietSwapEnabled(nodeRun)));
+  const sample = readDesired(() =>
+    opts.readCapacity?.(quietSwapEnabled(nodeRun), darwinAvailabilityMode(nodeRun)),
+  );
   if (sample === undefined) return invalidate("CapacityUnknown");
+  const evidence = capacityEvidence(sample);
   const swapLimitMiB = quietSwapLimit(nodeRun, sample.source);
   const configured = nodeRun?.spec.budget?.memoryGiB;
   const ratio = nodeRun?.spec.residency?.safetyMarginRatio ?? MEMORY_BUDGET_HEADROOM_RATIO;
@@ -324,22 +347,24 @@ function physicalCapacity(
   const projected = projectOwnerLimits(sample, now(), ratio, configured, swapLimitMiB);
   if ("reason" in projected) {
     const { reason, ...limits } = projected;
-    return { ...limits, ...invalidate(reason) };
+    return { ...limits, ...invalidate(reason), ...evidence };
   }
   if (swapLimitMiB > 0) {
-    if (!policyStillCurrent()) return invalidate("SwapPolicyChanged");
+    if (!policyStillCurrent()) return { ...invalidate("SwapPolicyChanged"), ...evidence };
     const refusal = quiet.check(sample, now());
-    if (refusal !== undefined) return capacityRefusal(refusal);
+    if (refusal !== undefined) return { ...capacityRefusal(refusal), ...evidence };
   } else {
     quiet.clear();
   }
   const pool = opts.sandboxPoolGiB;
-  if (pool === undefined || pool === 0) return { ...projected, observedAtMs: sample.observedAtMs };
+  if (pool === undefined || pool === 0) {
+    return { ...projected, observedAtMs: sample.observedAtMs, ...evidence };
+  }
   const ledgerCeilingGiB = projected.ledgerCeilingGiB - pool;
   const limits = { ...projected, ledgerCeilingGiB };
   return ledgerCeilingGiB <= 0
-    ? { ...limits, ...invalidate("NoMemoryHeadroom") }
-    : { ...limits, observedAtMs: sample.observedAtMs };
+    ? { ...limits, ...invalidate("NoMemoryHeadroom"), ...evidence }
+    : { ...limits, observedAtMs: sample.observedAtMs, ...evidence };
 }
 
 function auditCapacity(
@@ -354,6 +379,9 @@ function auditCapacity(
       : {
           ledgerCeilingGiB: capacity.ledgerCeilingGiB,
           launchHeadroomGiB: capacity.launchHeadroomGiB,
+          ...(capacity.darwinAvailability === undefined
+            ? {}
+            : { darwinAvailability: capacity.darwinAvailability }),
         };
   try {
     opts.onCapacityAudit?.({ nodeName: opts.nodeName, phase, ...measurement, ...details });

@@ -73,7 +73,7 @@ happens at spawn time (Task 0.2).
 **Verify:**
 
 ```bash
-cd /Volumes/WorkSSD/repos/personal/llamactl
+cd "$DEV_STORAGE/repos/personal/llamactl"
 bun test packages/remote/src/workload/__tests__/modelhost-schema.test.ts
 ```
 
@@ -700,7 +700,7 @@ spec:
     - --max-process-memory
     - "88%"
     - --paged-ssd-cache-dir
-    - /Volumes/AI-DATA/cache/omlx
+    - ${env:DEV_STORAGE}/cache/omlx
 ```
 
 No schema change needed — `extraArgs` is already `z.array(z.string())`.

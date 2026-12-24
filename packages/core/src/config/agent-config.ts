@@ -627,18 +627,31 @@ export function otherCredentialHashes(config: AgentConfig, raw: unknown): string
   ];
 }
 
-export function sandboxConfigReader(
+/**
+ * Reads agent.yaml's sandbox block like sandboxConfigReader, but yields undefined unless the file
+ * parses and holds a sandbox block that is accepted. A caller can then tell a block that sets
+ * `enabled: false` apart from a missing file, a syntax error or an ignored block, which the
+ * settings reader all reports as disabled.
+ */
+export function sandboxBlockReader(
   path: string = defaultAgentConfigPath(),
-): () => SandboxSettings {
-  const read = agentYamlBlockReader(path, (config, raw) => {
+): () => SandboxSettings | undefined {
+  return agentYamlBlockReader(path, (config, raw) => {
     if (config.sandbox === undefined) return undefined;
     const { settings, warning } = resolveSandboxBlock(
       config.sandbox,
       otherCredentialHashes(config, raw),
     );
-    if (warning !== undefined) warnIgnored(path, "sandbox", warning);
-    return settings;
+    if (warning === undefined) return settings;
+    warnIgnored(path, "sandbox", warning);
+    return undefined;
   });
+}
+
+export function sandboxConfigReader(
+  path: string = defaultAgentConfigPath(),
+): () => SandboxSettings {
+  const read = sandboxBlockReader(path);
   return () => read() ?? { enabled: false };
 }
 

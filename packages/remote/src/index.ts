@@ -300,6 +300,7 @@ export * as noderunSchema from "./workload/noderun-schema.js";
 export * as noderunStore from "./workload/noderun-store.js";
 export * as workloadReconciler from "./workload/reconciler.js";
 export * as workloadSchema from "./workload/schema.js";
+export * as workloadStatusEndpoint from "./workload/status-endpoint.js";
 
 export * as workloadStore from "./workload/store.js";
 export * as agentConfig from "@llamactl/core/config/agent-config";

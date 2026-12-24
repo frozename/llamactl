@@ -222,6 +222,11 @@ export interface StartAgentOptions {
    * audited under the primary's name 'default'.
    */
   bearerTokens?: () => readonly NamedBearerToken[] | undefined;
+  /**
+   * The same sandbox block as `sandbox`, but undefined when agent.yaml or its sandbox block could
+   * not be read, so the running service ends leases on `enabled: false` and not on a typo.
+   */
+  sandboxBlock?: () => SandboxSettings | undefined;
   sandbox?: () => SandboxSettings;
   sandboxServiceFactory?: SandboxServiceFactory;
   /**
@@ -1806,6 +1811,7 @@ function maybeStartSandbox(opts: StartAgentOptions, nodeName: string): SandboxSe
     const started = await factory({
       settings,
       liveSettings: () => readSandboxSettings(opts),
+      ...(opts.sandboxBlock === undefined ? {} : { liveBlock: opts.sandboxBlock }),
       liveClients: () => {
         try {
           return currentSandboxClients(opts);
