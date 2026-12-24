@@ -22,11 +22,24 @@ export const AGENT_COMPILE_FLAGS = [
   "--no-compile-autoload-bunfig",
 ] as const;
 
+/**
+ * Client startup builds (#1656). `standard` is the default compile.
+ * `bytecode` precompiles the bundle to JSC bytecode as an ESM module, which
+ * skips parsing on every launch at the cost of a larger binary. It is opt-in
+ * until the published startup report backs a default change.
+ */
+export const STARTUP_BUILDS = ["standard", "bytecode"] as const;
+export type StartupBuild = (typeof STARTUP_BUILDS)[number];
+
+export function startupCompileFlags(build: StartupBuild): readonly string[] {
+  return build === "bytecode" ? ["--bytecode", "--format=esm"] : [];
+}
+
 const USAGE = `llamactl artifacts — manage pre-built llamactl-agent binaries
 
 USAGE:
   llamactl artifacts list
-  llamactl artifacts build-agent [--target=<platform>] [--src=<path>] [--dir=<path>] [--sign=<identity>] [--allow-dirty]
+  llamactl artifacts build-agent [--target=<platform>] [--startup=<build>] [--src=<path>] [--dir=<path>] [--sign=<identity>] [--allow-dirty]
   llamactl artifacts fetch [--version=<v>] [--target=<p>] [--repo=<owner/repo>] [--dir=<path>] [--verify-sig[=mode]]
   llamactl artifacts prune [--target=<p>] [--keep=<N>] [--dir=<path>] [--execute]
   llamactl artifacts show-path [--target=<platform>] [--dir=<path>]
@@ -64,6 +77,13 @@ The flag is silently ignored on non-darwin targets.
 FLAGS:
   --target=<platform>   darwin-arm64 | darwin-x64 | linux-x64 |
                         linux-arm64. Default: the current host.
+  --startup=<build>     build-agent only. Client startup build:
+                        standard | bytecode. Default: standard.
+                        bytecode adds \`--bytecode --format=esm\`, which
+                        skips parsing at every launch and makes the
+                        binary larger. The first launch of any new binary
+                        stays slow on macOS while the OS checks the new
+                        file; see docs/sandbox-client.md.
   --src=<path>          Path to packages/cli/src/bin.ts. Default: auto.
   --dir=<path>          Override the artifacts directory.
   --allow-dirty         build-agent only. Build from a tree with tracked
@@ -255,6 +275,8 @@ export interface BuildAgentBinaryOptions {
    * dirty (same as `git describe --dirty` and update/git.ts).
    */
   allowDirty?: boolean;
+  /** Client startup build (#1656). Default: standard. */
+  startupBuild?: StartupBuild;
   /** Test seams for the git probes, the compile spawn and the build clock. */
   deps?: BuildAgentBinaryDeps;
 }
@@ -412,6 +434,7 @@ export async function buildAgentBinary(
     "build",
     "--compile",
     ...AGENT_COMPILE_FLAGS,
+    ...startupCompileFlags(opts.startupBuild ?? "standard"),
     `--target=bun-${opts.target}`,
     ...Object.entries(nodeFacts.buildStampDefines(stamp)).flatMap(([key, value]) => [
       "--define",
@@ -577,6 +600,36 @@ interface BuildFlags {
   dir: string;
   allowDirty?: boolean;
   signIdentity?: string;
+  startupBuild: StartupBuild;
+}
+
+/** Apply one `--key=value` build-agent flag; returns the refusal text or null. */
+function applyBuildFlag(flags: BuildFlags, key: string, value: string): string | null {
+  switch (key) {
+    case "target":
+      if (!ALLOWED_PLATFORMS.includes(value as Platform)) {
+        return `artifacts build-agent: unsupported --target ${value} (allowed: ${ALLOWED_PLATFORMS.join(", ")})`;
+      }
+      flags.target = value as Platform;
+      return null;
+    case "src":
+      flags.src = value;
+      return null;
+    case "dir":
+      flags.dir = value;
+      return null;
+    case "sign":
+      flags.signIdentity = value;
+      return null;
+    case "startup":
+      if (!STARTUP_BUILDS.includes(value as StartupBuild)) {
+        return `artifacts build-agent: unsupported --startup ${value} (allowed: ${STARTUP_BUILDS.join(", ")})`;
+      }
+      flags.startupBuild = value as StartupBuild;
+      return null;
+    default:
+      return `artifacts build-agent: unknown flag --${key}`;
+  }
 }
 
 export function parseBuildFlags(argv: string[]): BuildFlags | { error: string } {
@@ -585,6 +638,7 @@ export function parseBuildFlags(argv: string[]): BuildFlags | { error: string } 
     target: current ?? "darwin-arm64",
     src: resolveSourceDefault(),
     dir: defaultArtifactsDir(),
+    startupBuild: "standard",
   };
   for (const arg of argv) {
     if (arg === "--help" || arg === "-h") return { error: "__help" };
@@ -596,29 +650,8 @@ export function parseBuildFlags(argv: string[]): BuildFlags | { error: string } 
     if (!arg.startsWith("--") || eq < 0) {
       return { error: `artifacts build-agent: flags must be --key=value (${arg})` };
     }
-    const key = arg.slice(2, eq);
-    const value = arg.slice(eq + 1);
-    switch (key) {
-      case "target":
-        if (!ALLOWED_PLATFORMS.includes(value as Platform)) {
-          return {
-            error: `artifacts build-agent: unsupported --target ${value} (allowed: ${ALLOWED_PLATFORMS.join(", ")})`,
-          };
-        }
-        flags.target = value as Platform;
-        break;
-      case "src":
-        flags.src = value;
-        break;
-      case "dir":
-        flags.dir = value;
-        break;
-      case "sign":
-        flags.signIdentity = value;
-        break;
-      default:
-        return { error: `artifacts build-agent: unknown flag --${key}` };
-    }
+    const error = applyBuildFlag(flags, arg.slice(2, eq), arg.slice(eq + 1));
+    if (error !== null) return { error };
   }
   return flags;
 }
@@ -694,7 +727,8 @@ export async function runBuildAgent(
     return 1;
   }
   process.stderr.write(
-    `artifacts build-agent: bun build --compile --target=bun-${parsed.target}\n` +
+    `artifacts build-agent: ${["bun build --compile", ...startupCompileFlags(parsed.startupBuild)].join(" ")} --target=bun-${parsed.target}\n` +
+      `  startup: ${parsed.startupBuild}\n` +
       `  bun: ${bun.path} (${String(bun.version)})\n` +
       `  src: ${parsed.src}\n  dir: ${join(parsed.dir, "agent", parsed.target)}\n`,
   );
@@ -702,6 +736,7 @@ export async function runBuildAgent(
     target: parsed.target,
     src: parsed.src,
     dir: parsed.dir,
+    startupBuild: parsed.startupBuild,
     deps: { ...deps, buildBun: (): BuildBun => bun },
     ...(parsed.allowDirty === true ? { allowDirty: true } : {}),
     ...(parsed.signIdentity !== undefined ? { signIdentity: parsed.signIdentity } : {}),
