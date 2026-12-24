@@ -164,6 +164,7 @@ export interface AdmissionAuthority {
     birthId?: string;
     includeNativeTransitions?: boolean;
   }): readonly CurrentManagedGeneration[];
+  judgeRecordedGeneration(generation: GenerationRecord): "alive" | "dead" | "unknown";
   isOperational(): boolean;
   transitionNative(
     runtime: NativeRuntimeGeneration,
@@ -484,6 +485,24 @@ function currentOwnerGenerations(
     : [];
 }
 
+function judgeRecordedGeneration(
+  opts: AdmissionAuthorityOptions,
+  generation: GenerationRecord,
+): "alive" | "dead" | "unknown" {
+  const observation = opts.observe(generation.pid, generation);
+  const verdict = judgeGeneration({ recorded: generation, observation });
+  if (verdict.kind === "same-generation") {
+    return matchesRecordedGroup(generation, observation) ? "alive" : "unknown";
+  }
+  if (verdict.kind === "different-generation") return "dead";
+  if (
+    verdict.kind === "verified-absent" &&
+    (opts.observeGroup?.(generation) ?? "absent") === "absent"
+  )
+    return "dead";
+  return "unknown";
+}
+
 function isReadableStore(store: AdmissionStore | null): boolean {
   if (store === null) return false;
   try {
@@ -703,6 +722,9 @@ export function openAdmissionAuthority(opts: AdmissionAuthorityOptions): Admissi
     },
 
     readCurrentGenerations: currentOwnerGenerations.bind(undefined, ledger, opts),
+
+    judgeRecordedGeneration: (generation) =>
+      ledger() === null ? "unknown" : judgeRecordedGeneration(opts, generation),
 
     allowsServing: (runtimeKey) => servingClaimAllows(ledger(), runtimeKey),
     nativeAllocationRefusal: () => checkAuthorityAllocation(ledger(), opts.nativeAllocationFence),

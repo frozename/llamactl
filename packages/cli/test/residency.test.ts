@@ -486,7 +486,18 @@ describe("llamactl residency status", () => {
             profile: { kind: "selected", profile: "interactive" },
             budgetGiB: 24,
             claims: [{ workload: "qwen", kind: "ModelRun", state: "uncertain", allocationGiB: 8 }],
-            execution: [{ group: "metal", executing: 1, queued: 2, fenced: true }],
+            execution: [
+              {
+                group: "metal",
+                executing: 1,
+                queued: 2,
+                fenced: true,
+                fenceReason: "deadline",
+                fenceWorkload: "granite",
+                fenceDurationMs: 900012,
+                fenceBytesReceived: 128,
+              },
+            ],
           },
         }),
     });
@@ -496,7 +507,9 @@ describe("llamactl residency status", () => {
     expect(result).toBe(0);
     expect(stdout).toContain("gpu1 · interactive · ledger available · 24.0 GiB");
     expect(stdout).toContain("qwen  uncertain  8.0 GiB");
-    expect(stdout).toContain("metal  1 active  2 queued  fenced");
+    expect(stdout).toContain(
+      "metal  1 active  2 queued  fenced deadline  workload granite  duration 900012 ms  bytes 128",
+    );
   });
 
   test("status renders the lease/drain section after the store", async () => {

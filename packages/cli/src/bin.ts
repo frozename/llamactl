@@ -189,6 +189,8 @@ Declarative workloads (Kubernetes-style):
       --yes|--dry-run [--node <name>] [--json]
   llamactl residency force-unload <workload>  Revoke leases, then stop (operator override)
       --reason <text> --yes|--dry-run [--node <name>] [--json]
+  llamactl residency resolve-inference-hold <workload>  Clear a verified unresolved inference hold
+      --reason <text> --yes|--dry-run [--node <name>] [--managed] [--json]
   llamactl residency evict-idle --node <name> Idle eviction (dry by default)
       [--yes] [--json]
   llamactl residency release-idle <workload>  Clear a durable idle hold
