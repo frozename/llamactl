@@ -101,9 +101,11 @@ entirely in `ModelHost`. This keeps the surface area minimal and makes
 via `workloadRuntime.listLocalWorkloads()` to a `state.host:state.port`
 (per commit c2ee627). Extending it: `listLocalWorkloads()` learns to
 enumerate `ModelHost` runs too. For each running ModelHost, it yields
-one entry per `hostedModels[*].rel` — all pointing at the same
-`host:port`. Sub A's invariant `hostedModels.length === 1` keeps this
-1:1; Sub B widens it.
+one entry per exact id in the state sidecar's `modelAliases` — the
+hosted rel, its basename, and any llama.cpp-family served-name ids —
+all pointing at the same `host:port`. Sub A's invariant
+`hostedModels.length === 1` keeps this tied to one hosted artifact;
+Sub B widens it.
 
 The existing `listLocalWorkloads()` is extended to return a unified
 route shape that includes both kinds:
@@ -171,6 +173,18 @@ ModelRun's `target.value` — an HF-relative path like
 `$LLAMA_CPP_MODELS/mlx-community/Qwen3-8B-MLX-4bit/`. oMLX launches
 with `--model-dir $LLAMA_CPP_MODELS` and auto-discovers it. Sub B will
 tighten this to a per-host scratch directory for cleaner isolation.
+
+A ModelHost always declares two routable ids for `hostedModels[0]`: the
+full `rel` and `basename(rel)`. For the llama.cpp family (`engine:
+llamacpp`, including a Gufo fork launched through its llama-server shim),
+served-name flags in `spec.extraArgs` declare additional exact ids:
+`--alias <id>` / `-a <id>` and Gufo's repeatable
+`--served-model-name <id>`. Both the separate-token and `--flag=<id>`
+forms are recognized. Every declared id is advertised by the agent's
+`/v1/models`, routed by the OpenAI proxy, and included in duplicate-id
+collision detection; the upstream request keeps the client's model string
+unchanged. The flags add aliases — they do not replace the canonical
+`rel` or basename ids.
 
 ## 4. oMLX engine adapter
 
@@ -289,16 +303,16 @@ surfaces MLX repos as a flat list, sorted by recency + downloads.
 Today (commit c2ee627): `/v1/*` requests peek `model` from the body
 and route via `workloadRuntime.listLocalWorkloads()`. Extension (see
 §2.3 for the unified `LocalRoute` shape): `listLocalWorkloads()` also
-enumerates ModelHost runs and yields one route entry per
-`hostedModels[i].rel` (always one in Sub A).
+enumerates ModelHost runs and yields one route entry per declared id in
+`modelAliases` (always derived from the single hosted model in Sub A).
 
 Edge case — **model-ID mismatch**. oMLX may return model IDs from
 `/v1/models` that differ from the HF rel path (e.g. stripped of the
-`mlx-community/` prefix). The proxy needs to match either form.
-Approach: at ModelHost startup, `probeReady` fetches `/v1/models`,
-records the actual IDs returned by oMLX, and the proxy registers
-**both** `hostedModels[i].rel` AND each returned ID as routable
-aliases. The body-peeked `model` field matches either.
+`mlx-community/` prefix). The proxy routes the manifest-declared rel
+and basename regardless of the probe response. For the llama.cpp
+family, `--alias`/`-a` and repeatable `--served-model-name` values are
+the explicit way to declare additional served ids; probe-returned ids
+do not silently become routes.
 
 `listOpenAIModels()` is extended to return all ModelRun + ModelHost
 models. ModelHost entries get `owned_by: 'llamactl-host'`; ModelRun
