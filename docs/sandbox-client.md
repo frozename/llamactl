@@ -53,7 +53,7 @@ Commands, with Bun 1.4.3 first on `PATH` and temporary test state:
 
 ```bash
 bun install --frozen-lockfile --offline --linker=isolated
-(cd packages/cli && bun test ./test/sandbox-{cli,filesystem,exit-table,startup}.test.ts ./test/dispatcher.test.ts)
+(cd packages/cli && bun test ./test/sandbox-{cli,filesystem,exit-table,startup}.test.ts ./test/dispatcher.test.ts ./test/artifacts-startup-build.test.ts ./test/startup-report.test.ts)
 (cd packages/remote && bun test ./test/worker-rpc-install.test.ts)
 bun run typecheck
 bun run typecheck:strict
@@ -78,3 +78,35 @@ The first timing run, on an Apple M4 with Darwin 27.2.0 arm64 and Bun 1.4.3, rec
 ```
 
 The median was 113.17 ms and the maximum was 740.30 ms. Two samples exceeded the 150 ms target.
+
+## Startup build
+
+`llamactl artifacts build-agent --startup=<standard|bytecode>` chooses the client startup build. `standard` is the default and compiles exactly as before. `bytecode` adds `--bytecode --format=esm`: the bundle is precompiled to JavaScriptCore bytecode, so a launch skips parsing, and the binary is larger. `install-launchd --from-source` always builds `standard`.
+
+The default stays `standard` until the published CI startup report supports a change on both hosted runners. The startup test above runs the full `sandbox run` disabled path against both builds, so the bytecode build is checked for the same exit status, stdout and stderr on every CI run.
+
+### Startup report
+
+`bun packages/cli/src/startup-report.ts --out=<dir> [--samples=<n>]` compiles an empty baseline program and both builds into a private temporary directory, then records 30 cold and 30 warm samples for each. A cold sample launches a fresh copy of the binary once, which is what a newly installed or updated client sees. A warm sample relaunches a binary that has already run once. The report writes `startup-report.json` and `startup-report.md`, and removes its temporary directory.
+
+The `startup-report` workflow runs it on the macOS and Linux hosted runners for every push to `main`, for pull requests that touch `packages/cli`, and on demand. Each run publishes a `startup-report-<os>` artifact and the Markdown report in the job summary. It never fails on timings, so hosted runner noise cannot block a merge.
+
+### Where the first launch goes
+
+The report splits the median first launch into three parts:
+
+- **Runtime**: the warm launch of the empty baseline. This is Bun starting up.
+- **Module load**: the warm launch minus the runtime. This is loading and evaluating llamactl's module graph, and is the part the bytecode build shrinks.
+- **First execution**: the cold launch minus the warm launch. This is paid once per new binary file.
+
+A local run with Bun 1.4.3 on an Apple M4 running Darwin 27.2.0 recorded these medians, in milliseconds:
+
+| Build    | Size (MiB) | First launch | Runtime | Module load | First execution | Warm launch |
+| -------- | ---------- | ------------ | ------- | ----------- | --------------- | ----------- |
+| baseline | 67.6       | 689.60       | 4.02    | 0           | 685.58          | 4.02        |
+| standard | 77.1       | 1004.00      | 4.02    | 153.06      | 846.93          | 157.08      |
+| bytecode | 94.2       | 1024.41      | 4.02    | 48.00       | 972.38          | 52.02       |
+
+The bytecode build's warm launch was 3.02 times faster than the standard build's.
+
+The first launch is slow because of the first-execution part, not because of llamactl. The empty baseline pays 686 ms of it with no llamactl code loaded, and the cost grew with the file size across the three binaries. It comes from the operating system checking a newly written executable, and it is paid again only after the binary is replaced. llamactl can't remove it, so it is documented rather than fixed. The bytecode build trades about 125 ms more on that one launch for about 105 ms less on every later launch. The Linux numbers come from the CI artifact.
