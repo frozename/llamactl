@@ -327,7 +327,7 @@ function localCapacity(availableGiB: number): ManagedCapacitySample {
 }
 
 async function withCapacityOwner(
-  readCapacity: () => ManagedCapacitySample,
+  readCapacity: (includeSwapIo?: boolean, darwinAvailability?: unknown) => ManagedCapacitySample,
   run: (
     policy: Awaited<ReturnType<typeof openNodeManagedAdmission>>,
     request: {
@@ -378,6 +378,81 @@ async function withCapacityOwner(
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test("the owner NodeRun selects the Darwin availability mode for every managed capacity sample", async () => {
+  const modes: unknown[] = [];
+  await withCapacityOwner(
+    (_includeSwapIo, darwinAvailability) => {
+      modes.push(darwinAvailability);
+      return localCapacity(56);
+    },
+    ({ verifyActivation }, _request, runtimeDir) => {
+      const dir = join(runtimeDir, "..");
+      writeFileSync(
+        join(dir, `${node}.yaml`),
+        `apiVersion: llamactl/v1
+kind: NodeRun
+metadata: { name: ${node} }
+spec:
+  node: ${node}
+  residency:
+    darwinAvailability: reclaimable
+`,
+      );
+      modes.length = 0;
+      expect(verifyActivation()).toBeUndefined();
+      expect(modes).toEqual(["reclaimable"]);
+
+      writeFileSync(
+        join(dir, `${node}.yaml`),
+        `apiVersion: llamactl/v1
+kind: NodeRun
+metadata: { name: ${node} }
+spec:
+  node: ${node}
+  residency:
+    darwinAvailability: free
+`,
+      );
+      modes.length = 0;
+      expect(verifyActivation()).toBeUndefined();
+      expect(modes).toEqual(["free"]);
+      return Promise.resolve();
+    },
+  );
+});
+
+test("managed capacity audits carry the Darwin availability page breakdown", async () => {
+  const breakdown = {
+    mode: "reclaimable",
+    complete: true,
+    pageSizeBytes: 16_384,
+    observedPages: {
+      free: 1_812_820,
+      speculative: 185,
+      purgeable: 785,
+      inactive: 677_719,
+      fileBacked: 575_187,
+    },
+    countedPages: {
+      free: 1_812_820,
+      speculative: 185,
+      purgeable: 785,
+      fileBackedInactive: 575_187,
+    },
+  } as const;
+  const entries: ManagedCapacityAudit[] = [];
+  await withCapacityOwner(
+    () => ({ ...localCapacity(56), source: "darwin-vm", darwinAvailability: breakdown }),
+    ({ verifyActivation }) => {
+      expect(verifyActivation()).toBeUndefined();
+      return Promise.resolve();
+    },
+    (entry) => entries.push(entry),
+  );
+  const bootstrap = entries.find((entry) => entry.phase === "bootstrap");
+  expect(bootstrap?.darwinAvailability).toEqual(breakdown);
+});
 
 test.each(["early exit", "conflicting record", "survivor", "disconnect", "timeout"] as const)(
   "managed detached ModelHost startup settles %s from real child evidence",

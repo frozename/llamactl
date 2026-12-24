@@ -150,16 +150,28 @@ describe("#519 residency knob lists", () => {
     expect(new Set(RESIDENCY_POLICY_KNOBS).size).toBe(KNOBS.length);
   });
 
-  test("the NodeRun schema accepts the shared knobs and the managed swap allowances", () => {
+  test("the NodeRun schema accepts the shared knobs and the managed admission allowances", () => {
     const allowances = { maxQuietSwapMiB: 192, maxQuietDarwinSwapMiB: 3_072 };
     expect(sorted(Object.keys(ResidencyPolicySchema.shape))).toEqual(
-      sorted([...KNOBS, ...Object.keys(allowances)]),
+      sorted([...KNOBS, ...Object.keys(allowances), "darwinAvailability"]),
     );
     const parsed = ResidencyPolicySchema.parse(allowances);
     expect(parsed).toEqual(allowances);
     expect(rankingPolicy(parsed)).toEqual({});
     expect(effectiveResidencyPolicy(parsed)).toEqual(effectiveResidencyPolicy(undefined));
     expect(ResidencyPolicySchema.safeParse({ bogusKnob: 1 }).success).toBe(false);
+  });
+
+  test("the NodeRun schema accepts exactly the free and reclaimable Darwin availability modes", () => {
+    expect(ResidencyPolicySchema.parse({ darwinAvailability: "free" })).toEqual({
+      darwinAvailability: "free",
+    });
+    expect(ResidencyPolicySchema.parse({ darwinAvailability: "reclaimable" })).toEqual({
+      darwinAvailability: "reclaimable",
+    });
+    for (const value of ["", "speculative", "RECLAIMABLE", 1, null, true]) {
+      expect(ResidencyPolicySchema.safeParse({ darwinAvailability: value }).success).toBe(false);
+    }
   });
 
   test("DEFAULT_RESIDENCY_POLICY covers the canonical knobs with the pinned defaults", () => {
