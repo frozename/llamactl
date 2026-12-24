@@ -1,0 +1,54 @@
+name: startup-report
+
+# Client startup report (#1656): 30 cold and 30 warm launches of the
+# standard and bytecode client builds plus an empty compiled baseline, on
+# both hosted runners. Report-only: it never fails on timings, so hosted
+# runner noise cannot block a merge. The report is published as the
+# startup-report-<os> artifact and in the job summary.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - "packages/cli/**"
+      - ".github/workflows/startup-report.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: startup-report-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  startup-report:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Record startup samples
+        run: bun packages/cli/src/startup-report.ts --out=startup-report
+
+      - name: Publish job summary
+        run: cat startup-report/startup-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload startup report
+        uses: actions/upload-artifact@v4
+        with:
+          name: startup-report-${{ matrix.os }}
+          path: startup-report
+          retention-days: 90
