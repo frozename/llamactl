@@ -183,6 +183,31 @@ describe("console allowlist", () => {
     expect(spy.calls.map((call) => call.path)).toEqual(["residencyStatus"]);
   });
 
+  test("serverStatus refuses a caller-chosen probe endpoint and forwards the workload alone", async () => {
+    const spy = makeSpyBackend(spyFixtures());
+    const h = await startConsole(api(), {
+      distPath: consoleTestFixture().distPath,
+      backend: spy.router,
+    });
+
+    const denied = await fetch(
+      trpcUrl(h, "serverStatus", {
+        input: { workload: "w1", endpoint: { host: "probe-target.invalid", port: 22 } },
+      }),
+      { headers: apiHeaders(h) },
+    );
+    expect(denied.status).toBe(400);
+    expect(spy.calls).toEqual([]);
+
+    const allowed = await fetch(trpcUrl(h, "serverStatus", { input: { workload: "w1" } }), {
+      headers: apiHeaders(h),
+    });
+    expect(allowed.status).toBe(200);
+    expect(spy.calls.map((call) => [call.path, call.input])).toEqual([
+      ["serverStatus", { workload: "w1" }],
+    ]);
+  });
+
   test("(R6) CONSOLE_ALLOWLIST permits only the specified reads and serverStop", () => {
     const r = api();
     const allowlist = r.CONSOLE_ALLOWLIST as Record<string, { type?: string; project?: unknown }>;

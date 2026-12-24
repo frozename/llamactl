@@ -22,6 +22,7 @@ import {
   workloadLock,
   workloadReconciler,
   type workloadSchema,
+  workloadStatusEndpoint,
   workloadStore,
 } from "@llamactl/remote";
 import {
@@ -1040,7 +1041,12 @@ async function inspect(manifest: workloadSchema.ModelRun): Promise<WorkloadRow> 
   try {
     const client = getWorkloadNodeClient(manifest.spec.node);
     const status = await withNodeQueryDeadline(manifest.spec.node, () =>
-      client.serverStatus.query({ workload: manifest.metadata.name }),
+      client.serverStatus.query(
+        workloadStatusEndpoint.serverStatusQueryInput(
+          manifest.metadata.name,
+          manifest.spec.endpoint,
+        ),
+      ),
     );
     const desired = manifest.spec.target.value;
     const running = status.state === "up";
@@ -1647,7 +1653,12 @@ async function runDescribeWorkload(name: string, json: boolean): Promise<number>
   try {
     const client = getWorkloadNodeClient(manifest.spec.node);
     liveStatus = await withNodeQueryDeadline(manifest.spec.node, () =>
-      client.serverStatus.query({ workload: manifest.metadata.name }),
+      client.serverStatus.query(
+        workloadStatusEndpoint.serverStatusQueryInput(
+          manifest.metadata.name,
+          manifest.spec.endpoint,
+        ),
+      ),
     );
   } catch (err) {
     liveStatus = { error: (err as Error).message };
@@ -1811,7 +1822,12 @@ async function stopModelRunServer(
   try {
     const client = getWorkloadNodeClient(manifest.spec.node);
     const status = await withNodeQueryDeadline(manifest.spec.node, () =>
-      client.serverStatus.query({ workload: manifest.metadata.name }),
+      client.serverStatus.query(
+        workloadStatusEndpoint.serverStatusQueryInput(
+          manifest.metadata.name,
+          manifest.spec.endpoint,
+        ),
+      ),
     );
     // Only stop the server if the running rel matches this workload's
     // target. If something else is running there (perhaps another

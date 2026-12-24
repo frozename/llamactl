@@ -68,8 +68,9 @@ export const ModelRunSpecSchema = z.object({
       expectedMemoryGiB: z.number().positive().optional(),
     })
     .optional(),
-  /** Optional — informational only in Phase D; carry-through for the
-   *  Phase-D-and-beyond controller to prefer a specific endpoint. */
+  /** Optional llama-server bind endpoint override for this workload. Launch,
+   *  readiness, status probes and managed replacement compare against this
+   *  endpoint instead of the node's LLAMA_CPP_HOST/LLAMA_CPP_PORT default. */
   endpoint: ModelRunEndpointSchema.optional(),
   /** Optional absolute path to the llama-server binary for this workload. */
   binary: z.string().optional(),

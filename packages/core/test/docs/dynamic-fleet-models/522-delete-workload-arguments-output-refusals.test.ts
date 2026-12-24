@@ -146,7 +146,8 @@ describe("#522 delete workload arguments, output and refusals", () => {
     const serverBody = enclosingBody(WL, "async function stopModelRunServer(");
     for (const needle of [
       "withNodeQueryDeadline(manifest.spec.node, () =>",
-      "client.serverStatus.query({ workload: manifest.metadata.name })",
+      "workloadStatusEndpoint.serverStatusQueryInput(",
+      "manifest.spec.endpoint",
       'status.state === "up" && status.rel === manifest.spec.target.value',
       "graceSeconds: 5",
       "`stopped server on node ${manifest.spec.node}\\n`",
@@ -301,7 +302,7 @@ describe("#522 delete workload arguments, output and refusals", () => {
       "ModelHosts share that directory.",
       "An absent file is refused as `delete: workload manifest not found: <path>`.",
       "A manifest that fails schema parsing is refused with `delete: ` plus the parser message.",
-      "Unless `--keep-running`, the ModelRun path queries serverStatus on the manifest's `spec.node`, bounded by a deadline: the node's `rpcTimeouts.queryMs` in the kubeconfig, else 10 s.",
+      "Unless `--keep-running`, the ModelRun path queries serverStatus on the manifest's `spec.node`, passing the manifest's `spec.endpoint` when it sets one, bounded by a deadline: the node's `rpcTimeouts.queryMs` in the kubeconfig, else 10 s.",
       "When the node reports state up and the running rel equals the manifest's target, the CLI calls the agent's serverStop procedure (the one `server stop` uses) with a 5 s grace and prints `stopped server on node <node>`.",
       "Up with a different rel prints `skipped stop: node <node> is running a different rel (<rel>)` (`unknown` when the rel is absent) and leaves that server alone; any other state prints nothing.",
       "A refused stop keeps the manifest and exits 1:",
