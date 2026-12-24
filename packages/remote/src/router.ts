@@ -250,10 +250,16 @@ import * as nodeRunStoreMod from "./workload/noderun-store.js";
 import * as reconcileLoopMod from "./workload/reconcileLoop.js";
 import {
   type ModelRun,
+  ModelRunEndpointSchema,
   ModelRunSchema,
   ModelRunSpecSchema,
   type ModelRunStatus,
 } from "./workload/schema.js";
+import {
+  serverEndpointOverride,
+  serverStatusQueryInput,
+  storedServerEndpoint,
+} from "./workload/status-endpoint.js";
 import * as workloadStoreMod from "./workload/store.js";
 
 // #367: probe and models bodies are released and capped so the control
@@ -1764,7 +1770,10 @@ async function stopWorkloadForDelete(manifest: ModelRun, stops: string[]): Promi
   try {
     const client = clientForNode(cfg, manifest.spec.node);
     const status = await queryServerStatusWithTimeout(
-      () => client.serverStatus.query({ workload: manifest.metadata.name }),
+      () =>
+        client.serverStatus.query(
+          serverStatusQueryInput(manifest.metadata.name, manifest.spec.endpoint),
+        ),
       WORKLOAD_LIST_NODE_TIMEOUT_MS,
     );
     if (status.state === "up" && status.rel === manifest.spec.target.value) {
@@ -3584,7 +3593,10 @@ export const router = t.router({
           // the catch below, so the slow node is marked Unreachable
           // alongside the other nodes' real data, not dropped.
           const status = await queryServerStatusWithTimeout(
-            () => client.serverStatus.query({ workload: manifest.metadata.name }),
+            () =>
+              client.serverStatus.query(
+                serverStatusQueryInput(manifest.metadata.name, manifest.spec.endpoint),
+              ),
             WORKLOAD_LIST_NODE_TIMEOUT_MS,
           );
           const desired = manifest.spec.target.value;
@@ -3688,7 +3700,9 @@ export const router = t.router({
           () =>
             manifest.kind === "ModelHost"
               ? client.modelHostStatus.query({ workload })
-              : client.serverStatus.query({ workload }),
+              : client.serverStatus.query(
+                  serverStatusQueryInput(manifest.metadata.name, manifest.spec.endpoint),
+                ),
           WORKLOAD_LIST_NODE_TIMEOUT_MS,
         );
       } catch (err) {
@@ -4808,8 +4822,21 @@ export const router = t.router({
     }),
 
   serverStatus: t.procedure
-    .input(z.object({ workload: z.string().min(1) }))
-    .query(async ({ input }) => await serverMod.serverStatus({ name: input.workload })),
+    .input(
+      z.object({
+        workload: z.string().min(1),
+        endpoint: ModelRunEndpointSchema.optional(),
+      }),
+    )
+    .query(
+      async ({ input }) =>
+        await serverMod.serverStatus(
+          { name: input.workload },
+          undefined,
+          undefined,
+          serverEndpointOverride(input.endpoint) ?? storedServerEndpoint(input.workload),
+        ),
+    ),
 
   serverLogs: t.procedure
     .input(

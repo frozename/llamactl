@@ -2,7 +2,7 @@ import type { AcquireResponse, Lease, SandboxEvent, SandboxOffer } from "@cell/c
 import type { ControlError, ControlEvent, ControlRequest, ControlResult } from "@cell/node";
 
 import { sandboxConfigReader, saveAgentConfig } from "@llamactl/core/config/agent-config";
-import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, jest, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -333,12 +333,59 @@ test("events emits ordered tracked ids and passes the caller's abort signal", as
     expect(first).toEqual([event.id, event, expect.any(Symbol)]);
     expect(second).toEqual([nextEvent.id, nextEvent, expect.any(Symbol)]);
     const pending = iterator.next();
+    expect(calls[0]?.signal?.aborted).toBe(false);
     abort.abort();
     expect(await pending).toMatchObject({ done: true });
-    expect(calls[0]?.signal).toBe(abort.signal);
+    expect(calls[0]?.signal?.aborted).toBe(true);
   } finally {
     abort.abort();
     await iterator.return?.();
+  }
+});
+
+function waitingStream(opened: () => void): typeof stream {
+  return (signal) => ({
+    [Symbol.asyncIterator](): AsyncIterator<ControlEvent, void, unknown> {
+      return {
+        next: (): Promise<IteratorResult<ControlEvent, void>> =>
+          new Promise((resolve) => {
+            opened();
+            signal.addEventListener(
+              "abort",
+              () => {
+                resolve({ done: true, value: undefined });
+              },
+              { once: true },
+            );
+          }),
+      };
+    },
+  });
+}
+
+// Kills: a revoked client's open events stream running on until its credential expires.
+test("events ends an open stream once its client leaves the live client list", async () => {
+  let live = ["ci", "other"];
+  restore();
+  restore = publishSandboxService({ ...fakeService(), clientIds: () => live });
+  const opened = Promise.withResolvers<undefined>();
+  stream = waitingStream(() => {
+    opened.resolve(undefined);
+  });
+  jest.useFakeTimers();
+  try {
+    const iterator = (await client.events(undefined))[Symbol.asyncIterator]();
+    const pending = iterator.next();
+    await opened.promise;
+    jest.advanceTimersByTime(5000);
+    expect(calls[0]?.signal?.aborted).toBe(false);
+    live = ["other"];
+    jest.advanceTimersByTime(1000);
+    expect(calls[0]?.signal?.aborted).toBe(true);
+    expect(await pending).toMatchObject({ done: true });
+    expect(jest.getTimerCount()).toBe(0);
+  } finally {
+    jest.useRealTimers();
   }
 });
 

@@ -101,9 +101,11 @@ entirely in `ModelHost`. This keeps the surface area minimal and makes
 via `workloadRuntime.listLocalWorkloads()` to a `state.host:state.port`
 (per commit c2ee627). Extending it: `listLocalWorkloads()` learns to
 enumerate `ModelHost` runs too. For each running ModelHost, it yields
-one entry per `hostedModels[*].rel` — all pointing at the same
-`host:port`. Sub A's invariant `hostedModels.length === 1` keeps this
-1:1; Sub B widens it.
+one entry per exact id in the state sidecar's `modelAliases` — the
+hosted rel, its basename, and any llama.cpp-family served-name ids —
+all pointing at the same `host:port`. Sub A's invariant
+`hostedModels.length === 1` keeps this tied to one hosted artifact;
+Sub B widens it.
 
 The existing `listLocalWorkloads()` is extended to return a unified
 route shape that includes both kinds:
@@ -137,7 +139,7 @@ spec:
   engine: omlx # required; enum: 'omlx' for Sub A
   node: local # same node concept as ModelRun
   enabled: true
-  binary: /Volumes/WorkSSD/src/omlx/.venv/bin/omlx # required (no PATH fallback)
+  binary: ${env:DEV_STORAGE}/src/omlx/.venv/bin/omlx # required (no PATH fallback)
   resources:
     expectedMemoryGiB: 12
   endpoint:
@@ -149,7 +151,7 @@ spec:
     - --max-concurrent-requests
     - "4"
     - --paged-ssd-cache-dir
-    - /Volumes/WorkSSD/cache/omlx
+    - ${env:DEV_STORAGE}/cache/omlx
   restartPolicy: Always
   timeoutSeconds: 60
 ```
@@ -172,15 +174,27 @@ ModelRun's `target.value` — an HF-relative path like
 with `--model-dir $LLAMA_CPP_MODELS` and auto-discovers it. Sub B will
 tighten this to a per-host scratch directory for cleaner isolation.
 
+A ModelHost always declares two routable ids for `hostedModels[0]`: the
+full `rel` and `basename(rel)`. For the llama.cpp family (`engine:
+llamacpp`, including a Gufo fork launched through its llama-server shim),
+served-name flags in `spec.extraArgs` declare additional exact ids:
+`--alias <id>` / `-a <id>` and Gufo's repeatable
+`--served-model-name <id>`. Both the separate-token and `--flag=<id>`
+forms are recognized. Every declared id is advertised by the agent's
+`/v1/models`, routed by the OpenAI proxy, and included in duplicate-id
+collision detection; the upstream request keeps the client's model string
+unchanged. The flags add aliases — they do not replace the canonical
+`rel` or basename ids.
+
 ## 4. oMLX engine adapter
 
 ### 4.1 Install — built from source
 
 Pattern mirrors the atomic llama.cpp fork at
-`/Volumes/WorkSSD/src/llama.cpp-atomic/`:
+`$DEV_STORAGE/src/llama.cpp-atomic/`:
 
-- Clone target: `/Volumes/WorkSSD/src/omlx/` on M4 Pro,
-  `/Volumes/AI-DATA/src/omlx/` on mac-mini (deferred to Sub C).
+- Clone target: `$DEV_STORAGE/src/omlx/` on each host (M4 Pro now,
+  mac-mini deferred to Sub C).
 - Build (Python venv, editable install):
   ```bash
   git clone https://github.com/jundot/omlx $OMLX_SRC
@@ -289,16 +303,16 @@ surfaces MLX repos as a flat list, sorted by recency + downloads.
 Today (commit c2ee627): `/v1/*` requests peek `model` from the body
 and route via `workloadRuntime.listLocalWorkloads()`. Extension (see
 §2.3 for the unified `LocalRoute` shape): `listLocalWorkloads()` also
-enumerates ModelHost runs and yields one route entry per
-`hostedModels[i].rel` (always one in Sub A).
+enumerates ModelHost runs and yields one route entry per declared id in
+`modelAliases` (always derived from the single hosted model in Sub A).
 
 Edge case — **model-ID mismatch**. oMLX may return model IDs from
 `/v1/models` that differ from the HF rel path (e.g. stripped of the
-`mlx-community/` prefix). The proxy needs to match either form.
-Approach: at ModelHost startup, `probeReady` fetches `/v1/models`,
-records the actual IDs returned by oMLX, and the proxy registers
-**both** `hostedModels[i].rel` AND each returned ID as routable
-aliases. The body-peeked `model` field matches either.
+`mlx-community/` prefix). The proxy routes the manifest-declared rel
+and basename regardless of the probe response. For the llama.cpp
+family, `--alias`/`-a` and repeatable `--served-model-name` values are
+the explicit way to declare additional served ids; probe-returned ids
+do not silently become routes.
 
 `listOpenAIModels()` is extended to return all ModelRun + ModelHost
 models. ModelHost entries get `owned_by: 'llamactl-host'`; ModelRun
@@ -327,6 +341,9 @@ worth it for one new engine. Clean up if/when a third engine arrives.
 
 Pilot bench spec — `packages/eval/specs/mlx-pilot.json`:
 
+The `<...>` values are placeholders: the spec loader does no variable
+expansion, so a real spec needs absolute paths there.
+
 ```json
 [
   {
@@ -337,8 +354,8 @@ Pilot bench spec — `packages/eval/specs/mlx-pilot.json`:
     "size_params": "8B",
     "host": "127.0.0.1",
     "port": 8094,
-    "binary": "/Volumes/WorkSSD/src/omlx/.venv/bin/omlx",
-    "mlx_model_dir": "/Volumes/WorkSSD/ai-models/llama.cpp/models",
+    "binary": "<data-volume>/src/omlx/.venv/bin/omlx",
+    "mlx_model_dir": "<models-dir>",
     "managed": true,
     "extra_args": ["--max-concurrent-requests", "1"],
     "start_args": []
@@ -412,7 +429,7 @@ Not a CI test — runs once at PR review time on M4 Pro.
   We expose `llamactl host load / unload / pin` as CLI verbs POSTing
   to those endpoints. Auth via `--api-key` if we ever leave localhost.
 - **Mac-mini (C)**: source build needs a separate atomic-fork-style
-  binary at `/Volumes/AI-DATA/src/omlx/.venv/bin/omlx`. mDNS
+  binary at `$DEV_STORAGE/src/omlx/.venv/bin/omlx`. mDNS
   advertisement + RAM-admission tuning are mac-mini-specific.
 - **Train-loop adapter (D)**: oMLX adapter loading is the unknown.
   Worst case we serve base via oMLX and apply adapter via

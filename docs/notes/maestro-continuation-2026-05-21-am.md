@@ -4,7 +4,7 @@
 
 ---
 
-You are taking over as maestro in `/Volumes/WorkSSD/repos/personal/llamactl`.
+You are taking over as maestro in `$DEV_STORAGE/repos/personal/llamactl`.
 
 If `AGENTS.md` is present, follow it. Use Penumbra MCP for chain state; do not query sqlite directly except for forensics. Keep commits and repo-facing text neutral, with no AI/tool attribution. Delegate substantive code via `chain_start`; hand-implement only when the worker/daemon won't boot.
 
@@ -36,8 +36,8 @@ The MLX stack also has a `validate/all-mlx` branch with A.1 + B.1 + B.3 cherry-p
 
 ## What's deployed on mac-mini
 
-- New MLX wheel `mlx-0.31.2-cp314-cp314-macosx_26_0_arm64.whl` (built from `validate/all-mlx`) installed at `/Volumes/AI-DATA/src/omlx/.venv`.
-- oMLX source at `/Volumes/AI-DATA/src/omlx/` has the three Python patches applied directly to `omlx/scheduler.py`, `omlx/settings.py`, `omlx/cli.py`. Add `tests/test_metal_error_recovery.py` + `tests/test_per_model_concurrency.py` to the deployed source next time if you want pytest coverage local.
+- New MLX wheel `mlx-0.31.2-cp314-cp314-macosx_26_0_arm64.whl` (built from `validate/all-mlx`) installed at `$DEV_STORAGE/src/omlx/.venv`.
+- oMLX source at `$DEV_STORAGE/src/omlx/` has the three Python patches applied directly to `omlx/scheduler.py`, `omlx/settings.py`, `omlx/cli.py`. Add `tests/test_metal_error_recovery.py` + `tests/test_per_model_concurrency.py` to the deployed source next time if you want pytest coverage local.
 - Three daemon-managed ModelHosts live on ports 8194 (granite-3b), 8195 (granite-8b), 8196 (qwen3-8b). The granite-3b manifest demonstrates A.4's new `spec.env: MLX_METAL_MAX_INFLIGHT_PER_STREAM: "1"` — confirmed flowing through to the spawned process.
 - llamactl agent on mac-mini was restarted (`launchctl kickstart -k gui/$(id -u)/com.llamactl.agent`) to pick up the new oMLX adapter + ModelHost schema.
 
@@ -60,7 +60,7 @@ Traceback shows the OOM in `_do_external_prefill` → `mx.eval([c.state for c in
 
 **Patch C.1 to cover the prefill path.**
 
-In `/tmp/omlx-push/omlx/omlx/scheduler.py` (and mirror to `/Volumes/AI-DATA/src/omlx/omlx/scheduler.py` on mac-mini):
+In `/tmp/omlx-push/omlx/omlx/scheduler.py` (and mirror to `$DEV_STORAGE/src/omlx/omlx/scheduler.py` on mac-mini):
 
 Option A — inside `_do_external_prefill` at line ~1810: wrap the `mx.eval` in try/except `RuntimeError` whose message starts with `[METAL]`, raise a sentinel exception type that the caller in `_schedule_waiting` can catch and convert to a per-request rejection.
 
@@ -101,7 +101,7 @@ except RuntimeError as e:
 After patching:
 1. Update `docs/upstream-patches/omlx-recovery-on-metal-error.patch` (regenerate via `git format-patch -1 HEAD --stdout`).
 2. Update `docs/upstream-patches/omlx-recovery-on-metal-error-pr-description.md` to mention both decode AND prefill coverage.
-3. Mirror to mac-mini: `scp /tmp/omlx-push/omlx/omlx/scheduler.py macmini.ai:/Volumes/AI-DATA/src/omlx/omlx/scheduler.py`.
+3. Mirror to mac-mini: `scp /tmp/omlx-push/omlx/omlx/scheduler.py macmini.ai:~/DevStorage/src/omlx/omlx/scheduler.py`.
 4. Bounce oMLX procs: `bun packages/cli/src/bin.ts --node mac-mini disable <each>` then `apply`. Or just `kill -9` the three PIDs and re-apply.
 5. Re-run Fleet L stress and expect 4/4 workloads at 0 errors. If still seeing errors, check `~/.omlx/logs/server.log` on mac-mini for the new traceback shape.
 

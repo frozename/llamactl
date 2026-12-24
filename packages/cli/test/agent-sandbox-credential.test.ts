@@ -25,6 +25,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "../src/safe-fs.js";
 import { captureProcessStreams, parseJsonRecord } from "./helpers.js";
@@ -271,10 +272,82 @@ test.each([
   writeFileSync(lockPath, lockContents, { mode: 0o600 });
   const lockIno = statSync(lockPath).ino;
   const started = performance.now();
-  await refuses([command, id], "timed out waiting for agent.yaml.sandbox-credential.lock");
+  await refuses([command, id], `timed out waiting for the credential lock ${lockPath}`);
   expect(performance.now() - started).toBeGreaterThanOrEqual(200);
   expect(statSync(lockPath).ino).toBe(lockIno);
   expect(readFileSync(lockPath, "utf8")).toBe(lockContents);
+});
+
+function exitedPid(): number {
+  const { pid, exitCode } = Bun.spawnSync(["true"]);
+  expect(exitCode).toBe(0);
+  return pid;
+}
+
+test("the credential lock records the owner pid while it is held", async () => {
+  const lockPath = `${configPath}.sandbox-credential.lock`;
+  let held = "";
+  const { result } = await run(["revoke", "ops"], {
+    onSave: (phase) => {
+      if (phase === "before") held = readFileSync(lockPath, "utf8");
+    },
+  });
+  expect(result).toBe(0);
+  expect(held).toMatch(/^\d+ [0-9a-f]{32}\n$/);
+  expect(held.split(" ")[0]).toBe(String(process.pid));
+  expect(existsSync(lockPath)).toBe(false);
+});
+
+// Kills: a crashed command blocking every later issue and revoke.
+test.each([
+  ["issue", "build"],
+  ["revoke", "ops"],
+])("%s replaces a lock whose owner process has exited", async (command, id) => {
+  const lockPath = `${configPath}.sandbox-credential.lock`;
+  writeFileSync(lockPath, `${String(exitedPid())} ${"0".repeat(32)}\n`, { mode: 0o600 });
+  const { result, stderr } = await run([command, id]);
+  expect(stderr).not.toContain("timed out");
+  expect(result).toBe(0);
+  expect(existsSync(lockPath)).toBe(false);
+  expect(readdirSync(dir).filter((name) => name.includes(".lock"))).toEqual([]);
+});
+
+test("a lock without an owner record is replaced once it is old", async () => {
+  const lockPath = `${configPath}.sandbox-credential.lock`;
+  writeFileSync(lockPath, "", { mode: 0o600 });
+  const past = new Date(Date.now() - 60_000);
+  utimesSync(lockPath, past, past);
+  const { result } = await run(["revoke", "ops"]);
+  expect(result).toBe(0);
+  expect(existsSync(lockPath)).toBe(false);
+});
+
+test("the timeout names the lock path and its running owner", async () => {
+  const lockPath = `${configPath}.sandbox-credential.lock`;
+  const contents = `${String(process.pid)} ${"1".repeat(32)}\n`;
+  writeFileSync(lockPath, contents, { mode: 0o600 });
+  await refuses(
+    ["revoke", "ops"],
+    `credential lock ${lockPath} held by pid ${String(process.pid)}`,
+  );
+  expect(readFileSync(lockPath, "utf8")).toBe(contents);
+});
+
+// Kills: saving, or unlinking another command's lock, after the lock changed hands.
+test("a command whose lock was replaced neither saves nor removes the new lock", async () => {
+  const lockPath = `${configPath}.sandbox-credential.lock`;
+  const replacement = `${String(process.pid)} ${"2".repeat(32)}\n`;
+  const before = configText();
+  const { result, stdout, stderr } = await run(["revoke", "ops"], {
+    onSave: (phase) => {
+      if (phase === "before") writeFileSync(lockPath, replacement);
+    },
+  });
+  expect(result).toBe(1);
+  expect(stdout).toBe("");
+  expect(stderr).toContain("credential lock was taken over");
+  expect(configText()).toBe(before);
+  expect(readFileSync(lockPath, "utf8")).toBe(replacement);
 });
 
 // Kills: reporting successful revocation without persisting the removal.
@@ -301,6 +374,8 @@ test.each([
   { args: ["issue"], reason: "valid sandbox client id" },
   { args: ["issue", "first", "second"], reason: "unexpected positional" },
   { args: ["revoke", "unknown"], reason: "unknown sandbox client" },
+  { args: ["revoke", "ops", "--disable=yes"], reason: "does not take a value" },
+  { args: ["issue", "build", "--disable"], reason: "unknown flag" },
 ])("refuses $args without changing agent.yaml", async ({ args, reason }) => {
   await refuses(args, reason);
 });
@@ -308,6 +383,7 @@ test.each([
 test("revoke refuses a client that controlKeys still reference", async () => {
   fixture({ ...enabledSandbox(), controlKeys: controlKeys() });
   await refuses(["revoke", "ci"], "still referenced by controlKeys");
+  await refuses(["revoke", "ci", "--disable"], "still referenced by controlKeys");
 });
 
 test.each([
@@ -348,6 +424,64 @@ test.each(["issue", "revoke"])(
 test("revoke refuses the last enabled client even without a control key", async () => {
   fixture({ ...enabledSandbox(), clients: [OPS], controlKeys: [] });
   await refuses(["revoke", "ops"], "last client while sandbox is enabled");
+  await refuses(["revoke", "ops"], "revoke ops --disable");
+});
+
+// Kills: leaving no single command that revokes a lone client and stops sandbox use, and a
+// message that says re-enabling needs a restart when a live disable leaves the service running,
+// or that ties the restart to the block's startup value when an ignored block starts no service.
+test("revoke --disable revokes the last client and disables the sandbox in one write", async () => {
+  fixture({ ...enabledSandbox(), clients: [OPS], controlKeys: [] });
+  const read = agentConfigMod.sandboxConfigReader(configPath);
+  expect(read()).toMatchObject({ enabled: true });
+  const phases: string[] = [];
+  const { result, stdout, stderr } = await run(["revoke", "ops", "--disable"], {
+    onSave: (phase) => phases.push(phase),
+  });
+  expect(result).toBe(0);
+  expect(stdout).toBe("");
+  expect(stderr).toBe(
+    "revoked sandbox client and disabled the sandbox; a running agent stops sandbox use without a restart, and enabling it again needs a restart unless the sandbox service started when the agent did\n",
+  );
+  expect(phases).toEqual(["before", "after"]);
+  expect(read()).toEqual({ enabled: false });
+  const { sandbox } = agentConfigMod.loadAgentConfig(configPath);
+  const block = SandboxConfigSchema.parse(sandbox);
+  expect(block).toMatchObject({ enabled: false, cellRoot: join(dir, "cell") });
+  expect(block.clients).toBeUndefined();
+  expect(bearerBlock()).toContain(BEARER_COMMENT);
+});
+
+test("revoke --disable keeps the other clients of a disabled sandbox", async () => {
+  expect((await run(["revoke", "ops", "--disable"])).result).toBe(0);
+  const { sandbox } = agentConfigMod.loadAgentConfig(configPath);
+  expect(SandboxConfigSchema.parse(sandbox)).toMatchObject({
+    enabled: false,
+    clients: [{ id: "ci" }],
+  });
+});
+
+// Kills: no CLI path that revokes a client of an enabled block with control keys, which plain
+// revoke refuses to save, and a write the running agent would ignore instead of reading as a
+// disable that ends leases.
+test("revoke --disable revokes a client of a block with control keys and keeps the keys", async () => {
+  fixture({ ...enabledSandbox(), controlKeys: controlKeys() });
+  const block = agentConfigMod.sandboxBlockReader(configPath);
+  const ignored = await captureProcessStreams(() => Promise.resolve(block()));
+  expect(ignored.result).toBeUndefined();
+  expect(ignored.stderr).toContain("controlKeys are not supported");
+  const { result, stdout, stderr } = await run(["revoke", "ops", "--disable"]);
+  expect(result).toBe(0);
+  expect(stdout).toBe("");
+  expect(stderr).toStartWith("revoked sandbox client and disabled the sandbox;");
+  expect(block()).toEqual({ enabled: false });
+  const { sandbox } = agentConfigMod.loadAgentConfig(configPath);
+  expect(SandboxConfigSchema.parse(sandbox)).toMatchObject({
+    enabled: false,
+    clients: [{ id: "ci" }],
+    controlKeys: [{ keyId: "test-key", clients: ["ci"] }],
+  });
+  expect(bearerBlock()).toContain(BEARER_COMMENT);
 });
 
 test("revoke removes the clients key for the last disabled client", async () => {
@@ -478,7 +612,7 @@ test("authorized-keys-line prints the exact restricted line for a declared clien
   expect(result).toBe(0);
   expect(stderr).toBe("");
   expect(stdout).toBe(
-    `restrict,from="192.0.2.10",command="${BIN} agent sandbox-exec --client ci" ${key}\n`,
+    `restrict,from="192.0.2.10",command="${BIN} agent sandbox-exec --dir ${dir} --client ci" ${key}\n`,
   );
   expect(readdirSync(dir, { recursive: true })).not.toContain("authorized_keys");
 });
@@ -503,7 +637,7 @@ test("authorized-keys-line accepts IPv6 and reads a key from injected stdin", as
   expect(result).toBe(0);
   expect(stderr).toBe("");
   expect(stdout).toBe(
-    `restrict,from="2001:db8::10",command="${BIN} agent sandbox-exec --client ops" ${key}\n`,
+    `restrict,from="2001:db8::10",command="${BIN} agent sandbox-exec --dir ${dir} --client ops" ${key}\n`,
   );
 });
 
@@ -574,6 +708,19 @@ test.each([
   "",
 ])("authorized-keys-line refuses invalid --from %p", async (from) => {
   await refuses(sshArgs(from), "literal IPv4 or IPv6", { readStdin: pubkey });
+});
+
+// Kills: a forced command that falls back to the session environment for its agent.yaml.
+test("authorized-keys-line refuses an agent directory it cannot pin in the forced command", async () => {
+  const spaced = join(dir, "agent dir");
+  mkdirSync(spaced);
+  writeFileSync(join(spaced, "agent.yaml"), configText());
+  const { result, stdout, stderr } = await captureProcessStreams(() =>
+    runAgentSandboxCredential([...sshArgs(), "--dir", spaced], { readStdin: pubkey }),
+  );
+  expect(result).toBe(1);
+  expect(stdout).toBe("");
+  expect(stderr).toContain("--dir must be a clean absolute path");
 });
 
 test.each(["relative/agent", "/opt/agent binary", "/opt/../agent", '/opt/agent"', "/opt//agent"])(

@@ -474,6 +474,18 @@ export const CONSOLE_ALLOWLIST: Record<string, ConsoleAllowlistEntry> = {
     type: "subscription",
   },
   serverStatus: {
+    // The agent sends GET /health to a supplied endpoint and runs a listener
+    // lookup on it, so a console-chosen host:port would turn this read into a
+    // reachability probe. Console reads resolve the endpoint on the agent.
+    precheck: (_ctx, input) => {
+      if (isRecord(input) && input["endpoint"] !== undefined) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "a serverStatus probe endpoint requires the owner's operator endpoint",
+        });
+      }
+      return Promise.resolve();
+    },
     project: (out) => redactDeep(maskArgvArrays(out)),
     type: "query",
   },

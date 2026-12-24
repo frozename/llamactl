@@ -10,7 +10,12 @@ import type {
 
 import { catalog } from "@llamactl/core";
 import { resolveSecret } from "@llamactl/core/config/secret";
-import { type EngineName, ENGINES, formatHostForUrl } from "@llamactl/core/engines";
+import {
+  type EngineName,
+  ENGINES,
+  formatHostForUrl,
+  modelHostServedModelIds,
+} from "@llamactl/core/engines";
 import {
   type ModelHostRuntimeStatus,
   readModelHostRuntimeStatus,
@@ -350,24 +355,6 @@ function reapBinaryNames(
   return undefined;
 }
 
-// Separate-token `--alias`/`-a` values — mirrors aliasesFromArgs in
-// core/server.ts (remote/residency/catalog.ts keeps the same copy): core's
-// exports map does not expose that module, so the adoption ownership checks
-// keep their own copy (#806). llama.cpp advertises the alias, not the model
-// rel, on /v1/models.
-function aliasesFromExtraArgs(extraArgs: readonly string[]): string[] {
-  const out: string[] = [];
-  let index = 0;
-  for (const arg of extraArgs) {
-    const next = extraArgs[index + 1];
-    index += 1;
-    if ((arg === "--alias" || arg === "-a") && next !== undefined) {
-      out.push(next);
-    }
-  }
-  return out;
-}
-
 // #806 phase 3: a scoped launch additionally hands the engine the two systemd
 // user-bus locators (XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS) after exec —
 // non-secret socket paths under the owner-only /run/user/<uid>, granting the
@@ -633,19 +620,10 @@ async function tryAdoptLiveHost(
     }),
   );
   if (!readiness.ready) return null;
-  const firstHostedModel = manifest.spec.hostedModels[0];
-  if (!firstHostedModel) return null;
-  const rel = firstHostedModel.rel;
-  const aliases = new Set([rel, basename(rel), ...aliasesFromExtraArgs(manifest.spec.extraArgs)]);
   // Only adopt a process that advertises OUR model. Empty modelIds means we
   // cannot confirm ownership — refuse (the caller defers) rather than adopt an
   // unrelated squatter that happened to grab the freed port.
-  if (
-    readiness.modelIds.length === 0 ||
-    !readiness.modelIds.some((id) => aliases.has(id) || aliases.has(basename(id)))
-  ) {
-    return null;
-  }
+  if (!servesHostedModel(manifest, readiness.modelIds)) return null;
   // TOCTOU: the listener may have exited between discovery and now.
   if (!isProcessAlive(livePid)) return null;
   // The live process is ours, but the applied spec differs from the recorded
@@ -692,7 +670,7 @@ async function tryAdoptLiveHost(
       pid: livePid,
       host: endpoint.host,
       port: endpoint.port,
-      modelAliases: Array.from(aliases),
+      modelAliases: resolveModelAliases(manifest),
       startedAt: new Date().toISOString(),
       slotSavePath: typeof cmdline === "string" ? parseSlotSavePathFromCommand(cmdline) : null,
       specHash: computeModelHostSpecHash(specForHash(manifest.spec)),
@@ -750,18 +728,14 @@ async function confirmRecordedTeardown(
   };
 }
 
-// Ownership gate for the starting-record promote: the engine must advertise
-// the hosted model by rel, basename, or a declared --alias (#806) — the same
-// gate adoptUnchangedHost applies to a state-sidecar host.
+// Ownership gate for the starting-record promote and an out-of-band listener:
+// the engine must advertise one of the exact ids the proxy routes for this
+// host (#806) — the rel, its basename, or a llama.cpp-family served-name flag
+// value. A flag id is never proof of ownership for an engine that does not
+// serve it, or the adopted host would claim an id nothing routes.
 function servesHostedModel(manifest: ModelHostManifest, modelIds: readonly string[]): boolean {
-  const firstHostedModel = manifest.spec.hostedModels[0];
-  if (!firstHostedModel) return false;
-  const aliases = new Set([
-    firstHostedModel.rel,
-    basename(firstHostedModel.rel),
-    ...aliasesFromExtraArgs(manifest.spec.extraArgs),
-  ]);
-  return modelIds.length > 0 && modelIds.some((id) => aliases.has(id) || aliases.has(basename(id)));
+  const aliases = new Set(modelHostServedModelIds(manifest.spec));
+  return modelIds.some((id) => aliases.has(id) || aliases.has(basename(id)));
 }
 
 // #806 phase 2: an engine caught mid-load (only its starting record exists,
@@ -921,16 +895,15 @@ function clearStartingRecordIfOwned(
 }
 
 // llama.cpp advertises the model under its --alias name when the spec
-// declares one; fold declared aliases back onto the hosted rel so the
-// ownership check sees our model and an aliased engine is not bounced on
-// every unchanged re-apply (#806).
+// declares one; fold the served ids the proxy routes back onto the hosted rel
+// so the ownership check sees our model and an aliased engine is not bounced
+// on every unchanged re-apply (#806).
 function foldDeclaredAliases(
-  extraArgs: readonly string[],
+  spec: ModelHostManifest["spec"],
   readiness: { ready: boolean; modelIds: string[] },
   hostedRel: string,
 ): void {
-  const declared = aliasesFromExtraArgs(extraArgs);
-  if (declared.length === 0) return;
+  const declared = modelHostServedModelIds(spec);
   readiness.modelIds = readiness.modelIds.map((id) =>
     declared.some((alias) => alias === id || basename(alias) === basename(id)) ? hostedRel : id,
   );
@@ -974,7 +947,7 @@ async function adoptUnchangedHost(
   if (!readiness.ready) return null;
   const firstHostedModel = manifest.spec.hostedModels[0];
   if (!firstHostedModel) return null;
-  foldDeclaredAliases(manifest.spec.extraArgs, readiness, firstHostedModel.rel);
+  foldDeclaredAliases(manifest.spec, readiness, firstHostedModel.rel);
   const aliases = new Set([firstHostedModel.rel, basename(firstHostedModel.rel)]);
   if (
     readiness.modelIds.length === 0 ||
@@ -989,7 +962,7 @@ async function adoptUnchangedHost(
     pid: priorState.pid,
     host: priorState.host,
     port: priorState.port,
-    modelAliases: priorState.modelAliases,
+    modelAliases: resolveModelAliases(manifest),
     startedAt: priorState.startedAt,
     slotSavePath: priorState.slotSavePath ?? null,
     specHash: priorState.specHash,
@@ -1142,11 +1115,10 @@ function ensureSpawnedChildStillRunning(
 }
 
 function resolveModelAliases(manifest: ModelHostManifest): string[] {
-  const firstHostedModel = manifest.spec.hostedModels[0];
-  if (!firstHostedModel) {
+  if (manifest.spec.hostedModels[0] === undefined) {
     throw new Error(`ModelHost ${manifest.metadata.name} has no hosted models`);
   }
-  return Array.from(new Set([firstHostedModel.rel, basename(firstHostedModel.rel)]));
+  return modelHostServedModelIds(manifest.spec);
 }
 
 /**

@@ -118,6 +118,11 @@ const errors = {
   lease: ["lease_invalid", "Invalid lease", 65],
   backend: ["unavailable", "Backend unavailable", 69],
   disabled: ["unavailable", "Sandbox disabled", 69],
+  reissue: [
+    "unavailable",
+    "Forced command has no agent directory; re-issue its authorized_keys line",
+    69,
+  ],
 } as const;
 
 export function relayError(key: keyof typeof errors): { line: string; exit: 65 | 69 } {
