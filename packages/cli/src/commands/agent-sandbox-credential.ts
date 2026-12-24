@@ -21,16 +21,18 @@ import {
 import { auth } from "@llamactl/remote";
 import { randomBytes } from "node:crypto";
 import { isIP } from "node:net";
-import { basename, dirname, isAbsolute, join, normalize } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, resolve } from "node:path";
 
 import fs, {
   closeSync,
   constants,
+  fstatSync,
   fsyncSync,
   linkSync,
   lstatSync,
   openSync,
   readSync,
+  renameSync,
   statSync,
   unlinkSync,
   writeSync,
@@ -40,14 +42,20 @@ const USAGE = `Usage: llamactl agent sandbox-credential <subcommand> [--dir <pat
 
   issue <client-id> [--priority-cap <0..3>] [--maintenance] [--json]
       Show a new token once on stdout and store its hash in an existing sandbox block.
-  revoke <client-id>
-      Remove a client. A running agent reloads client changes on the next request.
+  revoke <client-id> [--disable]
+      Remove a client. A running agent refuses it from the next request, ends its
+      event streams within about a second and releases its leases once two sweeps
+      in a row read agent.yaml without it; a read that fails counts for nothing.
+      --disable also sets enabled: false in the same write; the last client of an
+      enabled sandbox needs it. Issuing the same id again also ends that id's
+      leases, so rotate a credential to a new id.
   list [--json]
       List client IDs, priority caps and maintenance access. Report enabled status on stderr.
   init-exec-key
       Create the configured exec token key if absent. The agent loads it on startup.
   authorized-keys-line --client <id> --pubkey <file|-> --from <ip> [--agent-bin <abs path>]
-      Print an ed25519 forced-command line for a declared client.
+      Print an ed25519 forced-command line for a declared client. The line names
+      this agent directory, which must be a clean absolute path.
       Use --agent-bin when running from source.
 
 Issue and revoke re-emit all recognized non-opaque top-level keys, write
@@ -57,7 +65,7 @@ Comments survive only inside other opaque blocks. Sandbox comments are lost.
 
 const COMMAND_FLAGS = {
   issue: ["--priority-cap", "--maintenance", "--json"],
-  revoke: [],
+  revoke: ["--disable"],
   list: ["--json"],
   "init-exec-key": [],
   "authorized-keys-line": ["--pubkey", "--from", "--agent-bin", "--client"],
@@ -69,6 +77,10 @@ const EXCLUSIVE_WRITE_FLAGS =
   constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
 const LOCK_WAIT_MS = 250;
 const LOCK_RETRY_MS = 25;
+// A holder writes its owner record right after creating the lock, so a lock without one
+// (for example from a version that wrote no record) is abandoned once it is this old.
+const UNOWNED_LOCK_STALE_MS = 10_000;
+const LOCK_RECORD = /^([1-9]\d{0,9}) ([0-9a-f]{32})\n$/;
 
 export interface AgentRuntime {
   main: string;
@@ -84,7 +96,21 @@ export interface SandboxCredentialDeps {
 type SandboxBlock = z.output<typeof SandboxConfigSchema>;
 
 interface RawSandboxBlock {
+  enabled?: unknown;
   clients?: unknown[];
+}
+
+interface CredentialLock {
+  path: string;
+  fd: number;
+  nonce: string;
+}
+
+interface LockOwner {
+  ino: number;
+  mtimeMs: number;
+  pid: number | undefined;
+  nonce: string | undefined;
 }
 
 interface ConfigEdit {
@@ -92,6 +118,7 @@ interface ConfigEdit {
   config: AgentConfig;
   stamp: string | undefined;
   onSave: SandboxCredentialDeps["onSave"];
+  lock: CredentialLock;
 }
 
 interface ParsedCommand {
@@ -126,7 +153,7 @@ function readFlag(arg: string, rest: ArrayIterator<string>, parsed: ParsedComman
   if (flag !== "--dir" && !allowed.includes(flag)) {
     throw new CredentialError("unknown flag for this subcommand");
   }
-  if (flag === "--maintenance" || flag === "--json") {
+  if (flag === "--maintenance" || flag === "--json" || flag === "--disable") {
     if (equals !== -1) throw new CredentialError(`${flag} does not take a value`);
     parsed.switches.add(flag);
     return;
@@ -186,22 +213,111 @@ function configStamp(path: string): string | undefined {
     : [stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
 }
 
-async function acquireLock(path: string): Promise<number> {
+function readLockOwner(path: string): LockOwner | undefined {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new CredentialError(`could not read the credential lock ${path}`);
+  }
+  try {
+    const { ino, mtimeMs } = fstatSync(fd);
+    const buffer = Buffer.alloc(64);
+    const record = LOCK_RECORD.exec(buffer.toString("utf8", 0, readSync(fd, buffer, 0, 64, 0)));
+    const pid = record?.[1] === undefined ? undefined : Number(record[1]);
+    return { ino, mtimeMs, pid, nonce: record?.[2] };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function ownerRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM means the process exists under another user.
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function abandoned(owner: LockOwner): boolean {
+  return owner.pid === undefined
+    ? Date.now() - owner.mtimeMs > UNOWNED_LOCK_STALE_MS
+    : !ownerRunning(owner.pid);
+}
+
+function removeAbandonedLock(path: string, owner: LockOwner): void {
+  const moved = `${path}.abandoned-${String(process.pid)}-${randomBytes(8).toString("hex")}`;
+  try {
+    renameSync(path, moved);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw new CredentialError(`could not remove the abandoned credential lock ${path}`);
+  }
+  try {
+    // Another command replaced the abandoned lock first: put its lock back.
+    if (lstatSync(moved).ino !== owner.ino) linkSync(moved, path);
+  } catch {
+    // A third command holds the path now. The owner of the moved lock sees it is gone before saving.
+  } finally {
+    unlinkSync(moved);
+  }
+}
+
+function createLock(path: string): CredentialLock | undefined {
+  let fd: number;
+  try {
+    fd = openSync(path, EXCLUSIVE_WRITE_FLAGS, 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return undefined;
+    throw new CredentialError("could not save agent.yaml: could not create its credential lock");
+  }
+  const nonce = randomBytes(16).toString("hex");
+  try {
+    writeSync(fd, `${String(process.pid)} ${nonce}\n`);
+  } catch {
+    closeSync(fd);
+    unlinkSync(path);
+    throw new CredentialError("could not save agent.yaml: could not write its credential lock");
+  }
+  return { path, fd, nonce };
+}
+
+function holdsLock(lock: CredentialLock): boolean {
+  try {
+    return readLockOwner(lock.path)?.nonce === lock.nonce;
+  } catch {
+    return false;
+  }
+}
+
+function releaseLock(lock: CredentialLock): void {
+  try {
+    closeSync(lock.fd);
+  } finally {
+    // A lock that changed hands belongs to its new owner.
+    if (holdsLock(lock)) unlinkSync(lock.path);
+  }
+}
+
+async function acquireLock(path: string): Promise<CredentialLock> {
   const deadline = performance.now() + LOCK_WAIT_MS;
-  do {
-    try {
-      return openSync(path, EXCLUSIVE_WRITE_FLAGS, 0o600);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-        throw new CredentialError(
-          "could not save agent.yaml: could not create its credential lock",
-        );
-      }
-    }
+  let owner: LockOwner | undefined;
+  for (;;) {
+    const lock = createLock(path);
+    if (lock !== undefined) return lock;
+    owner = readLockOwner(path);
     const remaining = deadline - performance.now();
-    if (remaining > 0) await Bun.sleep(Math.min(LOCK_RETRY_MS, remaining));
-  } while (performance.now() < deadline);
-  throw new CredentialError("timed out waiting for agent.yaml.sandbox-credential.lock");
+    if (owner !== undefined && abandoned(owner)) removeAbandonedLock(path, owner);
+    else if (remaining > 0) await Bun.sleep(Math.min(LOCK_RETRY_MS, remaining));
+    else break;
+  }
+  const holder = owner?.pid === undefined ? "" : ` held by pid ${String(owner.pid)}`;
+  throw new CredentialError(
+    `timed out waiting for the credential lock ${path}${holder}; if no credential command is running, remove the lock file and retry`,
+  );
 }
 
 async function editConfig<T>(
@@ -209,25 +325,29 @@ async function editConfig<T>(
   onSave: ConfigEdit["onSave"],
   edit: (snapshot: ConfigEdit) => T,
 ): Promise<T> {
-  const lockPath = `${path}.sandbox-credential.lock`;
-  const fd = await acquireLock(lockPath);
+  const lock = await acquireLock(`${path}.sandbox-credential.lock`);
   try {
     const stamp = configStamp(path);
     const config = readConfig(path);
-    return edit({ path, config, stamp, onSave });
+    return edit({ path, config, stamp, onSave, lock });
   } finally {
-    try {
-      closeSync(fd);
-    } finally {
-      unlinkSync(lockPath);
-    }
+    releaseLock(lock);
   }
 }
 
-function verifyClient(path: string, id: string, tokenHash: string | undefined): void {
+function verifyClient(
+  path: string,
+  id: string,
+  tokenHash: string | undefined,
+  disabled: boolean,
+): void {
   try {
     const block = requireBlock(readConfig(path).sandbox);
-    if (block.clients?.find((client) => client.id === id)?.tokenHash === tokenHash) return;
+    if (
+      block.clients?.find((client) => client.id === id)?.tokenHash === tokenHash &&
+      (!disabled || !block.enabled)
+    )
+      return;
   } catch {
     // A read or parse failure also prevents confirmation.
   }
@@ -235,7 +355,7 @@ function verifyClient(path: string, id: string, tokenHash: string | undefined): 
 }
 
 function saveBlock(
-  { path, config, stamp, onSave }: ConfigEdit,
+  { path, config, stamp, onSave, lock }: ConfigEdit,
   edited: RawSandboxBlock,
   id: string,
   tokenHash?: string,
@@ -246,6 +366,9 @@ function saveBlock(
   const { warning } = resolveSandboxBlock(edited, otherCredentialHashes(config, config));
   if (warning !== undefined) throw new CredentialError(warning);
   onSave?.("before");
+  if (!holdsLock(lock)) {
+    throw new CredentialError("the credential lock was taken over; retry the command");
+  }
   if (configStamp(path) !== stamp) {
     throw new CredentialError("agent.yaml changed while editing; retry the command");
   }
@@ -255,7 +378,7 @@ function saveBlock(
     throw new CredentialError("could not save agent.yaml");
   }
   onSave?.("after");
-  verifyClient(path, id, tokenHash);
+  verifyClient(path, id, tokenHash, edited.enabled === false);
 }
 
 function issue(
@@ -282,7 +405,7 @@ function issue(
   return token;
 }
 
-function revoke(snapshot: ConfigEdit, id: string): void {
+function revoke(snapshot: ConfigEdit, id: string, disable: boolean): void {
   const { config } = snapshot;
   const block = requireBlock(config.sandbox);
   const index = block.clients?.findIndex((client) => client.id === id) ?? -1;
@@ -291,10 +414,13 @@ function revoke(snapshot: ConfigEdit, id: string): void {
     throw new CredentialError("sandbox client is still referenced by controlKeys");
   }
   const edited = structuredClone(config.sandbox as RawSandboxBlock);
+  if (disable) edited.enabled = false;
   const remaining = edited.clients?.filter((_, i) => i !== index) ?? [];
   if (remaining.length > 0) edited.clients = remaining;
-  else if (block.enabled)
-    throw new CredentialError("cannot revoke the last client while sandbox is enabled");
+  else if (block.enabled && !disable)
+    throw new CredentialError(
+      `cannot revoke the last client while sandbox is enabled; 'revoke ${id} --disable' revokes it and disables the sandbox`,
+    );
   else delete edited.clients;
   saveBlock(snapshot, edited, id);
 }
@@ -446,15 +572,14 @@ export function parseEd25519PublicKey(text: string): string {
   return `${KEY_TYPE} ${blob}`;
 }
 
-function validateBinary(path: string): string {
+/** A path written into the forced command, which sshd runs through the account's shell. */
+function commandPath(path: string, flag: "--agent-bin" | "--dir"): string {
   if (
     !/^\/[A-Za-z0-9._/+-]+$/.test(path) ||
     normalize(path) !== path ||
     path.split("/").includes("..")
   ) {
-    throw new CredentialError(
-      "--agent-bin must be a clean absolute path without shell metacharacters",
-    );
+    throw new CredentialError(`${flag} must be a clean absolute path without shell metacharacters`);
   }
   return path;
 }
@@ -463,23 +588,27 @@ export function resolveAgentBinary(runtime: AgentRuntime, override?: string): st
   const path = override ?? (runtime.main.startsWith("/$bunfs/") ? runtime.execPath : undefined);
   if (path === undefined)
     throw new CredentialError("--agent-bin is required when running from source");
-  return validateBinary(path);
+  return commandPath(path, "--agent-bin");
 }
 
 export function authorizedKeysLine(options: {
   from: string;
   agentBin: string;
+  agentDir: string;
   clientId: string;
   publicKey: string;
 }): string {
-  const { from, agentBin, clientId, publicKey } = options;
+  const { from, agentBin, agentDir, clientId, publicKey } = options;
   if (isIP(from) === 0 || from.includes("%")) {
     throw new CredentialError("--from must be a single literal IPv4 or IPv6 address");
   }
-  return `restrict,from="${from}",command="${validateBinary(agentBin)} agent sandbox-exec --client ${requireClientId(clientId)}" ${parseEd25519PublicKey(publicKey)}\n`;
+  // The agent directory is pinned here so the forced command never consults the session environment.
+  const command = `${commandPath(agentBin, "--agent-bin")} agent sandbox-exec --dir ${commandPath(agentDir, "--dir")} --client ${requireClientId(clientId)}`;
+  return `restrict,from="${from}",command="${command}" ${parseEd25519PublicKey(publicKey)}\n`;
 }
 
 function printAuthorizedKey(
+  agentDir: string,
   path: string,
   flags: Map<string, string>,
   deps: SandboxCredentialDeps,
@@ -497,12 +626,13 @@ function printAuthorizedKey(
   const runtime = deps.runtime ?? { main: Bun.main, execPath: process.execPath };
   const agentBin = resolveAgentBinary(runtime, flags.get("--agent-bin"));
   const publicKey = readPublicKey(pubkey, deps.readStdin);
-  process.stdout.write(authorizedKeysLine({ from, agentBin, clientId, publicKey }));
+  process.stdout.write(authorizedKeysLine({ from, agentBin, agentDir, clientId, publicKey }));
 }
 
 async function execute(parsed: ParsedCommand, deps: SandboxCredentialDeps): Promise<void> {
   const { command, positionals, values, switches } = parsed;
-  const path = join(values.get("--dir") ?? defaultAgentDir(), "agent.yaml");
+  const agentDir = resolve(values.get("--dir") ?? defaultAgentDir());
+  const path = join(agentDir, "agent.yaml");
   switch (command) {
     case "issue": {
       const id = requireClientId(positionals[0]);
@@ -519,10 +649,15 @@ async function execute(parsed: ParsedCommand, deps: SandboxCredentialDeps): Prom
     }
     case "revoke": {
       const id = requireClientId(positionals[0]);
+      const disable = switches.has("--disable");
       await editConfig(path, deps.onSave, (snapshot) => {
-        revoke(snapshot, id);
+        revoke(snapshot, id, disable);
       });
-      process.stderr.write("revoked sandbox client\n");
+      process.stderr.write(
+        disable
+          ? "revoked sandbox client and disabled the sandbox; a running agent stops sandbox use without a restart, and enabling it again needs a restart unless the sandbox service started when the agent did\n"
+          : "revoked sandbox client\n",
+      );
       return;
     }
     case "list": {
@@ -534,7 +669,7 @@ async function execute(parsed: ParsedCommand, deps: SandboxCredentialDeps): Prom
       return;
     }
     case "authorized-keys-line": {
-      printAuthorizedKey(path, values, deps);
+      printAuthorizedKey(agentDir, path, values, deps);
       return;
     }
   }

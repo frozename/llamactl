@@ -24,8 +24,8 @@ and negotiated worker capabilities before planning a switch.
 - Bun 1.3+ on PATH if building from source. Skip Bun if you intend
   to install from a signed release via `llamactl artifacts fetch`.
 - Two APFS volumes (or one, if you can live without the split):
-  - `AI-DATA` — runtime state, fast scratch, agent workdirs.
-  - `AI-MODELS` — GGUFs, HuggingFace cache, Ollama models. Large
+  - a data volume — runtime state, fast scratch, agent workdirs.
+  - a models volume — GGUFs, HuggingFace cache, Ollama models. Large
     and mostly read-only after first sync.
 - If the Mac mini needs to be reachable from a remote MacBook,
   WireGuard (or Tailscale) already configured and peered.
@@ -66,25 +66,25 @@ cd ~/.dotfiles && ./install.sh
 Contents of `~/.zshrc.local` (create if absent):
 
 ```sh
-export DEV_STORAGE=/Volumes/AI-DATA
-export HF_HOME=/Volumes/AI-MODELS/huggingface
-export HUGGINGFACE_HUB_CACHE=/Volumes/AI-MODELS/huggingface/hub
-export LLAMA_CPP_ROOT=/Volumes/AI-MODELS/llama.cpp
-export LLAMA_CPP_MODELS=/Volumes/AI-MODELS/llama.cpp/models
-export LLAMA_CACHE=/Volumes/AI-MODELS/llama.cpp/.cache
-export OLLAMA_MODELS=/Volumes/AI-MODELS/ollama
+export DEV_STORAGE=/Volumes/<data-volume>
+export HF_HOME=/Volumes/<models-volume>/huggingface
+export HUGGINGFACE_HUB_CACHE=/Volumes/<models-volume>/huggingface/hub
+export LLAMA_CPP_ROOT=/Volumes/<models-volume>/llama.cpp
+export LLAMA_CPP_MODELS=/Volumes/<models-volume>/llama.cpp/models
+export LLAMA_CACHE=/Volumes/<models-volume>/llama.cpp/.cache
+export OLLAMA_MODELS=/Volumes/<models-volume>/ollama
 ```
 
-Symlink `~/DevStorage` to the AI-DATA volume so any script that
+Symlink `~/DevStorage` to the data volume so any script that
 expects `$HOME/DevStorage` still works:
 
 ```sh
 ln -sfn "$DEV_STORAGE" "$HOME/DevStorage"
 ```
 
-The two-volume split is deliberate: `AI-DATA` holds the read-write
+The two-volume split is deliberate: the data volume holds the read-write
 state of running agents + bench history + journals, so it can live
-on a smaller fast SSD, while `AI-MODELS` holds the hundreds of GBs
+on a smaller fast SSD, while the models volume holds the hundreds of GBs
 of GGUFs and HF cache that are mostly read-only and can live on a
 larger slower volume. If you only have one volume, point both env
 groups at `$DEV_STORAGE` and move on.
@@ -96,14 +96,15 @@ groups at `$DEV_STORAGE` and move on.
 ```sh
 mkdir -p "$DEV_STORAGE/repos/personal"
 cd "$DEV_STORAGE/repos/personal"
-git clone https://github.com/frozename/nova
 git clone https://github.com/frozename/llamactl
 cd llamactl && bun install
 ```
 
-nova is a sibling, not a workspace — llamactl consumes it via
-`file:../../../nova/packages/*`. `bun install` in llamactl resolves
-both.
+llamactl consumes nova from the exact `@novaproto/*` pins on npm
+(`grep -n '"@novaproto/' packages/*/package.json`), so `bun install`
+fetches it with the other dependencies. The host needs no nova
+checkout; one is needed only to work on nova itself (see AGENTS.md,
+"Cross-repo discipline").
 
 ---
 
@@ -210,7 +211,7 @@ On the MacBook:
 
 ```sh
 BLOB=$(ssh mac-mini 'jq -r .blob < ~/mac-mini-bootstrap.json')
-cd /Volumes/WorkSSD/repos/personal/llamactl
+cd "$DEV_STORAGE/repos/personal/llamactl"
 bun run packages/cli/src/bin.ts node add mac-mini --bootstrap "$BLOB"
 bun run packages/cli/src/bin.ts node test mac-mini
 ```

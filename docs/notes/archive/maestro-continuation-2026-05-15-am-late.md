@@ -4,7 +4,7 @@
 
 ---
 
-You are taking over as maestro in `/Volumes/WorkSSD/repos/personal/llamactl`.
+You are taking over as maestro in `$DEV_STORAGE/repos/personal/llamactl`.
 
 If `AGENTS.md` is present in this repo, follow it. Use Penumbra MCP for chain state; do not query sqlite directly except for forensics. Keep commits and repo-facing text neutral, with no AI/tool attribution. Delegate substantive code via `chain_start`; hand-code only when the worker/daemon won't boot.
 
@@ -37,7 +37,7 @@ Dispatched to codex-acp-fast after adversarial review on the proxy flagged: HIGH
 ### atomic-fork llama.cpp (2 commits on `fix/json-schema-grammar-d-shorthand` at `frozename/atomic-llama-cpp-turboquant`)
 
 **`75b2f820e` json-schema-to-grammar: translate \d \D \s \S \w \W to char classes**
-Hand-implemented on mac-mini (cross-host work — daemon's worker can't reach mac-mini's `/Volumes/AI-DATA/src/llama.cpp-atomic` tree). Added an `else if` branch to `_visit_pattern`'s literal-accumulator that translates regex character-class shorthand to GBNF char classes (`\d` → `[0-9]`, `\s` → `[ \t\n\r\f\v]`, etc.). Patch script at `/tmp/patch-jsg.py` on M4 Pro and mac-mini is idempotent. Rebuild via `cd /Volumes/AI-DATA/src/llama.cpp-atomic/build-shared-cache && cmake --build . --target llama-server -j 8`.
+Hand-implemented on mac-mini (cross-host work — daemon's worker can't reach mac-mini's `$DEV_STORAGE/src/llama.cpp-atomic` tree). Added an `else if` branch to `_visit_pattern`'s literal-accumulator that translates regex character-class shorthand to GBNF char classes (`\d` → `[0-9]`, `\s` → `[ \t\n\r\f\v]`, etc.). Patch script at `/tmp/patch-jsg.py` on M4 Pro and mac-mini is idempotent. Rebuild via `cd $DEV_STORAGE/src/llama.cpp-atomic/build-shared-cache && cmake --build . --target llama-server -j 8`.
 
 **`ba90278ed` json-schema-to-grammar: use \x0C/\x0B in \s and \S char classes**
 Hand-implemented fixup after adversarial review found my initial `\s`/`\S` mapping used `\f` and `\v` which `parse_char` in `src/llama-grammar.cpp` rejects (only x/u/U/t/r/n/\\/\"/[/] are valid). Replaced with `\x0C` (form feed) and `\x0B` (vertical tab) — both supported. Live-verified zero parse errors on the new build.
@@ -54,7 +54,7 @@ Hand-implemented. Comment in `templates/workloads/qwen3-8b-mac-mini.yaml` docume
 These are in `~/.config/agentchat/agentchat.yaml` — the user's config file. Treat them as canonical until they're committed somewhere.
 
 **home-mgmt agent (lines ~1303-1480):**
-- `long_lived_config.hosted_mcp_servers.ha`: wrapped with the MCP allowlist proxy. Command is now `bun /Volumes/WorkSSD/repos/personal/penumbra/packages/agentchat/src/mcp-allowlist-proxy.ts`; original `uvx ... ha-mcp` is in `MCP_PROXY_UPSTREAM` env; `MCP_PROXY_ALLOWLIST: "ha_pulse,ha_get_state,ha_call_service"`. (Note: hosted_mcp_servers is consumed by daemon's mcpPool, not by claude-agent-acp directly — the model reaches these tools via FEDERATION through penumbra-mcp.)
+- `long_lived_config.hosted_mcp_servers.ha`: wrapped with the MCP allowlist proxy. Command is now `bun $DEV_STORAGE/repos/personal/penumbra/packages/agentchat/src/mcp-allowlist-proxy.ts`; original `uvx ... ha-mcp` is in `MCP_PROXY_UPSTREAM` env; `MCP_PROXY_ALLOWLIST: "ha_pulse,ha_get_state,ha_call_service"`. (Note: hosted_mcp_servers is consumed by daemon's mcpPool, not by claude-agent-acp directly — the model reaches these tools via FEDERATION through penumbra-mcp.)
 - `long_lived_config.mcp_allowlist`: added `"penumbra:chain_start"` to the existing 6 entries; also fixed `memory_search` (underscore, post-refactor) form.
 - `long_lived_config.bounds.max_sub_dispatches`: bumped from `0` to `1` (enables sub-dispatch).
 - `long_lived_config.standing_brief`: appended a Tier-2 escalation protocol describing how to dispatch a `penumbra:chain_start` to `codex-acp-deep` for plan-only diagnosis when an open_thread has not progressed across multiple ticks. Records the returned handoff_id in the open_thread's `dispatched_handoff_id` field.
