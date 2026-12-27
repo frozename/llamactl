@@ -29,6 +29,13 @@ import { CompositeOwnershipSchema } from "../workload/gateway-catalog/schema.js"
  *         kind: openai-compatible
  *         baseUrl: http://gpu-host.lan:8000/v1
  *         apiKeyRef: $CUSTOM_KEY        # optional
+ *       - name: hosted
+ *         kind: openai-compatible
+ *         baseUrl: https://api.example.com/v1
+ *         apiKeyRef: $HOSTED_KEY
+ *         serves:                        # optional, read by sirius
+ *           - {id: model-a, tools: true, contextWindow: 131072}
+ *           - model-b
  */
 
 export const SiriusProviderKindSchema = z.enum([
@@ -53,6 +60,11 @@ export const SiriusProviderSchema = z.object({
   baseUrl: z.url().optional(),
   displayName: z.string().optional(),
   ownership: CompositeOwnershipSchema.optional(),
+  /** Models Sirius offers from this provider, with their limits and
+   *  whether they take tools. Kept exactly as written: Sirius validates
+   *  it per entry and skips only an entry it rejects, while a failed
+   *  parse here would make the whole file unreadable to llamactl. */
+  serves: z.unknown().optional(),
 });
 export type SiriusProvider = z.infer<typeof SiriusProviderSchema>;
 
