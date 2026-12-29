@@ -8,7 +8,11 @@ import { bearerHashMatches, hashToken } from "./auth.js";
 import { privilegedCredentialHashes } from "./peer-cold-mount.js";
 
 export const SANDBOX_TOKEN_PREFIX = "ll_sbx_";
-export const SANDBOX_OPERATOR_PROCEDURES = new Set(["sandbox.drain", "sandbox.list"]);
+export const SANDBOX_OPERATOR_PROCEDURES = new Set([
+  "sandbox.drain",
+  "sandbox.list",
+  "sandbox.operatorOffer",
+]);
 export const SANDBOX_CLAIM_PROCEDURES = new Set([
   "sandbox.acquire",
   "sandbox.renew",

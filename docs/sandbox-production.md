@@ -8,7 +8,7 @@ Some behaviour described here depends on a fix that has not landed yet, the clas
 
 ## What the agent runs when the block is enabled
 
-- The Cell node service, inside the agent process. It is published on the agent's tRPC endpoint as the `sandbox.*` procedures for `ll_sbx_` bearers. Operator bearers reach only `sandbox.list` and `sandbox.drain`.
+- The Cell node service, inside the agent process. It is published on the agent's tRPC endpoint as the `sandbox.*` procedures for `ll_sbx_` bearers. Operator bearers reach only `sandbox.list`, `sandbox.drain` and `sandbox.operatorOffer`.
 - The data-plane relay, a unix socket at `<cellRoot>/run/dp.sock`. Client SSH sessions reach it through the forced command `agent sandbox-exec --dir <agent dir> --client <client id>`.
 - Rootless Podman containers, one per lease, named `cell-<lease id>`, placed under `cgroupParent` when it is set.
 - The decode guard. It ticks every 5 seconds and records each tick in `guard-history.sqlite`, next to the lease database. Seven days of ticks are kept.
@@ -302,6 +302,10 @@ Plan an operator window. The agent restarts once. Run the agent commands as the 
 9. The agent's `/metrics` endpoint counts, per client, sandbox requests by outcome and refusal reason (`llamactl_sandbox_client_requests_total`), acquisitions by outcome (`llamactl_sandbox_acquire_total`) and guard preemptions (`llamactl_sandbox_preemptions_total`). The agent log carries one audit line for each sandbox request whose token names a live client: `[agent] sandbox auth client=<client id> ...`, or `[agent] sandbox refused client=<client id> reason=<reason> ...`. A request whose token names no live client is counted without a client and is not logged. Neither the counters nor the log contain a token or its hash.
 
 While the node runs, watch the offer's `guard` object, the `refuse` and `preempt` events in the lease database, and these agent log lines: `[sandbox] guard tick failed:`, `[sandbox] guard probe failed:`, `[sandbox] guard reads of workload <name> were refused as unauthorized; set guard.probe.apiKeyRef to its API key and guard.probe.url to its address`, `[sandbox] guard reads of workload <name> were refused as unauthorized; the guard reads this workload without credentials, so its engine must answer /slots and /metrics without a key`, `[sandbox] quota failed` and `[sandbox] sweep failed:`.
+
+### Reading the offer as the operator
+
+`sandbox.operatorOffer` is the operator-bearer read of what the node offers (`GET <agent URL>/trpc/sandbox.operatorOffer`, input `{}`; any other input is `BAD_REQUEST`). A request with a sandbox client token is refused `FORBIDDEN`. It grants nothing, acquires no lease and changes no durable or lease state (like the operator `sandbox.list`, minting its offer-only credential marks that client for the agent's in-memory revoked-client reaper). It answers `{"published": false, "reason": "disabled"}` while no sandbox service is published (the block is disabled or absent, the service has not started, or no configured client is live), and otherwise `{"published": true, "offer": <offer>, "cell_commit": <commit>}`, where `offer` is the node's Cell offer exactly as `llamactl sandbox offer` prints it (published classes with kind, flavours and network setting, `enabled` and `draining`), and `cell_commit` is the vendored Cell commit from `vendor/cell.pin.json` that the agent was built with. A node error keeps its tRPC code. If the client it reads through is revoked before Cell checks the credential, the read moves on to the next live client. An agent built before this procedure existed does not answer tRPC `NOT_FOUND` for it: the operator gate refuses any `sandbox.*` procedure it does not list, so over HTTP it answers `403` with `{"error": "sandbox procedure requires sandbox client credentials"}`, and over the tunnel it answers an error with that message.
 
 ## Build-class commands
 

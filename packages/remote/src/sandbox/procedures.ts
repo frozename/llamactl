@@ -1,7 +1,13 @@
 import { type AnyRouter, initTRPC, tracked, TRPCError } from "@trpc/server";
 
-import type { ControlResult, SandboxClientProcedure, SandboxService } from "./service.js";
+import type {
+  ControlResult,
+  SandboxClientProcedure,
+  SandboxOffer,
+  SandboxService,
+} from "./service.js";
 
+import cellPin from "../../../../vendor/cell.pin.json" with { type: "json" };
 import { recordSandboxAcquire } from "../server/metrics.js";
 import {
   requireSandboxClaims,
@@ -28,12 +34,20 @@ export function publishSandboxService(service: SandboxService): () => void {
   };
 }
 
+export type SandboxOperatorOffer =
+  | { published: false; reason: "disabled" }
+  | { published: true; offer: SandboxOffer; cell_commit?: string };
+
+function current(): SandboxService | undefined {
+  return [...published].at(-1)?.service;
+}
+
 function served(): SandboxService {
-  const entry = [...published].at(-1);
-  if (entry === undefined) {
+  const service = current();
+  if (service === undefined) {
     throw new TRPCError({ code: "PRECONDITION_FAILED", message: "sandbox disabled" });
   }
-  return entry.service;
+  return service;
 }
 
 function unwrap<T>(result: ControlResult<T>): T {
@@ -83,13 +97,14 @@ async function countedAcquire<T extends { ok: true } | { ok: false; reason: stri
   }
 }
 
+function plainObject(input: unknown): input is object {
+  if (input === null || typeof input !== "object") return false;
+  const prototype: unknown = Object.getPrototypeOf(input);
+  return prototype === Object.prototype || prototype === null;
+}
+
 function operatorListClient(input: unknown): string | undefined {
-  if (
-    input === null ||
-    typeof input !== "object" ||
-    (Object.getPrototypeOf(input) !== Object.prototype && Object.getPrototypeOf(input) !== null) ||
-    Object.keys(input).some((key) => key !== "client")
-  ) {
+  if (!plainObject(input) || Object.keys(input).some((key) => key !== "client")) {
     throw new TRPCError({ code: "BAD_REQUEST" });
   }
   const client = "client" in input ? input.client : undefined;
@@ -97,6 +112,38 @@ function operatorListClient(input: unknown): string | undefined {
     throw new TRPCError({ code: "BAD_REQUEST" });
   }
   return client;
+}
+
+function operatorOfferInput(input: unknown): void {
+  if (!plainObject(input) || Object.keys(input).length > 0) {
+    throw new TRPCError({ code: "BAD_REQUEST" });
+  }
+}
+
+/**
+ * The operator's read of what this node offers. Cell's offer needs client claims and ignores
+ * which client asks, so it is read with a short offer-only credential for a live client; with
+ * no live client nobody can lease, which reads as disabled. A client revoked between the pick
+ * and Cell's credential check answers UNAUTHORIZED, so the read moves on to the next live one.
+ * It changes no durable or lease state; like the operator list, minting the credential marks
+ * the client for the in-memory revoked-client reaper.
+ */
+async function operatorOffer(
+  ctx: { sandboxClaims?: SandboxClientClaims | undefined },
+  input: unknown,
+): Promise<SandboxOperatorOffer> {
+  if (ctx.sandboxClaims !== undefined) throw new TRPCError({ code: "FORBIDDEN" });
+  operatorOfferInput(input);
+  const svc = current();
+  if (svc === undefined) return { published: false, reason: "disabled" };
+  for (const clientId of svc.clientIds()) {
+    const bearer = svc.clientBearer(clientId, "sandbox.offer");
+    const result = await svc.control.offer({ bearer, input: {} });
+    const revoked =
+      !result.ok && result.error.code === "UNAUTHORIZED" && !svc.clientIds().includes(clientId);
+    if (!revoked) return { published: true, offer: unwrap(result), cell_commit: cellPin.commit };
+  }
+  return { published: false, reason: "disabled" };
 }
 
 const t = initTRPC.context<SandboxRequestContext>().create({
@@ -140,6 +187,7 @@ export const sandboxRouter = t.router({
     const { svc, bearer } = clientCall(ctx, "sandbox.release");
     return unwrap(await svc.control.release({ bearer, input }));
   }),
+  operatorOffer: procedure.query(({ ctx, input = {} }) => operatorOffer(ctx, input)),
   list: procedure.query(async ({ ctx, input = {} }) => {
     if (ctx.sandboxClaims !== undefined) {
       const { svc, bearer } = clientCall(ctx, "sandbox.list");

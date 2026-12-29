@@ -72,6 +72,7 @@ for (const path of [
 for (const path of [
   "/trpc/sandbox.list",
   "/trpc/sandbox.drain",
+  "/trpc/sandbox.operatorOffer",
   "/trpc/sandbox.list,sandbox.drain",
   "/trpcsandbox.list",
   "/trpc/env",
@@ -106,6 +107,7 @@ const tunnelMethods = [
   ["sandbox.acquireNew", true],
   ["sandbox.list", false],
   ["sandbox.drain", false],
+  ["sandbox.operatorOffer", false],
   ["env", false],
   ["inferenceRpc.catalog", false],
 ] as const;

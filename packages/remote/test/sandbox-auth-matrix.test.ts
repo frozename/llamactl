@@ -211,6 +211,7 @@ const sandboxProbes: readonly Probe[] = [
   ["sandbox", "POST", "/tunnel-relay/x", 401],
   ["sandbox", "GET", "/trpc/sandbox.acquire", 405],
   ["sandbox", "GET", "/trpc/sandbox.list", 412],
+  ["sandbox", "GET", "/trpc/sandbox.operatorOffer", 403],
   ["sandbox", "GET", "/trpc/sandbox.list,sandbox.acquire?batch=1", 400],
   ["sandbox", "GET", "/trpc/sandbox.list%2Csandbox.acquire?batch=1", 400],
   ["sandbox", "GET", "/trpc/%73andbox.acquire", 405],
@@ -234,6 +235,9 @@ const operatorProbes: readonly (readonly [Method, string, Status])[] = [
   ["GET", "/trpc/env,sandbox.release?batch=1", 403],
   ["GET", "/trpc/sandbox.list", 412],
   ["POST", "/trpc/sandbox.drain", 412],
+  ["GET", "/trpc/sandbox.operatorOffer", 200],
+  ["POST", "/trpc/sandbox.operatorOffer", 405],
+  ["GET", "/trpc/sandbox.operatorOffer,sandbox.acquire?batch=1", 403],
   ["GET", "/trpc/sandbox.list,sandbox.drain?batch=1", 400],
 ];
 
@@ -267,6 +271,18 @@ for (const [credential, method, path, expected] of probes) {
   });
 }
 
+const disabledOffer = { result: { data: { published: false, reason: "disabled" } } };
+
+async function operatorOfferBody(running: RunningAgent): Promise<unknown> {
+  const response = await fetchAgent(running, "primary", "GET", "/trpc/sandbox.operatorOffer");
+  expect(response.status).toBe(200);
+  return await response.json();
+}
+
+test("the operator offer read answers disabled while no sandbox service is published", async () => {
+  expect(await operatorOfferBody(agent)).toEqual(disabledOffer);
+});
+
 const disabledCases: readonly (readonly [string, Partial<StartAgentOptions>])[] = [
   ["absent", {}],
   ["disabled", { sandbox: () => ({ enabled: false }) }],
@@ -289,6 +305,7 @@ for (const [label, opts] of disabledCases) {
       expect((await fetchAgent(running, "primary", "GET", "/trpc/sandbox.acquire")).status).toBe(
         403,
       );
+      expect(await operatorOfferBody(running)).toEqual(disabledOffer);
     } finally {
       await running.stop();
     }
