@@ -105,6 +105,7 @@ type TestReply = {
   hold?: boolean;
   raw?: boolean;
   hit?: boolean;
+  need?: string[];
 };
 type Event = {
   name: string;
@@ -256,7 +257,7 @@ note({ name: request.verb, request, wire, body: body.toString("base64"), args,
   knownHosts: readFileSync(path, "utf8"), mode: statSync(path).mode & 0o777,
   dirMode: statSync(dirname(path)).mode & 0o777 });
 const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
-const need = ["bun.lock","extra","package.json","tracked"];
+const need = JSON.parse(readFileSync(${JSON.stringify(replyFile)}, "utf8")).need ?? ["bun.lock","extra","package.json","tracked"];
 switch (request.verb) {
   case "hello": send(${JSON.stringify(hello)}); break;
   case "sync-plan": send({ planId: "plan", need, remove: [] }); break;
@@ -1197,3 +1198,154 @@ test("the diagnostic deadline also bounds stalled response bodies", async () => 
   expect(elapsed).toBeLessThan(10_000);
   expect(events()).toHaveLength(1);
 }, 12_000);
+
+function recordArgs(path: string, options: Parameters<typeof runArgs>[0] = {}): string[] {
+  const [verb, run, ...rest] = runArgs(options);
+  return [verb!, run!, "--lease-record", path, ...rest];
+}
+
+function listing(state: Lease["state"], expiresAt: number): typeof standardReply {
+  return (name, wire) =>
+    name === "sandbox.list" ? wrap([{ ...lease, expiresAt, state }]) : standardReply(name, wire);
+}
+
+function grantedClass(): string {
+  return (JSON.parse(entry("sandbox.acquire").wire!) as AcquireRequest).class;
+}
+
+test("a released lease is written to --lease-record with outcome released and nothing is written to stderr", async () => {
+  listen(listing("released", 1_700_000_123));
+  command(["/usr/bin/git", "rm", "-q", "-f", "--", "bun.lock"], repo);
+  writeReply({
+    rc: 0,
+    stdout: "child out\n",
+    stderr: "",
+    need: ["extra", "package.json", "tracked"],
+  });
+  const record = join(root, "lease-record.json");
+  expect(await launch(recordArgs(record)).result).toEqual({
+    rc: 0,
+    stdout: "child out\n",
+    stderr: "",
+  });
+  expect(JSON.parse(readFileSync(record, "utf8"))).toEqual({
+    v: 1,
+    leases: [
+      {
+        lease_id: lease.leaseId,
+        node: lease.node,
+        class: grantedClass(),
+        flavour: lease.flavour,
+        expires_at: 1_700_000_123,
+        outcome: "released",
+        rc: 0,
+      },
+    ],
+  });
+  const names = events().map(({ name }) => name);
+  expect(names.indexOf("sandbox.release")).toBeLessThan(names.indexOf("sandbox.list"));
+  expect(entry("sandbox.list").url).toBe(
+    "/trpc/sandbox.list?input=" + encodeURIComponent(JSON.stringify({ client })),
+  );
+});
+
+test("without --lease-record a run sends no list query and its output is unchanged", async () => {
+  listen(listing("released", 1_700_000_123));
+  const record = join(root, "lease-record.json");
+  const recorded = await launch(recordArgs(record)).result;
+  writeFileSync(transcript, "");
+  const plain = await launch(runArgs()).result;
+  expect(plain).toEqual(recorded);
+  expect(events().map(({ name }) => name)).not.toContain("sandbox.list");
+});
+
+test.each([
+  ["expired", { rc: 1, stdout: "", stderr: "child failed\n" }, { rc: 1 }],
+  [
+    "preempted",
+    {
+      rc: 69,
+      stdout: "",
+      stderr: encodeDataPlaneError({ code: "preempted", sshExit: 69, message: "test preemption" })
+        .line,
+      raw: true,
+    },
+    {},
+  ],
+] as const)(
+  "a lease the node reports %s is recorded with that outcome and the exit unchanged",
+  async (state, reply, rc) => {
+    listen(listing(state, 1_700_000_456));
+    writeReply(reply);
+    const record = join(root, "lease-record.json");
+    const plain = await launch(runArgs()).result;
+    writeFileSync(transcript, "");
+    expect(await launch(recordArgs(record)).result).toEqual(plain);
+    expect(JSON.parse(readFileSync(record, "utf8"))).toEqual({
+      v: 1,
+      leases: [
+        {
+          lease_id: lease.leaseId,
+          node: lease.node,
+          class: grantedClass(),
+          flavour: lease.flavour,
+          expires_at: 1_700_000_456,
+          outcome: state,
+          ...rc,
+        },
+      ],
+    });
+  },
+);
+
+test("an existing --lease-record path is a usage error before anything runs", async () => {
+  listen(listing("released", 1_700_000_123));
+  const record = join(root, "lease-record.json");
+  writeFileSync(record, "prior");
+  const dangling = join(root, "dangling.json");
+  symlinkSync(join(root, "absent-target"), dangling);
+  const usage = { rc: 64, stdout: "", stderr: "" };
+  expect(await launch(recordArgs(record)).result).toEqual(usage);
+  expect(await launch(recordArgs(dangling)).result).toEqual(usage);
+  expect(readFileSync(record, "utf8")).toBe("prior");
+  expect(existsSync(join(root, "absent-target"))).toBe(false);
+  expect(events()).toEqual([]);
+});
+
+test("a relative or missing --lease-record path is a usage error before anything runs", async () => {
+  listen(listing("released", 1_700_000_123));
+  const usage = { rc: 64, stdout: "", stderr: "" };
+  expect(await launch(recordArgs("lease-record.json")).result).toEqual(usage);
+  expect(await launch(recordArgs("")).result).toEqual(usage);
+  expect(await launch(["sandbox", "run", "--lease-record"]).result).toEqual(usage);
+  expect(existsSync(join(root, "lease-record.json"))).toBe(false);
+  expect(events()).toEqual([]);
+});
+
+test("a lease still active, unlisted or unreadable writes no record and keeps the exit", async () => {
+  const record = join(root, "lease-record.json");
+  let respond: typeof standardReply = listing("active", 1_700_000_123);
+  listen((name, wire) => respond(name, wire));
+  const plain = await launch(runArgs()).result;
+  expect(await launch(recordArgs(record)).result).toEqual(plain);
+  respond = (name, wire): Response =>
+    name === "sandbox.list" ? wrap([]) : standardReply(name, wire);
+  expect(await launch(recordArgs(record)).result).toEqual(plain);
+  respond = (name, wire): Response =>
+    name === "sandbox.list" ? new Response("{") : standardReply(name, wire);
+  expect(await launch(recordArgs(record)).result).toEqual(plain);
+  expect(existsSync(record)).toBe(false);
+});
+
+test("a refused acquire writes no record", async () => {
+  const record = join(root, "lease-record.json");
+  listen((name, wire) =>
+    name === "sandbox.acquire"
+      ? wrap({ ok: false, reason: "ConcurrencyCap", detail: "test refusal" })
+      : standardReply(name, wire),
+  );
+  const result = await launch(recordArgs(record)).result;
+  expect(result.rc).toBe(75);
+  expect(existsSync(record)).toBe(false);
+  expect(events().map(({ name }) => name)).toEqual(["sandbox.acquire"]);
+});
