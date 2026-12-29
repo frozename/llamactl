@@ -123,7 +123,10 @@ function operatorOfferInput(input: unknown): void {
 /**
  * The operator's read of what this node offers. Cell's offer needs client claims and ignores
  * which client asks, so it is read with a short offer-only credential for a live client; with
- * no live client nobody can lease, which reads as disabled.
+ * no live client nobody can lease, which reads as disabled. A client revoked between the pick
+ * and Cell's credential check answers UNAUTHORIZED, so the read moves on to the next live one.
+ * It changes no durable or lease state; like the operator list, minting the credential marks
+ * the client for the in-memory revoked-client reaper.
  */
 async function operatorOffer(
   ctx: { sandboxClaims?: SandboxClientClaims | undefined },
@@ -132,11 +135,15 @@ async function operatorOffer(
   if (ctx.sandboxClaims !== undefined) throw new TRPCError({ code: "FORBIDDEN" });
   operatorOfferInput(input);
   const svc = current();
-  const clientId = svc?.clientIds()[0];
-  if (svc === undefined || clientId === undefined) return { published: false, reason: "disabled" };
-  const bearer = svc.clientBearer(clientId, "sandbox.offer");
-  const offer = unwrap(await svc.control.offer({ bearer, input: {} }));
-  return { published: true, offer, cell_commit: cellPin.commit };
+  if (svc === undefined) return { published: false, reason: "disabled" };
+  for (const clientId of svc.clientIds()) {
+    const bearer = svc.clientBearer(clientId, "sandbox.offer");
+    const result = await svc.control.offer({ bearer, input: {} });
+    const revoked =
+      !result.ok && result.error.code === "UNAUTHORIZED" && !svc.clientIds().includes(clientId);
+    if (!revoked) return { published: true, offer: unwrap(result), cell_commit: cellPin.commit };
+  }
+  return { published: false, reason: "disabled" };
 }
 
 const t = initTRPC.context<SandboxRequestContext>().create({

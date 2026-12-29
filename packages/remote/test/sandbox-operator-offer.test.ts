@@ -44,6 +44,9 @@ type Recorded = ControlRequest & { method: string };
 const calls: Recorded[] = [];
 let clientIds: readonly string[];
 let offerReply: ControlResult<SandboxOffer>;
+let beforeOfferReply:
+  | ((request: ControlRequest) => ControlResult<SandboxOffer> | undefined)
+  | undefined;
 let restore: (() => void) | undefined;
 
 function recorded<T>(
@@ -64,7 +67,7 @@ function fakeService(): SandboxService {
     control: {
       offer: (request): Promise<ControlResult<SandboxOffer>> => {
         calls.push({ ...request, method: "offer" });
-        return Promise.resolve(offerReply);
+        return Promise.resolve(beforeOfferReply?.(request) ?? offerReply);
       },
       acquire: recorded("acquire", { ok: false, reason: "Draining", detail: "fixture" } as const),
       renew: recorded("renew", { ok: false, reason: "Unknown" } as const),
@@ -83,6 +86,7 @@ beforeEach(() => {
   calls.length = 0;
   clientIds = ["ci", "other"];
   offerReply = { ok: true, data: offer };
+  beforeOfferReply = undefined;
   restore = publishSandboxService(fakeService());
 });
 
@@ -142,4 +146,40 @@ test("a node error keeps its code and message", async () => {
     code: "INTERNAL_SERVER_ERROR",
     message: "Node fixture",
   });
+});
+
+const unauthorized: ControlResult<SandboxOffer> = {
+  ok: false,
+  error: { code: "UNAUTHORIZED", message: "Unauthorized" },
+};
+
+test("a client revoked before Cell checks its credential falls through to the next live client", async () => {
+  beforeOfferReply = ({ bearer }): ControlResult<SandboxOffer> | undefined => {
+    if (bearer?.startsWith("ci:") !== true) return undefined;
+    clientIds = ["other"];
+    return unauthorized;
+  };
+  expect(await operator.operatorOffer({})).toEqual({
+    published: true,
+    offer,
+    cell_commit: cellPin.commit,
+  });
+  expect(calls.map(({ bearer }) => bearer)).toEqual(["ci:sandbox.offer", "other:sandbox.offer"]);
+});
+
+test("the last live client revoked mid-read answers disabled", async () => {
+  clientIds = ["ci"];
+  beforeOfferReply = (): ControlResult<SandboxOffer> => {
+    clientIds = [];
+    return unauthorized;
+  };
+  expect(await operator.operatorOffer({})).toEqual({ published: false, reason: "disabled" });
+});
+
+test("UNAUTHORIZED for a client that is still live keeps its code", async () => {
+  offerReply = unauthorized;
+  expect(await operator.operatorOffer({}).catch((error: unknown) => error)).toMatchObject({
+    code: "UNAUTHORIZED",
+  });
+  expect(calls).toHaveLength(1);
 });
