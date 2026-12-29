@@ -1,12 +1,13 @@
 import type { IsolationBackend, IsolationUnit } from "@cell/executor";
 
-import { AcquireResponseSchema } from "@cell/contract";
+import { AcquireResponseSchema, SandboxOfferSchema } from "@cell/contract";
 import { resolveSandboxBlock } from "@llamactl/core/config/agent-sandbox-config";
 import { afterEach, beforeEach, expect, jest, mock, spyOn, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import cellPin from "../../../vendor/cell.pin.json" with { type: "json" };
 import { router } from "../src/router.js";
 import {
   mkdirSync,
@@ -235,6 +236,24 @@ test("operator drain updates the node", async () => {
   await start();
   expect(await operator.drain({ draining: true })).toEqual({ draining: true });
   expect(await client.offer(undefined)).toMatchObject({ draining: true });
+});
+
+test("the operator offer read returns the node's own offer and its drain state", async () => {
+  await start();
+  const before = await operator.operatorOffer({});
+  expect(before).toEqual({
+    published: true,
+    offer: await client.offer(undefined),
+    cell_commit: cellPin.commit,
+  });
+  if (!before.published) throw new Error("expected a published offer");
+  expect(SandboxOfferSchema.parse(before.offer)).toEqual(before.offer);
+  expect(before.offer).toMatchObject({ enabled: true, draining: false, kinds: ["check"] });
+  await operator.drain({ draining: true });
+  expect(await operator.operatorOffer({})).toMatchObject({ offer: { draining: true } });
+  expect(await operator.list(undefined)).toEqual([]);
+  clients = [];
+  expect(await operator.operatorOffer({})).toEqual({ published: false, reason: "disabled" });
 });
 
 test("Cell enforces claim scope and validates the original input", async () => {
