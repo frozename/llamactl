@@ -19,7 +19,7 @@ Deferrals exit 75 and finish stderr with `llamactl sandbox: DEFER <reason>`. Int
 
 ## Lease record
 
-`--lease-record <absolute file>` must come straight after `run`. A relative path, or a path where anything already exists (a dangling symbolic link included), is a usage error: the run exits 64 before any request. After the run releases its lease, the client asks the node for that lease's end state with `sandbox.list`. If the lease is `released`, `expired` or `preempted`, the client creates the file exclusively (`O_CREAT|O_EXCL|O_NOFOLLOW`, mode `0600`) and writes one JSON object:
+`--lease-record <absolute file>` may take any option position before `--`; after `--` it is part of the child argv. A relative path, a path where anything already exists (a dangling symbolic link included), or a path whose parent is not an existing directory is a usage error: the run exits 64 before any request. After the run releases its lease, the client asks the node for that lease's end state with `sandbox.list`. If the lease is `released`, `expired` or `preempted`, the client creates the file exclusively (`O_CREAT|O_EXCL|O_NOFOLLOW`, mode `0600`) and writes one JSON object:
 
 ```json
 {
@@ -38,7 +38,9 @@ Deferrals exit 75 and finish stderr with `llamactl sandbox: DEFER <reason>`. Int
 }
 ```
 
-`lease_id`, `node`, `class` and `flavour` come from the acquire grant. `expires_at` and `outcome` come from the node's lease listing. `rc` is the child exit the SDK reported at release. It is missing when no exec completed, for example after a preemption. No file is written when no lease was granted, when the lease still reads `active`, or when the listing fails. A caller reads a missing record as unknown. The record never goes to stdout or stderr, because stderr carries the child's own output. The exit status is the same with or without the option.
+`lease_id`, `node`, `class` and `flavour` come from the acquire grant. `expires_at` and `outcome` come from the node's lease listing. `rc` is the child exit the SDK reported at release. It is missing when no exec completed, for example after a preemption. No file is written when no lease was granted, when the lease still reads `active`, or when the listing fails.
+
+The node keeps every lease row a client has had, so the listing grows with the client's history. The client reads it one entry at a time and keeps only the run's lease, so the listing's size sets no limit; each entry is still validated, and an entry over 64 KiB, a malformed entry, another client's lease or a repeated lease ID fails the listing. The lookup has 30 seconds, and its time grows with the history. A listing too long to read in that time writes no record, like any other failed lookup. A caller reads a missing record as unknown. The record never goes to stdout or stderr, because stderr carries the child's own output. The exit status is the same with or without the option.
 
 ## State provisioned by D47
 

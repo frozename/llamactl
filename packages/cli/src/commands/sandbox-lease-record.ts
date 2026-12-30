@@ -6,8 +6,8 @@ import type { ClientGrant, ClientNode, RunClientDependencies } from "@cell/sdk";
 import { AcquireResponseSchema } from "@cell/contract";
 import { posix } from "node:path";
 
-import { closeSync, constants, lstatSync, openSync, writeFileSync } from "../safe-fs.js";
-import { sandboxList } from "./sandbox-query.js";
+import { closeSync, constants, lstatSync, openSync, statSync, writeFileSync } from "../safe-fs.js";
+import { sandboxLease } from "./sandbox-query.js";
 
 export type LeaseObservation = {
   client?: string;
@@ -27,21 +27,43 @@ function absent(path: string): boolean {
   }
 }
 
-/** Splits a leading `--lease-record <file>` off `run` arguments; undefined is a usage error. */
+function directory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function usable(path: string | undefined): path is string {
+  return (
+    path !== undefined &&
+    posix.isAbsolute(path) &&
+    !/[\0\uD800-\uDFFF]/u.test(path) &&
+    absent(path) &&
+    directory(posix.dirname(path))
+  );
+}
+
+// Every SDK run option before `--` takes one value, so options are read in pairs and a value
+// that happens to read `--lease-record` is never mistaken for the option. A second
+// `--lease-record` is left for the SDK, which refuses it as usage.
+function optionIndex(args: readonly string[]): number | undefined {
+  for (let index = 0; index < args.length && args[index] !== "--"; index += 2) {
+    if (args[index] === "--lease-record") return index;
+  }
+  return undefined;
+}
+
+/** Splits `--lease-record <file>` off `run` options before `--`; undefined is a usage error. */
 export function leaseRecordArgs(
   args: readonly string[],
 ): { args: string[]; path?: string } | undefined {
-  if (args[0] !== "--lease-record") return { args: [...args] };
-  const path = args[1];
-  if (
-    path === undefined ||
-    !posix.isAbsolute(path) ||
-    /[\0\uD800-\uDFFF]/u.test(path) ||
-    !absent(path)
-  ) {
-    return undefined;
-  }
-  return { args: args.slice(2), path };
+  const index = optionIndex(args);
+  if (index === undefined) return { args: [...args] };
+  const path = args[index + 1];
+  if (!usable(path)) return undefined;
+  return { args: [...args.slice(0, index), ...args.slice(index + 2)], path };
 }
 
 export function observedControl(control: Control, seen: LeaseObservation): Control {
@@ -63,8 +85,7 @@ export function observedControl(control: Control, seen: LeaseObservation): Contr
 async function finalLease(seen: LeaseObservation): Promise<object | undefined> {
   const { client, node, grant, rc } = seen;
   if (client === undefined || node === undefined || grant === undefined) return undefined;
-  const leases = await sandboxList(node, client).catch(() => []);
-  const final = leases.find((lease) => lease.leaseId === grant.leaseId);
+  const final = await sandboxLease(node, client, grant.leaseId).catch(() => undefined);
   if (final === undefined || final.state === "active") return undefined;
   return {
     lease_id: grant.leaseId,

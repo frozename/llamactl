@@ -1249,6 +1249,64 @@ test("a released lease is written to --lease-record with outcome released and no
   );
 });
 
+test("a lease history past the 1 MiB diagnostic reply cap still records the run's lease", async () => {
+  const history = Array.from({ length: 4000 }, (_, index) => ({
+    ...lease,
+    leaseId: `history-${String(index)}`,
+    tag: "x".repeat(200),
+    state: "released" as const,
+  }));
+  const listed = [
+    ...history.slice(0, 2000),
+    { ...lease, expiresAt: 1_700_000_789, state: "expired" as const },
+    ...history.slice(2000),
+  ];
+  expect(JSON.stringify(listed).length).toBeGreaterThan(1024 * 1024);
+  listen((name, wire) => (name === "sandbox.list" ? wrap(listed) : standardReply(name, wire)));
+  const record = join(root, "lease-record.json");
+  expect((await launch(recordArgs(record)).result).rc).toBe(0);
+  expect(JSON.parse(readFileSync(record, "utf8"))).toMatchObject({
+    v: 1,
+    leases: [{ lease_id: lease.leaseId, expires_at: 1_700_000_789, outcome: "expired" }],
+  });
+});
+
+test("a long lease history is still checked entry by entry", async () => {
+  const record = join(root, "lease-record.json");
+  const filler = Array.from({ length: 4000 }, (_, index) => ({
+    ...lease,
+    leaseId: `history-${String(index)}`,
+    tag: "x".repeat(200),
+    state: "released" as const,
+  }));
+  const target = { ...lease, expiresAt: 1, state: "released" as const };
+  let listed: unknown[] = [
+    ...filler,
+    { ...lease, leaseId: "foreign", client: "other-client" },
+    target,
+  ];
+  listen((name, wire) => (name === "sandbox.list" ? wrap(listed) : standardReply(name, wire)));
+  const plain = await launch(runArgs()).result;
+  expect(await launch(recordArgs(record)).result).toEqual(plain);
+  listed = [...filler, { ...target, leaseId: "malformed", state: "unknown" }, target];
+  expect(await launch(recordArgs(record)).result).toEqual(plain);
+  listed = [...filler, target, target];
+  expect(await launch(recordArgs(record)).result).toEqual(plain);
+  expect(existsSync(record)).toBe(false);
+});
+
+test("--lease-record is accepted at any option position before the child argv", async () => {
+  listen(listing("released", 1_700_000_123));
+  const record = join(root, "lease-record.json");
+  const args = runArgs({ tag: "--lease-record" });
+  const separator = args.indexOf("--");
+  args.splice(separator, 0, "--lease-record", record);
+  expect((await launch(args).result).rc).toBe(0);
+  expect(JSON.parse(readFileSync(record, "utf8"))).toMatchObject({
+    leases: [{ lease_id: lease.leaseId, outcome: "released" }],
+  });
+});
+
 test("without --lease-record a run sends no list query and its output is unchanged", async () => {
   listen(listing("released", 1_700_000_123));
   const record = join(root, "lease-record.json");
@@ -1312,13 +1370,20 @@ test("an existing --lease-record path is a usage error before anything runs", as
   expect(events()).toEqual([]);
 });
 
-test("a relative or missing --lease-record path is a usage error before anything runs", async () => {
+test("a relative, missing, repeated or parentless --lease-record path is a usage error before anything runs", async () => {
   listen(listing("released", 1_700_000_123));
   const usage = { rc: 64, stdout: "", stderr: "" };
   expect(await launch(recordArgs("lease-record.json")).result).toEqual(usage);
   expect(await launch(recordArgs("")).result).toEqual(usage);
   expect(await launch(["sandbox", "run", "--lease-record"]).result).toEqual(usage);
+  expect(await launch(recordArgs(join(root, "absent-dir", "lease-record.json"))).result).toEqual(
+    usage,
+  );
+  const twice = recordArgs(join(root, "lease-record.json"));
+  twice.splice(2, 0, "--lease-record", join(root, "other-record.json"));
+  expect(await launch(twice).result).toEqual(usage);
   expect(existsSync(join(root, "lease-record.json"))).toBe(false);
+  expect(existsSync(join(root, "other-record.json"))).toBe(false);
   expect(events()).toEqual([]);
 });
 
