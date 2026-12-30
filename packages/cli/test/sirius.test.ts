@@ -148,6 +148,90 @@ describe("llamactl sirius export", () => {
     expect(captured).toContain("registered sirius provider 'vllm'");
   });
 
+  test("add-provider for an existing name keeps its serves list", async () => {
+    const path = join(tmp, "providers.yaml");
+    process.env["DEV_STORAGE"] = tmp;
+    process.env["LLAMACTL_SIRIUS_PROVIDERS"] = path;
+    writeFileSync(
+      path,
+      stringifyYaml({
+        apiVersion: "llamactl/v1",
+        kind: "SiriusProviderList",
+        providers: [
+          {
+            name: "hosted",
+            kind: "openai-compatible",
+            baseUrl: "https://api.example.com/v1",
+            apiKeyRef: "$OLD",
+            serves: [{ id: "model-a", tools: true }, "model-b"],
+          },
+        ],
+      }),
+    );
+    const code = await runSirius([
+      "add-provider",
+      "openai-compatible",
+      "--name",
+      "hosted",
+      "--base-url",
+      "https://api.example.com/v1",
+      "--api-key-ref",
+      "$NEW",
+    ]);
+    expect(code).toBe(0);
+    expect(captured).toContain("kept the existing served-model list");
+    captured = "";
+    await runSirius(["list-providers"]);
+    const parsed = JSON.parse(captured) as { apiKeyRef: string; serves?: unknown }[];
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]!.apiKeyRef).toBe("$NEW");
+    expect(parsed[0]!.serves).toEqual([{ id: "model-a", tools: true }, "model-b"]);
+  });
+
+  for (const [label, args] of [
+    [
+      "kind",
+      [
+        "openai",
+        "--name",
+        "hosted",
+        "--base-url",
+        "https://api.example.com/v1",
+        "--api-key-ref",
+        "$NEW",
+      ],
+    ],
+    [
+      "base URL",
+      ["openai-compatible", "--name", "hosted", "--base-url", "https://other.example.com/v1"],
+    ],
+  ] as const) {
+    test(`add-provider drops the serves list when the ${label} changes`, async () => {
+      const path = join(tmp, "providers.yaml");
+      process.env["DEV_STORAGE"] = tmp;
+      process.env["LLAMACTL_SIRIUS_PROVIDERS"] = path;
+      writeFileSync(
+        path,
+        stringifyYaml({
+          providers: [
+            {
+              name: "hosted",
+              kind: "openai-compatible",
+              baseUrl: "https://api.example.com/v1",
+              serves: ["model-a"],
+            },
+          ],
+        }),
+      );
+      expect(await runSirius(["add-provider", ...args])).toBe(0);
+      expect(captured).toContain("dropped the served-model list");
+      captured = "";
+      await runSirius(["list-providers"]);
+      const parsed = JSON.parse(captured) as { serves?: unknown }[];
+      expect(parsed[0]!.serves).toBeUndefined();
+    });
+  }
+
   test("remove-provider deletes entries by name", async () => {
     process.env["DEV_STORAGE"] = tmp;
     process.env["LLAMACTL_SIRIUS_PROVIDERS"] = join(tmp, "providers.yaml");

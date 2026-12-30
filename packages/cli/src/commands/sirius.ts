@@ -283,14 +283,39 @@ async function runAddProvider(argv: string[]): Promise<number> {
     ...(apiKeyRef ? { apiKeyRef } : {}),
     ...(displayName ? { displayName } : {}),
   };
+  const dropped = carryServedModels(existing, entry);
   const next = siriusProviders.upsertSiriusProvider(existing, entry);
-  siriusProviders.saveSiriusProviders(next, path);
+  try {
+    siriusProviders.saveSiriusProviders(next, path);
+  } catch (err) {
+    process.stderr.write(`could not register '${name}': ${(err as Error).message}\n`);
+    return 1;
+  }
   process.stdout.write(
     `registered sirius provider '${name}' (${kind} → ${baseUrl})\n` +
+      (entry.serves !== undefined ? `  kept the existing served-model list\n` : "") +
+      (dropped ? `  dropped the served-model list: the kind or base URL changed\n` : "") +
       `  stored in ${path}\n` +
       `  restart sirius with LLAMACTL_PROVIDERS_FILE=${path} to pick it up.\n`,
   );
   return 0;
+}
+
+/**
+ * The flags cannot express a served-model list. Re-registering the same
+ * upstream (a new key ref, say) keeps it on `entry`; pointing the name
+ * at a different kind or URL drops it, since those models may not exist
+ * there. Returns whether a list was dropped.
+ */
+function carryServedModels(
+  existing: readonly siriusProviders.SiriusProvider[],
+  entry: siriusProviders.SiriusProvider,
+): boolean {
+  const current = existing.find((p) => p.name === entry.name);
+  if (current?.serves === undefined) return false;
+  if (current.kind !== entry.kind || current.baseUrl !== entry.baseUrl) return true;
+  entry.serves = current.serves;
+  return false;
 }
 
 // eslint-disable-next-line @typescript-eslint/require-await -- Async signature mirrors the command or client interface.

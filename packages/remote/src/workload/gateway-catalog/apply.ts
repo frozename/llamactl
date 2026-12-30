@@ -19,6 +19,23 @@ export interface ApplyResult<T> {
 
 const KEY_OF: Record<ApplyOpts<unknown>["kind"], string> = { sirius: "name", embersynth: "id" };
 
+/**
+ * Fields an operator may add to a composite-owned entry that no composite
+ * derives (a Sirius served-model list). They are left out of the shape
+ * comparison, so adding one does not block the owning composite's
+ * re-apply, and they survive it.
+ */
+const OPERATOR_FIELDS: Record<ApplyOpts<unknown>["kind"], readonly string[]> = {
+  sirius: ["serves"],
+  embersynth: [],
+};
+
+function derivedShape(entry: AnyEntry, kind: ApplyOpts<unknown>["kind"]): AnyEntry {
+  const out: AnyEntry = { ...entry };
+  for (const f of OPERATOR_FIELDS[kind]) Reflect.deleteProperty(out, f);
+  return out;
+}
+
 export function applyCompositeEntries<T extends AnyEntry>(opts: ApplyOpts<T>): ApplyResult<T> {
   const key = KEY_OF[opts.kind];
   const map = new Map<string, T>();
@@ -52,7 +69,7 @@ export function applyCompositeEntries<T extends AnyEntry>(opts: ApplyOpts<T>): A
       continue;
     }
 
-    const existingHash = entrySpecHash(existing);
+    const existingHash = entrySpecHash(derivedShape(existing, opts.kind));
     if (existingHash !== newHash) {
       conflicts.push({
         kind: "shape",
