@@ -5,7 +5,7 @@
 Enabling, verifying and turning off the node side on a Linux agent is covered in [sandbox-production.md](sandbox-production.md).
 
 ```text
-llamactl sandbox run --worktree <absolute> --cwd <relative-or-dot> --class <test|typecheck|lint|build> --local defer --shadow never [--timeout <seconds>] --tag <tag> -- <child argv...>
+llamactl sandbox run [--lease-record <absolute>] --worktree <absolute> --cwd <relative-or-dot> --class <test|typecheck|lint|build> --local defer --shadow never [--timeout <seconds>] --tag <tag> -- <child argv...>
 llamactl sandbox offer
 llamactl sandbox list
 llamactl sandbox release <lease-id>
@@ -16,6 +16,31 @@ Keep the literal `--` separator. A tag or child argument can be empty or resembl
 The SDK checks run usage first. TypeScript project builds using `tsc` or `vue-tsc` with `-b` or `--build` defer with `toolchain_unsupported`. Then `PENUMBRA_REMOTE_HEAVY=0` or the private `remote-heavy.disabled` file defers with `disabled`, before node metadata is read. An unenrolled worktree defers with `repo_not_allowed` before the first node request.
 
 Deferrals exit 75 and finish stderr with `llamactl sandbox: DEFER <reason>`. Internal setup failures use `client_error`. Completed children retain their exit status, including 64, 75 and 124. A remote timeout has the SDK's `sandbox-exec:` timeout marker. A child that exits 124 on its own has no timeout marker. When dependency preparation completes, the SDK writes its cache marker before child output. During an active exec, the SDK forwards SIGTERM when the node advertises and grants it, then releases the lease.
+
+## Lease record
+
+`--lease-record <absolute file>` may take any option position before `--`; after `--` it is part of the child argv. A relative path, a path where anything already exists (a dangling symbolic link included), or a path whose parent is not an existing directory is a usage error: the run exits 64 before any request. After the run releases its lease, the client asks the node for that lease's end state with `sandbox.list`. If the lease is `released`, `expired` or `preempted`, the client creates the file exclusively (`O_CREAT|O_EXCL|O_NOFOLLOW`, mode `0600`) and writes one JSON object:
+
+```json
+{
+  "v": 1,
+  "leases": [
+    {
+      "lease_id": "…",
+      "node": "…",
+      "class": "…",
+      "flavour": "…",
+      "expires_at": 0,
+      "outcome": "released",
+      "rc": 0
+    }
+  ]
+}
+```
+
+`lease_id`, `node`, `class` and `flavour` come from the acquire grant. `expires_at` and `outcome` come from the node's lease listing. `rc` is the child exit the SDK reported at release. It is missing when no exec completed, for example after a preemption. No file is written when no lease was granted, when the lease still reads `active`, or when the listing fails.
+
+The node keeps every lease row a client has had, so the listing grows with the client's history. The client reads it one entry at a time and keeps only the run's lease, so the listing's size sets no limit; each entry is still validated, and an entry over 64 KiB, a malformed entry, another client's lease or a repeated lease ID fails the listing. The lookup has 30 seconds, and its time grows with the history. A listing too long to read in that time writes no record, like any other failed lookup. A caller reads a missing record as unknown. The record never goes to stdout or stderr, because stderr carries the child's own output. The exit status is the same with or without the option.
 
 ## State provisioned by D47
 

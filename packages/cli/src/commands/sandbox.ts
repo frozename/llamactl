@@ -7,6 +7,12 @@ import {
 } from "@cell/sdk";
 import { posix } from "node:path";
 
+import {
+  type LeaseObservation,
+  leaseRecordArgs,
+  observedControl,
+  writeLeaseRecord,
+} from "./sandbox-lease-record.js";
 import { sandboxList, sandboxOffer } from "./sandbox-query.js";
 import {
   configuredClient,
@@ -17,7 +23,7 @@ import {
 } from "./sandbox-state.js";
 
 const help = `Usage:
-  llamactl sandbox run --worktree <absolute> --cwd <relative-or-dot> --class <test|typecheck|lint|build>
+  llamactl sandbox run [--lease-record <absolute>] --worktree <absolute> --cwd <relative-or-dot> --class <test|typecheck|lint|build>
     --local defer --shadow never [--timeout <seconds>] --tag <tag> -- <child argv...>
   llamactl sandbox offer
   llamactl sandbox list
@@ -93,7 +99,7 @@ function dependencies(
   });
 }
 
-function lazyRunDependencies(): RunClientDependencies {
+function lazyRunDependencies(seen?: LeaseObservation): RunClientDependencies {
   let ready: RunClientDependencies | undefined;
   function initialized(): RunClientDependencies {
     if (ready === undefined) {
@@ -110,11 +116,18 @@ function lazyRunDependencies(): RunClientDependencies {
       if (await disabledByFile(root)) {
         throw new DeferError("disabled");
       }
-      ready = dependencies(root, readSandboxNode(root));
-      return await ready.readLocal(worktree);
+      const settings = readSandboxNode(root);
+      ready = dependencies(root, settings);
+      const local = await ready.readLocal(worktree);
+      if (seen !== undefined) {
+        seen.node = settings.node;
+        seen.client = local.client;
+      }
+      return local;
     },
     get control(): RunClientDependencies["control"] {
-      return initialized().control;
+      const { control } = initialized();
+      return seen === undefined ? control : observedControl(control, seen);
     },
     get connect(): RunClientDependencies["connect"] {
       return initialized().connect;
@@ -163,6 +176,21 @@ async function diagnostics(verb: string | undefined, args: string[]): Promise<nu
   }
 }
 
+async function run(args: string[]): Promise<number> {
+  const options = leaseRecordArgs(args);
+  if (options === undefined) {
+    return 64;
+  }
+  const { path } = options;
+  if (path === undefined) {
+    return await runClient(["run", ...options.args], lazyRunDependencies());
+  }
+  const seen: LeaseObservation = {};
+  const rc = await runClient(["run", ...options.args], lazyRunDependencies(seen));
+  await writeLeaseRecord(path, seen);
+  return rc;
+}
+
 export async function runSandbox(argv: string[]): Promise<number> {
   const [verb, ...args] = argv;
   if (args.length === 0 && (verb === "--help" || verb === "-h" || verb === "help")) {
@@ -170,7 +198,7 @@ export async function runSandbox(argv: string[]): Promise<number> {
     return 0;
   }
   if (verb === "run") {
-    return await runClient(argv, lazyRunDependencies());
+    return await run(args);
   }
   return await diagnostics(verb, args);
 }
